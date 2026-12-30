@@ -154,7 +154,7 @@ impl CompactAttrMeta {
     }
 }
 
-type MultiVboSlots = ([Option<Weak<StoreCell>>; 8], [u64; 8]);
+type MultiVboSlots = ([Option<Weak<StoreCell>>; MAX_INPUTS], [u64; MAX_INPUTS]);
 
 enum CachedVbos {
     Single(Weak<StoreCell>, u64),
@@ -164,9 +164,9 @@ enum CachedVbos {
 impl CachedVbos {
     fn from_slots(
         n_attrs: usize,
-        enabled: &[bool; 8],
-        mut buffers: [Option<Weak<StoreCell>>; 8],
-        versions: [u64; 8],
+        enabled: &[bool; MAX_INPUTS],
+        mut buffers: [Option<Weak<StoreCell>>; MAX_INPUTS],
+        versions: [u64; MAX_INPUTS],
     ) -> Self {
         let mut first: Option<(usize, *const StoreCell, u64)> = None;
         let mut all_same = true;
@@ -234,6 +234,13 @@ pub(super) struct CachedMesh {
     buffers: [Weak<StoreCell>; 4],
     versions: [u64; 4],
     mesh: Arc<IndexedMesh>,
+}
+
+/// The first locations as one number.
+#[inline]
+fn used(locations: &Locations, count: u8) -> u128 {
+    let unused = 128 - 8 * u32::from(count);
+    u128::from_le_bytes(*locations) << unused >> unused
 }
 
 /// A shader that reads the number of the vertex needs it for each vertex.
@@ -453,7 +460,7 @@ impl Arrays {
     /// The legacy XYUV shader reads adjacent vec2s. Reject client memory,
     /// constants, instancing and conversions before attempting any new capture.
     /// Normal cache lookup still checks mappings, versions and byte ranges.
-    pub(in crate::gl::vertex) fn static_xyuv(&self, loc: [u8; 8], count: usize) -> bool {
+    pub(in crate::gl::vertex) fn static_xyuv(&self, loc: Locations, count: usize) -> bool {
         if count < MIN_RAW_VERTICES {
             return false;
         }
@@ -484,7 +491,7 @@ impl Arrays {
     pub(in crate::gl::vertex) fn cached_general_mesh(
         &self,
         attr_count: u8,
-        loc: [u8; 8],
+        loc: Locations,
         index: Option<(usize, usize)>,
         first: usize,
         count: usize,
@@ -499,7 +506,7 @@ impl Arrays {
         range_hint: Option<(u32, u32)>,
     ) -> Result<Option<CachedGeneralHit>> {
         let n_attrs = usize::from(attr_count);
-        if !(1..=8).contains(&n_attrs) || instances == 0 || reads_number(&loc[..n_attrs]) {
+        if !(1..=MAX_INPUTS).contains(&n_attrs) || instances == 0 || reads_number(&loc[..n_attrs]) {
             return Ok(None);
         }
         let array = self.unmapped_attributes()?;
@@ -515,12 +522,7 @@ impl Arrays {
             let guard = array.general_mesh_cache.borrow();
             let len = guard.entries.len();
             if len != 0 {
-                let loc_mask = if n_attrs == 8 {
-                    u64::MAX
-                } else {
-                    (1u64 << (n_attrs * 8)) - 1
-                };
-                let want_loc = u64::from_le_bytes(loc) & loc_mask;
+                let want_loc = used(&loc, attr_count);
                 let (vbo0_ptr, off0) = array
                     .attrs
                     .get(usize::from(loc[0]))
@@ -559,7 +561,7 @@ impl Arrays {
                         || Some(entry.count) != want_count
                         || Some(entry.first) != want_first
                         || entry.attr_count != attr_count
-                        || (u64::from_le_bytes(entry.loc) & loc_mask) != want_loc
+                        || used(&entry.loc, attr_count) != want_loc
                         || Some(entry.instances) != want_inst
                         || entry.mode != mode
                         || entry.restart != restart
@@ -630,7 +632,7 @@ impl Arrays {
                         }
                         CachedVbos::Multi(multi) => {
                             let (buffers, versions) = multi.as_ref();
-                            let mut bufs: [Option<&Store>; 8] = [None; 8];
+                            let mut bufs: [Option<&Store>; MAX_INPUTS] = [None; MAX_INPUTS];
                             for slot in 0..n_attrs {
                                 let idx = usize::from(loc[slot]);
                                 let attr = array.attrs.get(idx).ok_or(INVALID_VALUE)?;
@@ -1430,7 +1432,7 @@ impl Arrays {
     pub(in crate::gl::vertex) fn general_mesh(
         &self,
         attr_count: u8,
-        loc: [u8; 8],
+        loc: Locations,
         order: &VertexOrder,
         index: Option<(usize, usize)>,
         first: usize,
@@ -1441,7 +1443,7 @@ impl Arrays {
     ) -> Result<Option<Arc<g31_linux::GeneralMesh>>> {
         const STATIC_DRAW: u32 = 0x88e4;
         let n_attrs = usize::from(attr_count);
-        if !(1..=8).contains(&n_attrs)
+        if !(1..=MAX_INPUTS).contains(&n_attrs)
             || reads_number(&loc[..n_attrs])
             || order.width != 3
             || order.instances == 0
@@ -1708,7 +1710,7 @@ impl Arrays {
     pub(in crate::gl::vertex) unsafe fn general_mesh_from_gather(
         &self,
         attr_count: u8,
-        loc: [u8; 8],
+        loc: Locations,
         order: &mut VertexOrder,
     ) -> Result<Option<Arc<g31_linux::GeneralMesh>>> {
         let instances = std::mem::replace(&mut order.instances, 1);
@@ -1723,13 +1725,13 @@ impl Arrays {
     unsafe fn gather_mesh(
         &self,
         attr_count: u8,
-        loc: [u8; 8],
+        loc: Locations,
         order: &VertexOrder,
         instances: usize,
     ) -> Result<Option<Arc<g31_linux::GeneralMesh>>> {
         let n_attrs = usize::from(attr_count);
         let n_verts = order.indices.len();
-        if !(1..=8).contains(&n_attrs)
+        if !(1..=MAX_INPUTS).contains(&n_attrs)
             || order.width != 3
             || n_verts == 0
             || (n_verts / 3)
@@ -1739,7 +1741,7 @@ impl Arrays {
             return Ok(None);
         }
         let array = self.active()?;
-        let mut inst_mask = 0u8;
+        let mut inst_mask = 0;
         if instances > 1 {
             for (slot, &location) in loc[..n_attrs].iter().enumerate() {
                 let attr = array.attrs.get(usize::from(location));
@@ -1766,10 +1768,10 @@ impl Arrays {
             indices: vec![0; 3],
             instances,
         };
-        let mut first_tri = [[[0.0f32; 4]; 3]; 8];
+        let mut first_tri = g31_linux::Corners::default();
         let mut slots = [0usize; 2];
-        for slot in 0..n_attrs {
-            let location = usize::from(loc[slot]);
+        for (slot, &location) in loc[..n_attrs].iter().enumerate() {
+            let location = usize::from(location);
             let instanced = inst_mask & (1 << slot) != 0;
             let lane = slots[usize::from(instanced)] * 16;
             slots[usize::from(instanced)] += 1;
@@ -1805,8 +1807,10 @@ impl Arrays {
                 // SAFETY: caller pins client streams for the duration of this draw.
                 unsafe {
                     self.gather_with(location, false, rows, |tri| {
-                        if row == 0 {
-                            first_tri[slot] = tri;
+                        if row == 0
+                            && let Some(first) = first_tri.get_mut(slot)
+                        {
+                            *first = tri;
                         }
                         for (corner, vec4) in tri.iter().enumerate() {
                             put(row, corner, vec4.map(f32::to_bits));
@@ -1829,7 +1833,7 @@ impl Arrays {
         &self,
         array: &Array,
         attr_count: u8,
-        loc: [u8; 8],
+        loc: Locations,
         index: Option<(usize, usize)>,
         first: usize,
         count: usize,
@@ -1847,11 +1851,11 @@ impl Arrays {
         let n_verts = verts.len();
         let indices_len = idx_src.len();
         let mut all_static = index.is_none() || element_info.is_some_and(|(_, _, s)| s);
-        let mut enabled = [false; 8];
-        let mut constants = [[0.0f32; 4]; 8];
-        let mut attr_meta = [AttrMeta::from(&array.attrs[0]); 8];
-        let mut inputs: [Option<(&Attribute, &Store)>; 8] = [None; 8];
-        let mut inst_mask = 0u8;
+        let mut enabled = [false; MAX_INPUTS];
+        let mut constants = [[0.0f32; 4]; MAX_INPUTS];
+        let mut attr_meta = [AttrMeta::from(&array.attrs[0]); MAX_INPUTS];
+        let mut inputs: [Option<(&Attribute, &Store)>; MAX_INPUTS] = [None; MAX_INPUTS];
+        let mut inst_mask = 0;
         for slot in 0..n_attrs {
             let idx = usize::from(loc[slot]);
             let attr = array.attrs.get(idx).ok_or(INVALID_VALUE)?;
@@ -1870,7 +1874,7 @@ impl Arrays {
                 return Ok(None);
             }
             if instances > 1 && attr.divisor != 0 {
-                inst_mask |= 1u8 << slot;
+                inst_mask |= 1 << slot;
             }
             enabled[slot] = true;
             attr_meta[slot] = AttrMeta::from(attr);
@@ -1883,9 +1887,9 @@ impl Arrays {
         // Lock each distinct backing VBO exactly once in ascending pointer order
         // (deadlock-free across share groups) to inspect usage/writes and obtain
         // simultaneous read slices for fused sequential vertex packing.
-        let mut unique_stores: [Option<&Store>; 8] = [None; 8];
+        let mut unique_stores: [Option<&Store>; MAX_INPUTS] = [None; MAX_INPUTS];
         let mut n_unique = 0usize;
-        let mut slot_store: [usize; 8] = [0; 8];
+        let mut slot_store = [0; MAX_INPUTS];
         for (slot, entry) in inputs.iter().enumerate().take(n_attrs) {
             let Some((_, store)) = *entry else {
                 continue;
@@ -1901,11 +1905,10 @@ impl Arrays {
                 n_unique += 1;
             }
         }
-        let mut lock_order: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+        let mut lock_order: [usize; MAX_INPUTS] = std::array::from_fn(|i| i);
         lock_order[..n_unique]
             .sort_unstable_by_key(|&i| Arc::as_ptr(unique_stores[i].unwrap()) as usize);
-        let mut guards: [Option<StoreGuard<'_>>; 8] =
-            [None, None, None, None, None, None, None, None];
+        let mut guards: [Option<StoreGuard<'_>>; MAX_INPUTS] = [const { None }; MAX_INPUTS];
         for &ui in &lock_order[..n_unique] {
             let g = lock_raw(unique_stores[ui].unwrap());
             if g.mapping.is_some() || !g.writes.is_empty() {
@@ -1949,7 +1952,7 @@ impl Arrays {
                 !all_static,
             )?
         {
-            let mut versions = [0u64; 8];
+            let mut versions = [0u64; MAX_INPUTS];
             if all_static {
                 for slot in 0..n_attrs {
                     if enabled[slot] {
@@ -1960,11 +1963,6 @@ impl Arrays {
             drop(guards);
             if all_static {
                 let buffers = std::array::from_fn(|s| inputs[s].map(|(_, b)| Arc::downgrade(b)));
-                let loc_mask = if n_attrs == 8 {
-                    u64::MAX
-                } else {
-                    (1u64 << (n_attrs * 8)) - 1
-                };
                 let hash = general_cache_hash(
                     element_info.map_or(0, |(el, _, _)| Arc::as_ptr(el) as usize),
                     index,
@@ -1972,7 +1970,7 @@ impl Arrays {
                     count,
                     mode,
                     attr_count,
-                    u64::from_le_bytes(loc) & loc_mask,
+                    used(&loc, attr_count),
                     base_vertex,
                     inputs[0].map_or(0, |(_, b)| Arc::as_ptr(b) as usize),
                     if enabled[0] { attr_meta[0].offset } else { 0 },
@@ -2008,17 +2006,17 @@ impl Arrays {
         // or `< 2048 B`) so tiny sprites/quads sharing a dynamic ring buffer
         // never materialize and destroy overlays needed by subsequent large
         // `RawMesh` / `Direct` draws.
-        let mut ov_idxs = [None::<usize>; 8];
-        let mut ov_bases = [0usize; 8];
-        let mut gpu_scratches: [Vec<u8>; 8] = Default::default();
-        let mut use_scratch = [false; 8];
-        let mut eff_strides = [0usize; 8];
+        let mut ov_idxs = [None::<usize>; MAX_INPUTS];
+        let mut ov_bases = [0usize; MAX_INPUTS];
+        let mut gpu_scratches: [Vec<u8>; MAX_INPUTS] = Default::default();
+        let mut use_scratch = [false; MAX_INPUTS];
+        let mut eff_strides = [0usize; MAX_INPUTS];
         let mut min_v_shift = 0usize;
         let mut need_rebase = false;
         if guards.iter().flatten().any(|g| !g.overlays.is_empty()) {
-            let mut lo = [usize::MAX; 8];
-            let mut hi = [0usize; 8];
-            let mut has_inst = [false; 8];
+            let mut lo = [usize::MAX; MAX_INPUTS];
+            let mut hi = [0usize; MAX_INPUTS];
+            let mut has_inst = [false; MAX_INPUTS];
             let mut all_vert_ok = true;
             let (min_v, max_v) = match verts {
                 SourceVerts::Contiguous { base, count } => (base, base + count.saturating_sub(1)),
@@ -2120,7 +2118,7 @@ impl Arrays {
         } else {
             verts
         };
-        let adj_attrs: [Attribute; 8] = std::array::from_fn(|slot| {
+        let adj_attrs: [Attribute; MAX_INPUTS] = std::array::from_fn(|slot| {
             if slot < n_attrs
                 && let Some((attr, _)) = inputs[slot]
             {
@@ -2135,7 +2133,7 @@ impl Arrays {
                 Attribute::default()
             }
         });
-        let slices: [&[u8]; 8] = std::array::from_fn(|ui| {
+        let slices: [&[u8]; MAX_INPUTS] = std::array::from_fn(|ui| {
             if use_scratch[ui] {
                 gpu_scratches[ui].as_slice()
             } else {
@@ -2153,7 +2151,7 @@ impl Arrays {
             v
         };
         let out = &mut staged.spare_capacity_mut()[..input_bytes];
-        let mut versions = [0u64; 8];
+        let mut versions = [0u64; MAX_INPUTS];
         for slot in 0..n_attrs {
             if enabled[slot] {
                 versions[slot] = guards[slot_store[slot]].as_ref().unwrap().version;
@@ -2399,7 +2397,7 @@ impl Arrays {
             staged.set_len(input_bytes);
         }
 
-        let mut first_tri = [[[0.0f32; 4]; 3]; 8];
+        let mut first_tri = g31_linux::Corners::default();
         for v in 0..3 {
             let vi = match idx_src {
                 IndexSource::None => v,
@@ -2469,11 +2467,6 @@ impl Arrays {
                 if all_static {
                     let buffers =
                         std::array::from_fn(|s| inputs[s].map(|(_, b)| Arc::downgrade(b)));
-                    let loc_mask = if n_attrs == 8 {
-                        u64::MAX
-                    } else {
-                        (1u64 << (n_attrs * 8)) - 1
-                    };
                     let hash = general_cache_hash(
                         element_info.map_or(0, |(el, _, _)| Arc::as_ptr(el) as usize),
                         index,
@@ -2481,7 +2474,7 @@ impl Arrays {
                         count,
                         mode,
                         attr_count,
-                        u64::from_le_bytes(loc) & loc_mask,
+                        used(&loc, attr_count),
                         base_vertex,
                         inputs[0].map_or(0, |(_, b)| Arc::as_ptr(b) as usize),
                         if enabled[0] { attr_meta[0].offset } else { 0 },
@@ -2681,7 +2674,7 @@ fn build_direct_mesh_common(
     device: &g31_linux::Device,
     array: &Array,
     n_attrs: usize,
-    loc: [u8; 8],
+    loc: Locations,
     first_vertex: usize,
     // The index of that vertex.
     first_index: usize,
@@ -2700,9 +2693,9 @@ fn build_direct_mesh_common(
     let mut divisors = [0u32; MAX_DIRECT_BUFFERS];
     let mut base_off = [usize::MAX; MAX_DIRECT_BUFFERS];
     let mut max_abs_end = [0usize; MAX_DIRECT_BUFFERS];
-    let mut slot_grp = [0usize; 8];
-    let mut fmts = [RawAttrFmt::F32_4; 8];
-    let mut raw_offsets = [0usize; 8];
+    let mut slot_grp = [0usize; MAX_INPUTS];
+    let mut fmts = [RawAttrFmt::F32_4; MAX_INPUTS];
+    let mut raw_offsets = [0usize; MAX_INPUTS];
     for s in 0..n_attrs {
         let attr = array.attrs.get(usize::from(loc[s])).ok_or(INVALID_VALUE)?;
         if !attr.enabled || attr.client || attr.integer || (instances == 1 && attr.divisor != 0) {
@@ -2773,7 +2766,7 @@ fn build_direct_mesh_common(
         buf_idx: 0,
         offset: 0,
         stride: 0,
-    }; 8];
+    }; MAX_INPUTS];
     for s in 0..n_attrs {
         let gi = slot_grp[s];
         let rel = raw_offsets[s] - base_off[gi];
@@ -3053,7 +3046,7 @@ fn try_build_direct_mesh(
     array: &Array,
     el: &Store,
     n_attrs: usize,
-    loc: [u8; 8],
+    loc: Locations,
     offset: usize,
     width: usize,
     count: usize,
@@ -3173,7 +3166,7 @@ fn try_build_direct_arrays(
     device: &g31_linux::Device,
     array: &Array,
     n_attrs: usize,
-    loc: [u8; 8],
+    loc: Locations,
     first: usize,
     count: usize,
     instances: usize,
@@ -3190,11 +3183,11 @@ fn try_build_direct_arrays(
 fn try_build_raw_mesh(
     n_attrs: usize,
     n_unique: usize,
-    enabled: &[bool; 8],
-    constants: &[[f32; 4]; 8],
-    inputs: &[Option<(&Attribute, &Store)>; 8],
-    slot_store: &[usize; 8],
-    guards: &mut [Option<StoreGuard<'_>>; 8],
+    enabled: &[bool; MAX_INPUTS],
+    constants: &[[f32; 4]; MAX_INPUTS],
+    inputs: &[Option<(&Attribute, &Store)>; MAX_INPUTS],
+    slot_store: &[usize; MAX_INPUTS],
+    guards: &mut [Option<StoreGuard<'_>>; MAX_INPUTS],
     verts: SourceVerts<'_>,
     idx_src: &IndexSource<'_>,
     index_offset: usize,
@@ -3220,9 +3213,9 @@ fn try_build_raw_mesh(
         buf_idx: 0,
         offset: 0,
         stride: 0,
-    }; 8];
-    let mut lo = [usize::MAX; 8];
-    let mut hi = [0usize; 8];
+    }; MAX_INPUTS];
+    let mut lo = [usize::MAX; MAX_INPUTS];
+    let mut hi = [0usize; MAX_INPUTS];
     for s in 0..n_attrs {
         if !enabled[s] {
             attrs[s].fmt = RawAttrFmt::Const(constants[s].map(|f| f.to_bits().to_le()));
@@ -3386,7 +3379,7 @@ fn try_build_raw_mesh(
         }
     };
     // Decode just the first 3 vertices for template head metadata.
-    let mut first_tri = [[[0.0f32; 4]; 3]; 8];
+    let mut first_tri = g31_linux::Corners::default();
     for v in 0..3 {
         let local_vi = if idx_src.len() == 0 {
             v
@@ -3578,11 +3571,11 @@ struct FusedSpec {
 #[allow(clippy::too_many_arguments)]
 fn try_pack_fused_any(
     n_attrs: usize,
-    enabled: &[bool; 8],
-    constants: &[[f32; 4]; 8],
-    attrs: &[Attribute; 8],
-    slot_store: &[usize; 8],
-    slices: &[&[u8]; 8],
+    enabled: &[bool; MAX_INPUTS],
+    constants: &[[f32; 4]; MAX_INPUTS],
+    attrs: &[Attribute; MAX_INPUTS],
+    slot_store: &[usize; MAX_INPUTS],
+    slices: &[&[u8]; MAX_INPUTS],
     verts: SourceVerts<'_>,
     staged: &mut [std::mem::MaybeUninit<u8>],
 ) -> Result<bool> {
@@ -3592,7 +3585,7 @@ fn try_pack_fused_any(
         fmt: FusedFmt::Const([0; 4]),
         ptr: std::ptr::null(),
         stride: 0,
-    }; 8];
+    }; MAX_INPUTS];
     for s in 0..n_attrs {
         if !enabled[s] {
             specs[s].fmt = FusedFmt::Const(constants[s].map(|f| f.to_bits().to_le()));
@@ -4938,7 +4931,7 @@ fn general_cache_hash(
     count: usize,
     mode: u32,
     attr_count: u8,
-    want_loc: u64,
+    want_loc: u128,
     base_vertex: i32,
     vbo0_ptr: usize,
     off0: usize,
@@ -4955,7 +4948,8 @@ fn general_cache_hash(
             ^ u64::from(mode)
             ^ ((idx_w as u64) << 56)))
         .wrapping_mul(K);
-    h = (h ^ want_loc ^ (u64::from(attr_count) << 48) ^ (base_vertex as u32 as u64))
+    h = (h ^ (want_loc >> 64) as u64).wrapping_mul(K);
+    h = (h ^ want_loc as u64 ^ (u64::from(attr_count) << 48) ^ (base_vertex as u32 as u64))
         .wrapping_mul(K);
     h ^ (h >> 32)
 }
@@ -5080,8 +5074,8 @@ pub(super) struct CachedGeneralMesh {
     element_version: u64,
     element: Option<Weak<StoreCell>>,
     vbos: CachedVbos,
-    attrs: [CompactAttrMeta; 8],
-    constants: Option<Box<[[f32; 4]; 8]>>,
+    attrs: [CompactAttrMeta; MAX_INPUTS],
+    constants: Option<Box<[[f32; 4]; MAX_INPUTS]>>,
     index: Option<(u32, u8)>,
     first: u32,
     count: u32,
@@ -5089,7 +5083,7 @@ pub(super) struct CachedGeneralMesh {
     mode: u32,
     restart: Option<u32>,
     base_vertex: i32,
-    loc: [u8; 8],
+    loc: Locations,
     attr_count: u8,
     xyuv_ok: Option<bool>,
     xy_pair0: Option<Arc<[[[f32; 2]; 3]; 2]>>,
@@ -5101,7 +5095,7 @@ impl CachedGeneralMesh {
     fn new(
         hash: u64,
         attr_count: u8,
-        loc: [u8; 8],
+        loc: Locations,
         index: Option<(usize, usize)>,
         first: usize,
         count: usize,
@@ -5111,11 +5105,11 @@ impl CachedGeneralMesh {
         base_vertex: i32,
         element: Option<Weak<StoreCell>>,
         element_version: u64,
-        enabled: [bool; 8],
-        constants: [[f32; 4]; 8],
-        attr_meta: &[AttrMeta; 8],
-        buffers: [Option<Weak<StoreCell>>; 8],
-        versions: [u64; 8],
+        enabled: [bool; MAX_INPUTS],
+        constants: [[f32; 4]; MAX_INPUTS],
+        attr_meta: &[AttrMeta; MAX_INPUTS],
+        buffers: [Option<Weak<StoreCell>>; MAX_INPUTS],
+        versions: [u64; MAX_INPUTS],
         xy_pair0: Option<Arc<[[[f32; 2]; 3]; 2]>>,
         xyuv_ok: Option<bool>,
         mesh: Arc<g31_linux::GeneralMesh>,
@@ -5128,7 +5122,7 @@ impl CachedGeneralMesh {
         let count = u32::try_from(count).ok()?;
         let instances = u32::try_from(instances).ok()?;
         let n = usize::from(attr_count);
-        let mut compact = [CompactAttrMeta::DISABLED; 8];
+        let mut compact = [CompactAttrMeta::DISABLED; MAX_INPUTS];
         let mut any_disabled = false;
         for s in 0..n {
             if !enabled[s] {
@@ -5288,24 +5282,22 @@ mod format_matrix_tests {
             divisor: 0,
             buffer: Some(store.clone()),
         };
-        let attrs = [
-            mk_attr(3, 0x1402, 0),
-            mk_attr(2, 0x1401, 6),
-            mk_attr(4, 0x1401, 8),
-            Attribute::default(),
-            Attribute::default(),
-            Attribute::default(),
-            Attribute::default(),
-            Attribute::default(),
-        ];
+        let attrs: [Attribute; MAX_INPUTS] = std::array::from_fn(|i| match i {
+            0 => mk_attr(3, 0x1402, 0),
+            1 => mk_attr(2, 0x1401, 6),
+            2 => mk_attr(4, 0x1401, 8),
+            _ => Attribute::default(),
+        });
+        let enabled = std::array::from_fn(|i| i < 3);
         let mut staged = vec![std::mem::MaybeUninit::uninit(); 4 * 48];
-        let slices: [&[u8]; 8] = [&vbo, &[], &[], &[], &[], &[], &[], &[]];
+        let mut slices: [&[u8]; MAX_INPUTS] = [&[]; MAX_INPUTS];
+        slices[0] = &vbo;
         let packed = try_pack_fused_any(
             3,
-            &[true, true, true, false, false, false, false, false],
-            &[[0.0; 4]; 8],
+            &enabled,
+            &[[0.0; 4]; MAX_INPUTS],
             &attrs,
-            &[0; 8],
+            &[0; MAX_INPUTS],
             &slices,
             SourceVerts::Contiguous { base: 0, count: 4 },
             &mut staged,
@@ -5322,25 +5314,17 @@ mod format_matrix_tests {
         assert_eq!([f(64), f(68), f(72), f(76)], [10.0, 20.0, 0.0, 1.0]);
         assert_eq!([f(80), f(84), f(88), f(92)], [255.0, 40.0, 128.0, 200.0]);
         let g0 = lock_raw(&store);
-        let inputs = [
-            Some((&attrs[0], &store)),
-            Some((&attrs[1], &store)),
-            Some((&attrs[2], &store)),
-            None,
-            None,
-            None,
-            None,
-            None,
-        ];
-        let mut guards = [Some(g0), None, None, None, None, None, None, None];
+        let inputs = std::array::from_fn(|i| enabled[i].then_some((&attrs[i], &store)));
+        let mut guards = [const { None }; MAX_INPUTS];
+        guards[0] = Some(g0);
         let indices = [0u16, 1, 2, 2, 1, 3];
         let mesh = try_build_raw_mesh(
             3,
             1,
-            &[true, true, true, false, false, false, false, false],
-            &[[0.0; 4]; 8],
+            &enabled,
+            &[[0.0; 4]; MAX_INPUTS],
             &inputs,
-            &[0; 8],
+            &[0; MAX_INPUTS],
             &mut guards,
             SourceVerts::Contiguous { base: 0, count: 4 },
             &IndexSource::Indices(&indices),

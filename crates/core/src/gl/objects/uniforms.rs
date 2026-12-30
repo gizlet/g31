@@ -6,6 +6,9 @@ use crate::gl::dispatch::{record_error, within};
 use g31_compiler::graphics::{TEXTURE_SIZE, blocks::Scalar};
 use std::ffi::c_void;
 
+#[cfg(test)]
+mod tests;
+
 /// The size of the texture of a sampler, for `textureSize`.
 #[derive(Clone, Copy)]
 pub(super) struct TextureSize {

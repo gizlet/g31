@@ -281,6 +281,14 @@ impl DirectPass<'_> {
         let varying_buffers = memory.put(&stored, 32);
         let attributes = memory.put(&inputs[..8 * usize::from(layout.attrs)], 8);
 
+        let [textures, samplers] = place.textures;
+        let for_vertices = |table: u64| {
+            if program.samples_in_vertices() {
+                table
+            } else {
+                0
+            }
+        };
         let instance = layout.instance_flags();
         let line = state.primitive == Primitive::Lines;
         let counts = if state.counter == 0 {
@@ -314,6 +322,8 @@ impl DirectPass<'_> {
                 renderer: place.shaders.vertex,
                 attribute_buffers,
                 attributes,
+                textures: for_vertices(textures),
+                samplers: for_vertices(samplers),
                 varying_buffers,
                 varyings: place.shaders.varyings,
                 storage: place.storage,
@@ -326,8 +336,8 @@ impl DirectPass<'_> {
                     | counts
                     | u32::from(line && state.first_provoking) << 8,
                 position,
-                textures: place.textures[0],
-                samplers: place.textures[1],
+                textures,
+                samplers,
                 push: fragment_push,
                 renderer: place.shaders.fragment,
                 varying_buffers: if vectors == 0 { 0 } else { varying_buffers },

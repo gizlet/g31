@@ -2,8 +2,9 @@
 //! do. Such a recording is submitted in parts.
 use super::*;
 
-/// Outputs of vertices that one pass should not need more of.
-const MAX_OUTPUTS: usize = 64 << 20;
+/// Bytes of vertex outputs in one pass. The driver keeps such a buffer for
+/// the next one, which is much faster than new memory.
+const MAX_OUTPUTS: usize = 48 << 20;
 /// Space for what brings back the earlier contents of the target.
 const LOADS: usize = 4;
 

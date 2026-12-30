@@ -1,6 +1,6 @@
 //! GL attribute locations belong to an executable, independently of the
 //! dense attribute indices used in the GPU descriptor table.
-use super::{MAX_ATTRIBS, VERTEX_NUMBER, objects::*};
+use super::{Locations, MAX_ATTRIBS, MAX_INPUTS, VERTEX_NUMBER, objects::*};
 use g31_compiler::graphics::{
     NO_ATTRIBUTE, Program, VERTEX_ID,
     blocks::{Scalar, Shape},
@@ -31,20 +31,21 @@ impl Bindings {
         Ok(())
     }
 
-    pub fn resolve(&self, program: &Program) -> std::result::Result<[u8; 8], String> {
+    pub fn resolve(&self, program: &Program) -> std::result::Result<Locations, String> {
         let [position, uv, color] = program.attribute_locations();
         let flat = program
             .flat_integer_location()
             .map(u8::try_from)
             .transpose()
             .map_err(|_| "integer attribute location out of range")?;
-        let mut assigned: [Option<u8>; 8] = if program.is_general() {
+        let mut assigned: [Option<u8>; MAX_INPUTS] = if program.is_general() {
             let attrs = program.general_attributes();
             std::array::from_fn(|i| attrs.get(i).and_then(|a| a.location))
         } else if let Some(attrs) = program.four_attributes() {
             std::array::from_fn(|i| attrs.get(i).and_then(|a| a.1))
         } else {
-            [position, uv, color, flat, None, None, None, None]
+            let first = [position, uv, color, flat];
+            std::array::from_fn(|i| *first.get(i)?)
         };
         let mut used = [false; MAX_ATTRIBS];
         let general = program.general_attributes();
@@ -62,7 +63,7 @@ impl Bindings {
         };
         // Ignore inactive names. Reserve all active explicit locations and
         // API bindings before choosing a slot for any automatic assignment.
-        let mut first = [None; 8];
+        let mut first = [None; MAX_INPUTS];
         for input in attributes(program).filter(|a| a.name != VERTEX_ID) {
             let (column, count) = columns(input.index);
             let slot = assigned[input.index]
@@ -128,7 +129,7 @@ fn float_type(components: u8) -> u32 {
 }
 
 pub(super) fn attributes(p: &Program) -> impl Iterator<Item = Variable<'_>> {
-    let attrs: [Option<Variable<'_>>; 8] = if p.is_general() {
+    let attrs: [Option<Variable<'_>>; MAX_INPUTS] = if p.is_general() {
         let general = p.general_attributes();
         std::array::from_fn(|i| {
             let a = general.get(i)?;
@@ -157,20 +158,16 @@ pub(super) fn attributes(p: &Program) -> impl Iterator<Item = Variable<'_>> {
                 index,
             })
         }
-        [
-            floats(p.active_attribute(), p.position_components(), 0),
-            floats(p.uv_attribute(), 2, 1),
-            floats(p.color_attribute(), 4, 2),
-            p.flat_integer_attribute().map(|name| Variable {
-                name: Cow::from(name),
-                ty: 0x1404,
-                index: 3,
-            }),
-            None,
-            None,
-            None,
-            None,
-        ]
+        let mut all = [const { None }; MAX_INPUTS];
+        all[0] = floats(p.active_attribute(), p.position_components(), 0);
+        all[1] = floats(p.uv_attribute(), 2, 1);
+        all[2] = floats(p.color_attribute(), 4, 2);
+        all[3] = p.flat_integer_attribute().map(|name| Variable {
+            name: Cow::from(name),
+            ty: 0x1404,
+            index: 3,
+        });
+        all
     };
     attrs.into_iter().flatten()
 }

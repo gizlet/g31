@@ -144,6 +144,7 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         vs_spec_uniform: None,
         fs_spec_uniform: None,
         mrt_preserves_regs: false,
+        vertex_samples: false,
         push_flags: super::PushFlags::default(),
         id: super::next_program_id(),
         fragment_schedule: Default::default(),

@@ -2497,7 +2497,7 @@ mod tests {
         for (k, &idx) in idxs.iter().enumerate() {
             staged[idx_off + k * 2..idx_off + k * 2 + 2].copy_from_slice(&idx.to_le_bytes());
         }
-        let mut first_tri = [[[0.0f32; 4]; 3]; 8];
+        let mut first_tri = [[[0.0f32; 4]; 3]; 4];
         first_tri[0] = [quad_pos[0], quad_pos[1], quad_pos[2]];
         first_tri[1] = [quad_uv[0], quad_uv[1], quad_uv[2]];
         let inline_mesh = std::sync::Arc::new(
@@ -2929,56 +2929,18 @@ mod tests {
             raw_indices: packed::RawBuf::Owned(raw_eb),
             min_id: 0,
             unique: vec![0, 1, 2, 3],
-            attrs: [
-                packed::RawAttrSpec {
-                    fmt: packed::RawAttrFmt::F32_2,
-                    buf_idx: 0,
-                    offset: 0,
-                    stride: 16,
-                },
-                packed::RawAttrSpec {
-                    fmt: packed::RawAttrFmt::F32_2,
-                    buf_idx: 0,
-                    offset: 8,
-                    stride: 16,
-                },
-                packed::RawAttrSpec {
-                    fmt: packed::RawAttrFmt::Const([0; 4]),
-                    buf_idx: 0,
-                    offset: 0,
-                    stride: 0,
-                },
-                packed::RawAttrSpec {
-                    fmt: packed::RawAttrFmt::Const([0; 4]),
-                    buf_idx: 0,
-                    offset: 0,
-                    stride: 0,
-                },
-                packed::RawAttrSpec {
-                    fmt: packed::RawAttrFmt::Const([0; 4]),
-                    buf_idx: 0,
-                    offset: 0,
-                    stride: 0,
-                },
-                packed::RawAttrSpec {
-                    fmt: packed::RawAttrFmt::Const([0; 4]),
-                    buf_idx: 0,
-                    offset: 0,
-                    stride: 0,
-                },
-                packed::RawAttrSpec {
-                    fmt: packed::RawAttrFmt::Const([0; 4]),
-                    buf_idx: 0,
-                    offset: 0,
-                    stride: 0,
-                },
-                packed::RawAttrSpec {
-                    fmt: packed::RawAttrFmt::Const([0; 4]),
-                    buf_idx: 0,
-                    offset: 0,
-                    stride: 0,
-                },
-            ],
+            attrs: {
+                let mut attrs = [packed::RawAttrSpec::NONE; list::MAX_ATTRIBUTES];
+                for (attr, offset) in attrs.iter_mut().zip([0, 8]) {
+                    *attr = packed::RawAttrSpec {
+                        fmt: packed::RawAttrFmt::F32_2,
+                        buf_idx: 0,
+                        offset,
+                        stride: 16,
+                    };
+                }
+                attrs
+            },
             n_attrs: 2,
             n_verts: 4,
             indices_len: 6,

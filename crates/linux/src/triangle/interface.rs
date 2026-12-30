@@ -60,7 +60,12 @@ fn validate_uncached(p: &Program) -> io::Result<()> {
     let Some(ordinary) = streams.checked_sub(clip) else {
         return Err(invalid("missing clip varying"));
     };
-    if streams > 6 || ordinary > 6 || p.flat_mask() >> ordinary != 0 {
+    let limit = if p.fast_scheduled() {
+        g31_bifrost::triangle::list::MAX_STREAMS
+    } else {
+        6
+    };
+    if streams > limit || u32::from(p.flat_mask()) >> ordinary != 0 {
         return Err(invalid("invalid flat interpolation mask"));
     }
     if p.fast_scheduled() {
@@ -170,7 +175,7 @@ fn outputs(code: &[u8], inputs: usize, streams: usize, point_size: bool) -> io::
 fn interpolation(
     code: &[u8],
     streams: usize,
-    flat: u8,
+    flat: u16,
     point: bool,
     discard: bool,
     expected: &Schedule,

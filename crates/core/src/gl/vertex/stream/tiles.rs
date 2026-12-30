@@ -131,7 +131,7 @@ mod tests {
         {
             *dst = id.to_le_bytes();
         }
-        let mut first = [[[0.; 4]; 3]; 8];
+        let mut first = g31_linux::Corners::default();
         first[0] = TRI;
         let mesh = GeneralMesh::new(4, 1, count * 3, staged, first, true).unwrap();
         indexed::GeneralCapture::new(Arc::new(mesh))

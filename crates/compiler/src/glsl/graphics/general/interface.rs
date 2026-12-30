@@ -160,7 +160,16 @@ impl<'a> Reader<'a> {
                 line,
             };
             if q.uniform {
+                let starts = matches!(self.language, Language::Desktop(120..)) && self.p.eat("=");
+                let initial = if starts {
+                    self.start_of(ty, line)?
+                } else {
+                    Vec::new()
+                };
                 self.default_uniform(item)?;
+                if let Some(uniform) = self.general_uniforms.last_mut().filter(|_| starts) {
+                    uniform.initial = initial;
+                }
             } else {
                 self.stage_variable(&q, item)?;
             }
@@ -387,7 +396,7 @@ impl<'a> Reader<'a> {
         let mut parts = Vec::new();
         self.vectors(item.ty, 0, &mut parts);
         let first = self.general_attrs.len();
-        if first + parts.len() > MAX_GENERAL_VS_ATTRS {
+        if first + parts.len() > MAX_ATTRIBUTES {
             return Err(error(item.line, "too many vertex attributes"));
         }
         let decl = Decl {
@@ -450,6 +459,32 @@ impl<'a> Reader<'a> {
         self.color_output(decl, Some(tile))
     }
 
+    /// The words of the constant that a uniform starts with.
+    fn start_of(&mut self, ty: Ty, line: usize) -> Result<Vec<u32>> {
+        if ty.struct_id.is_some() || matches!(ty.class, Class::Sampler(_)) {
+            return Err(error(line, "unsupported value of a uniform"));
+        }
+        let element = ty.element().value(line)?;
+        let values = if ty.array > 0 {
+            self.array_operand(element, 0)?
+        } else {
+            let value = self.general_expr(0, 0)?;
+            vec![self.coerce_value(value, element, line)?]
+        };
+        if values.len() != ty.array.max(1) {
+            return Err(error(line, "array sizes differ"));
+        }
+        let word = |&node: &usize| match element.class {
+            Class::Float => self.const_f32(node).map(f32::to_bits),
+            // The driver keeps them as numbers.
+            Class::Bool => self.const_bool(node).map(|v| f32::from(v).to_bits()),
+            _ => self.eval_const_u32(node, 0),
+        };
+        let nodes = values.iter().flat_map(|v| &v.idx[..v.len]);
+        let words: Option<Vec<u32>> = nodes.map(word).collect();
+        words.ok_or(error(line, "value of a uniform must be constant"))
+    }
+
     fn default_uniform(&mut self, item: Item<'a>) -> Result<()> {
         let Item { name, ty, line, .. } = item;
         if self.variable(name).is_some() || self.general_uniforms.iter().any(|u| u.name == name) {
@@ -471,6 +506,7 @@ impl<'a> Reader<'a> {
                 line,
                 class: ty.class,
                 push_slot: None,
+                initial: Vec::new(),
             });
             return Ok(());
         }
@@ -502,7 +538,8 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         if let Class::Sampler(kind) = ty.class {
-            if self.general_samplers.len() >= MAX_SAMPLERS {
+            // The program has room for `MAX_SAMPLERS` of those in use.
+            if self.general_samplers.len() >= MAX_DECLARED_SAMPLERS {
                 return Err(error(line, "too many sampler uniforms"));
             }
             let unit = self.general_samplers.len() as u32;
@@ -526,6 +563,7 @@ impl<'a> Reader<'a> {
             line,
             class: ty.class,
             push_slot,
+            initial: Vec::new(),
         });
         if push_slot.is_some() {
             self.uniform_words += ty.width;

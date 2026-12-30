@@ -101,9 +101,6 @@ impl<'a> Reader<'a> {
         if sampler.len != 1 || kinds.is_some_and(|kinds| !kinds.contains(&kind)) {
             return Err(error(t.line, "wrong kind of sampler"));
         }
-        if self.stage != Stage::Fragment {
-            return Err(error(t.line, "texture sampling requires fragment stage"));
-        }
         let result = self.lookup_in(sampler.idx[0], form, kind, &args, t.line)?;
         if kinds.is_none() || kind != SamplerKind::Tex2DShadow || t.text.ends_with("EXT") {
             return Ok(Some(result));
@@ -189,7 +186,10 @@ impl<'a> Reader<'a> {
             }
         };
         let mut gradient = None;
+        let vertex = self.stage == Stage::Vertex;
         let mut lod = match form.level {
+            // Vertices have no neighbors that a level could come from.
+            Level::Fitting if vertex => ArrayLod::Zero,
             Level::Fitting => ArrayLod::Implicit,
             Level::Explicit => {
                 let level = number(self, 1)?.idx[0];
@@ -214,6 +214,7 @@ impl<'a> Reader<'a> {
             None
         };
         if form.level == Level::Fitting
+            && !vertex
             && let Some(bias) = args.next()
         {
             let bias = self.float_operand(vector(Some(bias))?, line)?;

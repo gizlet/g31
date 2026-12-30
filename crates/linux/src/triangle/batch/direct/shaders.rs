@@ -21,7 +21,7 @@ pub(super) struct Shaders<'a> {
     pub indexed: bool,
     /// Inputs of the vertex shader.
     pub attributes: u8,
-    /// Counts of the textures and the samplers of the fragment shader.
+    /// Counts of the textures and the samplers of both shaders.
     pub textures: u32,
     pub policy: ForwardPixels,
     pub code: u64,
@@ -204,6 +204,9 @@ impl<'a> Shaders<'a> {
         put(&mut record, fs + 8, self.textures);
         put(&mut record, fs + 12, varyings << 16);
         let inputs = u32::from(self.attributes);
+        if program.samples_in_vertices() {
+            put(&mut record, vs + 8, self.textures);
+        }
         put(&mut record, vs + 12, (outputs << 16) | inputs);
         if self.indexed
             && let Some((position, varying)) = program.idvs_entries()

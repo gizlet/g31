@@ -234,7 +234,7 @@ pub(super) fn submit(
         let source = Source {
             program,
             locations: [0, 1, 2, 0],
-            all_locations: [0, 1, 2, 0, 0, 0, 0, 0],
+            all_locations: super::locations([0, 1, 2]),
             texture: Some(image.clone()),
             second_texture: None,
             extra_textures: Vec::new(),
@@ -276,7 +276,7 @@ pub(super) fn submit(
                 Source {
                     program: binary.clone(),
                     locations: [0, 1, 2, 0],
-                    all_locations: [0, 1, 2, 0, 0, 0, 0, 0],
+                    all_locations: super::locations([0, 1, 2]),
                     texture,
                     second_texture: None,
                     extra_textures: Vec::new(),

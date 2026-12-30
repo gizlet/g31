@@ -5,7 +5,8 @@
 use super::*;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use triangle::list::{
-    AttrFormat, CompactAttrs, DirectInputs, GeneralMeshLayout, IndexType, MAX_DIRECT_BUFFERS,
+    AttrFormat, CompactAttrs, DirectInputs, GeneralMeshLayout, IndexType, MAX_ATTRIBUTES,
+    MAX_DIRECT_BUFFERS, MAX_STREAMS,
 };
 
 pub(in crate::triangle::batch) type MeshHead<'a> =
@@ -198,6 +199,15 @@ pub struct RawAttrSpec {
     pub offset: usize,
     pub stride: usize,
 }
+impl RawAttrSpec {
+    /// Zeros, for the places behind the last attribute.
+    pub const NONE: Self = Self {
+        fmt: RawAttrFmt::Const([0; 4]),
+        buf_idx: 0,
+        offset: 0,
+        stride: 0,
+    };
+}
 
 /// Reference-counted byte buffer recycled into `STAGED_POOL` once the last
 /// owner drops, allowing zero-copy sharing of `glBufferSubData`/`glBufferData`
@@ -276,7 +286,7 @@ pub struct RawMesh {
     pub raw_indices: RawBuf,
     pub min_id: u16,
     pub unique: Vec<u16>,
-    pub attrs: [RawAttrSpec; 8],
+    pub attrs: [RawAttrSpec; MAX_ATTRIBUTES],
     pub n_attrs: u8,
     pub n_verts: usize,
     pub indices_len: usize,
@@ -649,7 +659,7 @@ impl RawMesh {
     /// layout was enabled.
     pub fn enable_compact(&mut self) -> bool {
         let n_attrs = usize::from(self.n_attrs);
-        if !(1..=8).contains(&n_attrs) || self.n_verts == 0 {
+        if !(1..=MAX_ATTRIBUTES).contains(&n_attrs) || self.n_verts == 0 {
             return false;
         }
         let expanded_stride = n_attrs * 16;
@@ -683,8 +693,8 @@ impl RawMesh {
             }
         }
         let compact = if can_direct {
-            let mut formats = [AttrFormat::Rgba32F; 8];
-            let mut offsets = [0u16; 8];
+            let mut formats = [AttrFormat::Rgba32F; MAX_ATTRIBUTES];
+            let mut offsets = [0u16; MAX_ATTRIBUTES];
             for s in 0..n_attrs {
                 let (hw, _) = raw_fmt_hw(self.attrs[s].fmt);
                 formats[s] = hw;
@@ -698,8 +708,8 @@ impl RawMesh {
         } else {
             // Case 2: tight hardware-format packing (zero float conversion).
             let mut off = 0usize;
-            let mut formats = [AttrFormat::Rgba32F; 8];
-            let mut offsets = [0u16; 8];
+            let mut formats = [AttrFormat::Rgba32F; MAX_ATTRIBUTES];
+            let mut offsets = [0u16; MAX_ATTRIBUTES];
             for s in 0..n_attrs {
                 let (hw, eb) = raw_fmt_hw(self.attrs[s].fmt);
                 off = off.next_multiple_of(hw.comp_align());
@@ -733,7 +743,7 @@ impl RawMesh {
     /// `write_into` is bounds-safe without per-vertex checks.
     pub fn validate(&self) -> io::Result<()> {
         let n_attrs = usize::from(self.n_attrs);
-        if !(1..=8).contains(&n_attrs) || self.n_verts == 0 {
+        if !(1..=MAX_ATTRIBUTES).contains(&n_attrs) || self.n_verts == 0 {
             return Err(invalid("invalid raw general mesh dimensions"));
         }
         let out_stride = match self.compact {
@@ -893,8 +903,8 @@ impl RawMesh {
             } else if !self.write_compact_runs(compact, &mut dst_bytes[..vertex_bytes]) {
                 // Multi-VBO / non-interleaved / Const compact repack: zero float
                 // conversion, raw byte copy into hardware-native compact stride.
-                let mut ptrs = [std::ptr::null::<u8>(); 8];
-                let mut strides = [0usize; 8];
+                let mut ptrs = [std::ptr::null::<u8>(); MAX_ATTRIBUTES];
+                let mut strides = [0usize; MAX_ATTRIBUTES];
                 for s in 0..n_attrs {
                     let spec = self.attrs[s];
                     strides[s] = spec.stride;
@@ -978,8 +988,8 @@ impl RawMesh {
             return self.write_indices_tail(dst_bytes, vertex_bytes);
         }
         let one_bits = 1.0f32.to_bits().to_le();
-        let mut ptrs = [std::ptr::null::<u8>(); 8];
-        let mut strides = [0usize; 8];
+        let mut ptrs = [std::ptr::null::<u8>(); MAX_ATTRIBUTES];
+        let mut strides = [0usize; MAX_ATTRIBUTES];
         for s in 0..n_attrs {
             let spec = self.attrs[s];
             strides[s] = spec.stride;
@@ -1489,17 +1499,20 @@ pub struct GeneralMesh {
     vertices: usize,
     instances: usize,
     attrs: u8,
-    inst_mask: u8,
+    inst_mask: u16,
     indices_len: usize,
     triangles: usize,
     input_bytes: usize,
     storage: MeshStorage,
 }
 
+/// The first inputs of the first triangle.
+pub type Corners = [[[f32; 4]; 3]; 4];
+
 /// The first triangle as the encoder may show it until the mesh takes its
 /// place. The data of a program can hold anything, such as whole numbers with
 /// the bits of a NaN.
-fn template(first: &[[[f32; 4]; 3]; 8]) -> [[[f32; 4]; 3]; 8] {
+fn template(first: &Corners) -> Corners {
     first.map(|rows| rows.map(|row| row.map(|v| if v.is_finite() { v } else { 0.0 })))
 }
 
@@ -1602,7 +1615,7 @@ impl GeneralMesh {
         indices_len: usize,
         instances: usize,
         attrs: u8,
-        inst_mask: u8,
+        inst_mask: u16,
     ) -> io::Result<(usize, usize, usize, usize, usize)> {
         let layout =
             GeneralMeshLayout::new_instanced(vertices, indices_len, instances, attrs, inst_mask, 0)
@@ -1621,7 +1634,7 @@ impl GeneralMesh {
         attrs: u8,
         indices_len: usize,
         staged: Vec<u8>,
-        first: [[[f32; 4]; 3]; 8],
+        first: Corners,
         inline_staged: bool,
     ) -> io::Result<Self> {
         Self::new_instanced(
@@ -1641,10 +1654,10 @@ impl GeneralMesh {
         vertices: usize,
         instances: usize,
         attrs: u8,
-        inst_mask: u8,
+        inst_mask: u16,
         indices_len: usize,
         staged: Vec<u8>,
-        first: [[[f32; 4]; 3]; 8],
+        first: Corners,
         inline_staged: bool,
     ) -> io::Result<Self> {
         let layout =
@@ -1701,7 +1714,7 @@ impl GeneralMesh {
         vertices: usize,
         index_offset: u64,
         indices_len: usize,
-        first: [[[f32; 4]; 3]; 8],
+        first: Corners,
     ) -> io::Result<Self> {
         let mut pairs: [(&Buffer, DirectBuf); 3] = [(
             bo,
@@ -1738,7 +1751,7 @@ impl GeneralMesh {
         buffers: &[(&Buffer, DirectBuf)],
         attrs: &[RawAttrSpec],
         vertices: usize,
-        first: [[[f32; 4]; 3]; 8],
+        first: Corners,
     ) -> io::Result<Self> {
         let owned_idx = index.map(|(bo, off, len)| (bo.clone(), off, len));
         let mut owned_bufs: [Option<(Buffer, DirectBuf)>; 3] = [None, None, None];
@@ -1771,7 +1784,7 @@ impl GeneralMesh {
         buf_count: usize,
         attrs: &[RawAttrSpec],
         vertices: usize,
-        first: Option<&[[[f32; 4]; 3]; 8]>,
+        first: Option<&Corners>,
     ) -> io::Result<Self> {
         let mut wide_bos: [Option<Buffer>; 8] = Default::default();
         for (dst, src) in wide_bos[..4].iter_mut().zip(bos) {
@@ -1817,11 +1830,11 @@ impl GeneralMesh {
         attrs: &[RawAttrSpec],
         vertices: usize,
         instances: usize,
-        first: Option<&[[[f32; 4]; 3]; 8]>,
+        first: Option<&Corners>,
     ) -> io::Result<Self> {
         let n_attrs = attrs.len();
         if !(1..=MAX_DIRECT_BUFFERS).contains(&buf_count)
-            || !(1..=8).contains(&n_attrs)
+            || !(1..=MAX_ATTRIBUTES).contains(&n_attrs)
             || !(1..=8).contains(&n_bos)
             || instances == 0
         {
@@ -1858,7 +1871,7 @@ impl GeneralMesh {
             buffers: [(0, 0, 0); MAX_DIRECT_BUFFERS],
             divisors,
             count: buf_count as u8,
-            buffer_of: [0; 8],
+            buffer_of: [0; MAX_ATTRIBUTES],
             index_offset: index_va,
             index_bias: 0,
             absolute_va: true,
@@ -1883,10 +1896,10 @@ impl GeneralMesh {
         }
         let mut compact = CompactAttrs {
             stride: u16::try_from(max_stride).map_err(|_| invalid("direct stride"))?,
-            formats: [AttrFormat::Rgba32F; 8],
-            offsets: [0; 8],
+            formats: [AttrFormat::Rgba32F; MAX_ATTRIBUTES],
+            offsets: [0; MAX_ATTRIBUTES],
         };
-        let mut inst_mask = 0u8;
+        let mut inst_mask = 0;
         for (s, spec) in attrs.iter().enumerate() {
             if matches!(spec.fmt, RawAttrFmt::Const(_)) || usize::from(spec.buf_idx) >= buf_count {
                 return Err(invalid("invalid direct attribute"));
@@ -1896,7 +1909,7 @@ impl GeneralMesh {
                 u16::try_from(spec.offset).map_err(|_| invalid("direct attribute offset"))?;
             table.buffer_of[s] = spec.buf_idx;
             if divisors[usize::from(spec.buf_idx)] != 0 {
-                inst_mask |= 1u8 << s;
+                inst_mask |= 1 << s;
             }
         }
         let layout = GeneralMeshLayout::new_instanced_typed(
@@ -1973,10 +1986,10 @@ impl GeneralMesh {
         buf_count: usize,
         attrs: &[RawAttrSpec],
         vertices: usize,
-        first: [[[f32; 4]; 3]; 8],
+        first: Corners,
     ) -> io::Result<Self> {
         let n_attrs = attrs.len();
-        if !(1..=3).contains(&buf_count) || !(1..=8).contains(&n_attrs) {
+        if !(1..=3).contains(&buf_count) || !(1..=MAX_ATTRIBUTES).contains(&n_attrs) {
             return Err(invalid("invalid direct general mesh"));
         }
         let dev_id = device.id();
@@ -2059,13 +2072,13 @@ impl GeneralMesh {
         }
     }
 
-    pub fn new_raw(raw: RawMesh, first: [[[f32; 4]; 3]; 8]) -> io::Result<Self> {
+    pub fn new_raw(raw: RawMesh, first: Corners) -> io::Result<Self> {
         Self::new_raw_with_mode(raw, first, true)
     }
 
     pub fn new_raw_with_mode(
         raw: RawMesh,
-        first: [[[f32; 4]; 3]; 8],
+        first: Corners,
         inline_staged: bool,
     ) -> io::Result<Self> {
         let mut layout =
@@ -2136,7 +2149,7 @@ impl GeneralMesh {
         self.instances
     }
 
-    pub fn inst_mask(&self) -> u8 {
+    pub fn inst_mask(&self) -> u16 {
         self.inst_mask
     }
 
@@ -2216,7 +2229,7 @@ impl GeneralMesh {
     pub fn layout(&self, streams: u8) -> io::Result<GeneralMeshLayout> {
         match &self.storage {
             MeshStorage::Direct(dm) => {
-                if streams > 6 {
+                if usize::from(streams) > MAX_STREAMS {
                     return Err(invalid("invalid direct mesh stream count"));
                 }
                 let mut layout = dm.layout;
@@ -2640,7 +2653,7 @@ mod raw_tests {
             buf_idx: 0,
             offset: 0,
             stride: 0,
-        }; 8];
+        }; MAX_ATTRIBUTES];
         attrs[0] = RawAttrSpec {
             fmt: RawAttrFmt::F32_3,
             buf_idx: 0,
@@ -2701,7 +2714,7 @@ mod raw_tests {
             input_bytes,
             compact: None,
         };
-        let mesh = GeneralMesh::new_raw(raw, [[[0.0; 4]; 3]; 8]).unwrap();
+        let mesh = GeneralMesh::new_raw(raw, [[[0.0; 4]; 3]; 4]).unwrap();
         let mut out = vec![0xAAu8; input_bytes];
         mesh.write_payload_into(&mut out).unwrap();
         assert_eq!(out.as_slice(), mesh.staged());
@@ -2754,7 +2767,7 @@ mod raw_tests {
             buf_idx: 0,
             offset: 0,
             stride: 0,
-        }; 8];
+        }; MAX_ATTRIBUTES];
         attrs[0] = RawAttrSpec {
             fmt: RawAttrFmt::F32_3,
             buf_idx: 0,
@@ -2844,7 +2857,7 @@ mod raw_tests {
                     stride,
                     offset,
                 };
-                let mut attrs = [attr(F32_3, stride - 12); 8];
+                let mut attrs = [attr(F32_3, stride - 12); MAX_ATTRIBUTES];
                 let next = if with_normal {
                     attrs[1] = attr(F32_3, 12);
                     2
@@ -3010,7 +3023,7 @@ mod raw_tests {
             buf_idx: 0,
             offset: 0,
             stride: 0,
-        }; 8];
+        }; MAX_ATTRIBUTES];
         attrs[0] = RawAttrSpec {
             fmt: RawAttrFmt::F32_3,
             buf_idx: 0,
@@ -3065,7 +3078,7 @@ mod raw_tests {
         assert_eq!(compact.stride, 36);
         assert_eq!(raw.direct_single_buf(), Some((0, 36)));
         assert_eq!(raw.index_offset, (n_verts * 36).next_multiple_of(64));
-        let mesh = GeneralMesh::new_raw(raw, [[[0.0; 4]; 3]; 8]).unwrap();
+        let mesh = GeneralMesh::new_raw(raw, [[[0.0; 4]; 3]; 4]).unwrap();
         let layout = mesh.layout(2).unwrap();
         assert_eq!(
             mesh.float_vertices(0).unwrap().last(),
@@ -3110,7 +3123,7 @@ mod raw_tests {
             buf_idx: 0,
             offset: 0,
             stride: 0,
-        }; 8];
+        }; MAX_ATTRIBUTES];
         a2[0] = RawAttrSpec {
             fmt: RawAttrFmt::F32_3,
             buf_idx: 0,
@@ -3146,7 +3159,7 @@ mod raw_tests {
         let c2 = raw2.compact.unwrap();
         assert_eq!(c2.stride, 32); // 12 + 4 + 16 = 32 (vs 48 expanded!)
         assert_eq!(c2.offsets[..3], [0, 12, 16]);
-        let mut inline = GeneralMesh::new_raw(raw2, [[[0.0; 4]; 3]; 8]).unwrap();
+        let mut inline = GeneralMesh::new_raw(raw2, [[[0.0; 4]; 3]; 4]).unwrap();
         let sparse: Vec<_> = inline.float_vertices(0).unwrap().collect();
         let raw2 = match &mut inline.storage {
             MeshStorage::Staged(st) => {
@@ -3155,7 +3168,7 @@ mod raw_tests {
             }
             MeshStorage::Direct(_) => unreachable!(),
         };
-        let mesh2 = GeneralMesh::new_raw_with_mode(raw2, [[[0.0; 4]; 3]; 8], false).unwrap();
+        let mesh2 = GeneralMesh::new_raw_with_mode(raw2, [[[0.0; 4]; 3]; 4], false).unwrap();
         assert!(mesh2.float_vertices(0).unwrap().eq(sparse));
         assert!(!mesh2.is_inline());
         assert_eq!(mesh2.bytes(), 6 * 32);
@@ -3232,7 +3245,7 @@ mod raw_tests {
         assert!(mesh_none.extra_gpu_bos()[0].is_some());
         assert!(mesh_none.extra_gpu_bos()[1].is_none());
 
-        let mut custom = [[[0.0f32; 4]; 3]; 8];
+        let mut custom = [[[0.0f32; 4]; 3]; 4];
         custom[0] = [
             [0.1, 0.2, 0.3, 1.5],
             [0.4, 0.5, 0.6, 2.0],

@@ -413,18 +413,21 @@ pub(super) enum Others {
 /// A descriptor cache entry itself must not keep a permanent read lease.
 pub(super) struct Prepared {
     pub(super) image: SampledImage,
-    _read: [Option<g31_linux::ImageRead>; 8],
-    _charge: [Option<Arc<blocks::gpu::Charge>>; 8],
+    _read: Option<g31_linux::ImageRead>,
+    _charge: Option<Arc<blocks::gpu::Charge>>,
+    /// What keeps the other images of the draw.
+    _others: Vec<Prepared>,
 }
 impl Prepared {
     pub(super) fn clone_host(&self) -> Option<Self> {
-        if self._read.iter().any(Option::is_some) {
+        if self._read.is_some() || !self._others.is_empty() {
             return None;
         }
         Some(Self {
             image: self.image.clone(),
-            _read: std::array::from_fn(|_| None),
+            _read: None,
             _charge: self._charge.clone(),
+            _others: Vec::new(),
         })
     }
 }
@@ -626,8 +629,9 @@ impl Sample {
         let view = self.descriptor(device)?;
         Ok(Prepared {
             image: view.image,
-            _read: [pin, None, None, None, None, None, None, None],
-            _charge: [view.charge, None, None, None, None, None, None, None],
+            _read: pin,
+            _charge: view.charge,
+            _others: Vec::new(),
         })
     }
 
@@ -651,8 +655,6 @@ impl Sample {
         }
         if preps.len() == 1 {
             first.image = device.sample_pair(&first.image, &preps[0].image)?;
-            first._read[1] = preps[0]._read[0].take();
-            first._charge[1] = preps[0]._charge[0].take();
         } else {
             let mut refs: Vec<&SampledImage> = Vec::with_capacity(1 + preps.len());
             refs.push(&first.image);
@@ -660,13 +662,8 @@ impl Sample {
                 refs.push(&p.image);
             }
             first.image = device.sample_multi(&refs)?;
-            for (i, p) in preps.iter_mut().enumerate() {
-                if i + 1 < 8 {
-                    first._read[i + 1] = p._read[0].take();
-                    first._charge[i + 1] = p._charge[0].take();
-                }
-            }
         }
+        first._others = preps;
         Ok(first)
     }
 

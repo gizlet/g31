@@ -272,11 +272,10 @@ impl Maker<'_> {
 }
 
 impl Program {
-    pub fn new(stage: Stage, random: &mut Random) -> Self {
+    pub fn new(stage: Stage, textured: bool, random: &mut Random) -> Self {
         let texels = random.below(5);
         let mut maker = Maker {
-            // Vertex shaders cannot read textures.
-            texels: if stage == Stage::Fragment { texels } else { 0 },
+            texels: if textured { texels } else { 0 },
             stage,
             loops: 1 + random.below(3),
             random,
@@ -327,7 +326,7 @@ impl Program {
                 ["gl_FragCoord.x", "gl_FragCoord.y"],
             ),
             Stage::Vertex => (
-                "in vec2 p;\nin vec2 at;\nflat out vec4 color;\n",
+                "uniform sampler2D tex;\nin vec2 p;\nin vec2 at;\nflat out vec4 color;\n",
                 "    gl_Position = vec4(p, 0.0, 1.0);\n",
                 ["at.x", "at.y"],
             ),

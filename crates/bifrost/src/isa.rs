@@ -723,6 +723,9 @@ pub enum GraphicsOp {
         pair: u8,
     },
     VaryingAddress(u8),
+    /// The same for the output whose number is in a register, for those from
+    /// 16 on. Only encoded by `general::encode`.
+    VaryingAddressOf(u8),
     StoreVarying,
     /// ST_CVT of one to four f32 components from r0 onwards. The
     /// paired LEA_ATTR_IMM returns its address and conversion in r4..6.
@@ -812,6 +815,9 @@ pub enum GraphicsOp {
     Blend,
 }
 
+/// Vectors that a fragment shader can name in its instructions.
+pub const MAX_VARYINGS: u8 = 32;
+
 impl GraphicsOp {
     fn message(self) -> u128 {
         match self {
@@ -819,7 +825,8 @@ impl GraphicsOp {
             | Self::AttributeAt(_)
             | Self::AttributeInto { .. }
             | Self::AttributeIntoTyped { .. }
-            | Self::VaryingAddress(_) => 2,
+            | Self::VaryingAddress(_)
+            | Self::VaryingAddressOf(_) => 2,
             Self::TexelAddress => 2,
             Self::TexelLoad | Self::LoadUniform { .. } => 5,
             Self::LoadTile { .. } => 10,
@@ -938,6 +945,7 @@ impl GraphicsOp {
             | BlendTargetDual(_)
             | Label(_)
             | BranchIfZero { .. }
+            | VaryingAddressOf(_)
             | Jump { .. } => {
                 return Err(Error::InvalidJob);
             }
@@ -961,7 +969,7 @@ impl GraphicsOp {
             // Special varying zero, f32 vec2, center with clobber update.
             PointCoord => clause(34 << 25, FMA_NOP, 0x528a4, header | (8 << 18)),
             InterpolateFlat(slot) => {
-                if slot >= 6 {
+                if slot >= MAX_VARYINGS {
                     return Err(Error::InvalidTarget);
                 }
                 // LD_VAR_FLAT_IMM has no offset operand. Function NONE
@@ -974,7 +982,7 @@ impl GraphicsOp {
                 )
             }
             InterpolateClip(slot) => {
-                if slot >= 6 {
+                if slot >= MAX_VARYINGS {
                     return Err(Error::InvalidTarget);
                 }
                 clause(

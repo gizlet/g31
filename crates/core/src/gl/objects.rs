@@ -1,7 +1,7 @@
 //! Shared shader namespace and per-context executable snapshots. A failed
 //! relink invalidates the link status without revoking code already installed
 //! on a context. Uniform words are copied before recording work.
-use super::compute::ComputeProgram;
+use super::{Locations, MAX_INPUTS, MAX_SAMPLERS, SamplerUnits, compute::ComputeProgram};
 pub(super) mod blocks;
 mod disk_cache;
 mod patches;
@@ -309,7 +309,7 @@ struct Executable {
     sample_alu: graphics::SampleAlu,
     trig: Option<graphics::TrigTable>,
     locations: [u8; 4],
-    all_locations: [u8; 8],
+    all_locations: Locations,
     // A variant belongs to the last successful link, not to the current
     // attachment list. Shader objects can be deleted immediately after link.
     sources: [Arc<str>; 2],
@@ -417,9 +417,9 @@ struct SpecVariant {
     program: Arc<Program>,
     word_len: usize,
     word_runs: Arc<[(u16, u16)]>,
-    sampler_map: [u8; 8],
+    sampler_map: [u8; MAX_SAMPLERS],
     locations: [u8; 4],
-    all_locations: [u8; 8],
+    all_locations: Locations,
 }
 impl SpecVariant {
     /// The uniforms that this variant still has.
@@ -433,8 +433,8 @@ impl SpecVariant {
             SmallValues::gather_from_runs(&src.numeric, self.word_len, &self.word_runs)
         }
     }
-    fn units(&self, all: &[i32; 8]) -> [i32; 8] {
-        let mut units = [0i32; 8];
+    fn units(&self, all: &SamplerUnits) -> SamplerUnits {
+        let mut units = [0; MAX_SAMPLERS];
         let count = self.program.sampler_count();
         for (unit, &from) in units[..count].iter_mut().zip(&self.sampler_map) {
             *unit = all[usize::from(from)];
@@ -663,7 +663,7 @@ impl Executable {
         .ok()?;
         let build = || -> Option<SpecVariant> {
             if !compiled.blocks().blocks.is_empty()
-                || compiled.sampler_count() > 8
+                || compiled.sampler_count() > MAX_SAMPLERS
                 || !compiled
                     .indexed_targets()
                     .eq(self.program.indexed_targets())
@@ -688,7 +688,7 @@ impl Executable {
                     word_map[usize::from(cu.word) + k] = bu.word + k as u16;
                 }
             }
-            let mut sampler_map = [0u8; 8];
+            let mut sampler_map = [0; MAX_SAMPLERS];
             for (si, slot) in sampler_map
                 .iter_mut()
                 .enumerate()
@@ -699,7 +699,7 @@ impl Executable {
                     .find(|&j| self.program.sampler_at(j) == Some(sname))?;
                 *slot = bi as u8;
             }
-            let mut all_locations = [0u8; 8];
+            let mut all_locations = [0; MAX_INPUTS];
             let base_attrs = self.program.general_attributes();
             for (ai, a) in compiled.general_attributes().iter().enumerate() {
                 let same = |b: &graphics::Attribute| b.name == a.name && b.column == a.column;
@@ -752,7 +752,7 @@ impl Executable {
 struct Values {
     bindings: [u32; blocks::COMBINED],
     numeric: Vec<f32>,
-    samplers: [i32; 8],
+    samplers: SamplerUnits,
     snapshot: Option<Arc<[f32]>>,
     draws_since_change: u8,
 }
@@ -1768,7 +1768,7 @@ fn take_values_buf(needed: usize) -> Result<SmallValues> {
 pub struct Source {
     pub program: Arc<Program>,
     pub(super) locations: [u8; 4],
-    pub(super) all_locations: [u8; 8],
+    pub(super) all_locations: Locations,
     pub(super) texture: Option<super::texture::Sample>,
     pub(super) second_texture: Option<Box<super::texture::Sample>>,
     pub(super) extra_textures: Vec<super::texture::Sample>,
@@ -2037,6 +2037,12 @@ impl Binding {
                     .try_reserve_exact(default_words)
                     .map_err(|_| OUT_OF_MEMORY)?;
                 values.resize(default_words, 0.);
+                for u in program.uniforms() {
+                    let own = &mut values[usize::from(u.word)..];
+                    for (value, &word) in own.iter_mut().zip(&u.initial) {
+                        *value = f32::from_bits(word);
+                    }
+                }
                 let builtin_mvp = program
                     .uniforms()
                     .iter()
@@ -2088,7 +2094,7 @@ impl Binding {
                     values: Mutex::new(Values {
                         bindings,
                         numeric: values,
-                        samplers: [0; 8],
+                        samplers: [0; MAX_SAMPLERS],
                         snapshot: None,
                         draws_since_change: 0,
                     }),
@@ -2442,7 +2448,7 @@ impl Binding {
             let uwords = program.uniform_words();
             let scount = program.sampler_count();
             let (values, samplers) = if uwords == 0 && scount == 0 {
-                (SmallValues::new(), [0i32; 8])
+                (SmallValues::new(), [0; MAX_SAMPLERS])
             } else {
                 let mut src = lock(&bin.values);
                 let v = if uwords == 0 {
@@ -2535,15 +2541,15 @@ impl Binding {
             enum SpecCapture {
                 Ready {
                     vals: SmallValues,
-                    samplers: [i32; 8],
+                    samplers: SamplerUnits,
                     bindings: Option<[u32; 24]>,
                     program: Arc<Program>,
                     locations: [u8; 4],
-                    all_locations: [u8; 8],
+                    all_locations: Locations,
                 },
                 Raw(
                     SmallValues,
-                    [i32; 8],
+                    SamplerUnits,
                     Option<[u32; 24]>,
                     Option<(u8, u32, u32)>,
                 ),

@@ -358,6 +358,7 @@ fn pixels_know_their_place() {
 }
 
 #[test]
+#[allow(clippy::approx_constant, reason = "the results have few digits")]
 fn builtin_functions_of_es_300() {
     let k = "float k = float(one);";
     for (code, expected) in [
@@ -449,6 +450,50 @@ fn builtin_functions_of_es_300() {
         color = vec4(list.length(), N, pow(2.0, ROOT));",
         [4., 0.6, 0.8, 16.],
     );
+}
+
+#[test]
+fn desktop_versions_turn_integers_into_numbers() {
+    let fragment = |code: &str| {
+        format!(
+            "#version 330 core\nuniform int one; uniform float x; out vec4 color;
+            float twice(float v) {{ return v * 2; }} float three() {{ return 3; }}
+            void main() {{ color = {code}; }}"
+        )
+    };
+    let mut env = Env::default();
+    env.named.insert("one", vec![1]);
+    env.named.insert("x", vec![0.5f32.to_bits()]);
+    let envs = [env];
+    for (code, expected) in [
+        (
+            "vec4(pow(x, 2), max(x, 1), min(one, x), clamp(x, 1, 2))",
+            [0.25, 1., 0.5, 1.],
+        ),
+        (
+            "vec4(max(one, 3), clamp(one, 2, 5), abs(-one), mix(one, 3, x))",
+            [3., 2., 1., 2.],
+        ),
+        (
+            "vec4(twice(one), three(), step(one, x), atan(0, one))",
+            [2., 3., 0., 0.],
+        ),
+        (
+            "vec4(vec2(one, 2) * 3, smoothstep(0, 1, x), radians(180) - 3)",
+            [3., 6., 0.5, 0.141_592_7],
+        ),
+    ] {
+        let found = outputs(Stage::Fragment, &fragment(code), &envs);
+        let found = found[0].clone().unwrap();
+        let close = found
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| (a - b).abs() < 1e-3);
+        assert!(close, "{found:?} instead of {expected:?}\n{code}");
+        // OpenGL ES wants the same types.
+        let es = fragment(code).replace("330 core", "300 es\nprecision highp float;");
+        assert!(compile_general_shader(Stage::Fragment, &es).is_err());
+    }
 }
 
 #[test]

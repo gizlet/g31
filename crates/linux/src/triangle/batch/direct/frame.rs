@@ -26,7 +26,7 @@ enum Kind {
         layout: crate::StorageLayout,
         bytes: u64,
     },
-    Several(mrt::Frame),
+    Several(Box<mrt::Frame>),
 }
 
 impl Frame {
@@ -91,7 +91,7 @@ impl Frame {
                 ..Default::default()
             },
             offset: pass.primary.offset as u32,
-            kind: Kind::Several(pass.frame),
+            kind: Kind::Several(Box::new(pass.frame)),
         }
     }
 

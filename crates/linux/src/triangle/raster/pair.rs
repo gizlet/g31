@@ -22,10 +22,10 @@ impl Device {
         })
     }
 
-    /// Bind 1..=8 ordinary sampled images in linked sampler order.
+    /// Bind ordinary sampled images in linked sampler order.
     pub fn sample_multi(&self, views: &[&SampledImage]) -> io::Result<SampledImage> {
         if views.is_empty() || views.len() > g31_bifrost::texture::pair::MAX_MULTI_SAMPLERS {
-            return Err(invalid("expected 1..=8 sampled images"));
+            return Err(invalid("wrong number of sampled images"));
         }
         if views.len() == 1 {
             views[0].validate(self)?;
@@ -76,7 +76,7 @@ pub(in crate::triangle) fn multi_descriptors(
     features: [u64; 4],
 ) -> io::Result<Vec<[u8; g31_bifrost::texture::TEXTURE_BYTES]>> {
     if views.is_empty() || views.len() > g31_bifrost::texture::pair::MAX_MULTI_SAMPLERS {
-        return Err(invalid("expected 1..=8 sampled views"));
+        return Err(invalid("wrong number of sampled views"));
     }
     let mut out = Vec::with_capacity(views.len());
     for &v in views {

@@ -882,21 +882,21 @@ impl AttrFormat {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompactAttrs {
     pub stride: u16,
-    pub formats: [AttrFormat; 8],
-    pub offsets: [u16; 8],
+    pub formats: [AttrFormat; MAX_ATTRIBUTES],
+    pub offsets: [u16; MAX_ATTRIBUTES],
 }
 
 impl CompactAttrs {
     /// Returns `(sint_mask, uint_mask)` for active attribute slots `0..attrs`.
-    pub const fn class_masks(self, attrs: u8) -> (u8, u8) {
-        let mut sint = 0u8;
-        let mut uint = 0u8;
+    pub const fn class_masks(self, attrs: u8) -> (u16, u16) {
+        let mut sint = 0;
+        let mut uint = 0;
         let mut s = 0u8;
-        while s < attrs && s < 8 {
+        while s < attrs && (s as usize) < MAX_ATTRIBUTES {
             match self.formats[s as usize].class() {
                 AttrClass::Float => {}
-                AttrClass::Sint => sint |= 1u8 << s,
-                AttrClass::Uint => uint |= 1u8 << s,
+                AttrClass::Sint => sint |= 1 << s,
+                AttrClass::Uint => uint |= 1 << s,
             }
             s += 1;
         }
@@ -905,7 +905,9 @@ impl CompactAttrs {
 }
 
 /// Vectors that a vertex shader can read.
-pub const MAX_ATTRIBUTES: usize = 8;
+pub const MAX_ATTRIBUTES: usize = 16;
+/// Vectors that it can write next to the position.
+pub const MAX_STREAMS: usize = 16;
 /// Room for the table that `GeneralMeshLayout::write_inputs` fills.
 pub const MAX_INPUT_BUFFERS_BYTES: usize = 32 * MAX_DIRECT_BUFFERS + 16;
 
@@ -928,7 +930,7 @@ pub struct DirectInputs {
     pub divisors: [u32; MAX_DIRECT_BUFFERS],
     pub count: u8,
     /// Attribute buffer of each attribute slot.
-    pub buffer_of: [u8; 8],
+    pub buffer_of: [u8; MAX_ATTRIBUTES],
     /// Byte offset or GPU VA of the first index.
     pub index_offset: u64,
     /// The number of the first vertex in an index, negated. The buffers start
@@ -947,7 +949,7 @@ pub struct GeneralMeshLayout {
     pub instances: usize,
     pub padded: usize,
     pub attrs: u8,
-    pub inst_mask: u8,
+    pub inst_mask: u16,
     pub streams: u8,
     pub compact: Option<CompactAttrs>,
     pub direct: Option<DirectInputs>,
@@ -963,7 +965,7 @@ impl GeneralMeshLayout {
         indices: usize,
         instances: usize,
         attrs: u8,
-        inst_mask: u8,
+        inst_mask: u16,
         streams: u8,
     ) -> Result<Self, Error> {
         Self::new_instanced_typed(
@@ -1027,14 +1029,13 @@ impl GeneralMeshLayout {
         index_type: IndexType,
         instances: usize,
         attrs: u8,
-        inst_mask: u8,
+        inst_mask: u16,
         streams: u8,
     ) -> Result<Self, Error> {
-        let mask_valid = ((1u16 << attrs) - 1) as u8;
-        if !(1..=8).contains(&attrs)
-            || streams > 6
+        if !(1..=MAX_ATTRIBUTES).contains(&usize::from(attrs))
+            || usize::from(streams) > MAX_STREAMS
             || instances == 0
-            || (inst_mask & !mask_valid) != 0
+            || u32::from(inst_mask) >> attrs != 0
             || (instances == 1 && inst_mask != 0)
             || (indices > 0) != (index_type != IndexType::None)
         {
@@ -1373,9 +1374,15 @@ impl GeneralMeshLayout {
         end + 16
     }
 
+    /// Whether a `Record` has room for all inputs and outputs.
+    pub const fn fits_record(&self) -> bool {
+        self.attrs <= 8 && self.streams <= 6
+    }
+
     /// Fast release bind relocating input fetches to a persistent `inputs_gpu`
     /// buffer and writable VS outputs (positions + varyings) to `outputs_gpu`.
     pub fn bind_split_fast(self, b: &mut Record, gpu: u64, inputs_gpu: u64, outputs_gpu: u64) {
+        assert!(self.fits_record());
         let multi = self.instances > 1;
         let base_va = if self.direct.is_some_and(|d| d.absolute_va) {
             0
@@ -1631,23 +1638,31 @@ impl GeneralMeshLayout {
 mod compact_tests {
     use super::*;
 
+    /// The values of the first inputs, and zeros or vectors behind them.
+    fn inputs<T: Copy, const N: usize>(first: [T; N], rest: T) -> [T; MAX_ATTRIBUTES] {
+        std::array::from_fn(|i| *first.get(i).unwrap_or(&rest))
+    }
+
     #[test]
     fn direct_inputs_rebase_buffers_and_keep_client_indices() {
         let get = |b: &Record, at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         let get64 = |b: &Record, at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
         let compact = CompactAttrs {
             stride: 28,
-            formats: [
-                AttrFormat::Rgb32F,
-                AttrFormat::Rg32F,
-                AttrFormat::Rgba8Unorm,
-                AttrFormat::Rgba8Unorm,
-                AttrFormat::Rgba8Unorm,
+            formats: inputs(
+                [
+                    AttrFormat::Rgb32F,
+                    AttrFormat::Rg32F,
+                    AttrFormat::Rgba8Unorm,
+                    AttrFormat::Rgba8Unorm,
+                    AttrFormat::Rgba8Unorm,
+                    AttrFormat::Rgba32F,
+                    AttrFormat::Rgba32F,
+                    AttrFormat::Rgba32F,
+                ],
                 AttrFormat::Rgba32F,
-                AttrFormat::Rgba32F,
-                AttrFormat::Rgba32F,
-            ],
-            offsets: [16, 0, 8, 0, 4, 0, 0, 0],
+            ),
+            offsets: inputs([16, 0, 8, 0, 4, 0, 0, 0], 0),
         };
         let direct = DirectInputs {
             buffers: [
@@ -1660,7 +1675,7 @@ mod compact_tests {
             ],
             divisors: [0; MAX_DIRECT_BUFFERS],
             count: 2,
-            buffer_of: [0, 0, 0, 1, 1, 0, 0, 0],
+            buffer_of: inputs([0, 0, 0, 1, 1, 0, 0, 0], 0),
             index_offset: 0xa002,
             index_bias: 0,
             absolute_va: false,
@@ -1739,17 +1754,20 @@ mod compact_tests {
         // PPSSPP skin6_i8 layout: 36 bytes/vert instead of 96 bytes/vert.
         let compact = CompactAttrs {
             stride: 36,
-            formats: [
-                AttrFormat::Rgb32F,
-                AttrFormat::Rgba8Snorm,
-                AttrFormat::Rg32F,
-                AttrFormat::Rgba8Unorm,
-                AttrFormat::Rgba8Unorm,
-                AttrFormat::Rgba8Unorm,
+            formats: inputs(
+                [
+                    AttrFormat::Rgb32F,
+                    AttrFormat::Rgba8Snorm,
+                    AttrFormat::Rg32F,
+                    AttrFormat::Rgba8Unorm,
+                    AttrFormat::Rgba8Unorm,
+                    AttrFormat::Rgba8Unorm,
+                    AttrFormat::Rgba32F,
+                    AttrFormat::Rgba32F,
+                ],
                 AttrFormat::Rgba32F,
-                AttrFormat::Rgba32F,
-            ],
-            offsets: [0, 12, 16, 24, 28, 32, 0, 0],
+            ),
+            offsets: inputs([0, 12, 16, 24, 28, 32, 0, 0], 0),
         };
         let layout = GeneralMeshLayout::new(100, 180, 6, 2)
             .unwrap()
@@ -1895,17 +1913,20 @@ mod compact_tests {
         // Rustcraft 12-byte vertex layout: I16×3 @ 0, U8×2 @ 6, U8×4 @ 8.
         let rustcraft = CompactAttrs {
             stride: 12,
-            formats: [
-                AttrFormat::Rgb16Sint,
-                AttrFormat::Rg8Uint,
-                AttrFormat::Rgba8Uint,
+            formats: inputs(
+                [
+                    AttrFormat::Rgb16Sint,
+                    AttrFormat::Rg8Uint,
+                    AttrFormat::Rgba8Uint,
+                    AttrFormat::Rgba32F,
+                    AttrFormat::Rgba32F,
+                    AttrFormat::Rgba32F,
+                    AttrFormat::Rgba32F,
+                    AttrFormat::Rgba32F,
+                ],
                 AttrFormat::Rgba32F,
-                AttrFormat::Rgba32F,
-                AttrFormat::Rgba32F,
-                AttrFormat::Rgba32F,
-                AttrFormat::Rgba32F,
-            ],
-            offsets: [0, 6, 8, 0, 0, 0, 0, 0],
+            ),
+            offsets: inputs([0, 6, 8, 0, 0, 0, 0, 0], 0),
         };
         assert_eq!(rustcraft.class_masks(3), (0b001, 0b110));
         assert_eq!(AttrFormat::Rgb16Sint.comp_align(), 2);
@@ -1921,17 +1942,20 @@ mod compact_tests {
         // bufs 0..4 per-vertex (div=0), buf 4 div=1 (NPOT), buf 5 div=2 (NPOT cont div=2).
         let compact = CompactAttrs {
             stride: 16,
-            formats: [
-                AttrFormat::Rgb32F,
-                AttrFormat::Rgba16F,
-                AttrFormat::Rg8Unorm,
-                AttrFormat::Rgba8Snorm,
+            formats: inputs(
+                [
+                    AttrFormat::Rgb32F,
+                    AttrFormat::Rgba16F,
+                    AttrFormat::Rg8Unorm,
+                    AttrFormat::Rgba8Snorm,
+                    AttrFormat::Rgba32F,
+                    AttrFormat::R16Snorm,
+                    AttrFormat::Rgba32F,
+                    AttrFormat::Rgba32F,
+                ],
                 AttrFormat::Rgba32F,
-                AttrFormat::R16Snorm,
-                AttrFormat::Rgba32F,
-                AttrFormat::Rgba32F,
-            ],
-            offsets: [0; 8],
+            ),
+            offsets: [0; MAX_ATTRIBUTES],
         };
         let direct = DirectInputs {
             buffers: [
@@ -1944,7 +1968,7 @@ mod compact_tests {
             ],
             divisors: [0, 0, 0, 0, 1, 2],
             count: 6,
-            buffer_of: [0, 1, 2, 3, 4, 5, 0, 0],
+            buffer_of: inputs([0, 1, 2, 3, 4, 5, 0, 0], 0),
             index_offset: 0x7004,
             index_bias: -3,
             absolute_va: true,

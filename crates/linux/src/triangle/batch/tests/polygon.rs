@@ -262,7 +262,7 @@ fn expanded_vbo_lifetime_and_descriptor_bounds_in_mixed_batches() {
                     Layout {
                         points,
                         varyings: poly.varyings(),
-                        flat_mask: p.flat_mask(),
+                        flat_mask: p.flat_mask() as u8,
                         point_size: true,
                         clip_mask: poly.clip_mask(),
                     },

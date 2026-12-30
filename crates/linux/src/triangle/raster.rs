@@ -99,7 +99,7 @@ impl SampledImage {
         }
         let count = self.view_count();
         if count > g31_bifrost::texture::pair::MAX_MULTI_SAMPLERS {
-            return Err(invalid("more than 8 sampled textures per draw"));
+            return Err(invalid("too many sampled textures in one draw"));
         }
         for view in self.views() {
             if view.attachment_load || !pair::ordinary(view.info) {

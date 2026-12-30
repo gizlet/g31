@@ -271,6 +271,8 @@ enum MsgKind {
         reg_fmt: u8,
     },
     VaryingAddress(u8),
+    /// Its number is in this register.
+    VaryingAddressOf(u8),
     StoreVarying(u8),
     StoreIdvsPosition,
     Interpolate,
@@ -351,7 +353,7 @@ impl MsgKind {
     fn message_type(self) -> u64 {
         use MsgKind::*;
         match self {
-            Attribute(_) | AttributeInto { .. } | VaryingAddress(_) => 2,
+            Attribute(_) | AttributeInto { .. } | VaryingAddress(_) | VaryingAddressOf(_) => 2,
             Interpolate
             | InterpolateClip(_)
             | InterpolateFlat(_)
@@ -382,7 +384,7 @@ impl MsgKind {
             | LoadTile { dst_base, .. } => u64::from(dst_base),
             ThreadLocal { reg, .. } => u64::from(reg),
             FragCoordInto { dst, .. } => u64::from(dst),
-            VaryingAddress(_) | SampleDepth => 4,
+            VaryingAddress(_) | VaryingAddressOf(_) | SampleDepth => 4,
             Sample2D(_)
             | StoreVarying(_)
             | StoreIdvsPosition
@@ -421,6 +423,7 @@ impl MsgKind {
                 store: true, reg, ..
             } => 1u64 << reg,
             LoadUniform { addr_lo, .. } => 1u64 << addr_lo,
+            VaryingAddressOf(r) => 1u64 << r,
             LoadTile { pixel, cov, .. } => (1u64 << pixel) | (1u64 << cov),
             StoreVarying(n) => ((1u64 << n) - 1) | (1u64 << 4) | (1u64 << 5) | (1u64 << 6),
             StoreIdvsPosition => 0x000f | (1u64 << 4) | (1u64 << 58) | (1u64 << 59),
@@ -459,7 +462,7 @@ impl MsgKind {
             }
             PointCoord => 0x0300,
             FragCoordInto { dst, .. } => 1u64 << dst,
-            VaryingAddress(_) => 0x0070,
+            VaryingAddress(_) | VaryingAddressOf(_) => 0x0070,
             Sample2D(_) => 0x000f,
             Sample2DF16 { dst_pair, .. } => 3u64 << dst_pair,
             SampleDepth => 0x00f0,
@@ -736,21 +739,28 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
             reg_fmt: if signed { 2 } else { 3 },
         }),
         VaryingAddress(i) if i < 16 => Lowered::Msg(MsgKind::VaryingAddress(i)),
+        VaryingAddressOf(r) if is_work_reg(r) => Lowered::Msg(MsgKind::VaryingAddressOf(r)),
         StoreVarying => Lowered::Msg(MsgKind::StoreVarying(4)),
         StoreVaryingN(n) if (1..=4).contains(&n) => Lowered::Msg(MsgKind::StoreVarying(n)),
         StoreIdvsPosition => Lowered::Msg(MsgKind::StoreIdvsPosition),
         Interpolate => Lowered::Msg(MsgKind::Interpolate),
-        InterpolateClip(s) if s < 6 => Lowered::Msg(MsgKind::InterpolateClip(s)),
-        InterpolateFlat(s) if s < 6 => Lowered::Msg(MsgKind::InterpolateFlat(s)),
+        InterpolateClip(s) if s < super::super::MAX_VARYINGS => {
+            Lowered::Msg(MsgKind::InterpolateClip(s))
+        }
+        InterpolateFlat(s) if s < super::super::MAX_VARYINGS => {
+            Lowered::Msg(MsgKind::InterpolateFlat(s))
+        }
         InterpolateInto {
             slot,
             dst_base,
             flat,
-        } if slot < 6 && dst_base <= 56 => Lowered::Msg(MsgKind::InterpolateInto {
-            slot,
-            dst_base,
-            flat,
-        }),
+        } if slot < super::super::MAX_VARYINGS && dst_base <= 56 => {
+            Lowered::Msg(MsgKind::InterpolateInto {
+                slot,
+                dst_base,
+                flat,
+            })
+        }
         PointCoord => Lowered::Msg(MsgKind::PointCoord),
         FragCoordInto { dst, w } if is_work_reg(dst) => {
             Lowered::Msg(MsgKind::FragCoordInto { dst, w })
@@ -2102,7 +2112,8 @@ fn pack_tuple_bits(
                 MsgKind::Attribute(_)
                 | MsgKind::AttributeInto { .. }
                 | MsgKind::VaryingAddress(_) => &srcs[..2],
-                MsgKind::StoreVarying(_)
+                MsgKind::VaryingAddressOf(_)
+                | MsgKind::StoreVarying(_)
                 | MsgKind::StoreIdvsPosition
                 | MsgKind::Texc { .. }
                 | MsgKind::EmitDepth(_) => &srcs[..3],
@@ -2398,6 +2409,10 @@ fn pack_tuple_bits(
                 let s0 = sel_of(srcs[0]);
                 let s1 = sel_of(srcs[1]);
                 0xc0800 | s0 | (s1 << 3) | (u32::from(idx) << 6)
+            }
+            MsgKind::VaryingAddressOf(_) => {
+                let [s0, s1, s2] = [0, 1, 2].map(|i| sel_of(srcs[i]));
+                0xc0c00 | s0 | (s1 << 3) | (s2 << 6)
             }
             MsgKind::StoreVarying(n) => {
                 let s0 = sel_of(srcs[0]);
@@ -3061,6 +3076,14 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
                 ResolvedSrc::Reg(61),
                 ResolvedSrc::Reg(62),
                 ResolvedSrc::Reg(0),
+            ],
+            FauUse::None,
+        ),
+        MsgKind::VaryingAddressOf(r) => (
+            [
+                ResolvedSrc::Reg(61),
+                ResolvedSrc::Reg(62),
+                ResolvedSrc::Reg(r),
             ],
             FauUse::None,
         ),

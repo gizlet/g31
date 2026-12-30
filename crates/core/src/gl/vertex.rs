@@ -31,7 +31,7 @@ mod storage;
 mod stream;
 mod vao;
 use super::{
-    MAX_ATTRIBS, VERTEX_NUMBER,
+    Locations, MAX_ATTRIBS, MAX_INPUTS, VERTEX_NUMBER,
     dispatch::{current, within},
     objects::*,
 };
@@ -1604,7 +1604,7 @@ pub(super) fn enqueue_resolve(
     let source = super::objects::Source {
         program,
         locations: [0; 4],
-        all_locations: [0; 8],
+        all_locations: [0; MAX_INPUTS],
         texture: Some(layer0),
         second_texture: Some(Box::new(layer1)),
         extra_textures: vec![layer2, layer3],
@@ -1639,7 +1639,7 @@ pub(super) fn enqueue_blit_quad(
     let source = super::objects::Source {
         program,
         locations: [0, 1, 0, 0],
-        all_locations: [0, 1, 0, 0, 0, 0, 0, 0],
+        all_locations: super::locations([0, 1]),
         texture: Some(sample),
         second_texture: None,
         extra_textures: Vec::new(),
@@ -2362,7 +2362,7 @@ impl Draw {
         let general = state.program.is_general();
         let mesh_attrs: Option<u8> = if general {
             let n = state.program.general_attributes().len();
-            (1..=8).contains(&n).then_some(n as u8)
+            (1..=MAX_INPUTS).contains(&n).then_some(n as u8)
         } else if indexed::is_color3(&state.program) {
             Some(3)
         } else if c.mesh_lists

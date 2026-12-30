@@ -199,7 +199,7 @@ impl Reader<'_> {
             code(&mut seen.vertex_state[14]);
         }
         code(&mut seen.fragment_state[0]);
-        for blend in seen.fragment_state[16..].chunks_exact_mut(4) {
+        for blend in seen.fragment_state[16..].as_chunks_mut::<4>().0 {
             if blend[2] & 3 == 0 {
                 code(&mut blend[3]);
             }
@@ -591,7 +591,7 @@ fn numbers(count: usize, from: usize) -> Vec<u8> {
 /// Meshes of three inputs, and their buffers.
 fn meshes(device: &Device, memory: &mut Memory) -> Vec<Arc<GeneralMesh>> {
     let mut all: Vec<Arc<GeneralMesh>> = Vec::new();
-    let head = [[[0.5; 4]; 3]; 8];
+    let head = [[[0.5; 4]; 3]; 4];
     // What the driver keeps in its own memory between passes.
     let kept = Buffer::batch_fixture(device, 30, MemoryKind::Data, 1 << 20);
     let place = |mesh: &GeneralMesh, i: usize| {
@@ -652,7 +652,7 @@ fn meshes(device: &Device, memory: &mut Memory) -> Vec<Arc<GeneralMesh>> {
         raw_indices: packed::RawBuf::Owned(indices.map(u16::to_le_bytes).concat()),
         min_id: 0,
         unique: vec![],
-        attrs: [0, 8, 0, 0, 0, 0, 0, 0].map(spec),
+        attrs: std::array::from_fn(|i| spec(if i == 1 { 8 } else { 0 })),
         n_attrs: 2,
         n_verts: 9,
         indices_len: 9,
@@ -664,7 +664,7 @@ fn meshes(device: &Device, memory: &mut Memory) -> Vec<Arc<GeneralMesh>> {
     let row = |i: usize| -> [f32; 4] {
         std::array::from_fn(|k| f32::from_le_bytes(*rows[16 * i + 4 * k..].first_chunk().unwrap()))
     };
-    let mut first = [[[0.; 4]; 3]; 8];
+    let mut first = [[[0.; 4]; 3]; 4];
     for (k, i) in indices[..3].iter().enumerate() {
         let [x, y, u, v] = row(usize::from(*i));
         first[0][k] = [x, y, 0., 1.];
@@ -1003,6 +1003,7 @@ fn scratch(pass: &DirectPass<'_>, any: Mapping) -> Option<[u8; 32]> {
 }
 
 /// Encode `pass` and compare it with what the other encoder made of `draws`.
+#[allow(clippy::too_many_arguments)]
 fn compare(
     device: &Device,
     pass: &DirectPass<'_>,

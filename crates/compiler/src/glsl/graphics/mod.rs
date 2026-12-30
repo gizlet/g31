@@ -26,7 +26,8 @@ pub use emit::{
     link_with_feedback, link_with_indexed_targets, link_with_targets,
 };
 pub use general::{
-    MAX_SAMPLERS, MAX_VARYINGS, NO_ATTRIBUTE, TEXTURE_SIZE, VERTEX_ID, compile_general_shader,
+    MAX_ATTRIBUTES, MAX_SAMPLERS, MAX_VARYINGS, NO_ATTRIBUTE, TEXTURE_SIZE, VERTEX_ID,
+    compile_general_shader,
 };
 pub use spirv::{link_spirv, link_spirv_with_draw_parameters};
 pub use spirv_glsl::{

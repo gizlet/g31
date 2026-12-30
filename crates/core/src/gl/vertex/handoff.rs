@@ -4939,6 +4939,7 @@ fn try_submit_offload(
         || c.batch_encoder.is_some()
         || lost(c)
         || c.inputs.observed()
+        || c.inputs.is_oversized()
         || c.inputs.pending.is_empty()
         || c.inputs.pending.len() + c.inputs.clears.len() > g31_linux::MAX_PACKED_DRAWS
         || !c.inputs.barriers.is_empty()
@@ -5589,6 +5590,7 @@ fn try_submit_mrt_offload(
         || c.batch_encoder.is_some()
         || lost(c)
         || c.inputs.observed()
+        || c.inputs.is_oversized()
         || c.inputs.pending.is_empty()
         || !c.inputs.barriers.is_empty()
         || indexed::strict_audit()

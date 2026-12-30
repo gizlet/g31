@@ -61,13 +61,13 @@ fn static_xyuv_keeps_remapped_slots_fallback_vertices_and_clipped_tiles() {
         assert_eq!(&loc[..2], &[3, 7]);
         assert!(c.inputs.vaos.static_xyuv(loc, 54));
         assert!(!c.inputs.vaos.static_xyuv(loc, 6));
-        assert!(!c.inputs.vaos.static_xyuv([3; 8], 54));
+        assert!(!c.inputs.vaos.static_xyuv([3; MAX_INPUTS], 54));
         let a = c.inputs.vaos.active()?;
         let store = a.attrs[3].buffer.as_ref().unwrap();
         let mut guards = std::array::from_fn(|_| None);
         guards[0] = Some(lock_raw(store));
-        let mut inputs = [None; 8];
-        let mut enabled = [false; 8];
+        let mut inputs = [None; MAX_INPUTS];
+        let mut enabled = [false; MAX_INPUTS];
         for slot in 0..2 {
             inputs[slot] = Some((&a.attrs[usize::from(loc[slot])], store));
             enabled[slot] = true;
@@ -77,9 +77,9 @@ fn static_xyuv_keeps_remapped_slots_fallback_vertices_and_clipped_tiles() {
             2,
             1,
             &enabled,
-            &[[0.; 4]; 8],
+            &[[0.; 4]; MAX_INPUTS],
             &inputs,
-            &[0; 8],
+            &[0; MAX_INPUTS],
             &mut guards,
             SourceVerts::Contiguous {
                 base: 0,

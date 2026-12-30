@@ -3,6 +3,18 @@ const MAX_ATTRIBS: usize = 16;
 /// The location inside the driver of the attributes that a shader does not
 /// declare. They have the number of the vertex as their value.
 const VERTEX_NUMBER: usize = MAX_ATTRIBS;
+/// Vectors that a program can read for each vertex.
+const MAX_INPUTS: usize = g31_linux::MAX_ATTRIBUTES;
+/// For each of them, the number of the array that it comes from.
+type Locations = [u8; MAX_INPUTS];
+/// The arrays of the first inputs of a program that has no others.
+fn locations<const N: usize>(first: [u8; N]) -> Locations {
+    std::array::from_fn(|i| *first.get(i).unwrap_or(&0))
+}
+/// Samplers of a program.
+const MAX_SAMPLERS: usize = g31_compiler::graphics::MAX_SAMPLERS;
+/// For each of them, the unit of its texture.
+type SamplerUnits = [i32; MAX_SAMPLERS];
 
 #[derive(Default)]
 pub(in crate::gl) struct U32Hasher(u64);

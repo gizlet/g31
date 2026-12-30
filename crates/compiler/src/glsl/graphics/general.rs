@@ -82,12 +82,16 @@ pub const NO_ATTRIBUTE: &str = "gl_";
 /// With the name of a sampler behind it, a uniform for width, height and depth
 /// of its texture.
 pub const TEXTURE_SIZE: &str = "gl_TextureSize.";
-pub const MAX_SAMPLERS: usize = 8;
-pub(super) const MAX_GENERAL_VS_ATTRS: usize = 8;
+/// Samplers in use by both shaders of a program together.
+pub const MAX_SAMPLERS: usize = 16;
+const MAX_DECLARED_SAMPLERS: usize = 64;
+/// Vectors that a vertex shader reads.
+pub const MAX_ATTRIBUTES: usize = 16;
+pub(super) const ATTRIBUTE_END: u16 = super::ATTRIBUTE_BASE + 4 * MAX_ATTRIBUTES as u16;
 /// Four-lane slots between the stages. Several varyings can share one.
-pub const MAX_VARYINGS: usize = 6;
+pub const MAX_VARYINGS: usize = 16;
 /// Names that a stage can declare for them.
-const MAX_GENERAL_INTERFACE: usize = 16;
+const MAX_GENERAL_INTERFACE: usize = 32;
 /// Tag bit in `Expr::UniformLoad::base_word` distinguishing UBO block members
 /// (`GENERAL_UBO_TAG + member_idx`) from default uniform-array / overflow entries.
 pub(super) const GENERAL_UBO_TAG: u16 = 0x8000;
@@ -110,6 +114,8 @@ pub(super) struct GeneralUniform<'a> {
     /// `Some(slot)` in `4..58` when carried in FAU push, `None` when loaded
     /// from the draw's uniform buffer (`Expr::UniformLoad`).
     pub push_slot: Option<u8>,
+    /// The words that it starts with if the shader names a value, else none.
+    pub initial: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -491,7 +497,7 @@ impl<'a> Reader<'a> {
         if let Some(k) = self.general_attrs.iter().position(|a| a.decl.name == name) {
             return Ok(k);
         }
-        if self.general_attrs.len() >= MAX_GENERAL_VS_ATTRS {
+        if self.general_attrs.len() >= MAX_ATTRIBUTES {
             return Err(error(line, "too many vertex attributes"));
         }
         let decl = Decl {

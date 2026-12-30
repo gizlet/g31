@@ -308,8 +308,8 @@ impl RasterState {
             word(b, VS_PUSH + 4 * i, value);
         }
         b[320] = (b[320] & !0xe0) | window.flags as u8;
-        for i in 4..8 {
-            word(b, 704 + 4 * i, window.descriptor[i]);
+        for (i, &value) in window.descriptor.iter().enumerate().skip(4) {
+            word(b, 704 + 4 * i, value);
         }
     }
 

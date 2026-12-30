@@ -61,6 +61,15 @@ pub(super) struct Access {
     pub fetch: bool,
 }
 impl Access {
+    /// Nothing but two coordinates.
+    pub const PLAIN: Self = Self {
+        z: None,
+        reference: None,
+        layer: None,
+        lod: ArrayLod::Implicit,
+        offset: None,
+        fetch: false,
+    };
     fn nodes(&mut self) -> impl Iterator<Item = &mut usize> {
         let lod = match &mut self.lod {
             ArrayLod::Implicit | ArrayLod::Zero => None,

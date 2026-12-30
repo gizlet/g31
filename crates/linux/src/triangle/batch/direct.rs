@@ -117,7 +117,7 @@ fn outputs(layout: &GeneralMeshLayout, program: &Program) -> [usize; 3] {
 
 /// Programs whose shaders find all that they read where this encoder puts it.
 pub(super) fn supports(p: &Program) -> bool {
-    packed::Inputs::for_program(p).is_some()
+    packed::Inputs::of(p).is_some()
         && !p.vertex_only()
         && !p.buffer_sampler()
         && !p.polygon_input()
@@ -384,7 +384,7 @@ impl<'a> DirectPass<'a> {
     }
 
     /// The number of a table that has the images of a draw, and the counts of
-    /// textures and samplers that its fragment shader has to know.
+    /// textures and samplers that its shaders have to know.
     fn textures(
         &mut self,
         device: &Device,
@@ -637,6 +637,7 @@ impl Device {
         vertex.extend(pass.queries.buffers().map(Buffer::handle));
         let mut buffers: Vec<Buffer> = Vec::with_capacity(8 + 2 * pass.textures.len());
         let mut planes: Vec<&Buffer> = Vec::new();
+        let vertices_sample = pass.programs.iter().any(|p| p.samples_in_vertices());
         for view in pass.textures.iter().flat_map(|t| t.views()) {
             buffers.push(view.buffer.clone());
             buffers.extend(view.source.clone());
@@ -650,6 +651,12 @@ impl Device {
             {
                 planes.push(plane);
             }
+        }
+        if vertices_sample {
+            let images = unique(buffers.clone());
+            let new = images.iter().map(Buffer::handle);
+            let new: Vec<u32> = new.filter(|handle| !vertex.contains(handle)).collect();
+            vertex.extend(new);
         }
         buffers.extend([&geometry, &fragment, &code, &heap].map(Clone::clone));
         buffers.extend(ring.map(|(buffer, _)| buffer));
@@ -683,6 +690,10 @@ impl Device {
         let extra = guard.as_deref().map_or(&[][..], Vec::as_slice);
         let samples = self.sample_reads(&planes, waits.writes, extra)?;
         let before: Vec<&Fence> = waits.fragment.iter().copied().chain(&deferred).collect();
+        if vertices_sample {
+            // What draws an image comes before the first shader that reads it.
+            inputs.extend(&before);
+        }
         let finish = self.submit_graphics_pair_waits_opt(
             job,
             &vertex,

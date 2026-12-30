@@ -361,7 +361,7 @@ fn a_gathered_mesh_keeps_its_instances_apart() {
     lock(paint.buffer.as_ref().unwrap()).data = colors;
     arrays.zero.attrs[5] = paint;
     // A constant, the number of the vertex, and one value for two instances.
-    let loc = [3, VERTEX_NUMBER as u8, 5, 0, 0, 0, 0, 0];
+    let loc = crate::gl::locations([3, VERTEX_NUMBER as u8, 5]);
     let mut order = order(3, vec![7, 9, 8, 9, 7, 300], 5);
     // SAFETY: nothing reads client memory.
     let mesh = unsafe { arrays.general_mesh_from_gather(3, loc, &mut order) };

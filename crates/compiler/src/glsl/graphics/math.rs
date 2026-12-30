@@ -740,6 +740,22 @@ impl Reader<'_> {
         )
     }
 
+    /// Whether desktop GLSL turns integers among the arguments into
+    /// floating-point numbers. Some functions have a version for integers, but
+    /// that takes nothing else.
+    pub(super) fn converts(&self, name: &str, args: &[Value]) -> bool {
+        let integers = args.iter().filter(|a| a.class.is_integer()).count();
+        let takes = match name {
+            "abs" | "sign" | "min" | "max" | "clamp" => integers == args.len(),
+            _ => false,
+        };
+        matches!(self.language, Language::Desktop(120..))
+            && self.profile == Profile::General
+            && integers > 0
+            && !takes
+            && args.iter().all(|a| a.class != Class::Bool)
+    }
+
     pub(super) fn math_call(&mut self, name: &str, depth: usize, line: usize) -> Result<Value> {
         if self.declares(name) {
             return Err(error(line, "called a variable as a function"));
@@ -954,6 +970,20 @@ impl Reader<'_> {
             }
             return Ok(out);
         }
+
+        let mut converted = [Value::floats(0, 1); 3];
+        let args = if self.converts(name, args) {
+            for (out, &arg) in converted.iter_mut().zip(args) {
+                *out = if arg.class.is_integer() {
+                    self.cast_float(arg, line)?
+                } else {
+                    arg
+                };
+            }
+            &converted[..args.len()]
+        } else {
+            args
+        };
 
         // `atan` accepts 1 or 2 arguments.
         if name == "atan" {

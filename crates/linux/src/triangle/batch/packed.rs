@@ -494,10 +494,10 @@ use arrays::Group;
 pub use arrays::{DrawState, PreparedLists, TriangleArrays};
 mod general;
 pub use general::{
-    DirectBuf, GeneralMesh, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf,
+    Corners, DirectBuf, GeneralMesh, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf,
     decode_raw_attr_bits, f16_to_f32,
 };
-pub use triangle::list::{IndexType, MAX_DIRECT_BUFFERS};
+pub use triangle::list::{IndexType, MAX_ATTRIBUTES, MAX_DIRECT_BUFFERS};
 mod heap;
 mod indexed;
 pub(super) mod trace;
@@ -543,11 +543,24 @@ pub(in crate::triangle::batch) enum Inputs {
 }
 
 impl Inputs {
+    /// What the vertices of a program are, if the older encoders have room for
+    /// them. None of them has textures for vertex shaders.
     pub(in crate::triangle::batch) fn for_program(p: &Program) -> Option<Self> {
+        let inputs = Self::of(p).filter(|_| !p.samples_in_vertices());
+        inputs.filter(|inputs| match *inputs {
+            Self::General { attrs, streams } => attrs <= 8 && streams <= 6,
+            _ => true,
+        })
+    }
+
+    /// What the vertices of a program are.
+    pub(in crate::triangle::batch) fn of(p: &Program) -> Option<Self> {
         if p.is_general() {
             let attrs = p.general_attributes().len();
             let streams = p.general_streams();
-            return ((1..=8).contains(&attrs) && streams <= 6).then_some(Self::General {
+            let fits = (1..=triangle::list::MAX_ATTRIBUTES).contains(&attrs)
+                && usize::from(streams) <= triangle::list::MAX_STREAMS;
+            return fits.then_some(Self::General {
                 attrs: attrs as u8,
                 streams,
             });

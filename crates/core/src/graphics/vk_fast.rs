@@ -3518,7 +3518,7 @@ fn build_or_get_mesh(
     let n_verts = count_v.max(3);
     let instances = draw.instances as usize;
     let steps = |f: &Field| draw.vbs[f.vb].rate == 1;
-    let mut inst_mask: u8 = 0;
+    let mut inst_mask = 0;
     for (slot, input) in bound.iter().enumerate() {
         if instances > 1 && input.as_ref().is_some_and(steps) {
             inst_mask |= 1 << slot;
@@ -3574,7 +3574,7 @@ fn build_or_get_mesh(
             buf_idx: 0,
             offset: 0,
             stride: 0,
-        }; 8];
+        }; g31_linux::MAX_ATTRIBUTES];
         // The vertex buffer behind each raw buffer, `None` for the numbers.
         let mut sources: Vec<Option<usize>> = Vec::with_capacity(n_attrs);
         for (slot, input) in bound.iter().enumerate() {
@@ -3625,7 +3625,7 @@ fn build_or_get_mesh(
             }
             let mut idx_bytes = GeneralMesh::take_staged_buf(indices_len * 2)?;
             tris.append_bytes(&mut idx_bytes);
-            let mut first_tri = [[[0.0f32; 4]; 3]; 8];
+            let mut first_tri = g31_linux::Corners::default();
             for (corners, input) in first_tri.iter_mut().zip(&bound) {
                 for (v, corner) in corners.iter_mut().enumerate() {
                     let vertex = tris.relative(v);
@@ -3729,7 +3729,7 @@ fn build_or_get_mesh(
         staged[off..off + 2].copy_from_slice(&(tris.relative(i) as u16).to_le_bytes());
     }
 
-    let mut first_tri = [[[0.0f32; 4]; 3]; 8];
+    let mut first_tri = g31_linux::Corners::default();
     for (v, vi) in (0..3).map(|i| tris.relative(i)).enumerate() {
         let mut vs = 0usize;
         let mut is_ = 0usize;
@@ -3743,8 +3743,10 @@ fn build_or_get_mesh(
                 vs += 1;
                 a
             };
-            if !input.is_some_and(|f| f.int) {
-                first_tri[slot][v] = floats(staged[at..at + 16].try_into().unwrap());
+            if !input.is_some_and(|f| f.int)
+                && let Some(corners) = first_tri.get_mut(slot)
+            {
+                corners[v] = floats(staged[at..at + 16].try_into().unwrap());
             }
         }
     }

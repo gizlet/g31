@@ -71,7 +71,7 @@ impl Machine<'_, '_> {
             }
         }
         match (shader.stage, slot) {
-            (Stage::Vertex, ATTRIBUTE_BASE..=111) => {
+            (Stage::Vertex, ATTRIBUTE_BASE..ATTRIBUTE_END) => {
                 let k = usize::from(slot - ATTRIBUTE_BASE);
                 let input = &shader.general_attrs[k / 4];
                 self.named(input.decl.name, 4 * usize::from(input.part) + k % 4)
@@ -81,7 +81,7 @@ impl Machine<'_, '_> {
                 let input = &shader.general_varyings_in[k / 4];
                 self.named(input.decl.name, 4 * usize::from(input.part) + k % 4)
             }
-            (Stage::Fragment, GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END) => {
+            (_, GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END) => {
                 let k = usize::from(slot - GENERAL_LOOKUP_BASE);
                 self.sample(k / 4)[k % 4]
             }

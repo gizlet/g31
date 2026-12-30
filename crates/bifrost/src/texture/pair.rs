@@ -97,13 +97,15 @@ pub fn validate(g: &Record, base: u64, inputs: &Images) -> Result<(), Error> {
     Ok(())
 }
 
-/// Size of an external multi-sampler descriptor table holding up to 8
-/// 32-byte texture headers (`0..256`) and 8 32-byte samplers (`256..512`).
-pub const MULTI_TABLE_BYTES: usize = 512;
-pub const MAX_MULTI_SAMPLERS: usize = 8;
+/// Images that one draw can sample.
+pub const MAX_MULTI_SAMPLERS: usize = 16;
+/// Size of an external descriptor table with room for as many texture headers
+/// and then as many samplers, of 32 bytes each.
+pub const MULTI_TABLE_BYTES: usize = 2 * MULTI_SAMPLERS;
+const MULTI_SAMPLERS: usize = 32 * MAX_MULTI_SAMPLERS;
 
-/// Pack `1..=8` immutable texture/sampler descriptor records into an external
-/// 512-byte descriptor table. Each mip surface array stays at its original VA.
+/// Pack immutable texture/sampler descriptor records into an external
+/// descriptor table. Each mip surface array stays at its original VA.
 pub fn encode_multi_table(
     inputs: &[[u8; TEXTURE_BYTES]],
 ) -> Result<[u8; MULTI_TABLE_BYTES], Error> {
@@ -114,22 +116,22 @@ pub fn encode_multi_table(
     for (i, input) in inputs.iter().enumerate() {
         surface_table(input)?;
         let h = 32 * i;
-        let s = 256 + 32 * i;
+        let s = MULTI_SAMPLERS + 32 * i;
         table[h..h + 32].copy_from_slice(&input[..32]);
         table[s..s + 32].copy_from_slice(&input[32..64]);
     }
     Ok(table)
 }
 
-/// Bind an external 512-byte multi-sampler table (`1..=8` textures + samplers)
-/// without touching `CLIP_BUFFERS`, allowing 3 varyings and up to 8 samplers.
+/// Bind an external table of textures and samplers without touching
+/// `CLIP_BUFFERS`, which allows more than 2 varyings.
 pub fn bind_multi_table(g: &mut Record, table_gpu: u64, count: usize) -> Result<(), Error> {
     if count == 0 || count > MAX_MULTI_SAMPLERS {
         return Err(Error::InvalidSampler);
     }
     end(table_gpu, MULTI_TABLE_BYTES as u64, 64)?;
     double(g, 352, table_gpu);
-    double(g, 360, table_gpu + 256);
+    double(g, 360, table_gpu + MULTI_SAMPLERS as u64);
     let c = count as u32;
     word(g, 520, (c << 16) | c);
     Ok(())

@@ -559,7 +559,7 @@ fn non_general_fast_clone_preserves_compact_and_non_compact_attr_tables() {
     assert!(!prog.is_general());
     let tex = image(8);
     let values = [1.0f32; 20];
-    let first = [[[0.0f32; 4]; 3]; 8];
+    let first = [[[0.0f32; 4]; 3]; 4];
 
     let make_compact = || {
         let mut vbo = vec![0u8; 4 * 24];
@@ -578,7 +578,7 @@ fn non_general_fast_clone_preserves_compact_and_non_compact_attr_tables() {
             buf_idx: 0,
             offset: 0,
             stride: 0,
-        }; 8];
+        }; triangle::list::MAX_ATTRIBUTES];
         attrs[0] = RawAttrSpec {
             fmt: RawAttrFmt::F32_3,
             buf_idx: 0,
@@ -980,7 +980,7 @@ fn direct_client_meshes_keep_buffer_tables_in_cloned_records() {
     assert!((1..=8).contains(&n));
     let device = faults::fixture();
     let bo = Buffer::batch_fixture(&device, 9, crate::MemoryKind::Data, 1 << 16);
-    let mut first = [[[0.0f32; 4]; 3]; 8];
+    let mut first = [[[0.0f32; 4]; 3]; 4];
     first[0] = INPUT.points.map(|[x, y]| [x, y, 0., 1.]);
     // Two client streams: odd attributes come from a second buffer at an
     // offset that is not 64-byte aligned.
@@ -1137,7 +1137,7 @@ fn d16_vulkan_general_mesh_reuses_the_shader_with_independent_depth_state() {
         .program;
     assert!(shader.is_general());
     let inputs = Inputs::for_program(&shader).unwrap();
-    let mut first = [[[0.0f32; 4]; 3]; 8];
+    let mut first = [[[0.0f32; 4]; 3]; 4];
     first[0] = INPUT.points.map(|[x, y]| [x, y, 0., 1.]);
     let (_, _, bytes) = GeneralMesh::staged_layout(3, 0, 1).unwrap();
     let mut payload = vec![0; bytes];
@@ -1368,7 +1368,7 @@ fn gl_instance_id_r62_and_mixed_terrain_pack_in_one_pass() {
             2,
             0,
             vec![0u8; t_bytes],
-            [[[0.0; 4]; 3]; 8],
+            [[[0.0; 4]; 3]; 4],
             true,
         )
         .unwrap(),
@@ -1386,7 +1386,7 @@ fn gl_instance_id_r62_and_mixed_terrain_pack_in_one_pass() {
             0,
             0,
             vec![0u8; b_bytes],
-            [[[0.0; 4]; 3]; 8],
+            [[[0.0; 4]; 3]; 4],
             true,
         )
         .unwrap(),
@@ -1677,7 +1677,8 @@ fn rustcraft_12byte_raw_mesh_zero_unpack_compact() {
         vbo.extend_from_slice(&[(i as u8) * 10, (i as u8) * 20]);
         vbo.extend_from_slice(&[255, (i as u8) * 40, 128, 200]);
     }
-    let attrs = [
+    let mut attrs = [RawAttrSpec::NONE; triangle::list::MAX_ATTRIBUTES];
+    attrs[..3].copy_from_slice(&[
         RawAttrSpec {
             fmt: RawAttrFmt::I16S3,
             buf_idx: 0,
@@ -1696,37 +1697,7 @@ fn rustcraft_12byte_raw_mesh_zero_unpack_compact() {
             offset: 8,
             stride: 12,
         },
-        RawAttrSpec {
-            fmt: RawAttrFmt::Const([0; 4]),
-            buf_idx: 0,
-            offset: 0,
-            stride: 0,
-        },
-        RawAttrSpec {
-            fmt: RawAttrFmt::Const([0; 4]),
-            buf_idx: 0,
-            offset: 0,
-            stride: 0,
-        },
-        RawAttrSpec {
-            fmt: RawAttrFmt::Const([0; 4]),
-            buf_idx: 0,
-            offset: 0,
-            stride: 0,
-        },
-        RawAttrSpec {
-            fmt: RawAttrFmt::Const([0; 4]),
-            buf_idx: 0,
-            offset: 0,
-            stride: 0,
-        },
-        RawAttrSpec {
-            fmt: RawAttrFmt::Const([0; 4]),
-            buf_idx: 0,
-            offset: 0,
-            stride: 0,
-        },
-    ];
+    ]);
     let mut raw = RawMesh {
         bufs: vec![RawBuf::Owned(vbo.clone())],
         raw_indices: RawBuf::Owned(
@@ -1758,7 +1729,7 @@ fn rustcraft_12byte_raw_mesh_zero_unpack_compact() {
     );
     assert_eq!(compact.offsets[..3], [0, 6, 8]);
     assert_eq!(compact.class_masks(3), (0b001, 0b110));
-    let mesh = GeneralMesh::new_raw_with_mode(raw, [[[0.0; 4]; 3]; 8], false).unwrap();
+    let mesh = GeneralMesh::new_raw_with_mode(raw, [[[0.0; 4]; 3]; 4], false).unwrap();
     assert_eq!(&mesh.staged()[..vbo.len()], vbo.as_slice());
     assert_eq!(mesh.read_vec4(1, 0, 0), [5.0, 3.0, -2.0, 1.0]);
     assert_eq!(mesh.read_vec4(1, 0, 1), [10.0, 20.0, 0.0, 1.0]);

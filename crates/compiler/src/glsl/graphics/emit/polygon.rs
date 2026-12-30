@@ -49,7 +49,7 @@ impl PolygonProgram {
         self.varyings
     }
     pub fn flat_mask(&self) -> u8 {
-        self.raster.flat_mask()
+        self.raster.flat_mask() as u8
     }
     pub fn point_size(&self) -> bool {
         self.raster.writes_point_size()
@@ -324,6 +324,7 @@ fn metadata(p: &Program) -> Result<Program> {
             columns: u.columns,
             array_len: u.array_len,
             scalar: u.scalar,
+            initial: u.initial.clone(),
         });
     }
     Ok(Program {
@@ -338,6 +339,7 @@ fn metadata(p: &Program) -> Result<Program> {
         vs_spec_uniform: None,
         fs_spec_uniform: None,
         mrt_preserves_regs: false,
+        vertex_samples: false,
         push_flags: super::PushFlags::default(),
         id: super::next_program_id(),
         fragment_schedule: Default::default(),

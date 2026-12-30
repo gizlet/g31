@@ -20,12 +20,12 @@ impl<'a> Vertices<'a> {
                 && mesh.triangles() != 0)
                 .then(|| mesh.triangles()),
             ListDraw::Arrays(a) => {
-                let inputs = Inputs::for_program(program)?;
+                let inputs = Inputs::of(program)?;
                 let rows = 1 + if a.extra.is_some() { 3 } else { 0 };
                 let separate = matches!(inputs, Inputs::Four | Inputs::General { .. });
-                (a.valid_shape() && (!separate || inputs.count() <= rows)).then(|| a.points.len())
+                (a.valid_shape() && (!separate || inputs.count() <= rows)).then_some(a.points.len())
             }
-            ListDraw::Indexed { mesh, .. } => (Inputs::for_program(program) == Some(Inputs::Four)
+            ListDraw::Indexed { mesh, .. } => (Inputs::of(program) == Some(Inputs::Four)
                 && state.primitive == Primitive::Triangles)
                 .then(|| mesh.triangles()),
         }
@@ -36,8 +36,8 @@ impl<'a> Vertices<'a> {
         program: &Program,
         state: &RasterState,
     ) -> io::Result<(Self, GeneralMeshLayout)> {
-        let inputs = Inputs::for_program(program)
-            .ok_or_else(|| invalid("shaders for another kind of vertices"))?;
+        let inputs =
+            Inputs::of(program).ok_or_else(|| invalid("shaders for another kind of vertices"))?;
         match draw {
             ListDraw::GeneralMesh { mesh, .. } => {
                 let layout = mesh.draw_layout(inputs)?;

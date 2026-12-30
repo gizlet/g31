@@ -67,6 +67,11 @@ impl<'a> Reader<'a> {
             args.push(self.general_expr(0, depth + 1)?);
         }
         self.p.expect(")")?;
+        if !name.text.starts_with("unpack") && self.converts(name.text, &args) {
+            for arg in args.iter_mut().filter(|a| a.class.is_integer()) {
+                *arg = self.cast_float(*arg, line)?;
+            }
+        }
         let value = self.combined(name.text, &args, line)?;
         if let Some(target) = target {
             // `modf` returns the fraction and stores the rest.

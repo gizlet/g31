@@ -154,7 +154,7 @@ fn layout(program: &Program, primitive: Primitive) -> io::Result<Layout> {
     let raster = polygon.raster();
     let layout = Layout {
         varyings: polygon.varyings(),
-        flat_mask: program.flat_mask(),
+        flat_mask: program.flat_mask() as u8,
         clip_mask: polygon.clip_mask(),
         point_size: polygon.point_size(),
         points: primitive == Primitive::Points,
@@ -167,7 +167,7 @@ fn layout(program: &Program, primitive: Primitive) -> io::Result<Layout> {
         || raster.clip_distance_mask() != 0
         || raster.interpolator_count() != usize::from(layout.varyings)
         || raster.writes_point_size() != layout.point_size
-        || raster.flat_mask() != layout.flat_mask
+        || raster.flat_mask() != u16::from(layout.flat_mask)
         || raster.output_mask() != program.output_mask()
         || raster.sampler() != program.sampler()
         || raster.uniform_words() != program.uniform_words()

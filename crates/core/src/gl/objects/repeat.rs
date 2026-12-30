@@ -10,7 +10,7 @@ use crate::gl::raster::Captured;
 
 #[derive(Default)]
 pub(in crate::gl) struct Repeat {
-    last: Option<Last>,
+    last: Option<Box<Last>>,
     /// Draws in a row that were different from the ones before.
     changes: u8,
 }
@@ -21,9 +21,9 @@ pub(in crate::gl) struct Last {
     /// Inputs of the vertex shader.
     pub attributes: u8,
     /// Texture units of the samplers that the program has.
-    units: [i32; 8],
+    units: SamplerUnits,
     /// Changes that the textures had seen by then.
-    textures: [u64; 8],
+    textures: [u64; MAX_SAMPLERS],
     variant: Option<(SpecKey, Option<SpecVariant>)>,
 }
 
@@ -40,11 +40,11 @@ impl Repeat {
     }
     /// The caller gives it back with `keep`.
     #[inline]
-    pub fn take(&mut self) -> Option<Last> {
+    pub fn take(&mut self) -> Option<Box<Last>> {
         self.last.take()
     }
     #[inline]
-    pub fn keep(&mut self, last: Last) {
+    pub fn keep(&mut self, last: Box<Last>) {
         self.changes = 0;
         self.last = Some(last);
     }
@@ -73,14 +73,14 @@ impl Binding {
         source: &Arc<Source>,
         raster: &Arc<Captured>,
         attributes: u8,
-    ) -> Option<Last> {
+    ) -> Option<Box<Last>> {
         if self.compatibility || source.texel_extent.is_some() {
             return None;
         }
         let bin = self.bound.as_ref()?.1.graphics().ok()?;
         let program = &source.program;
         let count = bin.program.sampler_count();
-        if program.buffer_sampler() || bin.builtin_mvp.is_some() || count > 8 {
+        if program.buffer_sampler() || bin.builtin_mvp.is_some() {
             return None;
         }
         let src = lock(&bin.values);
@@ -97,20 +97,20 @@ impl Binding {
             Some((key, variant))
         };
         let units = src.samplers;
-        let mut textures = [0; 8];
+        let mut textures = [0; MAX_SAMPLERS];
         for (i, seen) in textures[..count].iter_mut().enumerate() {
             *seen = self
                 .textures
                 .changes(units[i], bin.program.sampler_kind(i))?;
         }
-        Some(Last {
+        Some(Box::new(Last {
             source: source.clone(),
             raster: raster.clone(),
             attributes,
             units,
             textures,
             variant,
-        })
+        }))
     }
 
     /// The uniforms of a draw that is like `last` otherwise. None if the

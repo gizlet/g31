@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <sys/time.h>
 // The functions are looked up in the driver, so that building needs no
@@ -2435,6 +2436,244 @@ static void visible(int how) { // 1: asks for the results all the time, 2: more 
     else check(&t, "after draws with queries");
 }
 
+// ----------------------------------------------- as much as ES 3.0 asks for
+
+enum { M_ATTRIBUTES, M_BUFFERS, M_ELEMENTS, M_INSTANCES, M_VARYINGS, M_SIZE, M_TEXTURES, M_LOOKUPS, MANY };
+static const char *const many_names[] = {"attributes", "buffers", "elements", "instances", "varyings", "varyings-size", "textures", "lookups"};
+
+// A color for each number.
+static void color_of(int n, float *c) {
+    for (int k = 0; k < 4; k++) c[k] = (n * (3 + 2 * k) + 5 * k) % 17 * 15 / 255.f;
+}
+
+static char *add_text(char *at, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    at += vsprintf(at, format, args);
+    va_end(args);
+    return at;
+}
+
+static void many(int what) {
+    static struct target t;
+    static char text[2][16384];
+    static const float corners[4][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
+    static const unsigned short order[6] = {0, 1, 2, 2, 1, 3};
+    int inputs = what <= M_INSTANCES, varyings = what == M_VARYINGS || what == M_SIZE, count = inputs ? 16 : varyings ? 15 : 16;
+    float colors[17][4];
+    unsigned char image[8][8][4];
+    if (!make(&t, RGBA8, depth_buffer())) return;
+    for (int n = 0; n < 17; n++) color_of(n, colors[n]);
+    char *vs = add_text(text[0], "#version 300 es\nlayout(location = 0) in vec2 p;\nuniform vec4 rect;\nuniform int pick;\nuniform vec4 colors[16];\n");
+    char *fs = add_text(text[1], "#version 300 es\nprecision highp float;\nprecision highp int;\nuniform int pick;\nout vec4 o;\n");
+    for (int i = 1; inputs && i < count; i++) vs = add_text(vs, "layout(location = %d) in vec4 a%d;\n", i, i);
+    for (int i = 0; varyings && i < count; i++) vs = add_text(vs, "out vec4 v%d;\n", i), fs = add_text(fs, "in vec4 v%d;\n", i);
+    for (int i = 0; what == M_TEXTURES && i < count; i++) fs = add_text(fs, "uniform sampler2D s%d;\n", i);
+    if (inputs) vs = add_text(vs, "out vec4 v;\n"), fs = add_text(fs, "in vec4 v;\n");
+    vs = add_text(vs, "void main() {\n");
+    fs = add_text(fs, "%svoid main() {\no = vec4(0.0);\n", what == M_LOOKUPS ? "uniform sampler2D s;\n" : "");
+    if (what == M_INSTANCES) vs = add_text(vs, "vec2 at = vec2(p.x, (p.y + float(gl_InstanceID)) * 0.5);\n");
+    else vs = add_text(vs, "vec2 at = p;\n");
+    vs = add_text(vs, "gl_Position = vec4(mix(rect.xy, rect.zw, at), 0.0, 1.0);\n");
+    if (what == M_SIZE) vs = add_text(vs, "gl_PointSize = 1.0;\n");
+    if (inputs) vs = add_text(vs, "v = vec4(0.0);\n"), fs = add_text(fs, "o = v;\n");
+    for (int i = 1; inputs && i < count; i++) vs = add_text(vs, "v += a%d * float(pick == %d);\n", i, i);
+    for (int i = 0; varyings && i < count; i++) {
+        vs = add_text(vs, "v%d = mix(colors[%d], colors[%d], p.x);\n", i, i, i + 1);
+        fs = add_text(fs, "o += v%d * float(pick == %d);\n", i, i);
+    }
+    for (int i = 0; what == M_TEXTURES && i < count; i++) fs = add_text(fs, "o += texture(s%d, vec2(0.5)) * float(pick == %d);\n", i, i);
+    for (int i = 0; what == M_LOOKUPS && i < 100; i++)
+        fs = add_text(fs, "o += texelFetch(s, (ivec2(gl_FragCoord.xy) + ivec2(%d + pick, %d)) & 7, 0) * 0.01;\n", i % 7, i % 11);
+    add_text(vs, "}\n");
+    add_text(fs, "}\n");
+    GLuint pr = program(text[0], text[1]), vao, b[17], tex[16];
+    glUseProgram(pr);
+    glUniform4fv(glGetUniformLocation(pr, "colors"), 16, colors[0]);
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(17, b);
+    // Interleaved, or everything in a buffer of its own. Instances have the
+    // inputs from 8 on, and the second one has the next color.
+    float row[4][62], single[4][4];
+    for (int v = 0; v < 4; v++) {
+        memcpy(row[v], corners[v], sizeof corners[v]);
+        for (int i = 1; i < 16; i++) memcpy(&row[v][4 * i - 2], colors[i], sizeof colors[i]);
+    }
+    for (int i = 0; i < (inputs ? 16 : 1); i++) {
+        int own = what == M_BUFFERS || what == M_INSTANCES;
+        glBindBuffer(GL_ARRAY_BUFFER, b[own ? i : 0]);
+        if (own) {
+            for (int v = 0; v < 4; v++) memcpy(single[v], i ? colors[what == M_INSTANCES && i >= 8 ? (i + v) % 17 : i] : corners[v], i ? 16 : 8);
+            glBufferData(GL_ARRAY_BUFFER, sizeof single, single, GL_STATIC_DRAW);
+            glVertexAttribPointer(i, i ? 4 : 2, GL_FLOAT, 0, 16, 0);
+            if (what == M_INSTANCES && i >= 8) glVertexAttribDivisor(i, 1);
+        } else {
+            if (!i) glBufferData(GL_ARRAY_BUFFER, sizeof row, row, GL_STATIC_DRAW);
+            glVertexAttribPointer(i, i ? 4 : 2, GL_FLOAT, 0, sizeof *row, (void *)(intptr_t)(i ? 16 * i - 8 : 0));
+        }
+        glEnableVertexAttribArray(i);
+    }
+    if (what == M_ELEMENTS) {
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b[16]);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof order, order, GL_STATIC_DRAW);
+    }
+    if (what >= M_TEXTURES) {
+        glGenTextures(16, tex);
+        srand(7);
+        for (int i = 0; i < 256; i++) ((unsigned char *)image)[i] = rand() >> 8;
+        for (int i = 0; i < (what == M_TEXTURES ? 16 : 1); i++) {
+            char name[8];
+            unsigned char texel[4];
+            for (int k = 0; k < 4; k++) texel[k] = lroundf(colors[i][k] * 255);
+            // The units in another order than the samplers.
+            glActiveTexture(GL_TEXTURE0 + 15 - i);
+            glBindTexture(GL_TEXTURE_2D, tex[i]);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            if (what == M_TEXTURES) glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+            else glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, image);
+            sprintf(name, what == M_TEXTURES ? "s%d" : "s", i);
+            glUniform1i(glGetUniformLocation(pr, name), 15 - i);
+        }
+        glActiveTexture(GL_TEXTURE0);
+    }
+    no_error("the setup");
+
+    clear(&t, D, 1);
+    glUseProgram(pr);
+    glBindVertexArray(vao);
+    for (int i = inputs ? 1 : 0; i < count; i++) {
+        int x = i % 4 * 16 + 1, y = i / 4 * 16 + 1;
+        glUniform4f(glGetUniformLocation(pr, "rect"), x * 2.f / W - 1, y * 2.f / H - 1, (x + 14) * 2.f / W - 1, (y + 14) * 2.f / H - 1);
+        glUniform1i(glGetUniformLocation(pr, "pick"), i);
+        if (what == M_ELEMENTS) glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
+        else if (what == M_INSTANCES) glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, 2);
+        else glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        for (int dy = 0; dy < 14; dy++)
+            for (int dx = 0; dx < 14; dx++) {
+                color c = {0};
+                for (int k = 0; k < 4; k++) {
+                    float at = (dx + 0.5f) / 14;
+                    c[k] = colors[i][k];
+                    if (what == M_INSTANCES && i >= 8 && dy >= 7) c[k] = colors[(i + 1) % 17][k];
+                    if (varyings) c[k] += (colors[i + 1][k] - colors[i][k]) * at;
+                    if (what == M_LOOKUPS) {
+                        c[k] = 0;
+                        for (int n = 0; n < 100; n++) c[k] += image[(y + dy + n % 11) & 7][(x + dx + n % 7 + i) & 7][k] / 25500.f;
+                    }
+                }
+                put(&t, x + dx, y + dy, x + dx + 1, y + dy + 1, c);
+            }
+    }
+    check(&t, "after the draws");
+    for (int i = 0; i < 16; i++) glVertexAttribDivisor(i, 0);
+}
+
+// ------------------------------------------------------ textures for vertices
+
+enum { V_FETCH, V_HALF, V_LEVELS, V_DRAWN, V_BOTH, V_ES2, VERTEX_TEXTURES };
+static const char *const vertex_textures[] = {"fetch", "half", "levels", "drawn", "both", "es2"};
+
+// Cells of 16 x 16 pixels whose colors, and with `half` whose places, come from
+// a texture that the vertex shader reads.
+static void vertex_texture(int what) {
+    static struct target t, source;
+    static const char *const vs =
+        "#version 300 es\nlayout(location = 0) in vec2 p;\nuniform highp sampler2D s;\nflat out vec4 v;\nout vec2 uv;\n"
+        "void main() {\nint i = gl_InstanceID;\nvec2 cell = vec2(i & 3, i >> 2);\nuv = (cell + 0.5) / 4.0;\n"
+        "gl_Position = vec4((cell + p) * 0.5 - 1.0, 0.0, 1.0);\n";
+    static const char *const body[] = {
+        "v = texelFetch(s, ivec2(cell), 0);\n",
+        ("vec4 r = texelFetch(s, ivec2(cell), 0);\nv = texelFetch(s, ivec2(cell) + ivec2(4, 0), 0);\n"
+         "gl_Position = vec4(mix(r.xy, r.zw, p) / 32.0 - 1.0, 0.0, 1.0);\n"),
+        "v = i < 4 ? textureLod(s, vec2(0.5), float(i)) : texture(s, vec2(0.5));\n",
+        "v = texture(s, uv);\n",
+        "v = texture(s, uv);\n",
+    };
+    static const char *const fs = "#version 300 es\nprecision highp float;\nflat in vec4 v;\nin vec2 uv;\nout vec4 o;\nvoid main() { o = v; }";
+    static const char *const both = "#version 300 es\nprecision highp float;\nuniform highp sampler2D s;\nflat in vec4 v;\nin vec2 uv;\nout vec4 o;\n"
+                                    "void main() { o = (v + texelFetch(s, ivec2(uv * 4.0), 0).gbra) * 0.5; }";
+    static const char *const old_vs = "attribute vec2 p;\nuniform sampler2D s;\nuniform vec4 rect;\nuniform float level;\nvarying lowp vec4 v;\n"
+                                      "void main() {\ngl_Position = vec4(mix(rect.xy, rect.zw, p), 0.0, 1.0);\nv = texture2DLod(s, vec2(0.3), level);\n}";
+    static const char *const old_fs = "varying lowp vec4 v;\nvoid main() { gl_FragColor = v; }";
+    char text[2048];
+    GLuint tex;
+    unsigned char texels[8 * 8 * 4];
+    int levels = what == V_LEVELS || what == V_ES2, cells = levels ? 5 : 16, rounds = what == V_DRAWN ? 4 : 1;
+    if (!make(&t, RGBA8, depth_buffer())) return;
+    if (what == V_DRAWN && !make(&source, RGBA8, depth_buffer())) return;
+    sprintf(text, "%s%s}", vs, what == V_ES2 ? "" : body[what]);
+    GLuint pr = what == V_ES2 ? program(old_vs, old_fs) : program(text, what == V_BOTH ? both : fs);
+    float colors[17][4];
+    for (int i = 0; i < 17; i++) color_of(i + 3, colors[i]);
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, levels ? GL_NEAREST_MIPMAP_NEAREST : GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    if (levels) {
+        for (int level = 0, size = 8; size; level++, size /= 2) {
+            for (int i = 0; i < size * size * 4; i++) texels[i] = lroundf(colors[level][i & 3] * 255);
+            glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+        }
+    } else if (what == V_HALF) {
+        float half[4][8][4];
+        for (int i = 0; i < 16; i++) {
+            float x = i % 4 * 16 + 1, y = i / 4 * 16 + 2;
+            memcpy(half[i / 4][i % 4], (float[]){x, y, x + 13, y + 12}, 16);
+            memcpy(half[i / 4][i % 4 + 4], colors[i], 16);
+        }
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, 8, 4, 0, GL_RGBA, GL_FLOAT, half);
+    } else {
+        for (int i = 0; i < 64; i++) texels[i] = lroundf(colors[i / 4][i & 3] * 255);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+    }
+    no_error("the setup");
+    GLuint plain = program(RECT_VS, PLAIN_FS);
+    for (int round = 0; round < rounds; round++) {
+        if (what == V_DRAWN) {
+            // Much to do for the pixels, so that a reader without patience
+            // finds the colors of the round before.
+            clear(&source, D, 1);
+            glUseProgram(plain);
+            glUniform4fv(glGetUniformLocation(plain, "color"), 1, B);
+            for (int i = 0; i < 40; i++) draw_rect(plain, 0, 0, W, H, 0);
+            for (int i = 0; i < 16; i++) {
+                glUniform4fv(glGetUniformLocation(plain, "color"), 1, colors[(i + round) % 17]);
+                draw_rect(plain, i % 4 * 16, i / 4 * 16, i % 4 * 16 + 16, i / 4 * 16 + 16, 0);
+            }
+        }
+        clear(&t, D, 1);
+        glBindTexture(GL_TEXTURE_2D, what == V_DRAWN ? source.tex : tex);
+        glUseProgram(pr);
+        glUniform1i(glGetUniformLocation(pr, "s"), 0);
+        glBindVertexArray(unit_square());
+        if (what == V_ES2) {
+            for (int i = 0; i < cells; i++) {
+                float x = i % 4 * 0.5f - 1, y = i / 4 * 0.5f - 1;
+                glUniform4f(glGetUniformLocation(pr, "rect"), x, y, x + 0.5f, y + 0.5f);
+                glUniform1f(glGetUniformLocation(pr, "level"), i < 4 ? i : 0);
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            }
+        } else {
+            glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, cells);
+        }
+        for (int i = 0; i < cells; i++) {
+            int x = i % 4 * 16, y = i / 4 * 16;
+            color c;
+            memcpy(c, colors[levels ? i % 4 : (i + round) % 17], sizeof c);
+            if (what == V_BOTH)
+                for (int k = 0; k < 4; k++) c[k] = (colors[i][k] + colors[i][(int[]){1, 2, 0, 3}[k]]) / 2;
+            if (what == V_HALF) put(&t, x + 1, y + 2, x + 14, y + 14, c);
+            else put(&t, x, y, x + 16, y + 16, c);
+        }
+        if (what == V_DRAWN && round + 1 < rounds) continue;
+        check(&t, "after the draws");
+    }
+}
+
 // ------------------------------------------------------- draws that are alike
 
 // Draws in a row differ only in their uniforms, except that one other command
@@ -2703,6 +2942,8 @@ int main(int argc, char **argv) {
 
     for (int i = 0; i < 8; i++)
         add(visible, i, "samples-%s%s%s", i & 4 ? "window" : "fbo", i & 1 ? "-polled" : "", i & 2 ? "-large" : "");
+    for (int i = 0; i < MANY; i++) add(many, i, "many-%s", many_names[i]);
+    for (int i = 0; i < VERTEX_TEXTURES; i++) add(vertex_texture, i, "vertextexture-%s", vertex_textures[i]);
     for (int i = 0; i < 4 * CHANGES; i++)
         if (i % 4 > 1 || i / 4 < X_BLOCK || i / 4 > X_BLOCKDATA)
             add(alike, i, "alike-%s%s%s", changes[i / 4], i & 1 ? "-elements" : "", i & 2 ? "-block" : "");

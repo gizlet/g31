@@ -166,12 +166,9 @@ impl Shader<'_> {
     /// The lookup that a node is a result of.
     pub(in crate::glsl::graphics) fn lookup_of(&self, node: Expr) -> Option<&lookups::Lookup> {
         match node {
-            Expr::Input(_, slot @ GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END)
-                if self.stage == Stage::Fragment =>
-            {
-                self.lookups
-                    .get(usize::from(slot - GENERAL_LOOKUP_BASE) / 4)
-            }
+            Expr::Input(_, slot @ GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END) => self
+                .lookups
+                .get(usize::from(slot - GENERAL_LOOKUP_BASE) / 4),
             _ => None,
         }
     }

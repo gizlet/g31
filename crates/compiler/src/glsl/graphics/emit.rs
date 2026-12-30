@@ -146,6 +146,8 @@ pub struct Uniform {
     pub word: u16,
     /// Element scalar type (`Float`, `Int`, or `Uint`).
     pub scalar: super::blocks::Scalar,
+    /// The words that it starts with if the shader names a value, else none.
+    pub initial: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -679,7 +681,7 @@ pub struct Program {
     user_discard: bool,
     quad_helpers: bool,
     point_size: bool,
-    flat_mask: u8,
+    flat_mask: u16,
     point_coord: bool,
     capture: Option<FeedbackProgram>,
     polygon: Option<Box<polygon::Recipe>>,
@@ -697,6 +699,7 @@ pub struct Program {
     vs_spec_uniform: Option<VsSpecUniform>,
     fs_spec_uniform: Option<VsSpecUniform>,
     mrt_preserves_regs: bool,
+    vertex_samples: bool,
     push_flags: PushFlags,
     id: u64,
 }
@@ -712,6 +715,10 @@ impl Program {
     }
     pub fn fast_scheduled(&self) -> bool {
         self.fast_scheduled
+    }
+    /// Whether the vertex shader reads textures as well.
+    pub fn samples_in_vertices(&self) -> bool {
+        self.vertex_samples
     }
     pub fn mrt_preserves_regs(&self) -> bool {
         self.mrt_preserves_regs
@@ -1012,7 +1019,7 @@ impl Program {
     }
     /// Hardware flat inputs in fragment descriptor order. Position and
     /// point size are vertex-only. Clip distances always stay smooth.
-    pub fn flat_mask(&self) -> u8 {
+    pub fn flat_mask(&self) -> u16 {
         self.flat_mask
     }
     pub fn clip_distance_mask(&self) -> u8 {
@@ -2796,6 +2803,7 @@ fn prepare<'a>(
                 array_len: 1,
                 word,
                 scalar: super::blocks::Scalar::Float,
+                initial: Vec::new(),
             });
             *words += u.width;
             word
@@ -3481,16 +3489,17 @@ fn link_bound(
         vs_spec_uniform: None,
         fs_spec_uniform: None,
         mrt_preserves_regs: false,
+        vertex_samples: false,
         push_flags,
         id: next_program_id(),
         clip_mask: mask,
         point_size: vertex.point_size.is_some(),
-        flat_mask: u8::from(
+        flat_mask: u16::from(
             interpolant.active
                 && fragment
                     .input
                     .is_some_and(|d| d.interpolation == Interpolation::Flat),
-        ) | (u8::from(
+        ) | (u16::from(
             fragment
                 .color_varying
                 .is_some_and(|d| d.interpolation == Interpolation::Flat),
