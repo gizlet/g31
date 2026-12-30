@@ -131,13 +131,23 @@ GPU draws, longer than hundreds of draws. Nothing that a program does in every
 frame may need a new one.
 
 What a program writes into a buffer that it keeps changing therefore goes into
-a [ring](../crates/linux/src/memory.rs) of slabs with 8 MiB each. The buffer
+a [ring](../crates/linux/src/memory.rs) of slabs. The buffer
 [remembers](../crates/core/src/gl/vertex/uploads.rs) which of its bytes the
 ring has. A draw that reads them gets their address there. Arrays and indices
 in the memory of the application, and buffers that are new with every draw, go
 into the ring as well, as many bytes as the draw needs. A buffer that is drawn
-often without a change gets a buffer object of its own. A slab is used again
-when no draw refers to it, and it goes back when 120 frames have not needed it.
+often without a change gets a buffer object of its own.
+
+The first slab has 1 MiB. Each other one is as large as all before it, up to
+8 MiB, so that most programs need three small ones. A slab is used again when
+neither a draw nor a buffer refers to it. If none is free, the buffers leave the
+oldest one, unless much of what they have is only there and the ring can still
+grow. The CPU reads this memory at 100 MB per second, which must not stop a
+frame. The bytes therefore go back bit by bit while the program writes others.
+What comes into a part of a buffer for the first time may be there to stay, so
+the CPU keeps it as well. The zeros with which programs with raylib fill dozens
+of buffers at the start go nowhere, since new buffers are zeros already. Slabs
+that 120 frames have not needed go back, except for one.
 
 A [mesh](../crates/core/src/gl/vertex/vao/direct.rs) can take each attribute
 from another place: a buffer, the ring, a constant, or the numbers of the

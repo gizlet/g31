@@ -178,7 +178,7 @@ impl Bytes {
         /// As many bytes can be copied while a buffer object is made.
         const NEW_BUFFER: usize = 512 << 10;
         const STATIC_DRAW: u32 = 0x88e4;
-        let copied = self.copied + range.len();
+        let copied = self.copied.saturating_add(range.len());
         // What a program loads once it is going to draw often.
         let limit = match self.usage {
             STATIC_DRAW if self.version <= 8 => NEW_BUFFER / 8,
@@ -203,7 +203,11 @@ impl Bytes {
                     live.checked_add(growing).filter(|v| *v <= LIMIT)
                 })
                 .map_err(|_| OUT_OF_MEMORY)?;
-            if self.data.try_reserve_exact(growing).is_err() {
+            let room = match old {
+                0 => untouched(n).map(|data| self.data = data).is_some(),
+                _ => self.data.try_reserve_exact(growing).is_ok(),
+            };
+            if !room {
                 self.budget.fetch_sub(growing, Ordering::AcqRel);
                 return Err(OUT_OF_MEMORY);
             }
@@ -921,6 +925,8 @@ unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u
             .clone()
             .ok_or(INVALID_OPERATION)?;
         let mut b = lock_raw(&store);
+        // Then its data are zeros.
+        let new = b.data.is_empty();
         b.resize(n)?;
         // BufferData replaces all bytes. The dispatching context still
         // retains any old output until glFinish or normal retirement.
@@ -933,17 +939,21 @@ unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u
             // zero-extended any growth. Skip re-zeroing dynamic/stream buffers
             // to avoid multi-megabyte memset on per-frame orphaning (bytes are
             // strictly this buffer's own prior data).
-            if usage == 0x88e4 {
+            if usage == 0x88e4 && !new {
                 b.data.fill(0);
             }
         } else if n > 0 {
-            let gpu = uploads::place(c, &b, target, n);
             // SAFETY: the caller supplied `n` bytes. An earlier mapping lives
             // on until they are copied, since `src` can be one.
-            let src = unsafe { std::slice::from_raw_parts(src.cast(), n) };
-            if usage == 0x88e4 {
+            let src: &[u8] = unsafe { std::slice::from_raw_parts(src.cast(), n) };
+            // Programs with raylib begin with many megabytes of zeros.
+            let zeros = |part: &[u8]| part.iter().fold(0, |all, byte| all | byte) == 0;
+            if new && src.chunks(4096).all(zeros) {
+                // The data are the same.
+            } else if usage == 0x88e4 {
                 b.data.copy_from_slice(src);
             } else {
+                let gpu = uploads::place(c, &b, target, n);
                 b.write(0, src, gpu);
             }
             uploads::written(c, &store, &b);
@@ -2549,6 +2559,20 @@ impl Draw {
             order.prepare_raster(packet)
         }
         outcome
+    }
+}
+
+/// Zeros that take up memory only once something else is written there.
+fn untouched(n: usize) -> Option<Vec<u8>> {
+    let layout = std::alloc::Layout::array::<u8>(n).ok()?;
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    // SAFETY: the layout has a size. A vector may own what the allocator of the
+    // program gives out for as many bytes as the vector has room for.
+    unsafe {
+        let bytes = std::alloc::alloc_zeroed(layout);
+        (!bytes.is_null()).then(|| Vec::from_raw_parts(bytes, n, n))
     }
 }
 
@@ -5269,6 +5293,42 @@ mod tests {
             assert!((api.unbind)(a));
             (api.destroy)(b);
             (api.destroy)(a);
+        }
+    }
+
+    #[test]
+    fn zeros_replace_what_a_buffer_had_unless_it_is_new() {
+        const SIZE: usize = 200_000;
+        unsafe {
+            let api = &*table();
+            let ctx = (api.create)(0x30a0, null_mut());
+            assert!((api.bind)(ctx));
+            let has = |bytes: &[u8]| {
+                current(|c| {
+                    let b = lock(c.inputs.array.as_ref().unwrap());
+                    Ok(b.data == bytes)
+                })
+            };
+            let zeros = vec![0u8; SIZE];
+            let ones = vec![1u8; SIZE];
+            for usage in [0x88e4, 0x88e8] {
+                let mut id = 0u32;
+                generate(1, &mut id);
+                bind_buffer(ARRAY, id);
+                for bytes in [&zeros, &ones, &zeros] {
+                    data(ARRAY, SIZE as isize, bytes.as_ptr().cast(), usage);
+                    assert!(has(bytes));
+                }
+                // A single byte at the end counts as well.
+                let mut last = zeros[..5000].to_vec();
+                last[4999] = 7;
+                data(ARRAY, 0, null(), usage);
+                data(ARRAY, 5000, last.as_ptr().cast(), usage);
+                assert!(has(&last));
+                delete(1, &id);
+            }
+            assert!((api.unbind)(ctx));
+            (api.destroy)(ctx);
         }
     }
 

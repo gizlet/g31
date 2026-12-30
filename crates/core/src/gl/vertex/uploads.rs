@@ -55,6 +55,9 @@ impl Overlay {
     fn overlaps(&self, range: &Range<usize>) -> bool {
         self.start < range.end && self.end() > range.start
     }
+    fn inside(&self, slab: u32) -> bool {
+        matches!(&self.place, Place::Ring { slab: s, .. } if s.handle() == slab)
+    }
     fn covers(&self, range: &Range<usize>) -> bool {
         self.start <= range.start && range.end <= self.end()
     }
@@ -71,6 +74,8 @@ pub(super) struct Overlays {
     readbacks: u32,
     /// The ring does not help this buffer.
     avoid_ring: bool,
+    /// The end of the part that has been written before.
+    reached: usize,
 }
 
 impl Overlays {
@@ -233,7 +238,12 @@ impl Bytes {
     pub(super) fn write(&mut self, from: usize, src: &[u8], upload: Option<Upload<'_>>) {
         let range = from..from + src.len();
         self.make_way(&range);
+        // What is new may be there to stay, and then it has to leave the ring
+        // one day. A copy now takes a tenth of the time to read it back.
+        let new = range.end > self.overlays.reached;
+        self.overlays.reached = self.overlays.reached.max(range.end);
         if let Some(Upload { to, mirrored }) = upload {
+            let mirrored = mirrored || new;
             if mirrored {
                 self.data[range.clone()].copy_from_slice(src);
             }
@@ -427,29 +437,53 @@ impl Bytes {
         self.overlays.avoid_ring = false;
     }
 
-    /// Takes everything out of a slab.
-    fn leave(&mut self, slab: u32) {
-        let inside =
-            |o: &mut Overlay| matches!(&o.place, Place::Ring { slab: s, .. } if s.handle() == slab);
-        for overlay in self
-            .overlays
-            .list
-            .extract_if(.., inside)
-            .collect::<Vec<_>>()
-        {
+    /// Takes overlays out of a slab as long as fewer than `limit` bytes have
+    /// been read back. Whether none is left there.
+    fn leave(&mut self, slab: u32, read: &mut u64, limit: u64) -> bool {
+        while let Some(i) = self.overlays.list.iter().position(|o| o.inside(slab)) {
+            if *read >= limit {
+                return false;
+            }
+            let overlay = self.overlays.list.remove(i);
             let range = overlay.start..overlay.end();
             self.overlays.bytes -= range.len();
+            if overlay.stale() {
+                *read += range.len() as u64;
+            }
             self.overlays.bring_back(&overlay, range, &mut self.data);
+            // What a draw still reads after so long should get a buffer object.
+            self.copied = LONG_KEPT;
         }
+        true
+    }
+
+    /// How many bytes nothing but this slab has.
+    fn only_in(&self, slab: u32) -> usize {
+        let overlays = self.overlays.list.iter();
+        overlays
+            .filter(|o| o.stale() && o.inside(slab))
+            .map(length)
+            .sum()
     }
 }
+const LONG_KEPT: usize = 1 << 30;
 
 /// The buffers with overlays in the ring of a context.
 #[derive(Default)]
 pub(super) struct Users {
     stores: Vec<Weak<StoreCell>>,
-    /// The turn of the ring in which they last left a slab.
-    left_at: u64,
+    /// The turn of the ring in which they are leaving a slab, and how many
+    /// bytes have been read back from it. `ALL` when none is left there.
+    leaving: (u64, u64),
+}
+const ALL: u64 = u64::MAX;
+
+impl Users {
+    fn only_in(&self, slab: u32) -> u64 {
+        let stores = self.stores.iter().filter_map(Weak::upgrade);
+        let bytes: usize = stores.map(|store| lock_raw(&store).only_in(slab)).sum();
+        bytes as u64
+    }
 }
 
 /// Where a write of `n` bytes can go. None if they are better off with the CPU
@@ -491,24 +525,43 @@ pub(super) fn written(c: &mut Binding, store: &Store, b: &Bytes) {
     }
 }
 
-/// An overlay keeps its slab from being used again, and there are only a few.
-/// When they run short, everything leaves the oldest one. No buffer may be
-/// locked.
+/// An overlay keeps its slab from being used again. When no other is free,
+/// everything leaves the oldest one, unless there is much and the ring can have
+/// another slab instead. To read 8 MiB back takes 80 ms, so that goes along
+/// with the writes to the present slab. No buffer may be locked.
 pub(super) fn make_room(c: &mut Binding) {
-    let Some((slab, turn)) = c.inputs.upload_ring.oldest() else {
+    let Some(oldest) = c.inputs.upload_ring.oldest() else {
         return;
     };
-    if std::mem::replace(&mut c.inputs.ring_users.left_at, turn) == turn {
+    let (slab, bytes) = (oldest.slab.handle(), oldest.slab.size());
+    let (turn, due, grows) = (oldest.turn, oldest.due, oldest.grows);
+    let users = &mut c.inputs.ring_users;
+    if users.leaving.0 != turn {
+        // Until then the program may write to the same places again.
+        if grows && due < bytes {
+            return;
+        }
+        let much = grows && users.only_in(slab) > bytes / 4;
+        users.leaving = (turn, if much { ALL } else { 0 });
+    }
+    let limit = if grows {
+        due.saturating_sub(bytes)
+    } else {
+        due
+    };
+    let mut read = users.leaving.1;
+    if read >= limit {
         return;
     }
-    let slab = slab.handle();
-    c.inputs.ring_users.stores.retain(|store| {
+    let mut all = true;
+    users.stores.retain(|store| {
         store.upgrade().is_some_and(|store| {
             let mut b = lock_raw(&store);
-            b.leave(slab);
+            all &= b.leave(slab, &mut read, limit);
             b.overlays.any_in_ring()
         })
     });
+    users.leaving.1 = if all { ALL } else { read };
 }
 
 #[cfg(test)]

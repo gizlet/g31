@@ -2256,6 +2256,87 @@ static void patched(int how) { // changes parts of a buffer and draws other part
 #undef RANDOM
 }
 
+// Buffers that keep parts of what they were given while the program writes many
+// other megabytes. 1: they start with zeros, 2: which are not their first contents
+static void lasting(int how) {
+    enum { SIDE = 16, SQUARES = SIDE * SIDE, BUFFERS = 64, EACH = SQUARES / BUFFERS, APART = 1024, OTHERS = 640 << 10 };
+    struct vertex { float p[2]; unsigned char c[4], unused[4]; };
+    static struct vertex all[BUFFERS][EACH * APART], none[EACH * APART]; // 64 KB each
+    static char others[OTHERS];
+    static struct target t;
+    int shown[SQUARES], now[SQUARES];
+    unsigned seed = 11;
+    GLuint vao[BUFFERS], b[BUFFERS], other, p = program("#version 300 es\nlayout(location = 0) in vec2 p;\nlayout(location = 1) in vec4 c;\nout vec4 tint;\n"
+                                                        "void main() { tint = c; gl_Position = vec4(p / 32.0 - 1.0, 0.0, 1.0); }\n",
+                                                        "#version 300 es\nprecision highp float;\nin vec4 tint;\nout vec4 o;\nvoid main() { o = tint; }\n");
+#define RANDOM(n) (int)((seed = seed * 1103515245 + 12345) / 65536 % (n))
+    if (!make(&t, RGBA8, 0)) return;
+    glGenVertexArrays(BUFFERS, vao);
+    glGenBuffers(BUFFERS, b);
+    glGenBuffers(1, &other);
+    for (int i = 0; i < SQUARES; i++) shown[i] = now[i] = -1; // nothing to see
+    for (int i = 0; i < BUFFERS; i++) {
+        memset(all[i], 0, sizeof *all);
+        glBindVertexArray(vao[i]);
+        glBindBuffer(GL_ARRAY_BUFFER, b[i]);
+        if (how == 2) {
+            struct vertex *full = malloc(sizeof *all);
+            memset(full, 0x3f, sizeof *all);
+            glBufferData(GL_ARRAY_BUFFER, sizeof *all, full, GL_DYNAMIC_DRAW);
+            free(full);
+        }
+        if (how) glBufferData(GL_ARRAY_BUFFER, sizeof *all, none, GL_DYNAMIC_DRAW);
+        glVertexAttribPointer(0, 2, GL_FLOAT, 0, sizeof(struct vertex), 0);
+        glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, 1, sizeof(struct vertex), (void *)8);
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(1);
+    }
+    clear(&t, D, -1);
+    for (int round = 0; round < 6; round++) {
+        for (int i = 0; i < BUFFERS; i++) {
+            int kind = round || how ? RANDOM(4) : 1, one = RANDOM(EACH), k = RANDOM(3);
+            for (int j = 0; j < EACH; j++) {
+                static const int order[6] = {0, 1, 2, 2, 1, 3};
+                int square = i * EACH + j;
+                if (kind == 0 || (kind > 1 && j != one)) continue;
+                now[square] = k;
+                for (int v = 0; v < 6; v++) {
+                    struct vertex *to = &all[i][j * APART + v];
+                    to->p[0] = (square % SIDE + (order[v] & 1)) * 4, to->p[1] = (square / SIDE + (order[v] >> 1)) * 4;
+                    for (int m = 0; m < 4; m++) to->c[m] = lroundf(palette[k][m] * 255);
+                }
+            }
+            glBindBuffer(GL_ARRAY_BUFFER, b[i]);
+            if (kind == 1 && !how && !round) glBufferData(GL_ARRAY_BUFFER, sizeof *all, all[i], GL_DYNAMIC_DRAW);
+            else if (kind == 1) glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof *all, all[i]);
+            else if (kind) glBufferSubData(GL_ARRAY_BUFFER, one * sizeof *all / EACH, sizeof *all / EACH, all[i] + one * APART);
+            others[RANDOM(OTHERS)]++;
+            glBindBuffer(GL_ARRAY_BUFFER, other);
+            glBufferData(GL_ARRAY_BUFFER, OTHERS, others, GL_STREAM_DRAW);
+            for (int times = RANDOM(3); times; times--) {
+                int which = RANDOM(round || how ? BUFFERS : i + 1), j = RANDOM(EACH);
+                glUseProgram(p);
+                glBindVertexArray(vao[which]);
+                glDrawArrays(GL_TRIANGLES, j * APART, 6);
+                if (now[which * EACH + j] >= 0) shown[which * EACH + j] = now[which * EACH + j];
+            }
+        }
+        for (int i = 0; i < SQUARES && round % 2; i++) { // all of them
+            glUseProgram(p);
+            glBindVertexArray(vao[i / EACH]);
+            glDrawArrays(GL_TRIANGLES, i % EACH * APART, 6);
+            shown[i] = now[i];
+        }
+        no_error("drawing");
+        for (int i = 0; i < SQUARES; i++)
+            if (shown[i] >= 0) put(&t, i % SIDE * 4, i / SIDE * 4, i % SIDE * 4 + 4, i / SIDE * 4 + 4, palette[shown[i]]);
+        check(&t, "with buffers that stay");
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        glViewport(0, 0, W, H);
+    }
+#undef RANDOM
+}
+
 // Strips and fans. Each of their triangles has the color of its last vertex.
 enum { R_STATIC, R_DATA, R_RING, R_CLIENT, R_ELEMENTS, R_WAYS };
 static const char *const row_ways[] = {"static", "data", "ring", "client", "elements"};
@@ -4340,6 +4421,7 @@ int main(int argc, char **argv) {
         add(streamed, i, "stream-%s-%s%s-%d", stream_ways[i % V_WAYS], stream_kinds[kind], stream_layouts[i / V_WAYS / V_KINDS % V_LAYOUTS], size);
     }
     for (int i = 0; i < 4; i++) add(patched, i, "stream-patched%s%s", i & 1 ? "-elements" : "", i & 2 ? "-map" : "");
+    for (int i = 0; i < 3; i++) add(lasting, i, "stream-lasting%s", i == 2 ? "-zeroed" : i ? "-zeros" : "");
     for (int i = 0; i < R_FORMS * R_WAYS * R_SIZES; i++)
         add(rows, i, "row-%s-%s-%d%s%s%s", i & R_FAN ? "fan" : "strip", row_ways[i / R_FORMS % R_WAYS], row_sizes[i / R_FORMS / R_WAYS],
             i & R_FIRST ? "-first" : "", i & R_INSTANCES ? "-instances" : "", i & R_NUMBER ? "-number" : "");
