@@ -52,6 +52,12 @@ pub(crate) fn d16_support(render: &Render) -> bool {
     !render.device.is_null() && unsafe { render.api.graphics_vk_depth_clear().is_some() }
 }
 
+/// Whether draws can count the samples that pass.
+pub(crate) fn counts_samples(render: &Render) -> bool {
+    // SAFETY: the immutable root accessor validates every required prefix.
+    !render.device.is_null() && unsafe { render.api.graphics_vk_count().is_some() }
+}
+
 pub(crate) fn input_attachments(render: &Render) -> bool {
     vk_table(render).is_some()
         && render.api.header.supports(
@@ -205,6 +211,8 @@ pub(super) struct State {
     pub(super) dyn_stencil_compare_mask: [Option<u8>; 2],
     pub(super) dyn_stencil_write_mask: [Option<u8>; 2],
     pub(super) dyn_stencil_reference: [Option<u8>; 2],
+    /// The query that counts the samples of the next draws.
+    pub(super) query: Option<query::samples::Active>,
 }
 impl State {
     pub(super) fn bind(&mut self, pipeline: &Arc<Pipeline>) {

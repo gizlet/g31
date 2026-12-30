@@ -2,7 +2,8 @@
 //! Compiled programs, render-pass batching, texture caching, and async `fs_waits`
 //! chaining all execute inside `g31-core` / `g31-linux`.
 use super::*;
-use g31_abi::{GraphicsVk, GraphicsVkMark, Handle as Token, vk as abi};
+use crate::device::query::samples::{Active, Begun, Samples, Step, Uses};
+use g31_abi::{GraphicsVk, GraphicsVkCount, GraphicsVkMark, Handle as Token, vk as abi};
 use g31_execution::Waker;
 use std::{
     borrow::Cow,
@@ -66,14 +67,56 @@ impl Session {
         Ok(None)
     }
 
+    /// A new counter of samples.
+    pub(crate) fn counter(&self) -> std::result::Result<Counter, Error> {
+        // SAFETY: the core keeps its immutable table for process life, and
+        // the session is live.
+        let (ops, raw) = unsafe {
+            let ops = self.render.api.graphics_vk_count();
+            let ops = ops.ok_or(Error::InvalidSync)?;
+            (ops, (ops.create_vk_counter)(self.raw))
+        };
+        if raw.is_null() {
+            return Err(Error::OutOfMemory);
+        }
+        Ok(Counter {
+            _render: self.render.clone(),
+            ops,
+            raw,
+        })
+    }
+
+    /// `counters` has one entry for each draw if some of them count samples.
     fn submit_pass(
         &self,
         desc: &abi::PassDesc,
         coverage: Option<&[abi::Coverage4]>,
         resolve: Option<&image::Binding>,
         depth_clears: &[abi::DepthClear],
+        counters: &[Token],
     ) -> std::result::Result<bool, Error> {
-        let rc = if !depth_clears.is_empty() {
+        let draws = desc.draw_count as usize;
+        let rc = if !counters.is_empty() {
+            if counters.len() != draws
+                || coverage.is_some_and(|samples| samples.len() != draws)
+                || resolve.is_some()
+            {
+                return Err(Error::InvalidRange);
+            }
+            // SAFETY: the callback only borrows the descriptors and arrays,
+            // whose lengths are the ones that it expects.
+            unsafe {
+                let ops = self.render.api.graphics_vk_count();
+                (ops.ok_or(Error::DeviceLost)?.submit_vk_counted_pass)(
+                    self.raw,
+                    desc,
+                    coverage.map_or(ptr::null(), <[_]>::as_ptr),
+                    depth_clears.as_ptr(),
+                    depth_clears.len() as u32,
+                    counters.as_ptr(),
+                )
+            }
+        } else if !depth_clears.is_empty() {
             if coverage.is_some() || resolve.is_some() || depth_clears.len() > abi::MAX_DEPTH_CLEARS
             {
                 return Err(Error::InvalidRange);
@@ -168,6 +211,36 @@ impl Drop for Session {
     fn drop(&mut self) {
         // SAFETY: sole owner, destroyed before `self.render` drops.
         unsafe { (self.ops.destroy_vk_session)(self.raw) };
+    }
+}
+
+/// Counts the samples of the draws that name it.
+pub(crate) struct Counter {
+    _render: Arc<Render>,
+    ops: &'static GraphicsVkCount,
+    raw: Token,
+}
+
+// SAFETY: the core synchronizes a counter, and allows any thread.
+unsafe impl Send for Counter {}
+unsafe impl Sync for Counter {}
+
+impl Samples for Counter {
+    fn read(&self) -> std::result::Result<Option<u64>, Error> {
+        let mut samples = 0;
+        // SAFETY: the counter is live, and there is room for the number.
+        match unsafe { (self.ops.read_vk_counter)(self.raw, &mut samples) } {
+            0 => Ok(None),
+            1 => Ok(Some(samples)),
+            _ => Err(Error::DeviceLost),
+        }
+    }
+}
+
+impl Drop for Counter {
+    fn drop(&mut self) {
+        // SAFETY: the only reference.
+        unsafe { (self.ops.destroy_vk_counter)(self.raw) };
     }
 }
 
@@ -718,6 +791,7 @@ pub(super) struct RecordedDraw {
     stencil: abi::StencilDesc,
     stencil_back: abi::StencilDesc,
     arguments: Arguments<Weak<memory::Backing>>,
+    query: Option<Arc<Begun>>,
 }
 
 pub(super) enum RecordedItem {
@@ -736,6 +810,7 @@ pub(in crate::device) struct ScopeData {
     depth: Option<DepthTarget>,
     depth_clears: Vec<abi::DepthClear>,
     draws: Vec<RecordedItem>,
+    queries: Vec<Arc<Begun>>,
     pub required: bool,
     pub used: bool,
 }
@@ -759,9 +834,16 @@ impl ScopeData {
             depth,
             depth_clears: Vec::new(),
             draws: Vec::new(),
+            queries: Vec::new(),
             required,
             used: false,
         }
+    }
+
+    /// The result of the query is there once this pass is done.
+    pub(in crate::device) fn end_query(&mut self, query: Arc<Begun>) {
+        self.used = true;
+        self.queries.push(query);
     }
 
     /// A native load op covers the whole framebuffer. A partial pass must
@@ -911,6 +993,7 @@ impl ScopeData {
             depth: self.depth,
             depth_clears: self.depth_clears,
             draws: self.draws,
+            queries: self.queries,
         }
     }
 }
@@ -1038,6 +1121,10 @@ pub(super) fn record_draw(
         stencil,
         stencil_back,
         arguments,
+        query: state
+            .query
+            .as_ref()
+            .map(|Active { begun, .. }| begun.clone()),
     });
     Ok(())
 }
@@ -1051,6 +1138,8 @@ pub(crate) struct RecordedPass {
     depth: Option<DepthTarget>,
     depth_clears: Vec<abi::DepthClear>,
     draws: Vec<RecordedItem>,
+    /// Those that end in this pass.
+    queries: Vec<Arc<Begun>>,
 }
 
 struct ResolvedUbo {
@@ -1212,6 +1301,7 @@ struct ResolvedDraw {
     stencil: abi::StencilDesc,
     stencil_back: abi::StencilDesc,
     arguments: Arguments<Arc<memory::Allocation>>,
+    counter: Option<Arc<Counter>>,
 }
 
 enum ResolvedItem {
@@ -1228,6 +1318,7 @@ pub(crate) struct ResolvedPass {
     depth: Option<(Arc<image::Binding>, u32, u32, f32, u8)>,
     depth_clears: Vec<abi::DepthClear>,
     draws: Vec<ResolvedItem>,
+    queries: Vec<Step>,
 }
 
 impl RecordedPass {
@@ -1267,7 +1358,11 @@ impl RecordedPass {
         Ok(accesses)
     }
 
-    pub(crate) fn resolve(&self) -> std::result::Result<ResolvedPass, Error> {
+    /// What a submission needs. Without `uses` the draws count nothing.
+    pub(crate) fn resolve(
+        &self,
+        mut uses: Option<&mut Uses>,
+    ) -> std::result::Result<ResolvedPass, Error> {
         let mut colors = SmallList::with_capacity(self.colors.len());
         for c in &self.colors {
             colors.push((c.target.resolve()?, c.load_op, c.clear_rgba));
@@ -1477,7 +1572,19 @@ impl RecordedPass {
                 stencil: d.stencil,
                 stencil_back: d.stencil_back,
                 arguments: d.arguments.resolve()?,
+                counter: match (&d.query, uses.as_deref_mut()) {
+                    (Some(query), Some(uses)) => Some(uses.counter(query)?),
+                    _ => None,
+                },
             })));
+        }
+        let mut queries = Vec::new();
+        for query in &self.queries {
+            match uses.as_deref_mut() {
+                Some(uses) => queries.push(uses.end(query)?),
+                None if query.live() => (),
+                None => return Err(Error::StaleObject),
+            }
         }
         Ok(ResolvedPass {
             waits: self.slot.waits(read_mask),
@@ -1488,6 +1595,7 @@ impl RecordedPass {
             depth,
             depth_clears: self.depth_clears.clone(),
             draws,
+            queries,
         })
     }
 }
@@ -1516,6 +1624,19 @@ impl ResolvedPass {
             }
         }
         Ok(plan)
+    }
+
+    /// The counter of each draw, or nothing at all if none has one.
+    fn counters(&self, plan: &[(u32, Numbers)]) -> Vec<Token> {
+        let counter = |item: u32| match &self.draws[item as usize] {
+            ResolvedItem::Draw(d) => d.counter.as_ref(),
+            ResolvedItem::Clear(_) => None,
+        };
+        if plan.iter().all(|&(item, _)| counter(item).is_none()) {
+            return Vec::new();
+        }
+        let raw = |&(item, _): &(u32, Numbers)| counter(item).map_or(ptr::null_mut(), |c| c.raw);
+        plan.iter().map(raw).collect()
     }
 
     /// The clears refer to the recorded items. An indirect one can stand for
@@ -1609,7 +1730,7 @@ impl ResolvedPass {
         if self.draws.is_empty()
             || self.draws.iter().any(|item| match item {
                 // The core has to know that there is something to resolve.
-                ResolvedItem::Draw(d) => d.arguments.is_indirect(),
+                ResolvedItem::Draw(d) => d.arguments.is_indirect() || d.counter.is_some(),
                 ResolvedItem::Clear(_) => true,
             })
             || next.region.is_some()
@@ -1649,9 +1770,13 @@ impl ResolvedPass {
         }
         let plan = self.plan()?;
         let clears = self.place_clears(plan.as_slice());
+        let counters = self.counters(plan.as_slice());
         let resolved = self.with_plan(plan.as_slice(), submit_id, |desc, coverage| {
-            session.submit_pass(desc, coverage, dst, &clears)
+            session.submit_pass(desc, coverage, dst, &clears, &counters)
         })?;
+        for query in &self.queries {
+            query.run()?;
+        }
         if self.waits.1 {
             session.wait()?;
         }

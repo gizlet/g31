@@ -203,10 +203,8 @@ unsafe extern "system" fn end(cmd: vk::CommandBuffer) -> vk::Result {
     status(|| unsafe {
         let cmd = cmd.get()?;
         let state = std::mem::take(&mut *cmd.state.lock().unwrap());
-        if let Some(e) = state
-            .error
-            .or_else(|| state.scope.is_some().then_some(INVALID))
-        {
+        let open = state.scope.is_some() || state.graphics.query.is_some();
+        if let Some(e) = state.error.or_else(|| open.then_some(INVALID)) {
             cmd.stream.invalidate_recording();
             return Err(e);
         }
@@ -282,7 +280,14 @@ pub(super) unsafe fn begin_render(cmd: vk::CommandBuffer, scope: Result<renderin
         })
     }
 }
-fn finish_subpass(stream: &queue::Buffer, mut scope: rendering::Scope) -> Result {
+fn finish_subpass(
+    stream: &queue::Buffer,
+    state: &graphics::State,
+    mut scope: rendering::Scope,
+) -> Result {
+    if state.query.as_ref().is_some_and(|query| query.in_pass) {
+        return Err(INVALID);
+    }
     if let Some(vk_scope) = scope.vk.take().filter(|v| v.should_emit()) {
         stream.vk_pass(vk_scope.finish()).map_err(error)?;
     } else {
@@ -303,7 +308,7 @@ pub(super) unsafe fn next_subpass(cmd: vk::CommandBuffer, contents: vk::SubpassC
             let mut scope = state.scope.take().ok_or(INVALID)?;
             let mut next = scope.remaining.pop_front().ok_or(INVALID)?;
             next.remaining = std::mem::take(&mut scope.remaining);
-            finish_subpass(stream, scope)?;
+            finish_subpass(stream, &state.graphics, scope)?;
             next.begin(stream)?;
             next.begin_load(stream, cmd.get()?.device.get()?)?;
             state.scope = Some(next);
@@ -319,7 +324,7 @@ pub(super) unsafe fn end_render(cmd: vk::CommandBuffer, dynamic: bool) {
             if scope.dynamic != dynamic || !scope.remaining.is_empty() {
                 return Err(INVALID);
             }
-            finish_subpass(stream, scope)
+            finish_subpass(stream, &state.graphics, scope)
         })
     }
 }
@@ -581,7 +586,8 @@ unsafe extern "system" fn execute(
 ) {
     unsafe {
         record(cmd, |stream, state| {
-            if state.scope.is_some() {
+            // No feature lets secondary buffers count for a query out here.
+            if state.scope.is_some() || state.graphics.query.is_some() {
                 return Err(UNSUPPORTED);
             }
             for s in items(secondary, count)? {

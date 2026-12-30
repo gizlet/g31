@@ -57,6 +57,22 @@ impl Allocation {
     }
 }
 
+impl Allocation {
+    /// Change what the memory holds. No job may use it at the moment.
+    pub(super) fn write(&self, offset: u64, bytes: &[u8]) -> std::result::Result<(), Error> {
+        let render = self.render.as_ref().ok_or(Error::DeviceLost)?;
+        let data = bytes.as_ptr().cast_mut();
+        // SAFETY: the allocation owns the BO, and the core checks the range. It
+        // only reads the bytes.
+        let status = unsafe { (render.api.transfer)(self.bo, offset, data, bytes.len(), true) };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(Error::DeviceLost)
+        }
+    }
+}
+
 impl Drop for Allocation {
     fn drop(&mut self) {
         if let Some(render) = &self.render {
@@ -598,12 +614,21 @@ unsafe extern "system" fn coherent(
 #[cfg(test)]
 pub(super) fn fixture(size: u64) -> vk::DeviceMemory {
     // Recorder-only backing for bounds tests. It has no API and cannot submit.
+    fixture_of(None, ptr::null_mut(), size)
+}
+/// Memory of a provider that the test makes up.
+#[cfg(test)]
+pub(super) fn fixture_of(
+    render: Option<Arc<Render>>,
+    bo: g31_abi::Handle,
+    size: u64,
+) -> vk::DeviceMemory {
     vk::DeviceMemory::new_handle(
         Arc::new(Allocation {
             device: vk::Device::null(),
             live: AtomicBool::new(true),
-            render: None,
-            bo: ptr::null_mut(),
+            render,
+            bo,
             size,
             address: 0,
             mapped: AtomicBool::new(false),

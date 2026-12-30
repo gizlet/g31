@@ -37,7 +37,7 @@ impl State {
         &self,
         scope: &rendering::Scope,
     ) -> Result<(Arc<Pipeline>, u32, [u32; 4])> {
-        if scope.vk.as_ref().is_some_and(|v| v.required) {
+        if scope.vk.as_ref().is_some_and(|v| v.required) || self.query.is_some() {
             return Err(UNSUPPORTED);
         }
         let p = self.pipeline.upgrade().ok_or(INVALID)?;

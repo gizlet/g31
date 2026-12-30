@@ -420,7 +420,7 @@ fn record_depth_only(format: F, aspects: Aspect, pitch: u32, tag: u8) {
         .unwrap();
         let load_begin = shifted_begin.render_pass(load_pass).clear_values(&[]);
         let scope = pass::scope(d.handle(), &load_begin, vk::SubpassContents::INLINE).unwrap();
-        let loaded = scope.vk.unwrap().finish().resolve().unwrap();
+        let loaded = scope.vk.unwrap().finish().resolve(None).unwrap();
         loaded
             .with_pass_desc(0, |pass, coverage| {
                 assert!(coverage.is_none());
@@ -549,7 +549,7 @@ fn d16_color_subpasses_clear_once_then_load_without_stencil_or_shared_writes() {
         for (scope, op) in [(first, abi::LOAD_OP_CLEAR), (second, abi::LOAD_OP_LOAD)] {
             assert_eq!(scope.extra_layouts.len(), 1);
             let recorded = scope.vk.unwrap().finish();
-            let resolved = recorded.resolve().unwrap();
+            let resolved = recorded.resolve(None).unwrap();
             resolved
                 .with_pass_desc(0, |pass, coverage| {
                     assert_eq!(pass.color_count, 1);

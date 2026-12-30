@@ -15,6 +15,8 @@ pub(super) struct Whole<'a> {
     pub waits: &'a [&'a Fence],
     /// The images that the session has to itself.
     pub writes: &'a [ImageWrite],
+    /// The counters that states of the draws refer to.
+    pub queries: &'a [&'a Occlusion],
 }
 
 impl Whole<'_> {
@@ -27,6 +29,7 @@ impl Whole<'_> {
         PassWaits {
             fragment: self.waits,
             writes: self.writes,
+            queries: self.queries,
             ..PassWaits::default()
         }
     }

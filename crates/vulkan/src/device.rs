@@ -501,7 +501,9 @@ pub(super) unsafe extern "system" fn open(
         if enabled.zero_workgroup && !physical.workgroup() {
             return Err(UNSUPPORTED);
         }
-        if enabled.dual_src_blend && !physical.dual_src_blend() {
+        if enabled.dual_src_blend && !physical.dual_src_blend()
+            || enabled.precise_queries && !physical.counts_samples()
+        {
             return Err(UNSUPPORTED);
         }
         if (enabled.dynamic_rendering

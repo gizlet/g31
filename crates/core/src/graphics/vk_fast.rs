@@ -10,11 +10,11 @@ use g31_linux::{
     Arithmetic, BatchDraw, BatchPool, BlendMode, Buffer, Channel, ColorAttachment, ColorLoad,
     Compare, DepthBias, DepthFormat, DepthStencil, DepthTest, Device, DrawState, DrawTarget,
     DrawTargets, Equation, Factor, Fence, Filter, GeneralMesh, ImageWrite, Layers, ListDraw,
-    ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MemoryKind, MrtColor, MrtOp, PassOp,
-    PreparedLists, Primitive, RasterDraw, RasterState, RectClear, RenderOp, SampledImage, Sampler,
-    SamplerParams, Status, StencilOp, StencilTest, StorageLayout, Texels, TextureCharge,
-    TextureFormat, Triangle, TriangleArrays, Wrap, afbc_tiled_layout, clear_quad_program,
-    color_preload_program, depth_restore_program, report, utiled_texture_bytes,
+    ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MemoryKind, MrtColor, MrtOp,
+    Occlusion, PassOp, PreparedLists, Primitive, RasterDraw, RasterState, RectClear, RenderOp,
+    SampledImage, Sampler, SamplerParams, Status, StencilOp, StencilTest, StorageLayout, Texels,
+    TextureCharge, TextureFormat, Triangle, TriangleArrays, Wrap, afbc_tiled_layout,
+    clear_quad_program, color_preload_program, depth_restore_program, report, utiled_texture_bytes,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -2622,6 +2622,8 @@ struct PreparedDraw<'a> {
     masks: [u8; 8],
     mesh: Option<Arc<GeneralMesh>>,
     coverage: Option<keep::Coverage>,
+    /// Where the samples of the draw are counted.
+    counter: Option<&'a Occlusion>,
 }
 
 fn validate_snapshot(
@@ -2657,9 +2659,13 @@ fn validate_snapshot(
     true
 }
 
+mod count;
 mod keep;
 mod mark;
 mod whole;
+pub(super) use count::{
+    create_vk_counter, destroy_vk_counter, read_vk_counter, submit_vk_counted_pass,
+};
 pub(super) use mark::{destroy_vk_mark, mark_vk_session, poll_vk_mark};
 use whole::Whole;
 
@@ -4201,7 +4207,9 @@ fn packed_draws<'a>(
     depth: bool,
     prior: Option<&'a SampledImage>,
 ) -> Option<PreparedLists<'a>> {
-    if prepared.len() + usize::from(prior.is_some()) > MAX_PACKED_DRAWS {
+    if prepared.len() + usize::from(prior.is_some()) > MAX_PACKED_DRAWS
+        || prepared.iter().any(|p| p.counter.is_some())
+    {
         return None;
     }
     let list_draws = list_of(prepared, prior)?;
@@ -4306,9 +4314,11 @@ impl VkSession {
         coverage: Option<&[abi::Coverage4]>,
         resolve: Option<&abi::ColorAttachment>,
         clears: &[abi::DepthClear],
+        counters: &[Option<&Occlusion>],
     ) -> i32 {
-        let result =
-            self.attempt(|again| submit_pass_inner(self, pass, coverage, resolve, clears, again));
+        let result = self.attempt(|again| {
+            submit_pass_inner(self, pass, coverage, resolve, clears, counters, again)
+        });
         match result {
             Ok(false) if resolve.is_some() => return g31_abi::VK_RESOLVE_LAYERED,
             Ok(_) => return 0,
@@ -4322,7 +4332,8 @@ impl VkSession {
             draws: std::ptr::null(),
             ..*pass
         };
-        let _ = submit_pass_inner(self, &empty, coverage.map(|_| &[][..]), None, &[], true);
+        let samples = coverage.map(|_| &[][..]);
+        let _ = submit_pass_inner(self, &empty, samples, None, &[], &[], true);
         match self.health() {
             0 if resolve.is_some() => g31_abi::VK_RESOLVE_LAYERED,
             health => health,
@@ -4330,13 +4341,15 @@ impl VkSession {
     }
 }
 
-/// `again` marks the second attempt after memory ran out.
+/// `counters` has one entry for each draw if some of them count samples, else
+/// none at all. `again` marks the second attempt after memory ran out.
 fn submit_pass_inner(
     session: &VkSession,
     pass: &abi::PassDesc,
     coverage: Option<&[abi::Coverage4]>,
     resolve: Option<&abi::ColorAttachment>,
     clears: &[abi::DepthClear],
+    counters: &[Option<&Occlusion>],
     again: bool,
 ) -> io::Result<bool> {
     let depth_only = pass.color_count == 0;
@@ -4369,6 +4382,10 @@ fn submit_pass_inner(
     };
     let size = [pass.width, pass.height];
     let msaa = coverage.is_some();
+    let counted = !counters.is_empty();
+    if counted && (counters.len() != draws.len() || resolve.is_some()) {
+        return Err(refused!());
+    }
     let mut depth_clears = DepthClears::new(clears, size, pass.draw_count, d16)?;
     if d16 && draws.iter().any(|draw| draw.stencil_test != 0) {
         return Err(refused!());
@@ -4631,8 +4648,10 @@ fn submit_pass_inner(
             d.scissor[3].max(0),
         ];
         let primitive = primitive_of(d.topology);
+        let counter = counters.get(index).copied().flatten();
         let state = RasterState {
             primitive,
+            counter: counter.map_or(0, Occlusion::address),
             flip_y: false,
             front_ccw: d.front_face == 0,
             cull_front: (d.cull_mode & 1) != 0,
@@ -4712,6 +4731,7 @@ fn submit_pass_inner(
             masks,
             mesh,
             coverage,
+            counter,
         });
     }
 
@@ -4918,10 +4938,13 @@ fn submit_pass_inner(
     let pooled = &session.pooled_fpk;
     let owned_writes = &st.active_writes;
     let mut extra_fences: Vec<Fence> = Vec::new();
+    let mut queries: Vec<&Occlusion> = prepared.iter().filter_map(|p| p.counter).collect();
+    queries.dedup_by_key(|counter| counter.address());
     let whole = Whole {
         device: pooled,
         waits: wait_refs,
         writes: owned_writes,
+        queries: &queries,
     };
     // Reading depth and stencil back restores both.
     let half_clear = depth
@@ -4936,7 +4959,8 @@ fn submit_pass_inner(
         });
 
     let fence_res = 'pass: {
-        if color_count == 1 && colors[0].format != VK_FMT_R16G16_SFLOAT {
+        // The ways that only a single image can go do not count samples.
+        if color_count == 1 && colors[0].format != VK_FMT_R16G16_SFLOAT && (msaa || !counted) {
             let c = &colors[0];
             let target = ColorAttachment {
                 buffer: color_bos[0],
@@ -5422,7 +5446,7 @@ fn submit_pass_inner(
                         for ti in 0..ex.points.len() {
                             ops.push(RenderOp::Draw(RasterDraw {
                                 extra: has_extra.then(|| &ex.extra[ti]),
-                                occlusion: None,
+                                occlusion: p.counter,
                                 draw: BatchDraw {
                                     program: p.shader,
                                     uniforms: &p.uniforms,
@@ -5544,7 +5568,7 @@ fn submit_pass_inner(
                     ops.push(MrtOp::Draw {
                         draw: RasterDraw {
                             extra: has_extra.then(|| &ex.extra[ti]),
-                            occlusion: None,
+                            occlusion: p.counter,
                             draw: BatchDraw {
                                 program: p.shader,
                                 uniforms: &p.uniforms,
@@ -6547,7 +6571,7 @@ pub(super) unsafe extern "C" fn submit_vk_pass(session: Handle, pass: *const abi
     }
     let s = unsafe { &*session.cast::<VkSession>() };
     let p = unsafe { &*pass };
-    s.submit(p, None, None, &[])
+    s.submit(p, None, None, &[], &[])
 }
 
 pub(super) unsafe extern "C" fn submit_vk_depth_clears(
@@ -6575,7 +6599,7 @@ pub(super) unsafe extern "C" fn submit_vk_depth_clears(
             std::slice::from_raw_parts(clears, count as usize),
         )
     };
-    s.submit(p, None, None, ops)
+    s.submit(p, None, None, ops, &[])
 }
 
 pub(super) unsafe extern "C" fn submit_vk_pass_msaa4(
@@ -6623,7 +6647,7 @@ unsafe fn submit_msaa4(
     } else {
         unsafe { std::slice::from_raw_parts(coverage, p.draw_count as usize) }
     };
-    s.submit(p, Some(samples), dst, &[])
+    s.submit(p, Some(samples), dst, &[], &[])
 }
 
 pub(super) unsafe extern "C" fn blit_vk_image(session: Handle, blit: *const abi::BlitDesc) -> i32 {

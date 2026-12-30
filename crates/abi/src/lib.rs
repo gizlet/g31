@@ -123,6 +123,8 @@ pub const GRAPHICS_VK_D16: u64 = 1 << 55;
 pub const GRAPHICS_VK_DEPTH_CLEAR: u64 = 1 << 56;
 /// The Vulkan table appends marks, which tell when earlier work has ended.
 pub const GRAPHICS_VK_MARK: u64 = 1 << 57;
+/// The Vulkan table appends counters of samples, and passes that use them.
+pub const GRAPHICS_VK_COUNT: u64 = 1 << 58;
 /// No binding change or submission. Use the ordinary vendor flush and bind.
 pub const FRAME_DECLINED: i32 = 1;
 /// Sentinel target for `FrameHandoff::try_bind` requesting an asynchronous
@@ -536,7 +538,41 @@ pub struct GraphicsVkMark {
     pub destroy_vk_mark: unsafe extern "C" fn(mark: Handle),
 }
 
+/// Counters of the samples that draws leave behind.
+#[repr(C)]
+pub struct GraphicsVkCount {
+    pub base: GraphicsVkMark,
+    /// A counter at zero, or null without memory.
+    pub create_vk_counter: unsafe extern "C" fn(session: Handle) -> Handle,
+    /// A pass with a counter for each draw, some of which can be null. One with
+    /// four samples has a coverage for each draw, the others have null there.
+    pub submit_vk_counted_pass: unsafe extern "C" fn(
+        session: Handle,
+        pass: *const vk::PassDesc,
+        coverage: *const vk::Coverage4,
+        clears: *const vk::DepthClear,
+        clear_count: u32,
+        counters: *const Handle,
+    ) -> i32,
+    /// 1 and the number if no pass that counts here is on its way, 0 if there
+    /// is one, negative if the number will never be known.
+    pub read_vk_counter: unsafe extern "C" fn(counter: Handle, samples: *mut u64) -> i32,
+    /// Passes on their way keep what they need.
+    pub destroy_vk_counter: unsafe extern "C" fn(counter: Handle),
+}
+
 impl Api {
+    /// # Safety
+    /// The provider holds a valid table for every negotiated feature.
+    pub unsafe fn graphics_vk_count(&self) -> Option<&GraphicsVkCount> {
+        unsafe { self.graphics_vk_mark()? };
+        if self.header.features & GRAPHICS_VK_COUNT == 0 {
+            return None;
+        }
+        // SAFETY: the check above covers the alignment and the prefix.
+        unsafe { (self.graphics)().cast::<GraphicsVkCount>().as_ref() }
+    }
+
     /// # Safety
     /// The provider holds a valid table for every negotiated feature.
     pub unsafe fn graphics_vk_mark(&self) -> Option<&GraphicsVkMark> {

@@ -71,6 +71,9 @@ impl Physical {
     pub(super) fn dual_src_blend(&self) -> bool {
         self.graphics() && self.transfers() && self.vk_fast()
     }
+    pub(super) fn counts_samples(&self) -> bool {
+        self.vk_fast() && crate::device::graphics::counts_samples(&self.render)
+    }
     fn transfers(&self) -> bool {
         self.render.api.header.supports(
             g31_abi::MAJOR,
@@ -235,6 +238,7 @@ fn base_features(physical: Option<&Physical>) -> vk::PhysicalDeviceFeatures {
     vk::PhysicalDeviceFeatures::default()
         .robust_buffer_access(physical.is_some())
         .dual_src_blend(physical.is_some_and(Physical::dual_src_blend))
+        .occlusion_query_precise(physical.is_some_and(Physical::counts_samples))
         .multi_draw_indirect(indirect)
         .draw_indirect_first_instance(indirect)
         .shader_int16(physical.is_some())

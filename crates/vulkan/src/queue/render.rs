@@ -168,6 +168,7 @@ pub(super) enum Work {
     Transfer(crate::device::transfer::Invocation),
     Event(crate::device::event::Invocation),
     Query(crate::device::query::Invocation),
+    Samples(crate::device::query::samples::Step),
 }
 
 impl Work {
@@ -185,6 +186,7 @@ impl Work {
                 .try_fold(0, |sum, job| match job {
                     Self::VkPass(pass) => Some(sum + pass.draw_count()),
                     Self::VkBlit(_) | Self::VkCopy(_) => Some(sum),
+                    Self::Samples(step) if !step.waits() => Some(sum),
                     _ => None,
                 })
                 .is_some_and(|draws| draws <= DRAWS)
@@ -202,6 +204,7 @@ impl Work {
             Self::Address(invocation) => invocation.belongs_to(render),
             Self::Transfer(transfer) => transfer.belongs_to(render),
             Self::Query(q) => q.belongs_to(render),
+            Self::Samples(step) => step.belongs_to(render),
             Self::Event(_) => true, // single logical queue, validated at record time
         }
     }
@@ -261,6 +264,11 @@ impl Active {
                 *flight = Flight::Own;
                 return Ok(None);
             }
+            // The passes before it do not have to be done.
+            Work::Samples(step) if !step.waits() => {
+                step.run()?;
+                return Ok(None);
+            }
             _ => {
                 if *flight != Flight::None {
                     if let Some(s) = vk_session {
@@ -282,6 +290,10 @@ impl Active {
                 Some(job) => job,
                 None => return Ok(None),
             },
+            Work::Samples(step) => {
+                step.run()?;
+                return Ok(None);
+            }
             Work::Event(event) => {
                 // The preceding job has already retired successfully. A
                 // host signal was checked on admission, so never block here.
@@ -414,7 +426,8 @@ pub(super) fn encode(
                 return Ok(true);
             };
             let is_vk = next.is_vk_fast();
-            let is_vk_xfer = vk_session.is_some() && matches!(next, Work::Transfer(_));
+            let is_vk_xfer =
+                vk_session.is_some() && matches!(next, Work::Transfer(_) | Work::Samples(_));
             cancel.check()?;
             active = Active::begin(next, &mut rest, submit_id, vk_session.as_ref(), &mut flight)?;
             if is_vk_xfer {

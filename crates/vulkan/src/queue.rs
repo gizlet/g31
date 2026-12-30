@@ -80,6 +80,7 @@ enum Op {
     Transfer(transfer::Recorded),
     Event(event::Recorded),
     Query(query::Recorded),
+    Samples(query::samples::Command),
     Secondary(Arc<Buffer>, Arc<AtomicBool>),
 }
 
@@ -232,7 +233,10 @@ impl Queue {
             return Err(Error::InvalidSync);
         }
         let _lock = self.domain.lock().unwrap();
-        let mut batch = Batch::default();
+        let mut batch = Batch {
+            session: self.vk_session.clone(),
+            ..Batch::default()
+        };
         for buffer in buffers {
             if !Arc::ptr_eq(&self.domain, &buffer.domain) || buffer.level != Level::PRIMARY {
                 return Err(Error::InvalidSync);
@@ -289,6 +293,7 @@ impl Queue {
 
 #[derive(Default)]
 struct Batch {
+    session: Option<Arc<vk_fast::Session>>,
     vertices: crate::device::graphics::VertexScratch,
     addresses: Option<Arc<address::Snapshot>>,
     layouts: layouts::Pending,
@@ -320,6 +325,8 @@ impl Batch {
         let Recording::Sealed(stream) = &data.recording else {
             return Err(Error::InvalidSync);
         };
+        // Each submission counts samples anew.
+        let mut uses = query::samples::Uses::new(self.session.as_ref());
         // Local to this recording and admission. Any intervening op,
         // even one without GPU work, breaks a run of identical gathers.
         let mut prepared = None;
@@ -368,7 +375,7 @@ impl Batch {
                     }
                 }
                 Op::VkPass(pass) => {
-                    let resolved = pass.resolve()?;
+                    let resolved = pass.resolve(Some(&mut uses))?;
                     for (image, levels, layout) in resolved.sampled_levels() {
                         for mip in levels {
                             self.layouts.apply_ref(image, mip, Some(layout), None)?;
@@ -404,6 +411,7 @@ impl Batch {
                     self.work.push(Work::Event(job));
                 }
                 Op::Query(q) => self.work.push(Work::Query(q.resolve()?)),
+                Op::Samples(q) => self.work.push(Work::Samples(q.resolve(&mut uses)?)),
                 Op::Transfer(transfer) => self.work.push(Work::Transfer(transfer.resolve()?)),
                 Op::Clear(clear) => self.work.push(Work::Clear(clear.clone())),
                 Op::Compute(dispatch) => {
@@ -531,7 +539,7 @@ impl Buffer {
         if let Recording::Sealed(stream) = &data.recording {
             let invalid = stream.iter().any(|(op, _)| match op {
                 Op::Graphics(packet) => packet.resolve_for(false).is_err(),
-                Op::VkPass(packet) => packet.resolve().is_err(),
+                Op::VkPass(packet) => packet.resolve(None).is_err(),
                 Op::VkBlit(packet) => packet.resolve().is_err(),
                 Op::VkCopy(packet) => packet.resolve().is_err(),
                 Op::Clear(_) => false,
@@ -539,6 +547,7 @@ impl Buffer {
                 Op::Address(packet) => !packet.live(),
                 Op::Event(event) => !event.live(),
                 Op::Query(q) => !q.live(),
+                Op::Samples(q) => !q.live(),
                 Op::Transfer(transfer) => transfer.resolve().is_err(),
                 Op::Layout(layout) => layout.resolve().is_err(),
                 Op::Secondary(child, generation) => {
@@ -599,6 +608,16 @@ impl Buffer {
         accesses: &[g31_execution::Access],
     ) -> Result<()> {
         self.data.lock().unwrap().push(Op::Query(op), accesses)
+    }
+    pub(crate) fn samples(
+        &self,
+        command: query::samples::Command,
+        accesses: &[g31_execution::Access],
+    ) -> Result<()> {
+        self.data
+            .lock()
+            .unwrap()
+            .push(Op::Samples(command), accesses)
     }
     pub(crate) fn event(&self, operation: event::Recorded) -> Result<()> {
         self.data.lock().unwrap().push(Op::Event(operation), &[])
