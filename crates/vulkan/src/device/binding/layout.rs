@@ -329,7 +329,8 @@ pub(super) unsafe fn parse_layout(
                     return Err(UNSUPPORTED);
                 }
             } else if s.ty == Ty::COMBINED_IMAGE_SAMPLER {
-                if s.count != 1 || !s.stages.contains(Stage::FRAGMENT) || storage_buffers != 0 {
+                let draws = Stage::VERTEX | Stage::FRAGMENT;
+                if s.count != 1 || !s.stages.intersects(draws) || storage_buffers != 0 {
                     return Err(UNSUPPORTED);
                 }
                 combined_samplers += 1;

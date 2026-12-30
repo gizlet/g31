@@ -252,6 +252,9 @@ class Shader:
     def sample(self, var, uv):
         return self.op(87, ("float", 4), var.load(), uv)
 
+    def sample_level(self, var, uv, lod):
+        return self.op(88, ("float", 4), var.load(), uv, 2, self.wrap(lod, "float"))
+
     def fetch(self, var, xy, lod=0):
         image = self.op(100, "image2d", var.load())
         return self.op(95, ("float", 4), image, xy, 2, self.wrap(lod, "int"))

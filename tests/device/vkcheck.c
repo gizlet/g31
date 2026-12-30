@@ -2216,6 +2216,54 @@ static void sampled(int arg) {
     compare(t, "picture");
 }
 
+// A texture that only the vertex shader reads, or one for each stage.
+static void stage_textures(int count) {
+    const struct format *f = &formats[RGBA8];
+    struct image *t = target(f), *tex[2];
+    struct pass pass = make_pass(t, 0, 0, 0);
+    struct pipe p = PIPE(TEXTURE_VS, COLOR_FS), shaded = PIPE(TEXTURE_VS, SHADE_FS);
+    if (count == 2) p = shaded;
+    VkDescriptorType type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    VkDescriptorSetLayoutBinding b[2] = {{0, type, 1, VK_SHADER_STAGE_VERTEX_BIT, 0}, {1, type, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0}};
+    VkDescriptorSetLayoutCreateInfo c = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = count, .pBindings = b};
+    VkDescriptorSetLayout l;
+    must(vkCreateDescriptorSetLayout(dev, &c, 0, &l), "vkCreateDescriptorSetLayout");
+    VkDescriptorSet set = descriptors(l, count, type);
+    VkSamplerCreateInfo s = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+    VkSampler nearest;
+    must(vkCreateSampler(dev, &s, 0, &nearest), "vkCreateSampler");
+    p.layout = layout(l);
+    VkPipeline pipeline = build(&p, &pass);
+    begin();
+    for (int i = 0; i < count; i++) {
+        static uint8_t data[W * H][4];
+        for (int at = 0; at < W * H; at++) {
+            int x = at % W, y = at / W, dark = x < W / 2 ? 255 : 51;
+            uint8_t colors[4] = {y / CELL * 85, x / CELL * 85, 255, 255}, shades[4] = {dark, dark, dark, dark};
+            memcpy(data[at], i ? shades : colors, 4);
+        }
+        struct buffer from = buffer(sizeof data, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, data);
+        tex[i] = image(f, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1);
+        VkDescriptorImageInfo ii = {nearest, tex[i]->v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = i, .descriptorCount = 1, .descriptorType = type, .pImageInfo = &ii};
+        vkUpdateDescriptorSets(dev, 1, &w, 0, 0);
+        move(tex[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {W, H, 1}};
+        vkCmdCopyBufferToImage(cmd, from.b, tex[i]->i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        move(tex[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    enter(&pass);
+    use(pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 0, 1, &set, 0, 0);
+    vkCmdDraw(cmd, 96, 1, 0, 0);
+    leave();
+    run();
+    for (int i = 0; i < 16; i++) tint(t, i, 1);
+    for (int i = 0; i < W * H && count == 2; i++)
+        for (int k = 0; k < 4 && i % W >= W / 2; k++) t->want[i / W][i % W][k] *= 0.2f;
+    compare(t, "picture");
+}
+
 // Draws that read the depth buffer they are tested against, as soft particles do.
 static void own_depth(int arg) {
     const struct format *f = &depth_formats[arg % DEPTHS];
@@ -2745,6 +2793,8 @@ int main(int argc, char **argv) {
     for (int i = 0; i < R_WAYS; i++) add(row_uses, i, "texels-%s", row_ways[i]);
     for (int i = 0; i < ROWS; i++) add(input_formats, i, "input-%s", rows[i].name);
     for (int i = 0; i < V_WAYS; i++) add(pulled, i, "pulled-%s", pulled_ways[i]);
+    add(stage_textures, 1, "stages-vertex");
+    add(stage_textures, 2, "stages-each");
     add(many_indirect, 65, "indirect-65");
     add(many_indirect, 1500, "indirect-1500");
     add(many_indirect, 12000, "indirect-12000");

@@ -190,6 +190,24 @@ def TEXTURE_FS(s):
     s.output(("float", 4), 0).store(s.sample(t, s.input(("float", 2), 0)))
 
 
+@shader("vertex")
+def TEXTURE_VS(s):
+    """The color of each cell comes from a texture."""
+    v = s.builtin("int", VERTEX)
+    cell = v // 6
+    place(s, cell, *square(v % 6))
+    middle = s.vec(((cell % 4).to("float") + 0.5) / 4.0, ((cell // 4).to("float") + 0.5) / 4.0)
+    s.output(("float", 4), 0).store(s.sample_level(s.texture(0, 0), middle, 0.0))
+
+
+@shader("fragment")
+def SHADE_FS(s):
+    """The color of the vertices times a texture."""
+    c = s.builtin(("float", 4), FRAG_COORD)
+    shade = s.sample(s.texture(0, 1), s.vec(c.x / 64.0, c.y / 64.0))
+    s.output(("float", 4), 0).store(s.input(("float", 4), 0) * shade)
+
+
 def first_texel(s):
     return s.member(s.block("Row", ["int"], [0], PUSH), 0, "int").load()
 
