@@ -3,6 +3,7 @@
 //! unique CPU store, but never an in-flight or externally owned generation.
 mod blocks;
 mod buffer;
+mod convert;
 pub(super) mod image;
 pub(super) use buffer::{TexelCache, capture_texels, texel_extent};
 pub(super) mod copy;
@@ -156,17 +157,28 @@ impl Pixels {
             drain_retired();
             reserve().map_err(|_| OUT_OF_MEMORY)?;
         }
-        let mut bytes = Vec::new();
-        if bytes.try_reserve_exact(len).is_err() {
+        let Some(bytes) = super::untouched(len) else {
             budget.fetch_sub(len, Ordering::AcqRel);
             return Err(OUT_OF_MEMORY);
-        }
-        bytes.resize(len, 0);
+        };
         Ok(Self {
             budget: budget.clone(),
             bytes,
             written: true,
         })
+    }
+    /// What a level without alpha has before something is written to it.
+    fn make_opaque(&mut self, internal: u32) {
+        if native_bpp(internal).is_none()
+            && word_type(internal).is_none()
+            && !is_depth_format(internal)
+            && components(internal) < 4
+            && !matches!(internal, ALPHA | LUMINANCE_ALPHA)
+        {
+            for pixel in self.bytes.as_chunks_mut::<4>().0 {
+                pixel[3] = 255;
+            }
+        }
     }
 }
 impl Drop for Pixels {
@@ -364,16 +376,7 @@ fn components(format: u32) -> u32 {
 fn blank(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Pixels> {
     let mut pixels = Pixels::level(budget, size, internal)?;
     pixels.written = false;
-    if native_bpp(internal).is_none()
-        && word_type(internal).is_none()
-        && !is_depth_format(internal)
-        && components(internal) < 4
-        && !matches!(internal, ALPHA | LUMINANCE_ALPHA)
-    {
-        for pixel in pixels.bytes.as_chunks_mut::<4>().0 {
-            pixel[3] = 255;
-        }
-    }
+    pixels.make_opaque(internal);
     Ok(pixels)
 }
 #[derive(Clone)]
@@ -2446,77 +2449,6 @@ impl Rows {
             }
             return;
         }
-        if let Some(p16) = self.packed16 {
-            let mask_rgb = channels < 3;
-            let keep = channels as usize;
-            for y in 0..size[1] as usize {
-                let from = self.start + y * self.pitch;
-                let offset = 4 * ((at[1] as usize + y) * dst_width as usize + at[0] as usize);
-                let output = &mut dst[offset..offset + 4 * w];
-                // SAFETY: checked end arithmetic, caller guarantees active rows.
-                let row = unsafe {
-                    std::slice::from_raw_parts(base.cast::<u8>().add(from), self.row_bytes)
-                };
-                let pairs = row
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .zip(output.as_chunks_mut::<4>().0);
-                match p16 {
-                    UNSIGNED_SHORT_5_6_5 => {
-                        for (&p, rgba) in pairs {
-                            let v = u16::from_le_bytes(p);
-                            let r = ((v >> 11) & 0x1f) as u8;
-                            let g = ((v >> 5) & 0x3f) as u8;
-                            let b = (v & 0x1f) as u8;
-                            *rgba = [
-                                (r << 3) | (r >> 2),
-                                (g << 2) | (g >> 4),
-                                (b << 3) | (b >> 2),
-                                255,
-                            ];
-                            if mask_rgb {
-                                rgba[keep..3].fill(0);
-                            }
-                        }
-                    }
-                    UNSIGNED_SHORT_4_4_4_4 => {
-                        for (&p, rgba) in pairs {
-                            let v = u16::from_le_bytes(p);
-                            let r = ((v >> 12) & 0xf) as u8;
-                            let g = ((v >> 8) & 0xf) as u8;
-                            let b = ((v >> 4) & 0xf) as u8;
-                            let a = (v & 0xf) as u8;
-                            *rgba = [r * 17, g * 17, b * 17, a * 17];
-                            if channels < 4 {
-                                rgba[keep..3].fill(0);
-                                rgba[3] = 255;
-                            }
-                        }
-                    }
-                    _ => {
-                        for (&p, rgba) in pairs {
-                            let v = u16::from_le_bytes(p);
-                            let r = ((v >> 11) & 0x1f) as u8;
-                            let g = ((v >> 6) & 0x1f) as u8;
-                            let b = ((v >> 1) & 0x1f) as u8;
-                            let a = if (v & 1) != 0 { 255 } else { 0 };
-                            *rgba = [
-                                (r << 3) | (r >> 2),
-                                (g << 3) | (g >> 2),
-                                (b << 3) | (b >> 2),
-                                a,
-                            ];
-                            if channels < 4 {
-                                rgba[keep..3].fill(0);
-                                rgba[3] = 255;
-                            }
-                        }
-                    }
-                }
-            }
-            return;
-        }
         for y in 0..size[1] as usize {
             let from = self.start + y * self.pitch;
             let offset = 4 * ((at[1] as usize + y) * dst_width as usize + at[0] as usize);
@@ -2524,30 +2456,9 @@ impl Rows {
             // SAFETY: checked end arithmetic, caller guarantees active rows.
             let row =
                 unsafe { std::slice::from_raw_parts(base.cast::<u8>().add(from), self.row_bytes) };
-            if self.format == RED_INTEGER || (self.format == RGBA && channels == 4) {
-                output.copy_from_slice(row);
-                continue;
-            }
-            for (p, rgba) in row
-                .chunks_exact(self.row_bytes / w)
-                .zip(output.as_chunks_mut::<4>().0)
-            {
-                *rgba = match self.format {
-                    RGB => [p[0], p[1], p[2], 255],
-                    RGBA => [p[0], p[1], p[2], p[3]],
-                    BGRA => [p[2], p[1], p[0], p[3]],
-                    RED => [p[0], 0, 0, 255],
-                    ALPHA => [0, 0, 0, p[0]],
-                    LUMINANCE => [p[0], p[0], p[0], 255],
-                    LUMINANCE_ALPHA => [p[0], p[0], p[0], p[1]],
-                    _ => [p[0], p[1], 0, 255],
-                };
-                // Legacy ES samples already have their specified RGBA
-                // swizzle. Channel count alone would confuse LA with RG.
-                if channels < 4 && !legacy_color(self.format) {
-                    rgba[channels as usize..3].fill(0);
-                    rgba[3] = 255;
-                }
+            match self.packed16 {
+                Some(ty) => convert::packed(ty, channels, row, output),
+                None => convert::bytes(self.format, channels, row, output),
             }
         }
     }
@@ -4196,23 +4107,9 @@ fn shrink(source: &Level) -> Result<Arc<Level>> {
                 }
             }
         } else {
-            for y in 0..nh {
-                let r0 = y * 2 * row_stride;
-                let r1 = r0 + row_stride;
-                for x in 0..nw {
-                    let i00 = r0 + x * 8;
-                    let i01 = i00 + 4;
-                    let i10 = r1 + x * 8;
-                    let i11 = i10 + 4;
-                    let o = (y * nw + x) * 4;
-                    for c in 0..4 {
-                        let sum = u32::from(src[i00 + c])
-                            + u32::from(src[i01 + c])
-                            + u32::from(src[i10 + c])
-                            + u32::from(src[i11 + c]);
-                        out[o + c] = ((sum + 2) >> 2) as u8;
-                    }
-                }
+            for (out, rows) in out.chunks_exact_mut(4 * nw).zip(src.chunks_exact(8 * w)) {
+                let (above, below) = rows.split_at(row_stride);
+                convert::halve(above, below, out);
             }
         }
         return Ok(Arc::new(Level::new(

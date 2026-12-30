@@ -34,6 +34,20 @@ impl std::hash::Hasher for U32Hasher {
         self.0 ^ (self.0 >> 32)
     }
 }
+/// Zeros that take up memory only once something else is written there.
+pub(in crate::gl) fn untouched(n: usize) -> Option<Vec<u8>> {
+    let layout = std::alloc::Layout::array::<u8>(n).ok()?;
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    // SAFETY: the layout has a size. A vector may own what the allocator of the
+    // program gives out for as many bytes as the vector has room for.
+    unsafe {
+        let bytes = std::alloc::alloc_zeroed(layout);
+        (!bytes.is_null()).then(|| Vec::from_raw_parts(bytes, n, n))
+    }
+}
+
 pub(in crate::gl) type U32BuildHasher = std::hash::BuildHasherDefault<U32Hasher>;
 pub(in crate::gl) type FastMap<V> = std::collections::HashMap<u32, V, U32BuildHasher>;
 

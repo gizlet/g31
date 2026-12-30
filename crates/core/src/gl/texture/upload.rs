@@ -125,22 +125,24 @@ impl Input<'_> {
         }
     }
 }
-/// Storage for a new level. Passes in flight keep the levels that they
-/// sample, so it can take their end to make room.
-fn blank_level(
+/// Storage for a new level, all zeros. Passes in flight keep the levels that
+/// they sample, so it can take their end to make room.
+fn new_level(
     c: &mut Binding,
     budget: &Arc<AtomicUsize>,
     size: [u32; 2],
     internal: u32,
 ) -> Result<Pixels> {
-    match blank(budget, size, internal) {
+    let mut pixels = match Pixels::level(budget, size, internal) {
         Err(OUT_OF_MEMORY) if vertex::handoff::pending(c) => {
             vertex::handoff::join(c)?;
-            blank(budget, size, internal)
+            Pixels::level(budget, size, internal)
         }
         result => result,
     }
-    .map_err(|_| legacy::upload_oom(c))
+    .map_err(|_| legacy::upload_oom(c))?;
+    pixels.written = false;
+    Ok(pixels)
 }
 pub(super) unsafe extern "C" fn image(
     target: u32,
@@ -300,13 +302,14 @@ pub(super) unsafe extern "C" fn image(
                 if same_existing {
                     return Ok(());
                 }
-                let mut bytes = blank_level(c, &budget, size, internal)?;
+                let mut bytes = new_level(c, &budget, size, internal)?;
                 if unpacked_non_null {
                     bytes.written = true;
                     SMALL_TEX_SCRATCH.with_borrow(|scratch| {
                         bytes.bytes.copy_from_slice(&scratch[..pixel_len]);
                     });
                 } else {
+                    bytes.make_opaque(internal);
                     framebuffer::before_orphan(c, &slot_arc, Some(level))?;
                 }
                 let image = Arc::new(Level::new(size, internal, Source::Owned(bytes)));
@@ -339,7 +342,7 @@ pub(super) unsafe extern "C" fn image(
                 return Ok(());
             }
         }
-        let mut bytes = blank_level(c, &budget, size, internal)?;
+        let mut bytes = new_level(c, &budget, size, internal)?;
         if is_depth {
             if !src.is_null() {
                 bytes.written = true;
@@ -387,6 +390,9 @@ pub(super) unsafe extern "C" fn image(
                 }
                 Ok(())
             })?;
+        }
+        if !bytes.written {
+            bytes.make_opaque(internal);
         }
         let signed = rgtc.is_some() && ty == 0x1400;
         let source = if let Some(spec) = rgtc {
@@ -1052,7 +1058,8 @@ fn patch_level(
             return Err(INVALID_VALUE);
         }
         if Arc::strong_count(old) > 1 {
-            let mut replacement = blank(&store.budget, full, old.internal)?;
+            // All of it gets new texels here.
+            let mut replacement = Pixels::level(&store.budget, full, old.internal)?;
             if size != full {
                 replacement.bytes.copy_from_slice(&store.bytes);
             }
@@ -1266,9 +1273,11 @@ pub(super) unsafe extern "C" fn image_3d(
         let mut layers = Vec::with_capacity(layers_n);
         vertex::unpack(c, src.expose_provenance(), total_span, |source| {
             for layer in 0..layers_n {
-                let mut bytes = blank(&budget, size, internal)?;
-                if !source.is_null() {
-                    bytes.written = true;
+                let mut bytes = Pixels::level(&budget, size, internal)?;
+                if source.is_null() {
+                    bytes.written = false;
+                    bytes.make_opaque(internal);
+                } else {
                     // SAFETY: total_span covers all `layers_n` consecutive slices.
                     unsafe {
                         let layer_ptr = source.cast::<u8>().add(layer * slice_bytes).cast();
@@ -1351,8 +1360,7 @@ pub(super) unsafe extern "C" fn sub_3d(
                 return Err(INVALID_VALUE);
             }
             for i in 0..d {
-                let mut copy = blank(&budget, full, internal)?;
-                copy.written = true;
+                let mut copy = Pixels::level(&budget, full, internal)?;
                 if let Source::Owned(prev) = &new_layers[z0 + i].source {
                     copy.bytes.copy_from_slice(&prev.bytes);
                 }

@@ -1404,6 +1404,14 @@ alpha, and 32 bits otherwise. The swizzle of the descriptor puts the channels
 in their places. The GPU then reads a half or a quarter as much, and the
 picture stays the same. Textures in sRGB always have 32 bits.
 
+Loading a texture is work for the CPU alone, and memory is what it waits for
+most. The [conversions](../crates/core/src/gl/texture/convert.rs) have a loop of
+their own for each layout, which the compiler turns into vector instructions.
+The upload goes through the rows of host memory in their order and writes
+sixteen of them at once, also in order. Tile by tile it would take four times
+as long, because each row of a tile lies in another page. Host memory that a
+level fills completely is not cleared before.
+
 The GPU upload reserves the page-rounded bytes of the descriptor and all
 padded mip levels against the shared texture budget. Rebinding a sampler
 keeps that source alive and charges the new descriptor separately.

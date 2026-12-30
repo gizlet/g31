@@ -162,121 +162,81 @@ fn pack(
         tail = next;
         let word = |v: u32| (v as u16).to_le_bytes();
         match packing {
-            Packing::RGBA8 => {}
-            Packing::RED | Packing::GRAY => pack_narrow(&l, src, width, pixels, |v| [v as u8])?,
+            Packing::RGBA8 => pack_level(&l, src, width, pixels, u32::to_le_bytes)?,
+            Packing::RED | Packing::GRAY => pack_level(&l, src, width, pixels, |v| [v as u8])?,
             Packing::BLACK | Packing::WHITE => {
-                pack_narrow(&l, src, width, pixels, |v| [(v >> 24) as u8])?;
+                pack_level(&l, src, width, pixels, |v| [(v >> 24) as u8])?;
             }
-            Packing::RED_GREEN => pack_narrow(&l, src, width, pixels, word)?,
-            Packing::GRAY_ALPHA => pack_narrow(&l, src, width, pixels, |v| {
+            Packing::RED_GREEN => pack_level(&l, src, width, pixels, word)?,
+            Packing::GRAY_ALPHA => pack_level(&l, src, width, pixels, |v| {
                 word(v & 0x00ff | v >> 16 & 0xff00)
             })?,
-            Packing::RGB565 => pack_narrow(&l, src, width, pixels, |v| {
+            Packing::RGB565 => pack_level(&l, src, width, pixels, |v| {
                 word(v << 8 & 0xf800 | v >> 5 & 0x07e0 | v >> 19 & 0x001f)
             })?,
-            Packing::RGBA4 => pack_narrow(&l, src, width, pixels, |v| {
+            Packing::RGBA4 => pack_level(&l, src, width, pixels, |v| {
                 word(v << 8 & 0xf000 | v >> 4 & 0x0f00 | v >> 16 & 0x00f0 | v >> 28)
             })?,
-            Packing::RGB5A1 => pack_narrow(&l, src, width, pixels, |v| {
+            Packing::RGB5A1 => pack_level(&l, src, width, pixels, |v| {
                 word(v >> 3 & 0x001f | v >> 6 & 0x03e0 | v >> 9 & 0x7c00 | v >> 16 & 0x8000)
             })?,
             _ => return Err(invalid("no conversion to these texels")),
-        }
-        if packing != Packing::RGBA8 {
-            continue;
-        }
-        // Four adjacent physical texels form a 2x2 square, ordered
-        // top left, top right, bottom right, bottom left. Derive each
-        // square's location from the v7 layout once per mip.
-        let layout = Layout::UTiled { pitch: 64 };
-        let row = l.row as usize;
-        let cols = l.pitch as usize / 64;
-        let mut squares = [0; 64];
-        for y in (0..16).step_by(2) {
-            for x in (0..16).step_by(2) {
-                let at = layout
-                    .offset([16, 16], 4, [x, y])
-                    .map_err(io::Error::other)?;
-                squares[at as usize / 16] = y as usize * row + x as usize * 4;
-            }
-        }
-        // Write one complete destination tile in increasing address
-        // order. Read only visible source bytes in a partial edge tile.
-        for (j, tile) in pixels.as_chunks_mut::<1024>().0.iter_mut().enumerate() {
-            let x = j % cols * 64;
-            let y = j / cols * 16;
-            let base = y * row + x;
-            if x + 64 <= row && y + 16 <= l.rows as usize {
-                for (dst, &start) in tile.as_chunks_mut::<16>().0.iter_mut().zip(&squares) {
-                    let p = base + start;
-                    dst[..8].copy_from_slice(&src[p..p + 8]);
-                    let q = p + row;
-                    dst[8..12].copy_from_slice(&src[q + 4..q + 8]);
-                    dst[12..].copy_from_slice(&src[q..q + 4]);
-                }
-            } else {
-                tile.fill(0);
-                for dy in 0..(l.rows as usize - y).min(16) {
-                    for dx in 0..((row - x) / 4).min(16) {
-                        let p = base + dy * row + 4 * dx;
-                        let at = layout
-                            .offset([16, 16], 4, [dx as u32, dy as u32])
-                            .map_err(io::Error::other)? as usize;
-                        tile[at..at + 4].copy_from_slice(&src[p..p + 4]);
-                    }
-                }
-            }
         }
     }
     Ok(())
 }
 
 /// One level with `N` bytes for each texel, from RGBA8 texels as numbers.
-fn pack_narrow<const N: usize>(
+///
+/// It takes the source row by row and writes sixteen of them at once, both in
+/// the order of the addresses. A tile at a time would look for each row of it
+/// in another place, which takes the CPU four times as long.
+fn pack_level<const N: usize>(
     l: &upload::Level,
     src: &[u8],
     width: usize,
     pixels: &mut [u8],
     texel: impl Fn(u32) -> [u8; N],
 ) -> io::Result<()> {
-    let height = l.rows as usize;
     let cols = l.pitch as usize / (16 * N);
-    // The first texel of each 2x2 square of a tile, in the order of their
-    // places in memory.
+    // Four texels that follow each other in memory are a square: top left, top
+    // right, bottom right, bottom left. This is where the squares of each two
+    // rows of a tile go.
     let layout = Layout::UTiled { pitch: 64 };
-    let mut squares = [(0, 0); 64];
-    for y in (0..16).step_by(2) {
-        for x in (0..16).step_by(2) {
-            let at = layout
-                .offset([16, 16], 4, [x, y])
-                .map_err(io::Error::other)?;
-            squares[at as usize / 16] = (x as usize, y as usize);
+    let mut places = [[0; 8]; 8];
+    for (y, places) in (0..).step_by(2).zip(&mut places) {
+        for (x, place) in (0..).step_by(2).zip(places) {
+            let at = layout.offset([16, 16], 4, [x, y]);
+            *place = at.map_err(io::Error::other)? as usize / 16;
         }
     }
-    let src = src.as_chunks::<4>().0;
-    let load = |at: usize| texel(u32::from_le_bytes(src[at]));
-    for (j, tile) in pixels.chunks_exact_mut(256 * N).enumerate() {
-        let (left, top) = (j % cols * 16, j / cols * 16);
-        let whole = left + 16 <= width && top + 16 <= height;
-        let texels = tile.as_chunks_mut::<N>().0.as_chunks_mut::<4>().0;
-        for (square, &(x, y)) in texels.iter_mut().zip(&squares) {
-            let (x, y) = (left + x, top + y);
-            if whole {
-                let at = y * width + x;
-                let below = at + width;
-                *square = [load(at), load(at + 1), load(below + 1), load(below)];
-                continue;
-            }
-            // The edge of the level can go through the tile.
-            let corners = [(x, y), (x + 1, y), (x + 1, y + 1), (x, y + 1)];
-            *square = corners.map(|(x, y)| {
-                if x < width && y < height {
-                    load(y * width + x)
-                } else {
-                    [0; N]
+    // What lies behind the edges of the level is zero.
+    let mut rows = vec![[0; N]; 2 * 16 * cols];
+    let (above, below) = rows.split_at_mut(16 * cols);
+    let mut tiles = vec![[[[0; N]; 4]; 64]; cols];
+    let mut lines = src.chunks_exact(4 * width);
+    for out in pixels.chunks_exact_mut(256 * N * cols) {
+        for places in &places {
+            for row in [&mut *above, &mut *below] {
+                let Some(line) = lines.next() else {
+                    row.fill([0; N]);
+                    continue;
+                };
+                for (to, v) in row.iter_mut().zip(line.as_chunks::<4>().0) {
+                    *to = texel(u32::from_le_bytes(*v));
                 }
-            });
+            }
+            let rows = above.as_chunks::<16>().0.iter();
+            let rows = rows.zip(below.as_chunks::<16>().0);
+            for ((above, below), tile) in rows.zip(&mut tiles) {
+                let pairs = above.as_chunks::<2>().0.iter();
+                let pairs = pairs.zip(below.as_chunks::<2>().0);
+                for ((&[a, b], &[d, c]), &place) in pairs.zip(places) {
+                    tile[place & 63] = [a, b, c, d];
+                }
+            }
         }
+        out.copy_from_slice(tiles.as_flattened().as_flattened().as_flattened());
     }
     Ok(())
 }
