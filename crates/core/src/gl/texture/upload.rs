@@ -62,7 +62,7 @@ impl Upload {
                     .at_mut_for_slot(*i, Arc::as_ptr(&slot) as usize)?
                     .replace(image.clone());
                 let old_cached = tex.cached_sample.take();
-                let old_chain = tex.chain.take();
+                let old_chain = tex.touch();
                 let old_spare = if *i == 0 {
                     tex.dynamic_spare.take()
                 } else {
@@ -101,13 +101,14 @@ impl Upload {
                 let ty = if *half_float { HALF_FLOAT } else { U8 };
                 let rows = Unpack::default().rows(*size, RGBA, ty)?;
                 let input = Input::Saved(&data.bytes, *signed);
-                patch(c, *target, *i, *at, *size, rows, input)
+                let slot = c.textures.image_target(*target)?.clone();
+                patch(c, &slot, *i, *at, *size, rows, input)
             }
         }
     }
 }
 
-enum Input<'a> {
+pub(super) enum Input<'a> {
     Client(*const c_void, bool),
     Saved(&'a [u8], bool),
 }
@@ -127,7 +128,7 @@ impl Input<'_> {
 }
 /// Storage for a new level, all zeros. Passes in flight keep the levels that
 /// they sample, so it can take their end to make room.
-fn new_level(
+pub(super) fn new_level(
     c: &mut Binding,
     budget: &Arc<AtomicUsize>,
     size: [u32; 2],
@@ -144,26 +145,21 @@ fn new_level(
     pixels.written = false;
     Ok(pixels)
 }
-pub(super) unsafe extern "C" fn image(
-    target: u32,
-    level: i32,
-    internal: i32,
-    w: i32,
-    h: i32,
-    border: i32,
-    format: u32,
-    ty: u32,
-    src: *const c_void,
-) {
-    current(|c| {
-        if c.legacy.in_begin() {
-            return Err(INVALID_OPERATION);
-        }
-        let slot = c.textures.image_target(target)?.clone();
-        if !(0..=14).contains(&level) || border != 0 || w > 16384 >> level || h > 16384 >> level {
-            return Err(INVALID_VALUE);
-        }
-        let asked = internal as u32;
+/// What texels of the client make of a level.
+#[derive(Clone, Copy)]
+pub(super) struct Definition {
+    pub internal: u32,
+    /// Blocks that the driver makes of them.
+    pub rgtc: Option<blocks::Spec>,
+    pub depth: bool,
+    /// Texels that stay as they are.
+    raw: bool,
+    half: bool,
+}
+
+impl Definition {
+    /// Whether these texels fit to the format.
+    pub fn new(c: &Binding, asked: u32, format: u32, ty: u32, src: *const c_void) -> Result<Self> {
         let internal = kept_as(c.client, asked);
         if internal != asked && format != BGRA {
             return Err(INVALID_OPERATION);
@@ -218,6 +214,78 @@ pub(super) unsafe extern "C" fn image(
         {
             return Err(INVALID_OPERATION);
         }
+        Ok(Self {
+            internal,
+            rgtc,
+            depth: is_depth,
+            raw: is_ext,
+            half: is_half,
+        })
+    }
+
+    pub fn rows(self, unpack: Unpack, size: [u32; 2], format: u32, ty: u32) -> Result<Rows> {
+        if self.depth {
+            unpack.depth_rows(size, format, ty)
+        } else if self.raw {
+            unpack.raw_rows(size, self.internal, format, ty)
+        } else {
+            unpack.rows(size, format, ty)
+        }
+    }
+
+    /// SAFETY: the same as for `Rows::copy`.
+    pub unsafe fn copy(
+        self,
+        rows: &Rows,
+        source: *const c_void,
+        size: [u32; 2],
+        ty: u32,
+        out: &mut [u8],
+    ) {
+        // SAFETY: the caller provides the rows.
+        unsafe {
+            if self.depth {
+                rows.copy_depth(source, size, ty, out, [0; 2], size[0]);
+            } else {
+                rows.copy(
+                    source,
+                    size,
+                    out,
+                    [0; 2],
+                    size[0],
+                    components(self.internal),
+                );
+            }
+        }
+    }
+}
+
+pub(super) unsafe extern "C" fn image(
+    target: u32,
+    level: i32,
+    internal: i32,
+    w: i32,
+    h: i32,
+    border: i32,
+    format: u32,
+    ty: u32,
+    src: *const c_void,
+) {
+    current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        let slot = c.textures.image_target(target)?.clone();
+        if !(0..=14).contains(&level) || border != 0 || w > 16384 >> level || h > 16384 >> level {
+            return Err(INVALID_VALUE);
+        }
+        let Definition {
+            internal,
+            rgtc,
+            depth: is_depth,
+            raw: is_ext,
+            half: is_half,
+        } = Definition::new(c, internal as u32, format, ty, src)?;
         let size = extent(w, h)?;
         if is_face(target) && w != h {
             return Err(INVALID_VALUE);
@@ -321,7 +389,7 @@ pub(super) unsafe extern "C" fn image(
                     .at_mut_for_slot(level, Arc::as_ptr(&slot_arc) as usize)?
                     .replace(image);
                 let old_cached = tex.cached_sample.take();
-                let old_chain = tex.chain.take();
+                let old_chain = tex.touch();
                 let old_spare = if level == 0 {
                     tex.dynamic_spare.take()
                 } else {
@@ -441,7 +509,9 @@ pub(super) unsafe extern "C" fn sub(
         let size = extent(w, h)?;
         let at = [x as u32, y as u32];
         if matches!(format, DEPTH_COMPONENT | DEPTH_STENCIL) && !legacy::recording_upload(c) {
-            return depth_sub(c, target, level, at, size, format, ty, src);
+            let rows = c.textures.unpack.depth_rows(size, format, ty)?;
+            let slot = c.textures.image_target(target)?.clone();
+            return depth_sub(c, &slot, level, at, size, rows, ty, src);
         }
         if matches!(format, RED_INTEGER | RGBA_INTEGER)
             && (c.client != Client::Es
@@ -463,7 +533,9 @@ pub(super) unsafe extern "C" fn sub(
             .filter(|&internal| !recording && is_extended_format(internal));
         if let Some(internal) = raw {
             let rows = c.textures.unpack.raw_rows(size, internal, format, ty)?;
-            return patch(c, target, level, at, size, rows, Input::Client(src, false));
+            let slot = c.textures.image_target(target)?.clone();
+            let input = Input::Client(src, false);
+            return patch(c, &slot, level, at, size, rows, input);
         }
         let signed = ty == 0x1400 && c.client == Client::Desktop;
         let rows = c
@@ -498,7 +570,9 @@ pub(super) unsafe extern "C" fn sub(
                 })),
             );
         }
-        patch(c, target, level, at, size, rows, Input::Client(src, signed))
+        let slot = c.textures.image_target(target)?.clone();
+        let input = Input::Client(src, signed);
+        patch(c, &slot, level, at, size, rows, input)
     })
 }
 
@@ -508,22 +582,20 @@ pub(super) unsafe extern "C" fn sub(
 /// already became a GPU depth plane is patched in that plane, or replaced
 /// by a linear one when the plane is AFBC or still referenced by a draw.
 #[allow(clippy::too_many_arguments)]
-fn depth_sub(
+pub(super) fn depth_sub(
     c: &mut Binding,
-    target: u32,
+    slot: &Slot,
     level: i32,
     at: [u32; 2],
     size: [u32; 2],
-    format: u32,
+    rows: Rows,
     ty: u32,
     src: *const c_void,
 ) -> Result<()> {
-    let rows = c.textures.unpack.depth_rows(size, format, ty)?;
-    let slot = c.textures.image_target(target)?.clone();
     {
-        let tex = lock(&slot);
+        let tex = lock(slot);
         let old = tex.at(level as usize).ok_or(INVALID_OPERATION)?;
-        if !is_depth_format(old.internal) || !depth_type_matches(old.internal, format, ty) {
+        if !is_depth_format(old.internal) || !depth_type_matches(old.internal, rows.format, ty) {
             return Err(INVALID_OPERATION);
         }
         if (0..2).any(|i| {
@@ -537,7 +609,7 @@ fn depth_sub(
     if size.contains(&0) {
         return Ok(());
     }
-    framebuffer::before_update(c, &slot, level)?;
+    framebuffer::before_update(c, slot, level)?;
     let budget = lock(&c.objects).textures.budget.clone();
     let mut data = Pixels::new(&budget, size)?;
     vertex::unpack(c, src.expose_provenance(), rows.span, |source| {
@@ -549,9 +621,9 @@ fn depth_sub(
         unsafe { rows.copy_depth(source, size, ty, &mut data.bytes, [0; 2], size[0]) };
         Ok(())
     })?;
-    let mut tex = lock(&slot);
+    let mut tex = lock(slot);
     let old = tex
-        .at_mut_for_slot(level, Arc::as_ptr(&slot) as usize)?
+        .at_mut_for_slot(level, Arc::as_ptr(slot) as usize)?
         .as_mut()
         .ok_or(INVALID_OPERATION)?;
     let full = old.size;
@@ -574,7 +646,7 @@ fn depth_sub(
             let to = 4 * ((at[1] as usize + y) * full[0] as usize + at[0] as usize);
             store.bytes[to..to + w].copy_from_slice(&data.bytes[y * w..(y + 1) * w]);
         }
-        tex.chain = None;
+        tex.touch();
         return Ok(());
     }
     let Source::Rendered(plane) = &old.source else {
@@ -608,7 +680,7 @@ fn depth_sub(
         }
         plane.write_linear_rect(at, size, &data.bytes)?;
         publish(&plane);
-        tex.chain = None;
+        tex.touch();
         return Ok(());
     }
     drop(tex);
@@ -636,7 +708,7 @@ fn depth_sub(
     }
     replacement.write_linear_rect(at, size, &data.bytes)?;
     publish(&replacement);
-    let mut tex = lock(&slot);
+    let mut tex = lock(slot);
     let dest = tex.at_mut(level)?;
     if dest.as_ref().is_none_or(|v| !Arc::ptr_eq(v, &previous)) {
         return Err(INVALID_OPERATION);
@@ -646,7 +718,7 @@ fn depth_sub(
         previous.internal,
         Source::Rendered(replacement),
     )));
-    tex.chain = None;
+    tex.touch();
     drop(tex);
     framebuffer::invalidate_completeness();
     Ok(())
@@ -684,7 +756,7 @@ fn let_go(c: &mut Binding, slot: &Slot, level: i32) -> Result<bool> {
         return Ok(false);
     }
     tex.cached_sample = None;
-    tex.chain = None;
+    tex.touch();
     c.textures.forget_samples(slot);
     let Some(shared) = tex.at(level as usize).filter(|l| !free(l)).cloned() else {
         return Ok(false);
@@ -751,7 +823,7 @@ fn move_by_draw(c: &mut Binding, slot: &Slot, level: i32) -> Result<bool> {
         tex.plane_budget = Some(pixels.budget.clone());
         tex.level = Some(new);
         tex.cached_sample = None;
-        tex.chain = None;
+        tex.touch();
         drop(tex);
         bump_slot_mutation(Arc::as_ptr(slot) as usize);
         framebuffer::invalidate_completeness();
@@ -842,25 +914,25 @@ fn patch_by_draw(
     let texels = Arc::new(Level::new(size, internal, Source::Owned(data)));
     let sample = Sample::from_inner(plain_sample(texels, false));
     framebuffer::record_patch(c, slot, level, sample, at, size)?;
-    lock(slot).chain = None;
+    lock(slot).touch();
     bump_slot_mutation(Arc::as_ptr(slot) as usize);
     Ok(true)
 }
 
-fn patch(
+pub(super) fn patch(
     c: &mut Binding,
-    target: u32,
+    slot: &Slot,
     level: i32,
     at: [u32; 2],
     size: [u32; 2],
     rows: Rows,
     input: Input<'_>,
 ) -> Result<()> {
-    match patch_level(c, target, level, at, size, &rows, &input) {
+    match patch_level(c, slot, level, at, size, &rows, &input) {
         // Passes in flight keep what they sample, also if it has been replaced.
         Err(OUT_OF_MEMORY) if vertex::handoff::pending(c) => {
             vertex::handoff::join(c)?;
-            patch_level(c, target, level, at, size, &rows, &input)
+            patch_level(c, slot, level, at, size, &rows, &input)
         }
         result => result,
     }
@@ -868,31 +940,30 @@ fn patch(
 
 fn patch_level(
     c: &mut Binding,
-    target: u32,
+    slot: &Slot,
     level: i32,
     at: [u32; 2],
     size: [u32; 2],
     rows: &Rows,
     input: &Input<'_>,
 ) -> Result<()> {
-    let slot = c.textures.image_target(target)?.clone();
-    if patch_by_draw(c, &slot, level, at, size, rows, input)? {
+    if patch_by_draw(c, slot, level, at, size, rows, input)? {
         return Ok(());
     }
-    framebuffer::before_update(c, &slot, level)?;
+    framebuffer::before_update(c, slot, level)?;
     let budget = lock(&c.objects).textures.budget.clone();
-    let drawn = lock(&slot).has_been_drawn(level as usize);
-    let whole = info(&slot, level).is_none_or(|(full, _)| full == size);
+    let drawn = lock(slot).has_been_drawn(level as usize);
+    let whole = info(slot, level).is_none_or(|(full, _)| full == size);
     if !whole
-        && let_go(c, &slot, level)?
-        && move_by_draw(c, &slot, level)?
-        && patch_by_draw(c, &slot, level, at, size, rows, input)?
+        && let_go(c, slot, level)?
+        && move_by_draw(c, slot, level)?
+        && patch_by_draw(c, slot, level, at, size, rows, input)?
     {
         return Ok(());
     }
-    let mut tex = lock(&slot);
+    let mut tex = lock(slot);
     let old = tex
-        .at_mut_for_slot(level, Arc::as_ptr(&slot) as usize)?
+        .at_mut_for_slot(level, Arc::as_ptr(slot) as usize)?
         .as_mut()
         .ok_or(INVALID_OPERATION)?;
     let raw_matches = match rows.raw {
@@ -926,7 +997,7 @@ fn patch_level(
             Ok(())
         })?;
         blocks::rgtc::update(old, at, size, data, signed)?;
-        tex.chain = None;
+        tex.touch();
         return Ok(());
     }
     if signed {
@@ -1073,7 +1144,7 @@ fn patch_level(
                 Err(INVALID_OPERATION)
             };
             if write_res.is_ok() {
-                let mut tex = lock(&slot);
+                let mut tex = lock(slot);
                 let cur_ok = tex
                     .at(level as usize)
                     .is_some_and(|cur| Arc::ptr_eq(cur, &previous));
@@ -1081,10 +1152,10 @@ fn patch_level(
                     if using_spare {
                         let spare = spare_ready.unwrap();
                         tex.dynamic_spare = Some(previous);
-                        *tex.at_mut_for_slot(level, Arc::as_ptr(&slot) as usize)? = Some(spare);
+                        *tex.at_mut_for_slot(level, Arc::as_ptr(slot) as usize)? = Some(spare);
                         tex.cached_sample = None;
                     }
-                    tex.chain = None;
+                    tex.touch();
                     return Ok(());
                 }
             }
@@ -1108,7 +1179,7 @@ fn patch_level(
             }
             _ => true,
         };
-        let mut tex = lock(&slot);
+        let mut tex = lock(slot);
         let current = tex.at(level as usize).ok_or(INVALID_OPERATION)?;
         if !Arc::ptr_eq(current, &previous) {
             return Err(INVALID_OPERATION);
@@ -1126,7 +1197,7 @@ fn patch_level(
                 unreachable!()
             };
             update(existing)?;
-            tex.chain = None;
+            tex.touch();
             return Ok(());
         }
         drop(tex);
@@ -1149,8 +1220,8 @@ fn patch_level(
             }
         }
         update(&replacement)?;
-        let mut tex = lock(&slot);
-        let dest = tex.at_mut_for_slot(level, Arc::as_ptr(&slot) as usize)?;
+        let mut tex = lock(slot);
+        let dest = tex.at_mut_for_slot(level, Arc::as_ptr(slot) as usize)?;
         if dest.as_ref().is_none_or(|v| !Arc::ptr_eq(v, &previous)) {
             return Err(INVALID_OPERATION);
         }
@@ -1163,7 +1234,7 @@ fn patch_level(
             tex.dynamic_spare = Some(previous);
         }
         tex.cached_sample = None;
-        tex.chain = None;
+        tex.touch();
         drop(tex);
         framebuffer::invalidate_completeness();
         return Ok(());
@@ -1206,6 +1277,7 @@ fn patch_level(
         tex.sub_updates = tex.sub_updates.saturating_add(1);
     }
     let promote_dynamic = tex.sub_updates >= 2
+        && tex.place == Place::Alone
         && level == 0
         && tex.higher[0].is_none()
         && tex.level.as_ref().is_some_and(|l| {
@@ -1234,22 +1306,22 @@ fn patch_level(
                 Source::Rendered(plane),
             )));
             tex.cached_sample = None;
-            bump_slot_mutation(Arc::as_ptr(&slot) as usize);
+            bump_slot_mutation(Arc::as_ptr(slot) as usize);
         }
     }
-    tex.chain = None;
+    tex.touch();
     Ok(())
 }
 
 impl Unpack {
-    fn slices(
+    /// The rows of several images behind each other. Returns those of the first
+    /// one, how far it is from one to the next, and where the last one ends.
+    pub(super) fn slices(
         self,
+        rows: Rows,
         size: [u32; 2],
         depth: usize,
-        format: u32,
-        ty: u32,
     ) -> Result<(Rows, usize, usize)> {
-        let mut rows = self.rows(size, format, ty)?;
         if size.contains(&0) || depth == 0 {
             return Ok((rows, 0, 0));
         }
@@ -1266,250 +1338,6 @@ impl Unpack {
             .and_then(|v| v.checked_add(rows.span))
             .filter(|&v| v <= isize::MAX as usize)
             .ok_or(INVALID_VALUE)?;
-        rows.start += skip;
-        Ok((rows, pitch, total))
+        Ok((rows.behind(skip), pitch, total))
     }
-}
-
-pub(super) extern "C" fn storage_3d(
-    target: u32,
-    levels: i32,
-    internal: u32,
-    w: i32,
-    h: i32,
-    d: i32,
-) {
-    current(|c| {
-        if c.legacy.in_begin() {
-            return Err(INVALID_OPERATION);
-        }
-        if !matches!(target, TEXTURE_3D | TEXTURE_2D_ARRAY) {
-            return Err(INVALID_ENUM);
-        }
-        if w <= 0 || h <= 0 || d <= 0 || levels <= 0 {
-            return Err(INVALID_VALUE);
-        }
-        if levels != 1 {
-            return Err(INVALID_OPERATION);
-        }
-        let internal = kept_as(c.client, internal);
-        if !matches!(
-            internal,
-            R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8 | RG16F | RGBA16F
-        ) {
-            return Err(INVALID_ENUM);
-        }
-        let volume = target == TEXTURE_3D;
-        if (volume && w.max(h).max(d) > MAX_3D) || (!volume && d > MAX_LAYERS) {
-            return Err(INVALID_VALUE);
-        }
-        let size = extent(w, h)?;
-        let budget = lock(&c.objects).textures.budget.clone();
-        let mut texture = lock(c.textures.sampling_target(target)?);
-        if texture.immutable || texture.name == 0 {
-            return Err(INVALID_OPERATION);
-        }
-        let mut layers = Vec::with_capacity(d as usize);
-        for _ in 0..d {
-            layers.push(Arc::new(Level::new(
-                size,
-                internal,
-                Source::Owned(blank(&budget, size, internal)?),
-            )));
-        }
-        texture.array_layers = Some(Arc::new(ArrayLayers {
-            volume,
-            size,
-            internal,
-            layers,
-            gpu: Mutex::default(),
-        }));
-        texture.immutable = true;
-        Ok(())
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) unsafe extern "C" fn image_3d(
-    target: u32,
-    level: i32,
-    internal: i32,
-    w: i32,
-    h: i32,
-    depth: i32,
-    border: i32,
-    format: u32,
-    ty: u32,
-    src: *const c_void,
-) {
-    current(|c| {
-        if c.legacy.in_begin() {
-            return Err(INVALID_OPERATION);
-        }
-        if !matches!(target, TEXTURE_2D_ARRAY | TEXTURE_3D) {
-            return Err(INVALID_ENUM);
-        }
-        let slot = c.textures.sampling_target(target)?.clone();
-        let volume = target == TEXTURE_3D;
-        if !(0..=14).contains(&level)
-            || border != 0
-            || depth < 0
-            || (volume && w.max(h).max(depth) > MAX_3D >> level)
-            || (!volume && depth > MAX_LAYERS)
-            || w > 16384 >> level
-            || h > 16384 >> level
-        {
-            return Err(INVALID_VALUE);
-        }
-        let asked = internal as u32;
-        let internal = kept_as(c.client, asked);
-        if internal != asked && format != BGRA {
-            return Err(INVALID_OPERATION);
-        }
-        let is_half = half_float_bpp(internal).is_some();
-        if is_half != matches!(ty, HALF_FLOAT | FLOAT) {
-            return Err(INVALID_OPERATION);
-        }
-        let accepted = matches!(
-            (internal, format),
-            (RGBA | RGBA8 | SRGB8_ALPHA8, RGBA | BGRA)
-                | (RGB | RGB8 | SRGB8, RGB)
-                | (RED | R8, RED)
-                | (RG | RG8, RG)
-                | (RG16F, RG)
-                | (RGBA16F, RGBA)
-        );
-        if !accepted {
-            return Err(INVALID_OPERATION);
-        }
-        let size = extent(w, h)?;
-        if lock(&slot).immutable || (volume && level != 0) {
-            return Err(INVALID_OPERATION);
-        }
-        if level != 0 {
-            return Ok(());
-        }
-        let layers_n = depth as usize;
-        let (rows, slice_bytes, total_span) =
-            c.textures.unpack.slices(size, layers_n, format, ty)?;
-        let budget = lock(&c.objects).textures.budget.clone();
-        let mut layers = Vec::with_capacity(layers_n);
-        vertex::unpack(c, src.expose_provenance(), total_span, |source| {
-            for layer in 0..layers_n {
-                let mut bytes = Pixels::level(&budget, size, internal)?;
-                if source.is_null() {
-                    bytes.written = false;
-                    bytes.make_opaque(internal);
-                } else {
-                    // SAFETY: total_span covers all `layers_n` consecutive slices.
-                    unsafe {
-                        let layer_ptr = source.cast::<u8>().add(layer * slice_bytes).cast();
-                        rows.copy(
-                            layer_ptr,
-                            size,
-                            &mut bytes.bytes,
-                            [0; 2],
-                            size[0],
-                            components(internal),
-                        );
-                    }
-                }
-                layers.push(Arc::new(Level::new(size, internal, Source::Owned(bytes))));
-            }
-            Ok(())
-        })?;
-        let mut tex = lock(&slot);
-        if tex.immutable {
-            return Err(INVALID_OPERATION);
-        }
-        tex.array_layers = Some(Arc::new(ArrayLayers {
-            volume,
-            size,
-            internal,
-            layers,
-            gpu: Mutex::default(),
-        }));
-        Ok(())
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) unsafe extern "C" fn sub_3d(
-    target: u32,
-    level: i32,
-    x: i32,
-    y: i32,
-    z: i32,
-    w: i32,
-    h: i32,
-    depth: i32,
-    format: u32,
-    ty: u32,
-    src: *const c_void,
-) {
-    current(|c| {
-        if c.legacy.in_begin() {
-            return Err(INVALID_OPERATION);
-        }
-        if !matches!(target, TEXTURE_2D_ARRAY | TEXTURE_3D) {
-            return Err(INVALID_ENUM);
-        }
-        if level != 0 || x < 0 || y < 0 || z < 0 || depth < 0 {
-            return Err(INVALID_VALUE);
-        }
-        let size = extent(w, h)?;
-        if size.contains(&0) || depth == 0 {
-            return Ok(());
-        }
-        let d = depth as usize;
-        let (rows, slice_bytes, total_span) = c.textures.unpack.slices(size, d, format, ty)?;
-        let slot = c.textures.sampling_target(target)?.clone();
-        let budget = lock(&c.objects).textures.budget.clone();
-        let mut tex = lock(&slot);
-        let old = tex.array_layers.as_ref().ok_or(INVALID_OPERATION)?;
-        let full = old.size;
-        let internal = old.internal;
-        let z0 = z as usize;
-        if x as u32 + size[0] > full[0] || y as u32 + size[1] > full[1] || z0 + d > old.layers.len()
-        {
-            return Err(INVALID_VALUE);
-        }
-        if half_float_bpp(internal).is_some() != rows.half_float || rows.integer.is_some() {
-            return Err(INVALID_OPERATION);
-        }
-        let mut new_layers = old.layers.clone();
-        vertex::unpack(c, src.expose_provenance(), total_span, |source| {
-            if source.is_null() {
-                return Err(INVALID_VALUE);
-            }
-            for i in 0..d {
-                let mut copy = Pixels::level(&budget, full, internal)?;
-                if let Source::Owned(prev) = &new_layers[z0 + i].source {
-                    copy.bytes.copy_from_slice(&prev.bytes);
-                }
-                // SAFETY: validated rect and slice span.
-                unsafe {
-                    let layer_ptr = source.cast::<u8>().add(i * slice_bytes).cast();
-                    rows.copy(
-                        layer_ptr,
-                        size,
-                        &mut copy.bytes,
-                        [x as u32, y as u32],
-                        full[0],
-                        components(internal),
-                    );
-                }
-                new_layers[z0 + i] = Arc::new(Level::new(full, internal, Source::Owned(copy)));
-            }
-            Ok(())
-        })?;
-        tex.array_layers = Some(Arc::new(ArrayLayers {
-            volume: old.volume,
-            size: full,
-            internal,
-            layers: new_layers,
-            gpu: Mutex::default(),
-        }));
-        Ok(())
-    })
 }

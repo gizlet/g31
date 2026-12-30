@@ -166,6 +166,7 @@ mod tests {
                 rect: [-1, 1, 6, 3],
                 dst: [2, 1],
                 sub: true,
+                layer: 0,
             },
             [7, 4],
         )

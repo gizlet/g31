@@ -501,70 +501,123 @@ fn two_sampler_headers_are_contiguous_but_keep_independent_mip_tables() {
     assert!(pair::bind(&mut jobs.geometry, a.geometry, &tables).is_err());
 }
 
-#[test]
-fn v7_volume_has_one_surface_per_level_and_checks_every_slice() {
-    let levels = [
-        Surface {
-            bytes: 65536,
-            ..LEVEL
-        },
-        Surface {
-            gpu: LEVEL.gpu + 65536,
-            bytes: 16384,
-            ..LEVEL
-        },
-    ];
-    let encode = |mips: &[Surface], depth| {
-        Texture2D {
-            size: [32, 32],
-            format: Format::Rgba8,
-            srgb: false,
-            mips,
-        }
-        .encode_volume_with_features(
-            DESC,
-            Sampler::NEAREST,
-            SamplerParams {
-                wrap_r: Wrap::Repeat,
-                ..Default::default()
-            },
-            [0; 4],
-            depth,
-        )
-    };
-    let b = encode(&levels, 16).unwrap();
-    assert_eq!(word(&b, 0), 0x2ec0_0032);
-    assert_eq!(word(&b, 24), 0);
-    assert_eq!(word(&b, 28), 15);
-    assert_eq!(word(&b, 32) >> 8 & 15, 8);
-    assert_eq!(word(&b, 76), 4096);
-    assert_eq!(word(&b, 92), 2048);
-    assert!(b[96..].iter().all(|&n| n == 0));
-    let mut short = levels;
-    short[1].bytes -= 1;
-    assert_eq!(encode(&short, 16), Err(Error::InvalidAddress));
-    let alias = Texture2D {
+fn layered(layers: Layers, levels: u8) -> Layered {
+    Layered {
         size: [32, 32],
         format: Format::Rgba8,
         srgb: false,
-        mips: &levels,
+        layers,
+        levels,
+        tiled: false,
+    }
+}
+fn heads(texture: &Layered, table: u64) -> Result<[u8; HEAD_BYTES], Error> {
+    let params = SamplerParams {
+        wrap_r: Wrap::Repeat,
+        ..Default::default()
     };
-    assert_eq!(
-        alias.encode_volume_with_features(
-            LEVEL.gpu + 4096,
-            Sampler::NEAREST,
-            SamplerParams::default(),
-            [0; 4],
-            16
-        ),
-        Err(Error::Overlap)
-    );
-    assert_eq!(encode(&levels, 0), Err(Error::InvalidExtent));
-    let mut malformed = b;
+    texture.encode(table, Sampler::NEAREST, params, [0; 4])
+}
+
+#[test]
+fn v7_volume_has_one_surface_per_level_and_checks_every_slice() {
+    let first = Surface {
+        bytes: 65536,
+        ..LEVEL
+    };
+    let second = Surface {
+        gpu: LEVEL.gpu + 65536,
+        bytes: 16384,
+        ..LEVEL
+    };
+    let volume = layered(Layers::Volume(16), 2);
+    assert_eq!(volume.surfaces(), 2);
+    let b = heads(&volume, DESC + 4096).unwrap();
+    assert_eq!(word(&b, 0), 0x2ec0_0032);
+    assert_eq!(word(&b, 8) >> 16, 1);
+    assert_eq!(u64::from(word(&b, 16)), DESC + 4096);
+    assert_eq!(word(&b, 24), 0);
+    assert_eq!(word(&b, 28), 15);
+    assert_eq!(word(&b, 32) >> 8 & 15, 8);
+    assert_eq!(word(&b, 32) >> 23 & 1, 0);
+    let entry = volume.entry(0, &first).unwrap();
+    assert_eq!(u64::from(word(&entry, 0)), first.gpu);
+    assert_eq!(word(&entry, 12), 4096);
+    assert_eq!(word(&volume.entry(1, &second).unwrap(), 12), 2048);
+    let short = Surface {
+        bytes: second.bytes - 1,
+        ..second
+    };
+    assert_eq!(volume.entry(1, &short), Err(Error::InvalidAddress));
+    assert!(volume.entry(2, &second).is_err());
+    for wrong in [Layers::Volume(0), Layers::Volume(2049)] {
+        assert_eq!(heads(&layered(wrong, 1), DESC), Err(Error::InvalidExtent));
+    }
+    assert!(heads(&layered(Layers::Volume(16), 7), DESC).is_err());
+    // The levels end with the longest side.
+    assert!(heads(&layered(Layers::Volume(64), 7), DESC).is_ok());
+    for format in [Format::Z24X8, Format::Block(BlockFormat::Etc2Rgb8)] {
+        let wrong = Layered { format, ..volume };
+        assert!(
+            wrong
+                .encode(DESC, Sampler::NEAREST, Default::default(), [u64::MAX; 4])
+                .is_err()
+        );
+    }
+
+    let mut view = [0; TEXTURE_BYTES];
+    view[..HEAD_BYTES].copy_from_slice(&b);
+    let mut malformed = view;
     malformed[24] = 1;
-    assert!(pair::encode_multi_table(&[b, malformed]).is_err());
-    let table = pair::encode_multi_table(&[b, b]).unwrap();
-    assert_eq!(table[32..64], b[..32]);
+    assert!(pair::encode_multi_table(&[view, malformed]).is_err());
+    let table = pair::encode_multi_table(&[view, view]).unwrap();
+    assert_eq!(table[32..64], view[..32]);
+}
+
+#[test]
+fn arrays_and_cubes_have_all_levels_of_an_image_behind_each_other() {
+    let array = layered(Layers::Array(256), 6);
+    assert_eq!(array.surfaces(), 1536);
+    let b = heads(&array, DESC).unwrap();
+    assert_eq!(word(&b, 0) & 0x3f, 0x22);
+    assert_eq!([word(&b, 24), word(&b, 28)], [255, 0]);
+    assert_eq!(word(&b, 8) >> 12, 0x52);
+    let cube = layered(Layers::Cube, 1);
+    assert_eq!(cube.surfaces(), 6);
+    let b = heads(&cube, DESC).unwrap();
+    assert_eq!(word(&b, 0) & 0x3f, 0x02);
+    assert_eq!([word(&b, 24), word(&b, 28)], [0, 0]);
+    // Filters look at the next side beyond an edge.
+    assert_eq!(word(&b, 32) >> 23 & 1, 1);
+    let mut view = [0; TEXTURE_BYTES];
+    view[..HEAD_BYTES].copy_from_slice(&b);
+    assert!(pair::encode_multi_table(&[view]).is_ok());
+
+    // Tiles of 16x16 texels, whose rows are sixteen times as long.
+    let tiles = Layered {
+        tiled: true,
+        ..cube
+    };
+    let surface = Surface {
+        gpu: LEVEL.gpu,
+        bytes: 8192,
+        layout: Layout::UTiled { pitch: 128 },
+    };
+    let entry = tiles.entry(0, &surface).unwrap();
+    assert_eq!([word(&entry, 8), word(&entry, 12)], [2048, 4096]);
+    assert_eq!(word(&heads(&tiles, DESC).unwrap(), 8) >> 12 & 15, 1);
+    assert!(cube.entry(0, &surface).is_err());
+
+    let oblong = Layered {
+        size: [32, 16],
+        ..cube
+    };
+    assert_eq!(heads(&oblong, DESC), Err(Error::InvalidExtent));
+    for wrong in [0, 2049] {
+        let array = layered(Layers::Array(wrong), 1);
+        assert_eq!(heads(&array, DESC), Err(Error::InvalidExtent));
+    }
+    assert!(heads(&array, DESC + 8).is_err());
 }
 
 #[test]

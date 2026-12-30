@@ -197,6 +197,8 @@ pub(super) fn uniforms(p: &Program) -> impl Iterator<Item = Variable<'_>> {
                         SamplerKind::Cube => 0x8b60,
                         SamplerKind::Tex2DShadow => 0x8b62,
                         SamplerKind::Tex2DArray => 0x8dc1,
+                        SamplerKind::Tex2DArrayShadow => 0x8dc4,
+                        SamplerKind::CubeShadow => 0x8dc5,
                     }
                 }),
                 index: p.uniforms().len() + i,

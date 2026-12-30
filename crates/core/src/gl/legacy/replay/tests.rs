@@ -49,6 +49,7 @@ fn image(x: i32) {
             dst: [0; 2],
             border: 0,
             sub: false,
+            layer: 0,
         },
         apply,
     );
@@ -211,6 +212,7 @@ fn argument_errors_belong_to_each_execution_without_acquiring_a_surface() {
                 dst: [0; 2],
                 border: 0,
                 sub: false,
+                layer: 0,
             },
             apply,
         );

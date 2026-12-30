@@ -176,14 +176,14 @@ fn pack(
 }
 
 /// The columns and rows of tiles that a level has memory for.
-fn all_tiles(l: &upload::Level, packing: Packing) -> [Range<usize>; 2] {
+pub(super) fn all_tiles(l: &upload::Level, packing: Packing) -> [Range<usize>; 2] {
     let columns = l.pitch / (16 * packing.format.block_bytes());
     [columns, l.rows.div_ceil(16)].map(|n| 0..n as usize)
 }
 
 /// Some columns and rows of the tiles of one level, whose texels are all in
 /// `src`. `pixels` is where the level is stored.
-fn pack_tiles(
+pub(super) fn pack_tiles(
     l: &upload::Level,
     src: &[u8],
     width: usize,

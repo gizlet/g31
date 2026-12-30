@@ -114,10 +114,9 @@ impl Sampling {
         Self::wrap_axis(self.wrap[2])
     }
     /// Keep immutable storage selection independent of the sampler comparison.
+    /// The specification does not say what a shader finds that compares while
+    /// the sampler does not. It gets what the function says.
     pub(super) fn shadow(mut self) -> Result<(Self, g31_linux::Compare)> {
-        if self.compare != 0x884e {
-            return Err(INVALID_OPERATION);
-        }
         let func = super::super::raster::compare(self.function as u32)?;
         self.compare = 0;
         Ok((self, func))
@@ -143,13 +142,11 @@ impl Sampling {
         }
     }
     pub fn params(self) -> Result<SamplerParams> {
-        // Only a validated shadow lookup may consume comparison state.
-        if self.compare != 0 || self.min_lod > self.max_lod {
-            return Err(INVALID_OPERATION);
-        }
+        // A lookup that does not compare finds the depth itself, whatever the
+        // sampler says. Limits in the wrong order change places, as in Mesa.
         Ok(SamplerParams {
-            min_lod: self.min_lod,
-            max_lod: self.max_lod,
+            min_lod: self.min_lod.min(self.max_lod),
+            max_lod: self.max_lod.max(self.min_lod),
             bias: self.bias,
             border: self.border.normalized(),
             swizzle: [0, 1, 2, 3],

@@ -160,14 +160,15 @@ fn storage_defines_every_level_of_all_faces() {
 fn sampling_uses_the_six_faces_and_their_latest_texels() {
     let _session = Session::open();
     cube();
+    param(TEXTURE_CUBE_MAP, MIN_FILTER, LINEAR);
     for i in 0..5 {
         define(face(i), 0, 2, 1 + i as u8);
     }
-    assert_eq!(capture().array.as_ref().unwrap().size, [1, 1]);
+    assert_eq!(capture().stack.as_ref().unwrap().size, [1, 1]);
     define(face(5), 0, 2, 6);
     let first = capture();
-    let layers = |s: &Sample| s.array.as_ref().unwrap().layers.clone();
-    assert_eq!(first.array.as_ref().unwrap().size, [2, 2]);
+    let layers = |s: &Sample| s.stack.as_ref().unwrap().images.clone();
+    assert_eq!(first.stack.as_ref().unwrap().size, [2, 2]);
     for (i, layer) in layers(&first).iter().enumerate() {
         let Source::Owned(p) = &layer.source else {
             panic!("expected a host level");
@@ -176,8 +177,8 @@ fn sampling_uses_the_six_faces_and_their_latest_texels() {
     }
     // Without a change, the uploaded image is used again.
     assert!(Arc::ptr_eq(
-        first.array.as_ref().unwrap(),
-        capture().array.as_ref().unwrap()
+        first.stack.as_ref().unwrap(),
+        capture().stack.as_ref().unwrap()
     ));
     define(face(4), 0, 2, 44);
     let second = capture();
@@ -186,7 +187,39 @@ fn sampling_uses_the_six_faces_and_their_latest_texels() {
     }
     // A face of another size makes the cube incomplete.
     define(face(0), 0, 4, 1);
-    assert_eq!(capture().array.as_ref().unwrap().size, [1, 1]);
+    assert_eq!(capture().stack.as_ref().unwrap().size, [1, 1]);
+}
+
+#[test]
+fn a_cube_needs_all_levels_only_for_mipmaps() {
+    let _session = Session::open();
+    cube();
+    for i in FACES {
+        define(face(i), 0, 4, 1 + i as u8);
+        define(face(i), 1, 2, 11 + i as u8);
+    }
+    param(TEXTURE_CUBE_MAP, MIN_FILTER, 0x2703);
+    assert_eq!(capture().stack.as_ref().unwrap().size, [1, 1]);
+    param(TEXTURE_CUBE_MAP, MAX_LEVEL, 1);
+    let mipmapped = capture();
+    let stack = mipmapped.stack.as_ref().unwrap();
+    assert_eq!((stack.size, stack.images.len()), ([4, 4], 12));
+    assert_eq!(mipmapped.sampler.mip, Some(Filter::Linear));
+    for (i, image) in stack.images.iter().enumerate() {
+        let Source::Owned(p) = &image.source else {
+            panic!("expected a host level");
+        };
+        let value = 1 + 10 * (i % 2) + i / 2;
+        assert!(p.bytes.iter().all(|&v| usize::from(v) == value), "{i}");
+    }
+    // A sampler without them can use the same upload.
+    param(TEXTURE_CUBE_MAP, MIN_FILTER, LINEAR);
+    let flat = capture();
+    assert_eq!(flat.sampler.mip, None);
+    assert!(Arc::ptr_eq(stack, flat.stack.as_ref().unwrap()));
+    // Only the levels from the base on belong to it.
+    param(TEXTURE_CUBE_MAP, BASE_LEVEL, 1);
+    assert_eq!(capture().stack.as_ref().unwrap().size, [2, 2]);
 }
 
 #[test]

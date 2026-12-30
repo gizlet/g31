@@ -1512,6 +1512,37 @@ that exceeds the texture budget waits for these passes and is tried again.
 To delete a texture does not wait for them, unless a framebuffer that is bound
 has it as an attachment.
 
+### Textures of several images
+
+The sides of a cube map, the layers of an array and the slices of a volume are
+[2D textures of their own](../crates/core/src/gl/texture/layers.rs) that no
+name refers to. Uploads, copies, passes and mipmaps work with one of them as
+with any other texture. An array has up to 256 layers. Arrays and cube maps can
+have block formats and depths, volumes cannot. They all have mipmaps, also those
+that `glGenerateMipmap` makes.
+
+A draw needs all images in one descriptor. It takes the levels from the base
+level on, checks that they belong together, and
+[puts them into one allocation](../crates/linux/src/triangle/raster/images.rs)
+behind the descriptor. The texture keeps this until one of its images changes.
+The images and the texture share the number that counts these changes, so that
+an upload does not need to know which texture it belongs to. Another sampler
+only gets descriptors of its own. Arrays and cube maps with eight bits per
+channel are stored in tiles and in the smallest form that has room for all
+colors, as 2D textures are.
+
+The [descriptor](../crates/bifrost/src/texture/layers.rs) says whether the
+images are pictures, the sides of a cube or slices of a volume. It names a table
+with 16 bytes for each surface: all levels of the first image, then those of the
+next one. All slices of a level of a volume are one surface. A shader finds the
+side of a cube and the position on it with
+[ordinary arithmetic](../crates/compiler/src/glsl/graphics/general/textures.rs).
+The number of the side takes the place of the upper three bits of the first
+coordinate. Filters go on across the edges of a cube.
+
+If a pass has drawn to one of the images, the next draw that samples the texture
+waits for that pass and reads the image back.
+
 ### Framebuffer copies to textures
 
 The [copy path](../crates/core/src/gl/framebuffer/blit/copy.rs) resolves
@@ -1530,8 +1561,8 @@ and SRGB8_ALPHA8 from a linear source. Both profiles can update those
 existing sRGB levels. Stored bytes are preserved through the copy. Sampling
 a resulting sRGB level decodes RGB once and leaves alpha unchanged. A
 multisampled read FBO requires an explicit resolve first. Compressed and depth
-copies are outside this path. A face of a cube map is a 2D texture of its own
-and takes the same path.
+copies are outside this path. A side of a cube map, a layer of an array and a
+slice of a volume are 2D textures of their own and take the same path.
 
 The [GLES integer path](../crates/core/src/gl/texture/copy/word.rs) reads a
 single-channel R32I or R32UI framebuffer attachment. CopyTexImage2D needs

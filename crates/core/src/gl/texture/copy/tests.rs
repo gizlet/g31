@@ -24,6 +24,7 @@ fn request() -> Request {
         rect: [0, 0, 4, 3],
         dst: [0; 2],
         sub: false,
+        layer: 0,
     }
 }
 fn read() -> Read {
@@ -80,6 +81,55 @@ fn normalized_copies_cannot_read_or_overwrite_integer_attachments() {
                 },
                 read()
             ),
+            Err(INVALID_OPERATION)
+        ));
+    }
+}
+
+#[test]
+fn a_copy_into_a_layer_leaves_the_others() {
+    let c = Binding::new(Client::Es, Group::default());
+    for target in [TEXTURE_2D_ARRAY, TEXTURE_3D] {
+        let slot = c.textures.sampling_target(target).unwrap().clone();
+        let images = lock(&slot).layers_up_to(3);
+        let to = |layer| Request::part_of_layer(target, 1, [1, 0, layer], [0, 0, 2, 2]);
+        let try_layer = |layer| Plan::new(&c, to(layer), read()).and_then(run);
+        assert_eq!(try_layer(0), Err(INVALID_OPERATION));
+        lock(&slot).depths[1] = 3;
+        let old: [_; 3] = std::array::from_fn(|i| image([4, 3], RGBA8, 100 + 50 * i as u8));
+        for (image, level) in images.iter().zip(&old) {
+            *lock(image).at_mut(1).unwrap() = Some(level.clone());
+        }
+        let changes = || {
+            lock(&slot)
+                .changes
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Relaxed)
+        };
+        let before = changes();
+        assert_eq!(try_layer(1), Ok(()));
+        assert_eq!(changes(), before + 1);
+        let new: Vec<_> = images
+            .iter()
+            .map(|i| lock(i).at(1).unwrap().clone())
+            .collect();
+        assert_eq!(
+            [0, 1, 2].map(|i| Arc::ptr_eq(&old[i], &new[i])),
+            [true, false, true]
+        );
+        let mut expected = bytes(&old[1]).to_vec();
+        for row in 0..2 {
+            let [to, from] = [16 * row + 4, 16 * row];
+            expected[to..to + 8].copy_from_slice(&bytes(&read().image)[from..from + 8]);
+        }
+        assert_eq!(bytes(&new[1]), expected);
+        for layer in [-1, 3, i32::MAX] {
+            assert_eq!(try_layer(layer), Err(INVALID_VALUE));
+        }
+        let none = Request { level: 0, ..to(0) };
+        assert!(matches!(
+            Plan::new(&c, none, read()),
             Err(INVALID_OPERATION)
         ));
     }

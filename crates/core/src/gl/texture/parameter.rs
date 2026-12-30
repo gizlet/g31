@@ -357,11 +357,20 @@ unsafe extern "C" fn get_level<const FLOAT_OUT: bool>(
             }
             return store(buffer::level(c, level, p)?);
         }
-        let tex = lock(c.textures.active(target)?);
+        let tex = lock(match target {
+            TEXTURE_3D => c.textures.sampling_target(target)?,
+            _ => c.textures.active(target)?,
+        });
         if !(0..=14).contains(&level) || out.is_null() {
             return Err(INVALID_VALUE);
         }
-        let image = tex.at(level as usize);
+        // All layers and slices of a level have the same size and format.
+        let first = match target {
+            TEXTURE_2D_ARRAY | TEXTURE_3D => tex.images.as_ref().and_then(|images| images.first()),
+            _ => None,
+        };
+        let first = first.map(lock);
+        let image = first.as_deref().unwrap_or(&tex).at(level as usize);
         // Luminance replicates into RGB at sample time. It does not
         // define independent red, green or blue components.
         let present = |index: u32| {
@@ -375,6 +384,10 @@ unsafe extern "C" fn get_level<const FLOAT_OUT: bool>(
         let block = image.and_then(|v| v.block());
         let value = match p {
             0x1000 | 0x1001 => image.map_or(0, |v| v.size[(p - 0x1000) as usize] as i32),
+            0x8071 => match target {
+                TEXTURE_2D_ARRAY | TEXTURE_3D => tex.depth(level as usize) as i32,
+                _ => image.is_some().into(),
+            },
             0x1003 => image.map_or(RGBA, |v| v.internal) as i32,
             0x805c..=0x805f if integer.is_some() => i32::from(p == 0x805c) * 32,
             0x8c10..=0x8c13 if integer.is_some() => {

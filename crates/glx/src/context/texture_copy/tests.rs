@@ -106,6 +106,7 @@ fn default_copy_pins_the_read_image_but_a_user_fbo_never_acquires_it() {
         rect: [-2, 5, 4, 8],
         dst: [0, 0],
         sub: false,
+        layer: 0,
     };
     let sub = Request {
         internal: 0,

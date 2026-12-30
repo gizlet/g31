@@ -230,6 +230,24 @@ pub enum SamplerKind {
     Cube,
     Tex3D,
     Tex2DShadow,
+    Tex2DArrayShadow,
+    CubeShadow,
+}
+impl SamplerKind {
+    /// Whether a lookup compares a depth with those in the texture.
+    pub fn compares(self) -> bool {
+        matches!(
+            self,
+            Self::Tex2DShadow | Self::Tex2DArrayShadow | Self::CubeShadow
+        )
+    }
+    /// Numbers that say where a lookup is, without that depth.
+    fn coordinates(self) -> usize {
+        match self {
+            Self::Tex2D | Self::Tex2DShadow => 2,
+            _ => 3,
+        }
+    }
 }
 
 /// Independent opt-ins for pure GLSL fragment arithmetic.

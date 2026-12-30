@@ -2156,6 +2156,22 @@ extern "C" fn attach_buffer(target: u32, attachment: u32, kind: u32, id: u32) {
     })
 }
 extern "C" fn attach_texture(target: u32, attachment: u32, kind: u32, id: u32, level: i32) {
+    attach_image(target, attachment, id, level, |tex| {
+        texture::attached_image(tex, kind)
+    });
+}
+extern "C" fn attach_layer(target: u32, attachment: u32, id: u32, level: i32, layer: i32) {
+    attach_image(target, attachment, id, level, |tex| {
+        texture::layer(&tex, layer)
+    });
+}
+fn attach_image(
+    target: u32,
+    attachment: u32,
+    id: u32,
+    level: i32,
+    image: impl FnOnce(texture::Slot) -> Result<texture::Slot>,
+) {
     if !leave_attachments() {
         return;
     }
@@ -2173,7 +2189,7 @@ extern "C" fn attach_texture(target: u32, attachment: u32, kind: u32, id: u32, l
             None
         } else {
             let tex = lock(&c.objects).textures.lookup(id)?;
-            let tex = texture::attached_image(tex, kind)?;
+            let tex = image(tex)?;
             texture::attachment_level(&tex, level, c.client)?;
             Some(Attachment::Texture(tex, level))
         };
@@ -2284,6 +2300,7 @@ pub(super) fn lookup(n: &[u8]) -> *const c_void {
         b"glInvalidateSubFramebuffer" => invalidate_sub_framebuffer as _,
         b"glCopyTexImage2D" => blit::copy::image as _,
         b"glCopyTexSubImage2D" => blit::copy::sub as _,
+        b"glCopyTexSubImage3D" => blit::copy::sub_of_layer as _,
         b"glCopyImageSubData" | b"glCopyImageSubDataOES" => blit::copy_image as _,
         b"glReadBuffer" => routing::read as _,
         b"glDrawBuffer" => routing::draw as _,
@@ -2298,6 +2315,7 @@ pub(super) fn lookup(n: &[u8]) -> *const c_void {
         b"glBlitFramebuffer" => blit::command as _,
         b"glBindRenderbuffer" => bind_renderbuffer as _,
         b"glFramebufferTexture2D" => attach_texture as _,
+        b"glFramebufferTextureLayer" => attach_layer as _,
         b"glFramebufferRenderbuffer" => attach_buffer as _,
         b"glRenderbufferStorage" => renderbuffer_storage as _,
         b"glRenderbufferStorageMultisample" => renderbuffer_ms as _,

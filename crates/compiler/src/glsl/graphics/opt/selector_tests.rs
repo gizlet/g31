@@ -2,30 +2,30 @@
 use super::*;
 use g31_bifrost::isa::FloatCmp;
 
-fn project([x, y, z]: [f32; 3]) -> [f32; 3] {
+/// The bits of both coordinates. The number of the side takes the place of
+/// those that all numbers from 2^-63 to 1 start with.
+fn project([x, y, z]: [f32; 3]) -> [u32; 2] {
     let [ax, ay, az] = [x, y, z].map(f32::abs);
     let (s, t, face) = if ax >= ay && ax >= az {
-        if x >= 0. { (-z, -y, 0.) } else { (z, -y, 1.) }
+        if x >= 0. { (-z, -y, 0) } else { (z, -y, 1) }
     } else if ay >= az {
-        if y >= 0. { (x, z, 2.) } else { (x, -z, 3.) }
+        if y >= 0. { (x, z, 2) } else { (x, -z, 3) }
     } else if z >= 0. {
-        (x, -y, 4.)
+        (x, -y, 4)
     } else {
-        (-x, -y, 5.)
+        (-x, -y, 5)
     };
     let scale = 0.5 * ax.max(ay).max(az).max(1e-12).recip();
-    [s.mul_add(scale, 0.5), t.mul_add(scale, 0.5), face]
+    let [s, t] = [s, t].map(|v| v.mul_add(scale, 0.5).to_bits());
+    [s & (u32::MAX >> 3) | face << 29, t]
 }
 
-fn evaluate(shader: &Shader<'_>, key: i32, direction: [f32; 3]) -> [f32; 3] {
+fn evaluate(shader: &Shader<'_>, key: i32, direction: [f32; 3]) -> [u32; 2] {
     let lookup = shader.lookups[0];
-    let lookups::LookupKind::Array {
-        layer,
-        lod: lookups::ArrayLod::Zero,
-    } = lookup.kind
-    else {
+    let lookups::LookupKind::Any(access) = lookup.kind else {
         panic!()
     };
+    assert!(access.cube && access.layer.is_none());
     let mut values = vec![0u32; shader.nodes.len()];
     for (i, &e) in shader.nodes.iter().enumerate() {
         let f = |id: usize| f32::from_bits(values[id]);
@@ -50,10 +50,12 @@ fn evaluate(shader: &Shader<'_>, key: i32, direction: [f32; 3]) -> [f32; 3] {
             Expr::FMul(a, b) => (f(a) * f(b)).to_bits(),
             Expr::Fma(a, b, c) => f(a).mul_add(f(b), f(c)).to_bits(),
             Expr::FNma(a, b, c) => (-f(a)).mul_add(f(b), f(c)).to_bits(),
+            Expr::Bitwise(g31_bifrost::isa::Bitwise::And, a, b) => values[a] & values[b],
+            Expr::Bitwise(g31_bifrost::isa::Bitwise::Or, a, b) => values[a] | values[b],
             _ => panic!("unexpected lookup source {e:?}"),
         };
     }
-    [lookup.uv[0], lookup.uv[1], layer].map(|i| f32::from_bits(values[i]))
+    lookup.uv.map(|i| values[i])
 }
 
 #[test]
@@ -94,8 +96,8 @@ fn projected_early_returns_preserve_all_faces_and_axis_ties() {
                         });
                         for variant in [&shader, &optimized] {
                             assert_eq!(
-                                evaluate(variant, key, dir).map(f32::to_bits),
-                                want.map(f32::to_bits),
+                                evaluate(variant, key, dir),
+                                want,
                                 "{precision} key {key} direction {dir:?}"
                             );
                         }

@@ -141,6 +141,47 @@ fn client_range(addr: usize, len: usize) -> Result<()> {
     Ok(())
 }
 
+/// The blocks of so many images behind each other. `given` is what the client
+/// says about their size.
+pub(super) fn read(
+    c: &mut Binding,
+    spec: Spec,
+    size: [u32; 2],
+    count: usize,
+    given: i32,
+    src: *const c_void,
+    required: bool,
+) -> Result<Vec<Pixels>> {
+    let one = spec.bytes(size)?;
+    let all = one.checked_mul(count).ok_or(INVALID_VALUE)?;
+    if usize::try_from(given).ok() != Some(all) {
+        return Err(INVALID_VALUE);
+    }
+    let mut images = Vec::with_capacity(count);
+    for _ in 0..count {
+        images.push(storage(c, one)?);
+    }
+    vertex::unpack(c, src.expose_provenance(), all, |p| {
+        if all == 0 || p.is_null() && !required {
+            return Ok(());
+        }
+        if p.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        client_range(p.addr(), all)?;
+        for (i, image) in images.iter_mut().enumerate() {
+            // SAFETY: the caller keeps as many bytes readable through the
+            // return, or unpack provides a locked, bounds-checked buffer.
+            unsafe {
+                let from = p.cast::<u8>().add(i * one);
+                std::ptr::copy_nonoverlapping(from, image.bytes.as_mut_ptr(), one);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(images)
+}
+
 pub(super) unsafe extern "C" fn image(
     target: u32,
     i: i32,
@@ -200,7 +241,16 @@ pub(super) struct Patch {
     size: [u32; 2],
 }
 impl Patch {
-    fn validate(self, image: &Level, spec: Spec) -> Result<()> {
+    pub fn new(target: u32, i: i32, internal: u32, at: [u32; 2], size: [u32; 2]) -> Self {
+        Self {
+            target,
+            i,
+            internal,
+            at,
+            size,
+        }
+    }
+    pub fn validate(self, image: &Level, spec: Spec) -> Result<()> {
         if image.internal != self.internal || !matches!(image.source, Source::Blocks(_)) {
             return Err(INVALID_OPERATION);
         }
@@ -219,9 +269,12 @@ impl Patch {
     }
     pub fn apply(self, c: &mut Binding, data: &[u8]) -> Result<()> {
         let slot = c.textures.image_target(self.target)?.clone();
+        self.apply_to(c, &slot, data)
+    }
+    pub fn apply_to(self, c: &mut Binding, slot: &Slot, data: &[u8]) -> Result<()> {
         let spec = supported(c.client, self.internal).ok_or(INVALID_ENUM)?;
-        framebuffer::before_update(c, &slot, self.i)?;
-        let mut tex = lock(&slot);
+        framebuffer::before_update(c, slot, self.i)?;
+        let mut tex = lock(slot);
         let old = tex.at(self.i as usize).ok_or(INVALID_OPERATION)?;
         self.validate(old, spec)?;
         if data.len() != spec.bytes(self.size)? {
@@ -230,7 +283,7 @@ impl Patch {
         if data.is_empty() {
             return Ok(());
         }
-        tex.chain = None;
+        tex.touch();
         self.replace(tex.at_mut(self.i)?.as_mut().ok_or(INVALID_OPERATION)?, data)
     }
     fn replace(self, level: &mut Arc<Level>, data: &[u8]) -> Result<()> {
@@ -291,13 +344,7 @@ pub(super) unsafe extern "C" fn sub(
         }
         let fmt = supported(c.client, internal).ok_or(INVALID_ENUM)?;
         let size = extent(w, h)?;
-        let patch = Patch {
-            target,
-            i,
-            at: [x as u32, y as u32],
-            size,
-            internal,
-        };
+        let patch = Patch::new(target, i, internal, [x as u32, y as u32], size);
         let recording = legacy::recording_upload(c);
         if !recording {
             let texture = lock(slot);

@@ -245,6 +245,7 @@ pub(in crate::gl) extern "C" fn image(
             rect: [x, y, w, h],
             dst: [0, 0],
             sub: false,
+            layer: 0,
         },
         direct,
     )
@@ -259,16 +260,20 @@ pub(in crate::gl) extern "C" fn sub(
     w: i32,
     h: i32,
 ) {
-    crate::gl::legacy::replay::copy(
-        TexCopy {
-            target,
-            level,
-            internal: 0,
-            border: 0,
-            rect: [x, y, w, h],
-            dst: [dx, dy],
-            sub: true,
-        },
-        direct,
-    )
+    let request = TexCopy::part(target, level, [dx, dy], [x, y, w, h]);
+    crate::gl::legacy::replay::copy(request, direct)
+}
+pub(in crate::gl) extern "C" fn sub_of_layer(
+    target: u32,
+    level: i32,
+    dx: i32,
+    dy: i32,
+    dz: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) {
+    let request = TexCopy::part_of_layer(target, level, [dx, dy, dz], [x, y, w, h]);
+    crate::gl::legacy::replay::copy(request, direct)
 }

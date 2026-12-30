@@ -2832,6 +2832,7 @@ impl<'a> GenEmitter<'a> {
         }
         let operation = lookups::Operation {
             fetch: access.fetch,
+            cube: access.cube,
             volume: access.z.is_some(),
             array: access.layer.is_some(),
             shadow: access.reference.is_some(),

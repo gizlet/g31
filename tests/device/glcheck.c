@@ -63,10 +63,17 @@
     X(glBindVertexBuffer, BINDVERTEXBUFFER) X(glVertexAttribBinding, VERTEXATTRIBBINDING) X(glVertexAttribFormat, VERTEXATTRIBFORMAT) \
     X(glVertexAttribIFormat, VERTEXATTRIBIFORMAT) X(glVertexBindingDivisor, VERTEXBINDINGDIVISOR) \
     X(glVertexAttribIPointer, VERTEXATTRIBIPOINTER) X(glVertexAttribI4ui, VERTEXATTRIBI4UI) X(glProgramUniform1i, PROGRAMUNIFORM1I) X(glProgramUniform4f, PROGRAMUNIFORM4F) X(glProgramUniformMatrix4fv, PROGRAMUNIFORMMATRIX4FV)
+// A driver without one of these fails the checks that call it.
+#define GL_CALLS_TO_IMAGES(X) \
+    X(glCompressedTexImage3D, COMPRESSEDTEXIMAGE3D) X(glCompressedTexSubImage3D, COMPRESSEDTEXSUBIMAGE3D) \
+    X(glCopyTexSubImage3D, COPYTEXSUBIMAGE3D) X(glFramebufferTextureLayer, FRAMEBUFFERTEXTURELAYER) \
+    X(glGetFramebufferAttachmentParameteriv, GETFRAMEBUFFERATTACHMENTPARAMETERIV) \
+    X(glTexImage3D, TEXIMAGE3D) X(glTexStorage3D, TEXSTORAGE3D) X(glTexSubImage3D, TEXSUBIMAGE3D)
 #define DECLARE_EGL(name, NAME) static PFNEGL##NAME##PROC name;
 #define DECLARE_GL(name, NAME) static PFNGL##NAME##PROC name;
 EGL_CALLS(DECLARE_EGL)
 GL_CALLS(DECLARE_GL)
+GL_CALLS_TO_IMAGES(DECLARE_GL)
 static PFNEGLGETPROCADDRESSPROC eglGetProcAddress;
 
 enum { W = 64, H = 64 }; // four by four tiles
@@ -1084,6 +1091,702 @@ static void cube_level(int level) { // each mip level of a cube map
     t.image = GL_TEXTURE_CUBE_MAP_POSITIVE_X;
     put(&t, 0, 0, W, H, palette[level % 4]);
     look(&t, program(RECT_VS, fs), 0, "at this level");
+}
+
+// ------------------------------------------- textures with several images
+
+// The sides of a cube, the layers of an array or the slices of a volume, with
+// all of their levels. Every texel has a color of its own.
+enum { I_CUBE, I_ARRAY, I_VOLUME, I_KINDS };
+static const char *const image_kinds[] = {"cube", "array", "volume"};
+struct images {
+    int kind, w, h, n, levels;
+    GLuint tex;
+};
+static GLenum images_target(const struct images *t) {
+    static const GLenum targets[] = {GL_TEXTURE_CUBE_MAP, GL_TEXTURE_2D_ARRAY, GL_TEXTURE_3D};
+    return targets[t->kind];
+}
+static int at_level(int n, int level) { return n >> level ? n >> level : 1; }
+static int images_in(const struct images *t, int level) { return t->kind == I_VOLUME ? at_level(t->n, level) : t->n; }
+static void texel_of(int image, int level, int x, int y, unsigned char c[4]) {
+    uint32_t v = (image * 7919u + level * 104729u + y * 1299709u + x * 15485863u + 12345u) * 2654435761u;
+    for (int i = 0; i < 4; i++) c[i] = v >> (8 * i);
+}
+
+static void images_new(struct images *t, int kind, int w, int h, int n, GLenum min, GLenum mag) {
+    int size = w > h ? w : h;
+    if (kind == I_VOLUME && n > size) size = n;
+    *t = (struct images){.kind = kind, .w = w, .h = h, .n = n};
+    while (size >> t->levels) t->levels++;
+    GLenum target = images_target(t);
+    glGenTextures(1, &t->tex);
+    glBindTexture(target, t->tex);
+    glTexParameteri(target, GL_TEXTURE_MIN_FILTER, min);
+    glTexParameteri(target, GL_TEXTURE_MAG_FILTER, mag);
+    glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(target, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+}
+static void images_storage(const struct images *t, GLenum internal) {
+    if (t->kind == I_CUBE) glTexStorage2D(GL_TEXTURE_CUBE_MAP, t->levels, internal, t->w, t->h);
+    else glTexStorage3D(images_target(t), t->levels, internal, t->w, t->h, t->n);
+    no_error("allocating the images");
+}
+static unsigned char *image_texels(const struct images *t, int image, int level) {
+    int w = at_level(t->w, level), h = at_level(t->h, level);
+    unsigned char *data = malloc(4 * w * h);
+    for (int i = 0; i < w * h; i++) texel_of(image, level, i % w, i / w, data + 4 * i);
+    return data;
+}
+// Fill all images of a level at once, and define it if there is no storage.
+static void images_level(const struct images *t, int level, int define) {
+    int w = at_level(t->w, level), h = at_level(t->h, level), n = images_in(t, level);
+    unsigned char *all = malloc(4 * w * h * n);
+    for (int i = 0; i < n; i++) {
+        unsigned char *data = image_texels(t, i, level);
+        memcpy(all + 4 * w * h * i, data, 4 * w * h);
+        free(data);
+    }
+    glBindTexture(images_target(t), t->tex);
+    for (int i = 0; t->kind == I_CUBE && i < 6; i++) {
+        GLenum side = GL_TEXTURE_CUBE_MAP_POSITIVE_X + i;
+        const void *data = all + 4 * w * h * i;
+        if (define) glTexImage2D(side, level, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+        else glTexSubImage2D(side, level, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, data);
+    }
+    if (t->kind != I_CUBE && define)
+        glTexImage3D(images_target(t), level, GL_RGBA8, w, h, n, 0, GL_RGBA, GL_UNSIGNED_BYTE, all);
+    else if (t->kind != I_CUBE)
+        glTexSubImage3D(images_target(t), level, 0, 0, 0, w, h, n, GL_RGBA, GL_UNSIGNED_BYTE, all);
+    free(all);
+    no_error("filling a level");
+}
+
+// Lookups with a position and a level of their own, one for each pixel.
+static float asked[H * W][4];
+static unsigned char answers[H * W][4];
+static int questions;
+static const char *asked_for = "o = textureLod(t, p.xyz, p.w);"; // how the shader does them
+static const char *sampler_of(int kind, int shadow) {
+    static const char *const names[] = {"samplerCube", "sampler2DArray", "sampler3D", "samplerCubeShadow", "sampler2DArrayShadow"};
+    return names[kind + 3 * shadow];
+}
+static void answer(const struct images *t, int tol, const char *when) {
+    static GLuint programs[2 * I_KINDS], at;
+    static struct target out;
+    static unsigned char got[H * W][4];
+    int shadow = !!strstr(asked_for, "vec4(texture"), kind = t->kind + I_KINDS * shadow;
+    if (!questions) return;
+    if (!programs[kind]) {
+        char fs[500];
+        snprintf(fs, sizeof fs, "#version 300 es\nprecision highp float;\nuniform highp sampler2D at;\nuniform highp %s t;\n"
+                 "out vec4 o;\nvoid main() { vec4 p = texelFetch(at, ivec2(gl_FragCoord.xy), 0); %s }\n",
+                 sampler_of(t->kind, shadow), asked_for);
+        programs[kind] = program(RECT_VS, fs);
+        glUseProgram(programs[kind]);
+        glUniform1i(glGetUniformLocation(programs[kind], "at"), 1);
+    }
+    glActiveTexture(GL_TEXTURE1);
+    if (!at) at = texture(GL_RGBA32F, GL_RGBA, GL_FLOAT);
+    glBindTexture(GL_TEXTURE_2D, at);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, W, H, GL_RGBA, GL_FLOAT, asked);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(images_target(t), t->tex);
+    if (!out.tex && !make(&out, RGBA8, 0)) return;
+    clear(&out, A, -1);
+    draw_rect(programs[kind], 0, 0, W, H, 0);
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    no_error(when);
+    int wrong = 0, first = 0;
+    for (int i = 0; i < questions; i++) {
+        int bad = 0;
+        for (int k = 0; k < 4; k++) bad |= abs(got[i][k] - answers[i][k]) > tol;
+        if (bad && !wrong++) first = i;
+    }
+    unsigned char *g = got[first], *w = answers[first];
+    float *p = asked[first];
+    if (wrong)
+        fail("%s: %d of %d lookups wrong, first at %g %g %g %g: %d %d %d %d instead of %d %d %d %d", when, wrong, questions,
+             p[0], p[1], p[2], p[3], g[0], g[1], g[2], g[3], w[0], w[1], w[2], w[3]);
+    questions = 0;
+}
+// `x` and `y` count texels of the level, and `z` images: centers are at a half.
+static void place(const struct images *t, float level, float w, float h, float n, float x, float y, float z, float p[4]) {
+    float s = x / w, u = y / h, a = 2 * s - 1, b = 2 * u - 1;
+    const float cube[6][3] = {{1, -b, -a}, {-1, -b, a}, {a, 1, b}, {a, -1, -b}, {a, -b, 1}, {-a, -b, -1}};
+    p[0] = s;
+    p[1] = u;
+    p[2] = t->kind == I_VOLUME ? z / n : floorf(z);
+    p[3] = level;
+    if (t->kind == I_CUBE) memcpy(p, cube[(int)z], sizeof cube[0]);
+}
+static void ask(const struct images *t, int level, float x, float y, float z, const unsigned char want[4], int tol, const char *when) {
+    place(t, level, at_level(t->w, level), at_level(t->h, level), images_in(t, level), x, y, z, asked[questions]);
+    memcpy(answers[questions++], want, 4);
+    if (questions == W * H) answer(t, tol, when);
+}
+// Every texel of the levels, or of one of the images.
+static void ask_texels(const struct images *t, int from, int to, const char *when) {
+    for (int l = from; l < to; l++)
+        for (int i = 0; i < images_in(t, l); i++)
+            for (int y = 0; y < at_level(t->h, l); y++)
+                for (int x = 0; x < at_level(t->w, l); x++) {
+                    unsigned char c[4];
+                    texel_of(i, l, x, y, c);
+                    ask(t, l, x + .5f, y + .5f, i + .5f, c, 0, when);
+                }
+    answer(t, 0, when);
+}
+
+enum { I_STORAGE, I_DEFINED, I_LINEAR, I_BETWEEN, I_IMPLICIT, I_MIPMAPS, I_WINDOW, I_PART, I_RENDERED, I_COPIED, I_CHAIN, I_SMALLER, I_WAYS };
+static const char *const image_ways[] = {"storage", "defined", "linear", "between", "implicit", "mipmaps",
+                                         "window", "part", "rendered", "copied", "chain", "smaller"};
+
+static void mix_into(float sum[4], int image, int level, int x, int y, float weight) {
+    unsigned char c[4];
+    texel_of(image, level, x, y, c);
+    for (int k = 0; k < 4; k++) sum[k] += c[k] * weight;
+}
+static void rounded(const float sum[4], unsigned char out[4]) {
+    for (int k = 0; k < 4; k++) out[k] = lroundf(sum[k]);
+}
+
+// Corners between four texels, or eight of a volume.
+static void ask_corners(const struct images *t) {
+    for (int l = 0; l < t->levels; l++) {
+        int w = at_level(t->w, l), h = at_level(t->h, l), n = images_in(t, l), deep = t->kind == I_VOLUME && n > 1;
+        for (int i = 0; i < n - deep; i++)
+            for (int y = 1; y < h; y++)
+                for (int x = 1; x < w; x++) {
+                    float sum[4] = {0};
+                    unsigned char c[4];
+                    for (int k = 0; k < 4 << deep; k++)
+                        mix_into(sum, i + k / 4, l, x - 1 + k % 2, y - 1 + k / 2 % 2, deep ? .125f : .25f);
+                    rounded(sum, c);
+                    ask(t, l, x, y, deep ? i + 1 : i + .5f, c, 2, "between texels");
+                }
+    }
+    answer(t, 2, "between texels");
+}
+
+// The nearest texels of two levels.
+static void ask_between(const struct images *t) {
+    for (int l = 0; l + 1 < t->levels; l++) {
+        int size[2][3], n = images_in(t, l);
+        for (int k = 0; k < 2; k++) {
+            size[k][0] = at_level(t->w, l + k);
+            size[k][1] = at_level(t->h, l + k);
+            size[k][2] = images_in(t, l + k);
+        }
+        for (int i = 0; i < n; i++)
+            for (int y = 0; y < size[0][1]; y++)
+                for (int x = 0; x < size[0][0]; x++) {
+                    float at[3] = {x + .5f, y + .5f, i + .5f}, sum[4] = {0};
+                    int other[3], near = 0;
+                    unsigned char c[4];
+                    for (int k = 0; k < 3; k++) {
+                        float v = at[k] * size[1][k] / size[0][k];
+                        other[k] = v;
+                        near |= fabsf(v - roundf(v)) < .05f;
+                    }
+                    if (near) continue; // to the edge of a texel
+                    mix_into(sum, i, l, x, y, .5f);
+                    mix_into(sum, other[2], l + 1, other[0], other[1], .5f);
+                    rounded(sum, c);
+                    place(t, l + .5f, size[0][0], size[0][1], n, at[0], at[1], at[2], asked[questions]);
+                    memcpy(answers[questions++], c, 4);
+                    if (questions == W * H) answer(t, 2, "between levels");
+                }
+    }
+    answer(t, 2, "between levels");
+}
+
+// A square with as many pixels as a level has texels.
+static void draw_level(const struct images *t, int image, int level, const char *when) {
+    static GLuint programs[I_KINDS];
+    static struct target out;
+    static unsigned char got[H][W][4];
+    int w = at_level(t->w, level), h = at_level(t->h, level), wrong = 0, fx = 0, fy = 0;
+    if (!programs[t->kind]) {
+        char fs[700];
+        snprintf(fs, sizeof fs, "#version 300 es\nprecision highp float;\nuniform highp %s t;\nin vec2 c;\nout vec4 o;\n"
+                 "uniform int image;\nuniform float z;\nvoid main() {\n  vec2 e = 2.0 * c - 1.0;\n  vec3 d = vec3(c, z);\n%s"
+                 "  o = texture(t, d);\n}\n", sampler_of(t->kind, 0), t->kind != I_CUBE ? "" :
+                 "  if (image == 0) d = vec3(1.0, -e.y, -e.x);\n  else if (image == 1) d = vec3(-1.0, -e.y, e.x);\n"
+                 "  else if (image == 2) d = vec3(e.x, 1.0, e.y);\n  else if (image == 3) d = vec3(e.x, -1.0, -e.y);\n"
+                 "  else if (image == 4) d = vec3(e.x, -e.y, 1.0);\n  else d = vec3(-e.x, -e.y, -1.0);\n");
+        programs[t->kind] = program("#version 300 es\nlayout(location = 0) in vec2 p;\nuniform vec4 rect;\nout vec2 c;\n"
+                                    "void main() { c = p; gl_Position = vec4(mix(rect.xy, rect.zw, p), 0.0, 1.0); }\n", fs);
+    }
+    if (!out.tex && !make(&out, RGBA8, 0)) return;
+    GLuint p = programs[t->kind];
+    clear(&out, A, -1);
+    glBindTexture(images_target(t), t->tex);
+    glUseProgram(p);
+    if (t->kind == I_CUBE) glUniform1i(glGetUniformLocation(p, "image"), image);
+    glUniform4f(glGetUniformLocation(p, "rect"), -1, -1, w * 2.f / W - 1, h * 2.f / H - 1);
+    glUniform1f(glGetUniformLocation(p, "z"), t->kind == I_VOLUME ? (image + .5f) / images_in(t, level) : image);
+    glBindVertexArray(unit_square());
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            unsigned char c[4];
+            texel_of(image, level, x, y, c);
+            if (memcmp(c, got[y][x], 4) && !wrong++) fx = x, fy = y;
+        }
+    unsigned char *g = got[fy][fx], c[4];
+    texel_of(image, level, fx, fy, c);
+    if (wrong)
+        fail("%s, image %d level %d: %d pixels wrong, first at %d,%d: %d %d %d %d instead of %d %d %d %d", when, image, level,
+             wrong, fx, fy, g[0], g[1], g[2], g[3], c[0], c[1], c[2], c[3]);
+}
+
+// Averages of the first level in the others.
+static void ask_mipmaps(const struct images *t) {
+    static float c[16][32][32][4];
+    for (int i = 0; i < t->n; i++)
+        for (int y = 0; y < t->h; y++)
+            for (int x = 0; x < t->w; x++) {
+                memset(c[i][y][x], 0, sizeof(color));
+                mix_into(c[i][y][x], i, 0, x, y, 1);
+            }
+    for (int l = 1; l < t->levels; l++) {
+        int n = images_in(t, l), w = at_level(t->w, l), h = at_level(t->h, l);
+        int halves[3] = {at_level(t->w, l - 1) / w, at_level(t->h, l - 1) / h, images_in(t, l - 1) / n};
+        for (int i = 0; i < n; i++)
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++) {
+                    float sum[4] = {0};
+                    int all = halves[0] * halves[1] * halves[2];
+                    unsigned char want[4];
+                    for (int k = 0; k < all; k++) {
+                        int dx = k % halves[0], dy = k / halves[0] % halves[1], dz = k / halves[0] / halves[1];
+                        for (int j = 0; j < 4; j++) sum[j] += c[i * halves[2] + dz][y * halves[1] + dy][x * halves[0] + dx][j] / all;
+                    }
+                    memcpy(c[i][y][x], sum, sizeof sum);
+                    rounded(sum, want);
+                    ask(t, l, x + .5f, y + .5f, i + .5f, want, 4, "in the mipmaps");
+                }
+    }
+    answer(t, 4, "in the mipmaps");
+}
+
+// A pass that draws the texels of one level of one image.
+static void draw_image(const struct images *t, int image, int level, GLuint fbo) {
+    static GLuint p, from;
+    int w = at_level(t->w, level), h = at_level(t->h, level);
+    unsigned char *data = image_texels(t, image, level);
+    if (!p)
+        p = program(RECT_VS, "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nout vec4 o;\n"
+                             "void main() { o = texelFetch(t, ivec2(gl_FragCoord.xy), 0); }\n");
+    if (!from) from = texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
+    glBindTexture(GL_TEXTURE_2D, from);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, data);
+    free(data);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glViewport(0, 0, w, h);
+    draw_rect(p, 0, 0, W, H, 0);
+}
+static void attach_image(const struct images *t, int image, int level) {
+    if (t->kind == I_CUBE)
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + image, t->tex, level);
+    else glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t->tex, level, image);
+    no_error("attaching an image");
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE) fail("image %d level %d: framebuffer status 0x%x", image, level, status);
+}
+
+static void images(int arg) {
+    int kind = arg / I_WAYS, way = arg % I_WAYS, even = way == I_IMPLICIT || way == I_MIPMAPS || way == I_CHAIN;
+    static const int sizes[2][I_KINDS][3] = {{{32, 32, 6}, {37, 19, 5}, {13, 22, 9}}, {{32, 32, 6}, {32, 16, 5}, {16, 32, 8}}};
+    static const GLenum filters[I_WAYS][2] = {[I_LINEAR] = {GL_LINEAR_MIPMAP_NEAREST, GL_LINEAR}, [I_BETWEEN] = {GL_NEAREST_MIPMAP_LINEAR}};
+    const int *size = sizes[even][kind];
+    GLenum min = filters[way][0] ? filters[way][0] : GL_NEAREST_MIPMAP_NEAREST, mag = filters[way][1] ? filters[way][1] : GL_NEAREST;
+    struct images t;
+    GLuint fbo;
+    images_new(&t, kind, size[0], size[1], size[2], min, mag);
+    GLenum target = images_target(&t);
+    if (way != I_DEFINED && way != I_SMALLER) images_storage(&t, GL_RGBA8);
+    // From the smallest level, so that the texture is complete only at the end.
+    for (int l = t.levels; l-- > (way == I_MIPMAPS ? t.levels - 1 : 0);)
+        if (way == I_DEFINED || (way != I_RENDERED && way != I_COPIED && way != I_CHAIN && way != I_SMALLER && way != I_MIPMAPS))
+            images_level(&t, l, way == I_DEFINED);
+    glGenFramebuffers(1, &fbo);
+    switch (way) {
+    case I_LINEAR: return ask_corners(&t);
+    case I_BETWEEN: return ask_between(&t);
+    case I_IMPLICIT:
+        for (int l = 0; l < t.levels; l++)
+            for (int i = 0; i < images_in(&t, l); i++) draw_level(&t, i, l, "with the level that fits");
+        return;
+    case I_MIPMAPS:
+        images_level(&t, 0, 0);
+        glGenerateMipmap(target);
+        no_error("glGenerateMipmap");
+        ask_texels(&t, 0, 1, "in the first level");
+        return ask_mipmaps(&t);
+    case I_WINDOW: // some of the levels
+        glTexParameteri(target, GL_TEXTURE_BASE_LEVEL, 1);
+        glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, 2);
+        for (int l = 1; l < 5 && l < t.levels; l++) {
+            int seen = l < 2 ? l : 2;
+            for (int i = 0; i < images_in(&t, seen); i++) {
+                unsigned char c[4];
+                texel_of(i, seen, 1, 1, c);
+                place(&t, l - 1, at_level(t.w, seen), at_level(t.h, seen), images_in(&t, seen), 1.5f, 1.5f, i + .5f, asked[questions]);
+                memcpy(answers[questions++], c, 4);
+            }
+        }
+        return answer(&t, 0, "in a window of levels");
+    case I_PART: { // changes between two draws, of which the first one sees nothing
+        static struct target out;
+        static unsigned char got[H * W * 4];
+        ask_texels(&t, 0, t.levels, "before the change");
+        GLuint p = program(RECT_VS, kind == I_CUBE ?
+                           "#version 300 es\nprecision highp float;\nuniform highp samplerCube t;\nout vec4 o;\n"
+                           "void main() { o = textureLod(t, vec3(0.1, -1.0, 0.1), 1.0); }\n" : kind == I_ARRAY ?
+                           "#version 300 es\nprecision highp float;\nuniform highp sampler2DArray t;\nout vec4 o;\n"
+                           "void main() { o = textureLod(t, vec3(0.5, 0.5, 3.0), 1.0); }\n" :
+                           "#version 300 es\nprecision highp float;\nuniform highp sampler3D t;\nout vec4 o;\n"
+                           "void main() { o = textureLod(t, vec3(0.5, 0.5, 0.9), 1.0); }\n");
+        int w = at_level(t.w, 1), h = at_level(t.h, 1), wrong = 0;
+        unsigned char *data[3];
+        if (!make(&out, RGBA8, 0)) return;
+        for (int k = 0; k < 3; k++) {
+            data[k] = malloc(4 * w * h);
+            for (int i = 0; i < 4 * w * h; i++) data[k][i] = 60 * k + 40 + 10 * (i % 4);
+            glBindTexture(target, t.tex);
+            if (kind == I_CUBE) glTexSubImage2D(GL_TEXTURE_CUBE_MAP_NEGATIVE_Y, 1, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, data[k]);
+            else glTexSubImage3D(target, 1, 0, 0, 3, w, h, 1, GL_RGBA, GL_UNSIGNED_BYTE, data[k]);
+            draw_rect(p, k * 20, 0, k * 20 + 20, H, 0);
+        }
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, got);
+        no_error("changes between draws");
+        for (int i = 0; i < 60 * 4; i++) wrong += got[i] != data[i / 80][i % 4];
+        if (wrong) fail("%d values of the draws are wrong, for instance %d instead of %d", wrong, got[0], data[0][0]);
+        // The other images are as they were.
+        for (int i = 0; i < images_in(&t, 1); i++) {
+            unsigned char c[4];
+            texel_of(i, 1, 2, 2, c);
+            ask(&t, 1, 2.5f, 2.5f, i + .5f, i == 3 ? data[2] : c, 0, "after the change");
+        }
+        answer(&t, 0, "after the change");
+        return ask_texels(&t, 0, 1, "in the first level after the change");
+    }
+    case I_RENDERED:
+    case I_COPIED:
+        for (int round = 0; round < 2; round++) {
+            for (int l = 0; l < t.levels; l++)
+                for (int i = round ? 1 : 0; i < images_in(&t, l); i += 1 + round) {
+                    int w = at_level(t.w, l), h = at_level(t.h, l), part = w / 3;
+                    if (way == I_RENDERED) {
+                        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+                        attach_image(&t, i, l);
+                        draw_image(&t, i, l, fbo);
+                        continue;
+                    }
+                    static struct target from;
+                    if (!from.tex && !make(&from, RGBA8, 0)) return;
+                    draw_image(&t, i, l, from.fbo);
+                    glBindTexture(target, t.tex);
+                    // In two parts.
+                    for (int k = 0; k < 2; k++) {
+                        int x = k ? part : 0, n = k ? w - part : part;
+                        if (kind == I_CUBE) glCopyTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, l, x, 0, x, 0, n, h);
+                        else glCopyTexSubImage3D(target, l, x, 0, i, x, 0, n, h);
+                    }
+                    no_error("copying into an image");
+                }
+            ask_texels(&t, 0, t.levels, round ? "after passes once more" : "after passes");
+        }
+        return;
+    case I_CHAIN: { // each level from the one before it, in the same texture
+        GLuint p = program("#version 300 es\nlayout(location = 0) in vec2 p;\nuniform vec4 rect;\nout vec2 c;\n"
+                           "void main() { c = p; gl_Position = vec4(mix(rect.xy, rect.zw, p), 0.0, 1.0); }\n",
+                           kind == I_CUBE ?
+                           "#version 300 es\nprecision highp float;\nuniform highp samplerCube t;\nuniform float z;\nin vec2 c;\nout vec4 o;\n"
+                           "void main() { o = texture(t, vec3(2.0 * c.x - 1.0, 1.0, 2.0 * c.y - 1.0)) + 0.1; }\n" : kind == I_ARRAY ?
+                           "#version 300 es\nprecision highp float;\nuniform highp sampler2DArray t;\nuniform float z;\nin vec2 c;\nout vec4 o;\n"
+                           "void main() { o = texture(t, vec3(c, z)) + 0.1; }\n" :
+                           "#version 300 es\nprecision highp float;\nuniform highp sampler3D t;\nuniform float z;\nin vec2 c;\nout vec4 o;\n"
+                           "void main() { o = texture(t, vec3(c, z)) + 0.1; }\n");
+        int image = kind == I_VOLUME ? 0 : 2;
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        for (int l = 0; l < t.levels; l++) {
+            attach_image(&t, image, l);
+            glViewport(0, 0, at_level(t.w, l), at_level(t.h, l));
+            glClearColor(.1f, .2f, .3f, .4f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            if (!l) continue;
+            glBindTexture(target, t.tex);
+            glTexParameteri(target, GL_TEXTURE_BASE_LEVEL, l - 1);
+            glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, l - 1);
+            draw_rect(p, 0, 0, W, H, kind == I_VOLUME ? .5f / images_in(&t, l - 1) : image);
+        }
+        glBindTexture(target, t.tex);
+        glTexParameteri(target, GL_TEXTURE_BASE_LEVEL, 0);
+        glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, 1000);
+        no_error("a chain of levels");
+        for (int l = 0; l < t.levels; l++) {
+            unsigned char c[4];
+            for (int k = 0; k < 4; k++) c[k] = lroundf((.1f * (k + 1) + .1f * l) * 255);
+            ask(&t, l, .5f, .5f, image + .5f, c, l + 1, "in the chain");
+        }
+        return answer(&t, 6, "in the chain");
+    }
+    case I_SMALLER: // the program defines all levels again, with another size and fewer images
+        for (int round = 0; round < 3; round++) {
+            for (int l = 0; l < t.levels; l++) images_level(&t, l, 1);
+            ask_texels(&t, 0, t.levels, round ? "with another size" : "with the first size");
+            struct images next;
+            images_new(&next, kind, round ? 16 : 8, round ? 16 : 8, kind == I_CUBE ? 6 : round ? 7 : 2, min, mag);
+            glDeleteTextures(1, &next.tex);
+            next.tex = t.tex;
+            glBindTexture(target, t.tex);
+            for (int l = next.levels; l < t.levels; l++) {
+                if (kind == I_CUBE)
+                    for (int i = 0; i < 6; i++) glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, l, GL_RGBA8, 0, 0, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+                else glTexImage3D(target, l, GL_RGBA8, 0, 0, 0, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+            }
+            t = next;
+        }
+        return;
+    default: return ask_texels(&t, 0, t.levels, "as uploaded");
+    }
+}
+
+static void image_format(int arg) { // one color for each image and level
+    const struct format *f = &formats[arg / I_KINDS];
+    struct images t;
+    images_new(&t, arg % I_KINDS, 16, 16, arg % I_KINDS == I_CUBE ? 6 : 4, GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST);
+    images_storage(&t, f->internal);
+    for (int l = 0; l < t.levels; l++) {
+        int n = at_level(16, l);
+        for (int i = 0; i < images_in(&t, l); i++) {
+            void *data = texels(f, n * n, palette[(i + l) % 4]);
+            if (t.kind == I_CUBE) glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, l, 0, 0, n, n, f->format, f->type, data);
+            else glTexSubImage3D(images_target(&t), l, 0, 0, i, n, n, 1, f->format, f->type, data);
+            free(data);
+        }
+    }
+    no_error("filling the levels");
+    for (int l = 0; l < t.levels; l++)
+        for (int i = 0; i < images_in(&t, l); i++)
+            for (int k = 0; k < at_level(16, l); k++) {
+                unsigned char c[4];
+                for (int j = 0; j < 4; j++) c[j] = j < f->parts ? lroundf(palette[(i + l) % 4][j] * 255) : j == 3 ? 255 : 0;
+                ask(&t, l, k + .5f, k + .5f, i + .5f, c, f->tol, "as uploaded");
+            }
+    answer(&t, f->tol, "as uploaded");
+}
+
+static void image_blocks(int arg) { // ETC2 blocks of one color each; 2: defined, 4: changed in part
+    int kind = arg % 2, define = arg & 2, part = arg & 4;
+    struct images t;
+    images_new(&t, kind, 24, kind ? 20 : 24, kind ? 7 : 6, GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST);
+    GLenum target = images_target(&t);
+    if (!define) images_storage(&t, GL_COMPRESSED_RGBA8_ETC2_EAC);
+    for (int l = 0; l < t.levels; l++) {
+        int w = at_level(t.w, l), h = at_level(t.h, l), bw = (w + 3) / 4, bh = (h + 3) / 4, bytes = 16 * bw * bh;
+        unsigned char *all = calloc(t.n, bytes);
+        for (int i = 0; i < t.n * bw * bh; i++) {
+            unsigned char *b = all + 16 * i, c[4];
+            texel_of(i / (bw * bh), l, i % bw, i / bw % bh, c);
+            b[0] = c[3]; // alpha
+            for (int k = 0; k < 3; k++) b[8 + k] = c[k] >> 4 << 4 | c[k] >> 4;
+        }
+        for (int i = 0; i < 6 && !kind; i++) {
+            GLenum side = GL_TEXTURE_CUBE_MAP_POSITIVE_X + i;
+            if (define) glCompressedTexImage2D(side, l, GL_COMPRESSED_RGBA8_ETC2_EAC, w, h, 0, bytes, all + i * bytes);
+            else glCompressedTexSubImage2D(side, l, 0, 0, w, h, GL_COMPRESSED_RGBA8_ETC2_EAC, bytes, all + i * bytes);
+        }
+        if (kind && define) glCompressedTexImage3D(target, l, GL_COMPRESSED_RGBA8_ETC2_EAC, w, h, t.n, 0, bytes * t.n, all);
+        else if (kind) glCompressedTexSubImage3D(target, l, 0, 0, 0, w, h, t.n, GL_COMPRESSED_RGBA8_ETC2_EAC, bytes * t.n, all);
+        free(all);
+        no_error("compressed images");
+    }
+    unsigned char change[2 * 16] = {0};
+    for (int i = 0; i < 32; i++) change[i] = i % 16 ? i % 16 >= 8 && i % 16 < 11 ? 0x33 : 0 : 200;
+    for (int round = 0; round < (part ? 2 : 1); round++) {
+        for (int l = 0; l < t.levels; l++)
+            for (int i = 0; i < t.n; i++)
+                for (int y = 0; y < at_level(t.h, l); y++)
+                    for (int x = 0; x < at_level(t.w, l); x++) {
+                        unsigned char c[4];
+                        texel_of(i, l, x / 4, y / 4, c);
+                        for (int k = 0; k < 3; k++) c[k] = c[k] >> 4 << 4 | c[k] >> 4;
+                        if (round && l == 1 && x / 4 == 1 && y < 4 && (i == 3 || (i == 4 && kind))) memcpy(c, (unsigned char[]){0x33, 0x33, 0x33, 200}, 4);
+                        // A block of one color still has steps of two around it.
+                        ask(&t, l, x + .5f, y + .5f, i + .5f, c, 3, round ? "after a change" : "compressed");
+                    }
+        answer(&t, 3, round ? "after a change" : "compressed");
+        glBindTexture(target, t.tex);
+        if (kind) glCompressedTexSubImage3D(target, 1, 4, 0, 3, 4, 4, 2, GL_COMPRESSED_RGBA8_ETC2_EAC, 32, change);
+        else glCompressedTexSubImage2D(GL_TEXTURE_CUBE_MAP_NEGATIVE_Y, 1, 4, 0, 4, 4, GL_COMPRESSED_RGBA8_ETC2_EAC, 16, change);
+        for (int l = 1; l < 2 && !round; l++) no_error("changing a part");
+        if (at_level(t.w, 1) != 12) fail("this check needs a level of 12 texels");
+    }
+}
+
+// Never 0 or 255, so that a reference can be on both sides of it.
+static int depth_of(int image, int level, int x, int y) {
+    unsigned char c[4];
+    texel_of(image, level, x, y, c);
+    return 1 + c[0] % 254;
+}
+static void image_shadow(int arg) { // depths of 16 and 24 bits, and the levels one by one
+    int kind = arg % 2, deep = arg / 2;
+    struct images t;
+    images_new(&t, kind, 16, kind ? 8 : 16, kind ? 5 : 6, GL_NEAREST, GL_NEAREST);
+    GLenum target = images_target(&t);
+    images_storage(&t, deep ? GL_DEPTH_COMPONENT24 : GL_DEPTH_COMPONENT16);
+    asked_for = "o = vec4(texture(t, vec4(p.xyz, p.w)));";
+    for (int l = 0; l < t.levels; l++) {
+        int w = at_level(t.w, l), h = at_level(t.h, l);
+        for (int i = 0; i < t.n; i++) {
+            static uint16_t z16[16 * 16];
+            static uint32_t z24[16 * 16];
+            for (int k = 0; k < w * h; k++) {
+                z16[k] = depth_of(i, l, k % w, k / w) * 257;
+                z24[k] = depth_of(i, l, k % w, k / w) * 16843009u;
+            }
+            const void *data = deep ? (void *)z24 : (void *)z16;
+            GLenum type = deep ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
+            if (kind) glTexSubImage3D(target, l, 0, 0, i, w, h, 1, GL_DEPTH_COMPONENT, type, data);
+            else glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, l, 0, 0, w, h, GL_DEPTH_COMPONENT, type, data);
+        }
+    }
+    no_error("filling the depths");
+    glTexParameteri(target, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+    for (int greater = 0; greater < 2; greater++) {
+        glBindTexture(target, t.tex);
+        glTexParameteri(target, GL_TEXTURE_COMPARE_FUNC, greater ? GL_GREATER : GL_LEQUAL);
+        for (int l = 0; l < t.levels; l++) {
+            glBindTexture(target, t.tex);
+            glTexParameteri(target, GL_TEXTURE_BASE_LEVEL, l);
+            for (int i = 0; i < t.n; i++)
+                for (int k = 0; k < 2 * at_level(t.w, l) * at_level(t.h, l); k++) {
+                    int w = at_level(t.w, l), h = at_level(t.h, l), x = k / 2 % w, y = k / 2 / w;
+                    unsigned char want[4];
+                    float ref = (depth_of(i, l, x, y) + (k % 2 ? .4f : -.4f)) / 255; // passes with the lower one
+                    memset(want, (k % 2 == 0) != greater ? 255 : 0, 4);
+                    place(&t, ref, w, h, t.n, x + .5f, y + .5f, i + .5f, asked[questions]);
+                    memcpy(answers[questions++], want, 4);
+                    if (questions == W * H) answer(&t, 0, "compared");
+                }
+            answer(&t, 0, "compared");
+        }
+    }
+}
+
+// Filters that reach over the edges and corners of a cube.
+static void cube_edges(int level) {
+    struct images t;
+    images_new(&t, I_CUBE, 8, 8, 6, GL_LINEAR_MIPMAP_NEAREST, GL_LINEAR);
+    images_storage(&t, GL_RGBA8);
+    for (int l = 0; l < t.levels; l++)
+        for (int i = 0; i < 6; i++) { // one color for each side
+            unsigned char data[64 * 4];
+            for (int k = 0; k < 64; k++) memcpy(data + 4 * k, (unsigned char[]){i == 0 ? 240 : 0, i == 2 ? 240 : 0, i == 4 ? 240 : 0, 40 * i}, 4);
+            glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, l, 0, 0, 8 >> l, 8 >> l, GL_RGBA, GL_UNSIGNED_BYTE, data);
+        }
+    no_error("filling the sides");
+    static const struct { float d[3]; unsigned char c[4]; } edges[] = {
+        {{1, 1, 0}, {120, 120, 0, 40}},  {{1, 0, 1}, {120, 0, 120, 80}},  {{0, 1, 1}, {0, 120, 120, 120}},
+        {{1, -1, 0}, {120, 0, 0, 60}},   {{-1, 1, 0}, {0, 120, 0, 60}},   {{0, -1, 1}, {0, 0, 120, 140}},
+        {{1, 0, -1}, {120, 0, 0, 100}},  {{-1, 0, 1}, {0, 0, 120, 100}},  {{0, 1, -1}, {0, 120, 0, 140}},
+        {{1, 1, 1}, {80, 80, 80, 80}},   {{-1, -1, -1}, {0, 0, 0, 120}}, {{1, 0, 0}, {240, 0, 0, 0}},
+    };
+    for (unsigned i = 0; i < sizeof edges / sizeof *edges; i++) {
+        memcpy(asked[questions], edges[i].d, sizeof edges[i].d);
+        asked[questions][3] = level;
+        memcpy(answers[questions++], edges[i].c, 4);
+    }
+    answer(&t, 3, "at an edge");
+}
+
+// Textures that cannot be used as they are: 1: with a comparison.
+enum { N_NONE, N_LEVELS, N_LAYERS, N_CASES };
+static const char *const missing_cases[] = {"none", "levels", "images"};
+static void images_missing(int arg) {
+    int kind = arg % I_KINDS, how = arg / I_KINDS % N_CASES, shadow = arg / I_KINDS / N_CASES;
+    if (shadow && kind == I_VOLUME) skip("no such sampler");
+    struct images t;
+    images_new(&t, kind, 8, 8, kind == I_CUBE ? 6 : 4, GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST);
+    GLenum target = images_target(&t), internal = shadow ? GL_DEPTH_COMPONENT16 : GL_RGBA8;
+    GLenum format = shadow ? GL_DEPTH_COMPONENT : GL_RGBA, type = shadow ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
+    static unsigned char data[8 * 8 * 6 * 4];
+    memset(data, 100, sizeof data);
+    if (how == N_NONE) glBindTexture(target, t.tex = 0);
+    for (int l = 0; how != N_NONE && l < (how == N_LEVELS ? 2 : t.levels); l++) {
+        int n = 8 >> l, images = kind == I_VOLUME ? at_level(4, l) : how == N_LAYERS && l ? 3 : t.n;
+        for (int i = 0; i < 6 && kind == I_CUBE; i++) // one side of another size
+            glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, l, internal, how == N_LAYERS && i == 5 ? n + 1 : n,
+                         how == N_LAYERS && i == 5 ? n + 1 : n, 0, format, type, 0);
+        if (kind != I_CUBE) glTexImage3D(target, l, internal, n, n, how == N_LAYERS && kind == I_VOLUME && l ? images + 1 : images, 0, format, type, data);
+    }
+    if (shadow) glTexParameteri(target, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+    no_error("defining the texture");
+    // The value itself means nothing for a comparison, but the draw happens.
+    if (shadow) asked_for = "o = vec4(texture(t, vec4(p.xyz, p.w))) * 0.001 + vec4(0, 0, 0, 1);";
+    unsigned char black[4] = {0, 0, 0, 255};
+    for (int i = 0; i < 6; i++) ask(&t, 0, 3.5f, 3.5f, i % t.n + .5f, black, 0, "without a complete texture");
+    answer(&t, 0, "without a complete texture");
+}
+
+static void image_state(int arg) { // which arguments are errors
+    (void)arg;
+    struct images t;
+    GLuint fbo;
+    struct { GLenum want, got; const char *what; } calls[40];
+    int n = 0;
+    static unsigned char data[64 * 64 * 4];
+#define TRY(error, call) (call, calls[n].want = error, calls[n].got = glGetError(), calls[n++].what = #call)
+    images_new(&t, I_ARRAY, 8, 8, 4, GL_NEAREST, GL_NEAREST);
+    TRY(GL_INVALID_VALUE, glTexStorage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 8, 8, 4));
+    TRY(GL_INVALID_OPERATION, glTexStorage3D(GL_TEXTURE_2D_ARRAY, 5, GL_RGBA8, 8, 8, 4));
+    TRY(GL_INVALID_ENUM, glTexStorage3D(GL_TEXTURE_2D, 1, GL_RGBA8, 8, 8, 4));
+    TRY(0, glTexStorage3D(GL_TEXTURE_2D_ARRAY, 4, GL_RGBA8, 8, 8, 4));
+    TRY(GL_INVALID_OPERATION, glTexStorage3D(GL_TEXTURE_2D_ARRAY, 4, GL_RGBA8, 8, 8, 4));
+    TRY(GL_INVALID_OPERATION, glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 8, 8, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0));
+    TRY(GL_INVALID_VALUE, glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 3, 8, 8, 2, GL_RGBA, GL_UNSIGNED_BYTE, data));
+    TRY(GL_INVALID_VALUE, glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, -1, 8, 8, 2, GL_RGBA, GL_UNSIGNED_BYTE, data));
+    TRY(GL_INVALID_VALUE, glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 1, 0, 0, 0, 5, 4, 1, GL_RGBA, GL_UNSIGNED_BYTE, data));
+    TRY(GL_INVALID_OPERATION, glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 4, 0, 0, 0, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, data));
+    TRY(0, glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 3, 0, 0, 3, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, data));
+    struct target from;
+    if (!make(&from, RGBA8, 0)) return;
+    clear(&from, A, -1);
+    TRY(GL_INVALID_ENUM, glCopyTexSubImage3D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, 0, 1, 1));
+    TRY(GL_INVALID_ENUM, glCopyTexSubImage2D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 0, 1, 1));
+    TRY(GL_INVALID_VALUE, glCopyTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 4, 0, 0, 1, 1));
+    TRY(GL_INVALID_VALUE, glCopyTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, -1, 0, 0, 1, 1));
+    TRY(GL_INVALID_VALUE, glCopyTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 8, 0, 0, 0, 0, 1, 1));
+    TRY(GL_INVALID_OPERATION, glCopyTexSubImage3D(GL_TEXTURE_2D_ARRAY, 4, 0, 0, 0, 0, 0, 1, 1));
+    TRY(0, glCopyTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 7, 7, 3, 0, 0, 1, 1));
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    TRY(0, glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t.tex, 1, 2));
+    GLint layer = -1, level = -1;
+    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER, &layer);
+    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL, &level);
+    if (layer != 2 || level != 1) fail("the attachment is layer %d of level %d instead of 2 of 1", layer, level);
+    TRY(GL_INVALID_VALUE, glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t.tex, 0, -1));
+    TRY(GL_INVALID_OPERATION, glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, from.tex, 0, 0));
+    TRY(0, glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, 0, 0, 0));
+    images_new(&t, I_VOLUME, 8, 8, 4, GL_NEAREST, GL_NEAREST);
+    TRY(GL_INVALID_OPERATION, glTexStorage3D(GL_TEXTURE_3D, 5, GL_RGBA8, 8, 8, 4));
+    TRY(GL_INVALID_OPERATION, glTexStorage3D(GL_TEXTURE_3D, 1, GL_DEPTH_COMPONENT16, 8, 8, 4));
+    TRY(GL_INVALID_OPERATION, glTexImage3D(GL_TEXTURE_3D, 0, GL_DEPTH_COMPONENT16, 8, 8, 4, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, 0));
+    TRY(0, glTexStorage3D(GL_TEXTURE_3D, 4, GL_RGBA8, 8, 8, 4));
+    TRY(GL_INVALID_VALUE, glTexSubImage3D(GL_TEXTURE_3D, 1, 0, 0, 1, 4, 4, 2, GL_RGBA, GL_UNSIGNED_BYTE, data));
+    TRY(0, glTexSubImage3D(GL_TEXTURE_3D, 1, 0, 0, 1, 4, 4, 1, GL_RGBA, GL_UNSIGNED_BYTE, data));
+    for (int i = 0; i < n; i++)
+        if (calls[i].want != calls[i].got) fail("error 0x%x instead of 0x%x after %s", calls[i].got, calls[i].want, calls[i].what);
+#undef TRY
 }
 
 // ---------------------------------------------------------- passes and draws
@@ -4891,6 +5594,8 @@ static void start(void) {
 #define LOAD_GL(name, NAME) if (!(name = (PFNGL##NAME##PROC)eglGetProcAddress(#name))) skip("no " #name);
     EGL_CALLS(LOAD_EGL)
     GL_CALLS(LOAD_GL)
+#define FIND_GL(name, NAME) name = (PFNGL##NAME##PROC)eglGetProcAddress(#name);
+    GL_CALLS_TO_IMAGES(FIND_GL)
     PFNEGLGETPLATFORMDISPLAYEXTPROC get =
         (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
     EGLDisplay d = get ? get(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, 0) : EGL_NO_DISPLAY;
@@ -4936,6 +5641,15 @@ int main(int argc, char **argv) {
     add(cube_blocks, 0, "cube-etc2");
     add(cube_blocks, 1, "cube-etc2-part");
     for (int i = 0; i < 4; i++) add(cube_level, i, "cube-level%d", i);
+    for (int i = 0; i < I_KINDS * I_WAYS; i++) add(images, i, "images-%s-%s", image_kinds[i / I_WAYS], image_ways[i % I_WAYS]);
+    for (int i = 0; i < I_KINDS * FORMATS; i++) add(image_format, i, "images-%s-%s", image_kinds[i % I_KINDS], formats[i / I_KINDS].name);
+    for (int i = 0; i < 8; i++)
+        add(image_blocks, i, "images-%s-etc2%s%s", image_kinds[i % 2], i & 2 ? "-defined" : "", i & 4 ? "-part" : "");
+    for (int i = 0; i < 4; i++) add(image_shadow, i, "images-%s-shadow%d", image_kinds[i % 2], i / 2 ? 24 : 16);
+    for (int i = 0; i < 4; i++) add(cube_edges, i, "images-cube-edges%d", i);
+    for (int i = 0; i < 2 * I_KINDS * N_CASES; i++)
+        add(images_missing, i, "images-%s-missing-%s%s", image_kinds[i % I_KINDS], missing_cases[i / I_KINDS % N_CASES], i / I_KINDS / N_CASES ? "-shadow" : "");
+    add(image_state, 0, "images-errors");
     add(copy_bits, 0, "copybits-rgba8-srgb8a8");
     add(copy_bits, 1, "copybits-srgb8a8-rgba8");
     add(copy_bits, 2, "copybits-rg16f-rgba8");

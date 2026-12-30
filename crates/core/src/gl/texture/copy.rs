@@ -90,7 +90,10 @@ pub(in crate::gl) struct Plan {
 impl Plan {
     pub fn new(c: &Binding, req: Request, read: Read) -> Result<Self> {
         req.validate()?;
-        let slot = c.textures.image_target(req.target)?.clone();
+        let slot = match req.layer() {
+            Some(layer) => layers::written(c, req.target, req.level, layer.into())?,
+            None => c.textures.image_target(req.target)?.clone(),
+        };
         let (immutable, previous) = {
             let tex = lock(&slot);
             (tex.immutable, tex.at(req.level as usize).cloned())
@@ -339,7 +342,7 @@ impl Plan {
         }
         *image = Some(Arc::new(Level::new(self.size, self.internal, source)));
         tex.plane_budget = Some(self.budget);
-        tex.chain = None;
+        tex.touch();
         super::super::framebuffer::invalidate_completeness();
         Ok(())
     }

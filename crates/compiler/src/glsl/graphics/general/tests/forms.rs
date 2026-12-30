@@ -616,7 +616,7 @@ fn lookup_functions_of_all_versions_have_their_meaning() {
     let new = |call| {
         kinds(
             "300 es",
-            "uniform sampler2D t; uniform highp sampler3D v; uniform highp sampler2DArray a; uniform highp sampler2DShadow s; uniform samplerCube c;",
+            "uniform sampler2D t; uniform highp sampler3D v; uniform highp sampler2DArray a; uniform highp sampler2DShadow s; uniform samplerCube c; uniform highp sampler2DArrayShadow b; uniform highp samplerCubeShadow d;",
             call,
         )
     };
@@ -682,6 +682,26 @@ fn lookup_functions_of_all_versions_have_their_meaning() {
     assert!(compared.reference.is_some() && compared.lod == ArrayLod::Zero);
     let texel = any(&new("texelFetch(v, ivec3(p.xyz), 0)"));
     assert!(texel.fetch && texel.z.is_some());
+    // The sides of a cube are smaller on its other levels as well.
+    for (call, lod) in [
+        ("texture(c, p.xyz)", 0),
+        ("texture(c, p.xyz, p.w)", 1),
+        ("textureLod(c, p.xyz, p.w)", 2),
+    ] {
+        let side = any(&new(call));
+        assert!(side.cube && side.layer.is_none() && side.reference.is_none());
+        let found = match side.lod {
+            ArrayLod::Implicit => 0,
+            ArrayLod::Bias(_) => 1,
+            ArrayLod::Explicit(_) => 2,
+            ArrayLod::Zero => 3,
+        };
+        assert_eq!(found, lod, "{call}");
+    }
+    let depth = any(&new("texture(d, p)"));
+    assert!(depth.cube && depth.reference.is_some());
+    let depth = any(&new("texture(b, p)"));
+    assert!(!depth.cube && depth.reference.is_some() && depth.layer.is_some());
 }
 
 #[test]

@@ -43,7 +43,8 @@ pub use g31_bifrost::raster::{
 pub use g31_bifrost::scatter;
 pub use g31_bifrost::texel::{Class as TexelClass, Format as TexelFormat};
 pub use g31_bifrost::texture::{
-    BlockFormat, Filter, Format as TextureFormat, MAX_LOD_BIAS, Sampler, SamplerParams, Wrap,
+    BlockFormat, Filter, Format as TextureFormat, Layers, MAX_LOD_BIAS, Sampler, SamplerParams,
+    Wrap,
 };
 pub use g31_bifrost::triangle::Triangle;
 pub use g31_bifrost::word::Program as ImageWord;
@@ -82,7 +83,7 @@ pub use triangle::pass::{
 };
 pub use triangle::polygon::Expanded;
 pub use triangle::raster::{
-    BlockSupport, DepthFormat, DepthStencil, LinearMip, Packing, RasterDraw, SampledImage,
+    BlockSupport, DepthFormat, DepthStencil, LinearMip, Packing, RasterDraw, SampledImage, Texels,
     afbc_texture_bytes, texture_bytes, utiled_texture_bytes, validate_mips,
 };
 pub use triangle::vertices::VertexBatch;
