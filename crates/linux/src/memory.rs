@@ -1353,8 +1353,10 @@ pub struct UploadRing {
     /// The number of the last frames, and of the slabs that were free at the
     /// end of each of them.
     idle: (u32, usize),
-    /// Whether any of these frames wrote something.
-    written: bool,
+    /// Bytes that this frame has written so far, and how many a frame with
+    /// much to write had lately.
+    frame: u64,
+    pace: u64,
 }
 
 /// The slab that was filled first, while all others are in use as well.
@@ -1391,10 +1393,13 @@ fn triangle_order(fan: bool, vertices: usize) -> Vec<u8> {
     bytes
 }
 
-/// The kernel needs 20 ms to make the largest slab, longer than a frame. The
-/// first ones are smaller, and many programs never need another one.
+/// The kernel needs 20 ms to make the largest slab, longer than a frame, and
+/// most programs do well with small ones.
 const MIN_UPLOAD_SLAB: u64 = 1 << 20;
 const MAX_UPLOAD_SLAB: u64 = 8 << 20;
+/// Each slab should last for so many frames. The vertices of a draw are in
+/// several of them where the ring goes on to the next one.
+const UPLOAD_SLAB_FRAMES: u64 = 8;
 /// All slabs together.
 const MAX_UPLOAD_BYTES: u64 = 40 << 20;
 /// After that many frames slabs that none of them needed go back.
@@ -1407,7 +1412,7 @@ impl UploadRing {
             return None;
         }
         self.belong_to(device);
-        self.written = true;
+        self.frame += need;
         if let Some((bo, cursor)) = &mut self.active
             && cursor.checked_add(need).is_some_and(|end| end <= bo.size())
         {
@@ -1419,10 +1424,13 @@ impl UploadRing {
         if let Some((old, _)) = self.active.take() {
             self.retired.push(old);
         }
-        let fits = |bo: &Buffer| bo.is_unshared() && bo.size() >= need;
+        let least = need.max(self.wanted());
+        let fits = |bo: &Buffer| bo.is_unshared() && bo.size() >= least;
         let bo = if let Some(idx) = self.retired.iter().position(fits) {
             self.retired.remove(idx)
         } else {
+            // Smaller ones are of no use any more.
+            self.retired.retain(|bo| !bo.is_unshared());
             let bytes = self.next_slab(need)? as u32;
             let fresh = device.allocate(bytes, MemoryKind::Data).ok()?;
             if !fresh.set_client_ordered() {
@@ -1451,34 +1459,44 @@ impl UploadRing {
             return false;
         }
         *cursor = stop.next_multiple_of(64);
+        self.frame += src.len() as u64;
         true
     }
 
+    /// How large the slabs of this program should be.
+    fn wanted(&self) -> u64 {
+        let bytes = UPLOAD_SLAB_FRAMES * self.pace.max(self.frame);
+        bytes
+            .next_power_of_two()
+            .clamp(MIN_UPLOAD_SLAB, MAX_UPLOAD_SLAB)
+    }
+
     /// The size of another slab with room for `need` bytes, if the ring may
-    /// have one: that of all others together, so that programs which write
-    /// much need few of them.
+    /// have one.
     fn next_slab(&self, need: u64) -> Option<u64> {
         let slabs = self.active.iter().map(|(bo, _)| bo).chain(&self.retired);
         let all: u64 = slabs.map(Buffer::size).sum();
-        let bytes = all.max(need).next_power_of_two();
-        let bytes = bytes.clamp(MIN_UPLOAD_SLAB, MAX_UPLOAD_SLAB);
+        let bytes = need.next_power_of_two().max(self.wanted());
         (all + bytes <= MAX_UPLOAD_BYTES).then_some(bytes)
     }
 
     /// The oldest slab, if the ring has no free one to go on with after the
     /// present one.
     pub fn oldest(&self) -> Option<OldestSlab<'_>> {
-        let slab = self.retired.first()?;
-        if self.retired.iter().any(Buffer::is_unshared) {
+        let grows = self.next_slab(0).is_some();
+        let least = if grows { self.wanted() } else { 0 };
+        let mut large = self.retired.iter().filter(|bo| bo.size() >= least);
+        if large.clone().any(Buffer::is_unshared) {
             return None;
         }
+        let slab = large.next()?;
         let all = 2 * slab.size();
         let active = self.active.as_ref();
         Some(OldestSlab {
             slab,
             turn: self.turns,
             due: active.map_or(all, |(bo, cursor)| all * cursor / bo.size()),
-            grows: self.next_slab(0).is_some(),
+            grows,
         })
     }
 
@@ -1534,6 +1552,8 @@ impl UploadRing {
     /// Proactively rotate a nearly-full slab at frame swap boundaries so the
     /// next frame's VBOs and EBOs land in a single GPU BO for `new_direct`.
     pub fn end_frame(&mut self) {
+        let before = self.pace.saturating_sub(self.pace / 64 + 1);
+        self.pace = std::mem::take(&mut self.frame).max(before);
         let should_rotate = self
             .active
             .as_ref()
@@ -1550,11 +1570,14 @@ impl UploadRing {
         if frames >= UPLOAD_IDLE_FRAMES {
             self.idle.0 = 0;
             // A program that goes on to write needs one of them.
-            let kept = usize::from(std::mem::take(&mut self.written));
+            let kept = usize::from(self.pace != 0);
+            let wanted = self.wanted();
             for _ in kept..spare {
                 let slabs = self.retired.iter().enumerate();
                 let free = slabs.filter(|(_, bo)| bo.is_unshared());
-                if let Some((i, _)) = free.max_by_key(|(_, bo)| bo.size()) {
+                // Those that are too small go first, and then the largest.
+                let use_of = |bo: &Buffer| (bo.size() >= wanted, u64::MAX - bo.size());
+                if let Some((i, _)) = free.min_by_key(|(_, bo)| use_of(bo)) {
                     self.retired.remove(i);
                 }
             }
@@ -1624,42 +1647,49 @@ mod tests {
         let left =
             |ring: &UploadRing| -> Vec<u32> { ring.retired.iter().map(Buffer::handle).collect() };
         assert_eq!(left(&ring), [1]);
-        // One stays while the program writes, and the smallest is enough.
-        ring.retired.push(slab(4, 8));
-        for wrote in [true, false] {
-            ring.written = wrote;
+        // One stays while the program writes: the smallest that is enough.
+        ring.retired.extend([slab(4, 8), slab(5, 4)]);
+        for (pace, stays) in [(400 << 10, vec![5]), (0, vec![])] {
             for _ in 0..UPLOAD_IDLE_FRAMES {
+                ring.pace = pace;
                 ring.end_frame();
             }
-            assert_eq!(left(&ring), if wrote { vec![1] } else { vec![] });
+            assert_eq!(left(&ring), stays);
         }
     }
     #[test]
-    fn upload_slabs_grow_with_the_program_until_somebody_has_to_leave_one() {
+    fn upload_slabs_have_room_for_some_frames_until_somebody_has_to_leave_one() {
         let d = crate::submit::faults::fixture();
-        let slab = |i, bytes| Buffer::batch_fixture(&d, i, MemoryKind::Data, bytes);
+        let slab = |i, mib: u32| Buffer::batch_fixture(&d, i, MemoryKind::Data, mib << 20);
         let mut ring = UploadRing::default();
+        assert_eq!(ring.next_slab(64), Some(1 << 20));
         assert_eq!(ring.next_slab(3 << 20), Some(4 << 20));
-        let mut sizes = Vec::new();
-        while let Some(bytes) = ring.next_slab(64) {
-            let readers = ring.retired.clone();
-            assert!(ring.oldest().is_none_or(|o| o.grows));
-            drop(readers);
-            sizes.push(bytes >> 20);
-            ring.retired.push(slab(sizes.len() as u32, bytes as u32));
+        ring.frame = 200 << 10;
+        assert_eq!(ring.next_slab(64), Some(2 << 20));
+        // A frame with much to write is not forgotten at once.
+        for (frame, bytes) in [(500 << 10, 4), (10 << 10, 4), (3 << 20, 8)] {
+            ring.frame = frame;
+            ring.end_frame();
+            assert_eq!(ring.next_slab(64), Some(bytes << 20));
         }
-        assert_eq!(sizes, [1, 1, 2, 4, 8, 8, 8, 8]);
-        // Any that is free will do.
-        assert!(ring.oldest().is_none());
-        let readers = ring.retired.clone();
+        ring.retired = vec![slab(1, 1), slab(2, 8), slab(3, 8), slab(4, 8)];
+        assert!(ring.oldest().is_none(), "any that is free will do");
+        let mut readers = ring.retired.clone();
+        let oldest = ring.oldest().unwrap();
+        assert_eq!((oldest.slab.handle(), oldest.grows), (2, true));
+        // The present one has a quarter of its 8 MiB in use.
+        ring.active = Some((slab(5, 8), 2 << 20));
+        assert_eq!(ring.next_slab(0), None);
         let oldest = ring.oldest().unwrap();
         assert_eq!((oldest.slab.handle(), oldest.grows), (1, false));
-        // The last 8 MiB have a quarter of theirs in use.
-        ring.active = ring.retired.pop().map(|bo| (bo, 2 << 20));
-        ring.retired.rotate_left(4);
-        let oldest = ring.oldest().unwrap();
-        assert_eq!((oldest.slab.handle(), oldest.due), (5, 4 << 20));
-        drop(readers);
+        assert_eq!(oldest.due, 512 << 10);
+        // The small one is free, but too small as long as there can be more.
+        readers.remove(0);
+        assert!(ring.oldest().is_none());
+        ring.active = None;
+        assert_eq!(ring.oldest().unwrap().slab.handle(), 2);
+        // For a light program the small one is enough.
+        ring.pace = 0;
         assert!(ring.oldest().is_none());
     }
     #[test]

@@ -138,8 +138,8 @@ in the memory of the application, and buffers that are new with every draw, go
 into the ring as well, as many bytes as the draw needs. A buffer that is drawn
 often without a change gets a buffer object of its own.
 
-The first slab has 1 MiB. Each other one is as large as all before it, up to
-8 MiB, so that most programs need three small ones. A slab is used again when
+A slab has room for what a program writes in eight frames, at least 1 MiB and at
+most 8. Most programs need three of the small ones. A slab is used again when
 neither a draw nor a buffer refers to it. If none is free, the buffers leave the
 oldest one, unless much of what they have is only there and the ring can still
 grow. The CPU reads this memory at 100 MB per second, which must not stop a
