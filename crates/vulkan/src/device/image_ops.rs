@@ -7,6 +7,7 @@ use vk::{
     BufferUsageFlags as B, ImageLayout as L, ImageUsageFlags as U, SampleCountFlags as Samples,
 };
 
+mod clear;
 #[cfg(test)]
 mod tests;
 
@@ -156,115 +157,6 @@ fn expect_layout(stream: &queue::Buffer, binding: &Arc<Binding>, mask: u32, layo
             .map_err(error)?;
     }
     Ok(())
-}
-
-fn color(f: vk::Format, v: vk::ClearColorValue) -> Result<(u32, u64)> {
-    // SAFETY: all four variants consist of exactly four 32-bit words.
-    // Select the member by the image's numeric class.
-    let (pixels, bpp) = unsafe {
-        match f {
-            vk::Format::R8_UNORM => {
-                let r = (v.float32[0].clamp(0., 1.) * 255.).round_ties_even() as u8;
-                ([r; 4], 1u64)
-            }
-            vk::Format::R8G8B8A8_UINT => (v.uint32.map(|c| c.min(255) as u8), 4),
-            vk::Format::R8G8B8A8_SINT => (v.int32.map(|c| c.clamp(-128, 127) as u8), 4),
-            vk::Format::R8G8B8A8_UNORM
-            | vk::Format::A8B8G8R8_UNORM_PACK32
-            | vk::Format::B8G8R8A8_UNORM
-            | vk::Format::R8G8B8A8_SRGB
-            | vk::Format::B8G8R8A8_SRGB => {
-                let mut components = v.float32.map(|x| x.clamp(0., 1.));
-                if matches!(f, vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_SRGB) {
-                    for c in &mut components[..3] {
-                        *c = if *c <= 0.0031308 {
-                            12.92 * *c
-                        } else {
-                            1.055 * c.powf(1. / 2.4) - 0.055
-                        };
-                    }
-                }
-                let mut rgba = components.map(|x| (x * 255.).round_ties_even() as u8);
-                if matches!(f, vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB) {
-                    rgba.swap(0, 2);
-                }
-                (rgba, 4)
-            }
-            _ => return Err(UNSUPPORTED),
-        }
-    };
-    Ok((u32::from_le_bytes(pixels), bpp))
-}
-
-unsafe extern "system" fn clear(
-    cmd: vk::CommandBuffer,
-    image: vk::Image,
-    layout: L,
-    value: *const vk::ClearColorValue,
-    n: u32,
-    ranges: *const vk::ImageSubresourceRange,
-) {
-    unsafe {
-        command::record_op(cmd, |stream, _| {
-            if n == 0 || n as usize > queue::MAX_OPS {
-                return Err(INVALID);
-            }
-            let dst = require(cmd.get()?.device, image.get()?, layout, U::TRANSFER_DST)?;
-            let mut mask = 0;
-            for r in items(ranges, n)? {
-                mask |= range(dst, *r)?;
-            }
-            // VkCmdClearColorImage does not accept a compressed format.
-            let (word, bpp) = color(dst.format, items(value, 1)?[0])?;
-            expect_layout(stream, dst, mask, layout)?;
-            for mip in selected(mask) {
-                let level = dst.level(mip)?;
-                let bytes = bpp * u64::from(level.size[0]);
-                let rows = u64::from(level.size[1])
-                    * u64::from(dst.samples.as_raw())
-                    * u64::from(dst.volume_depth.unwrap_or(1));
-                let offset = dst.backing.offset + level.offset;
-                if bytes == level.stride && (bytes * rows).is_multiple_of(4) {
-                    transfer::fill_span(
-                        stream,
-                        &dst.backing,
-                        offset,
-                        bytes * rows,
-                        word,
-                        Some(dst),
-                    )?;
-                } else if bytes.is_multiple_of(4) {
-                    if rows >= queue::MAX_OPS as u64 {
-                        return Err(OOM);
-                    }
-                    for y in 0..rows {
-                        transfer::fill_span(
-                            stream,
-                            &dst.backing,
-                            offset + y * level.stride,
-                            bytes,
-                            word,
-                            (y + 1 == rows).then_some(dst),
-                        )?;
-                    }
-                } else {
-                    // Sub-4-byte row widths (e.g. narrow R8_UNORM mips): pad fill to stride.
-                    let fill_len = (level.stride * rows) & !3;
-                    if fill_len > 0 {
-                        transfer::fill_span(
-                            stream,
-                            &dst.backing,
-                            offset,
-                            fill_len,
-                            word,
-                            Some(dst),
-                        )?;
-                    }
-                }
-            }
-            Ok(())
-        })
-    }
 }
 
 type Spans = Vec<(u64, u64, u64)>;
@@ -995,7 +887,10 @@ unsafe extern "system" fn resolve2(cmd: vk::CommandBuffer, p: *const vk::Resolve
 }
 pub(super) fn lookup(name: &[u8]) -> vk::PFN_vkVoidFunction {
     match name {
-        b"vkCmdClearColorImage" => entry!(clear, vk::PFN_vkCmdClearColorImage),
+        b"vkCmdClearColorImage" => entry!(clear::color, vk::PFN_vkCmdClearColorImage),
+        b"vkCmdClearDepthStencilImage" => {
+            entry!(clear::depth_stencil, vk::PFN_vkCmdClearDepthStencilImage)
+        }
         b"vkCmdCopyBufferToImage" => entry!(upload, vk::PFN_vkCmdCopyBufferToImage),
         b"vkCmdCopyImageToBuffer" => entry!(download, vk::PFN_vkCmdCopyImageToBuffer),
         b"vkCmdCopyImage" => entry!(copy, vk::PFN_vkCmdCopyImage),

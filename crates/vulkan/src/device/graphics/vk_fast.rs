@@ -2145,6 +2145,144 @@ impl ResolvedPass {
     }
 }
 
+/// What a clear outside of a pass writes.
+#[derive(Clone, Copy)]
+pub(in crate::device) enum ClearTo {
+    /// The format to draw in, and the channels in the order of their names.
+    Color(vk::Format, [u8; 4]),
+    /// None leaves a part of the texels as it is.
+    Depth {
+        depth: Option<f32>,
+        stencil: Option<u8>,
+    },
+}
+
+/// A clear of a level of a layer.
+pub(crate) struct Clear<I> {
+    image: I,
+    size: [u32; 2],
+    offset: u64,
+    stride: u32,
+    to: ClearTo,
+}
+pub(crate) type RecordedClear = Clear<Weak<image::Binding>>;
+pub(crate) type ResolvedClear = Clear<Arc<image::Binding>>;
+
+impl RecordedClear {
+    pub(in crate::device) fn new(
+        image: &Arc<image::Binding>,
+        level: image::Level,
+        layer: u32,
+        to: ClearTo,
+    ) -> Self {
+        Self {
+            image: Arc::downgrade(image),
+            size: level.size,
+            offset: image.backing.offset + level.offset + u64::from(layer) * image.layer_stride,
+            stride: level.stride as u32,
+            to,
+        }
+    }
+
+    pub(crate) fn resolve(&self) -> std::result::Result<ResolvedClear, Error> {
+        let image = self.image.upgrade().filter(|i| i.live());
+        Ok(Clear {
+            image: image.ok_or(Error::StaleObject)?,
+            size: self.size,
+            offset: self.offset,
+            stride: self.stride,
+            to: self.to,
+        })
+    }
+}
+
+impl ResolvedClear {
+    pub(crate) fn access(&self) -> Access {
+        let id = Arc::as_ptr(&self.image.backing.memory) as u64;
+        let (stage, mode) = match self.to {
+            ClearTo::Color(..) => (Stage::ColorOutput, Mode::Write),
+            ClearTo::Depth { .. } => (Stage::DepthStencil, Mode::ReadWrite),
+        };
+        let bytes = u64::from(self.stride) * u64::from(self.size[1]);
+        Access {
+            allocation: id,
+            reservation: id,
+            bytes: self.offset..self.offset + bytes,
+            image: None,
+            stage,
+            mode,
+            owner: Some(0),
+        }
+    }
+
+    pub(crate) fn belongs_to(&self, render: &Arc<Render>) -> bool {
+        let owner = self.image.backing.memory.render.as_ref();
+        owner.is_some_and(|r| Arc::ptr_eq(r, render))
+    }
+
+    /// Hand the pass to `submit`, which has it only for the call.
+    fn with_pass<T>(&self, submit: impl FnOnce(&abi::PassDesc) -> T) -> T {
+        let bo = self.image.backing.memory.bo;
+        let mut colors = None;
+        let mut depth = None;
+        match self.to {
+            ClearTo::Color(format, clear_rgba) => {
+                colors = Some(abi::ColorAttachment {
+                    bo,
+                    offset: self.offset,
+                    width: self.size[0],
+                    height: self.size[1],
+                    stride: self.stride,
+                    format: format.as_raw() as u32,
+                    load_op: abi::LOAD_OP_CLEAR,
+                    clear_rgba,
+                    image_uid: self.image.uid,
+                });
+            }
+            ClearTo::Depth { depth: z, stencil } => {
+                let op = |clears: bool| match clears {
+                    true => abi::LOAD_OP_CLEAR,
+                    false => abi::LOAD_OP_LOAD,
+                };
+                let packed = self.image.format == vk::Format::D24_UNORM_S8_UINT;
+                depth = Some(abi::DepthAttachment {
+                    bo,
+                    offset: self.offset,
+                    stride: self.stride,
+                    load_op: op(z.is_some()),
+                    stencil_load_op: match packed {
+                        true => op(stencil.is_some()),
+                        false => abi::LOAD_OP_DONT_CARE,
+                    },
+                    clear_depth: z.unwrap_or(1.0),
+                    clear_stencil: stencil.unwrap_or(0),
+                    format: match packed {
+                        true => abi::DEPTH_D24S8,
+                        false => abi::DEPTH_D16,
+                    },
+                    reserved: [0; 2],
+                });
+            }
+        }
+        submit(&abi::PassDesc {
+            submit_id: 0,
+            width: self.size[0],
+            height: self.size[1],
+            color_count: u32::from(colors.is_some()),
+            draw_count: 0,
+            colors: colors.as_ref().map_or(ptr::null(), ptr::from_ref),
+            depth: depth.as_ref().map_or(ptr::null(), ptr::from_ref),
+            draws: ptr::null(),
+        })
+    }
+
+    pub(crate) fn execute(&self, session: &Session) -> std::result::Result<(), Error> {
+        self.with_pass(|desc| session.submit_pass(desc, None, None, &[], &[]))?;
+        self.image.blit_submitted();
+        Ok(())
+    }
+}
+
 pub(crate) struct RecordedBlit {
     pub(crate) src: Weak<image::Binding>,
     pub(crate) src_mip: u32,

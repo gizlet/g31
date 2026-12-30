@@ -73,6 +73,7 @@ enum Op {
     VkPass(vk_fast::RecordedPass),
     VkBlit(vk_fast::RecordedBlit),
     VkCopy(vk_fast::RecordedCopy),
+    VkClear(vk_fast::RecordedClear),
     Layout(layouts::Transition),
     Clear(Clear),
     Compute(crate::device::Recorded),
@@ -401,6 +402,7 @@ impl Batch {
                 Op::VkCopy(copy) => {
                     self.work.push(Work::VkCopy(copy.resolve()?));
                 }
+                Op::VkClear(clear) => self.work.push(Work::VkClear(clear.resolve()?)),
                 Op::Layout(layout) => self.layouts.apply(layout)?,
                 Op::Event(event) => {
                     let job = event.resolve()?;
@@ -542,6 +544,7 @@ impl Buffer {
                 Op::VkPass(packet) => packet.resolve(None).is_err(),
                 Op::VkBlit(packet) => packet.resolve().is_err(),
                 Op::VkCopy(packet) => packet.resolve().is_err(),
+                Op::VkClear(clear) => clear.resolve().is_err(),
                 Op::Clear(_) => false,
                 Op::Compute(packet) => !packet.live(),
                 Op::Address(packet) => !packet.live(),
@@ -718,6 +721,14 @@ impl Buffer {
 
     pub(crate) fn vk_blit(&self, operation: vk_fast::RecordedBlit) -> Result<()> {
         self.data.lock().unwrap().push(Op::VkBlit(operation), &[])
+    }
+
+    pub(crate) fn vk_clear(&self, operation: vk_fast::RecordedClear) -> Result<()> {
+        let access = operation.resolve()?.access();
+        self.data
+            .lock()
+            .unwrap()
+            .push(Op::VkClear(operation), &[access])
     }
 
     pub(crate) fn vk_copy(&self, operation: vk_fast::RecordedCopy) -> Result<()> {
