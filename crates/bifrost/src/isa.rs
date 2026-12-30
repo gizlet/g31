@@ -808,6 +808,12 @@ pub enum GraphicsOp {
         invert: bool,
         target: u16,
     },
+    /// Branch if `cond` is not zero in any of the four lanes that run together
+    /// (`+BRANCHC.i32.all`). Only encoded by `general::encode`.
+    BranchIfAll {
+        cond: u8,
+        target: u16,
+    },
     /// Unconditional branch (`+JUMP`) to `Label(target)`. Only encoded by `general::encode`.
     Jump {
         target: u16,
@@ -945,6 +951,7 @@ impl GraphicsOp {
             | BlendTargetDual(_)
             | Label(_)
             | BranchIfZero { .. }
+            | BranchIfAll { .. }
             | VaryingAddressOf(_)
             | Jump { .. } => {
                 return Err(Error::InvalidJob);

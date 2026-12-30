@@ -28,6 +28,11 @@ pub(super) struct Start {
     pub message: u16,
     /// Fills registers that the shader has to set before it reads them.
     pub noise: u32,
+    /// Jumps over blocks, and the registers that keep their value then.
+    pub jumps: Vec<(usize, u64)>,
+    /// Which blocks other pixels of the quad need: none, those with a bit, or
+    /// all.
+    pub company: u32,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -36,6 +41,8 @@ pub(super) struct Outcome {
     pub color: Option<[f32; 4]>,
     /// Stored vectors by slot, the position in slot 0.
     pub stored: HashMap<u8, [f32; 4]>,
+    /// Texture lookups that were made on the way.
+    pub lookups: usize,
 }
 
 struct Machine<'a> {
@@ -162,6 +169,30 @@ impl Machine<'_> {
     }
 }
 
+/// The registers that an instruction of a block writes.
+fn written(op: Op) -> std::ops::Range<u8> {
+    match op {
+        Op::Literal { dst, .. }
+        | Op::Move { dst, .. }
+        | Op::Push { dst, .. }
+        | Op::Arithmetic { dst, .. }
+        | Op::ArithmeticLiteral { dst, .. }
+        | Op::ArithmeticPush { dst, .. }
+        | Op::FmaLiterals { dst, .. }
+        | Op::FmaPair { dst, .. }
+        | Op::NegativeProduct { dst, .. }
+        | Op::FragCoordInto { dst, .. } => dst..dst + 1,
+        Op::AttributeInto { dst_base, .. }
+        | Op::AttributeIntoTyped { dst_base, .. }
+        | Op::InterpolateInto { dst_base, .. }
+        | Op::Texc { dst_base, .. }
+        | Op::Sample2DInto { dst_base, .. } => dst_base..dst_base + 4,
+        Op::LoadUniform { quad, dst_base, .. } => dst_base..dst_base + if quad { 4 } else { 1 },
+        Op::Label(_) | Op::BranchIfZero { .. } | Op::BranchIfAll { .. } | Op::Jump { .. } => 0..0,
+        op => panic!("{op:?} in a block"),
+    }
+}
+
 pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
     let noise = |r: usize| start.noise.wrapping_mul(2 * r as u32 + 1);
     let mut m = Machine {
@@ -211,6 +242,7 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
         };
         at += 1;
         m.replaced = None;
+        let mut next = None;
         match op {
             Op::Label(_) | Op::AlphaTest => {}
             Op::Literal { dst, bits } => m.set(dst, bits),
@@ -305,10 +337,12 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
                     uv.map(|r| (f(m.get(r)) * TEXELS as f32).floor() as i32)
                 };
                 m.sample(dst_base, texel);
+                out.lookups += 1;
             }
             Op::Sample2DInto { dst_base, uv, .. } => {
                 let texel = uv.map(|r| (f(m.get(r)) * TEXELS as f32).floor() as i32);
                 m.sample(dst_base, texel);
+                out.lookups += 1;
             }
             Op::ThreadLocal { reg, offset, store } => {
                 if store {
@@ -323,10 +357,15 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
                 target,
             } => {
                 if (m.get(cond) == 0) != invert {
-                    at = labels[&target];
+                    next = Some(target);
                 }
             }
-            Op::Jump { target } => at = labels[&target],
+            Op::BranchIfAll { cond, target } => {
+                if m.get(cond) != 0 && start.company >> (at % 32) & 1 == 0 {
+                    next = Some(target);
+                }
+            }
+            Op::Jump { target } => next = Some(target),
             Op::Discard(cmp, a, b) => {
                 let (a, b) = (f(m.get(a)), f(m.get(b)));
                 killed |= match cmp {
@@ -341,6 +380,17 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
                 break;
             }
             op => panic!("{op:?} is not modelled"),
+        }
+        if let Some(target) = next {
+            let from = std::mem::replace(&mut at, labels[&target]);
+            if let Some((_, kept)) = start.jumps.iter().find(|jump| jump.0 == from - 1) {
+                // Nobody may rely on what the block would have written.
+                for r in ops[from..at].iter().flat_map(|&op| written(op)) {
+                    if kept >> r & 1 == 0 {
+                        m.regs[usize::from(r)] = noise(usize::from(r)) ^ 0x5bd1_e995;
+                    }
+                }
+            }
         }
     }
     out

@@ -2740,6 +2740,75 @@ static void derivatives(int form) {
     check_blended(&t, form == 1 || form == 2 || form == 6 ? 2 : 1, "derivatives");
 }
 
+// ------------------------------------------------- parts that some pixels skip
+
+// Long arms of an if. Pixels of one quad can need different ones, and a lookup
+// finds its level only with the coordinates of all four.
+enum { K_COLUMNS, K_ROWS, K_ONE, K_THREE, K_FIFTH, K_HALF, K_SHAPES };
+static const char *const skip_shapes[] = {"columns", "rows", "one", "three", "fifth", "half"};
+static const char *const skip_tests[] = {
+    "mod(at.x, 2.0) < 1.0", "mod(at.y, 2.0) < 1.0", "mod(at.x, 2.0) + mod(at.y, 2.0) < 1.0",
+    "mod(at.x, 2.0) + mod(at.y, 2.0) > 0.5", "mod(at.x, 5.0) < 1.0", "at.x > at.y",
+};
+static int skip_wanted(int shape, int x, int y) {
+    switch (shape) {
+    case K_COLUMNS: return x % 2 == 0;
+    case K_ROWS: return y % 2 == 0;
+    case K_ONE: return x % 2 + y % 2 == 0;
+    case K_THREE: return x % 2 + y % 2 > 0;
+    case K_FIFTH: return x % 5 == 0;
+    default: return x > y;
+    }
+}
+enum { K_LEVEL, K_SLOPE, K_NESTED, K_ELSE, K_EXACT, K_LOOP, K_PARTS };
+static const char *const skip_parts[] = {"level", "slope", "nested", "else", "exact", "loop"};
+
+static void skipped_part(int arg) {
+    static struct target t;
+    static unsigned char texels[64 * 64][4];
+    int shape = arg / K_PARTS, part = arg % K_PARTS;
+    // `busy` is long and returns 0. The steps between pixels are 4 and 8 texels.
+    static const char *const bodies[] = {
+        "o = texture(s, at * 0.0625 + busy());",
+        "float v = at.x * 0.125 + at.y * 0.25 + busy(); o = vec4(dFdx(v), dFdy(v), 0.0, 1.0);",
+        "o = texture(s, at * 0.0625 + busy()); if (at.y > 20.5) { vec4 a = texture(s, at * 0.125 + busy()); o = a; }",
+        "o = texture(s, at * 0.0625 + busy()); } else { o = texture(s, at * 0.125 + busy());",
+        "o = textureLod(s, at * 0.0625 + busy(), 4.0);",
+        "float v = busy(); for (int i = 0; i < int(k.w); i++) v += k.x * k.z; o = texture(s, at * 0.0625 + v);",
+    };
+    char fs[1500];
+    snprintf(fs, sizeof fs, "#version 300 es\nprecision highp float;\nuniform vec4 k;\nuniform sampler2D s;\nout vec4 o;\n"
+             "float busy() { float a = k.x, b = k.y; a = a * a + b; b = b * a + k.x; a = a * b + k.y; b = b * b + a; a = a * a + b; b = b * a + k.x; return (a + b) * k.z; }\n"
+             "void main() { vec2 at = floor(gl_FragCoord.xy); o = vec4(0.0, 0.0, 1.0, 1.0);\nif (%s) { %s } }\n", skip_tests[shape], bodies[part]);
+    GLuint p = program(RECT_VS, fs), levels;
+    if (!make(&t, RGBA8, 0)) return;
+    glGenTextures(1, &levels);
+    glBindTexture(GL_TEXTURE_2D, levels);
+    for (int l = 0; l < 7; l++) {
+        const color c = {l * 32 / 255.f, 1 - l * 32 / 255.f, 0, 1};
+        for (int i = 0; i < 64 * 64; i++)
+            for (int k = 0; k < 4; k++) texels[i][k] = c[k] * 255 + .5f;
+        glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA8, 64 >> l, 64 >> l, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+    }
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    clear(&t, D, -1);
+    glUseProgram(p);
+    glUniform4f(glGetUniformLocation(p, "k"), .3f, .2f, 0, 5);
+    draw_rect(p, 0, 0, W, H, 0);
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            int wanted = skip_wanted(shape, x, y), level = 2;
+            if ((part == K_NESTED && y > 20) || (part == K_ELSE && !wanted)) level = 3;
+            if (part == K_EXACT) level = 4;
+            color c = {level * 32 / 255.f, 1 - level * 32 / 255.f, 0, 1};
+            if (part == K_SLOPE) c[0] = .125f, c[1] = .25f;
+            const color other = {0, 0, 1, 1};
+            put(&t, x, y, x + 1, y + 1, wanted || part == K_ELSE ? c : other);
+        }
+    no_error("drawing");
+    check(&t, "parts that some pixels skip");
+}
+
 // ------------------------------------------------------------- hard conditions
 
 // A pass that keeps the GPU busy for a while, and paints `c`.
@@ -3868,6 +3937,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 3; i++) add(point_size, i, "shader-pointsize%d", i);
     for (int i = 0; i < 13; i++) add(compiles, i, "shader-form%d", i);
     for (int i = 0; i < 9; i++) add(derivatives, i, "shader-derivative%d", i);
+    for (int i = 0; i < K_SHAPES * K_PARTS; i++) add(skipped_part, i, "skip-%s-%s", skip_shapes[i / K_PARTS], skip_parts[i % K_PARTS]);
     for (int i = 0; i < 2 * WRITES; i++) add(stale, i, "stale-%s%s", writes[i % WRITES], i < WRITES ? "" : "-flush");
 
     for (int i = 0; i < 8; i++)

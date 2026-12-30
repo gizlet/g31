@@ -740,7 +740,7 @@ fn check_program(program: &programs::Program, pixels: &[[i32; 2]]) -> Result<()>
     let mut versions: Vec<_> = versions
         .iter()
         .filter(|v| v.stage == program.stage)
-        .map(|v| (&v.ops, machine::constants(&v.slots, &[])))
+        .map(|v| (v, machine::constants(&v.slots, &[])))
         .collect();
     // The other versions of a vertex shader share the constants of the first.
     for i in 1..versions.len() {
@@ -766,11 +766,13 @@ fn check_program(program: &programs::Program, pixels: &[[i32; 2]]) -> Result<()>
         // The position comes before the varyings.
         let found = found.map(|v| bytes(&v[v.len() - 4..]));
         assert_eq!(found, expected, "graph at {pixel:?}\n{source}");
-        for (ops, push) in &versions {
-            for noise in [0x3f51_7cc1, 0xc2b2_ae35] {
+        for (version, push) in &versions {
+            for (noise, company) in [(0x3f51_7cc1, 0), (0xc2b2_ae35, !0), (0x3f51_7cc1, 0x9a4c)] {
                 let mut start = machine::Start {
                     pixel: pixel.map(|v| v as u32),
                     noise,
+                    jumps: version.jumps.clone(),
+                    company,
                     ..Default::default()
                 };
                 if !fragment {
@@ -780,7 +782,7 @@ fn check_program(program: &programs::Program, pixels: &[[i32; 2]]) -> Result<()>
                     start.attributes =
                         vec![attribute([position[0], position[1]]), attribute([x, y])];
                 }
-                let end = machine::run(ops, push, &start);
+                let end = machine::run(&version.ops, push, &start);
                 if fragment {
                     let found = end.color.map(|v| bytes(&v));
                     assert_eq!(found, expected, "instructions at {pixel:?}\n{source}");
@@ -802,8 +804,9 @@ fn check_program(program: &programs::Program, pixels: &[[i32; 2]]) -> Result<()>
 #[test]
 fn random_programs_compute_what_their_syntax_tree_says() {
     // Programs that failed once: registers needed after a branch, a register
-    // swap between finished colors, and loops inside of loops.
-    const FAILED: [u64; 6] = [20_096, 20_280, 20_698, 71_293, 3_563, 10_834];
+    // swap between finished colors, loops inside of loops, and loops that got
+    // their limits from a block that did not run.
+    const FAILED: [u64; 8] = [20_096, 20_280, 20_698, 71_293, 3_563, 10_834, 1_343, 1_684];
     // G31_PROGRAMS asks for more, G31_PROGRAMS_FILE for a file with all of
     // them and their pixels, to run on the hardware.
     let number = |name| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());

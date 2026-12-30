@@ -157,6 +157,18 @@ pub(super) struct Lookup {
     pub line: usize,
 }
 impl Lookup {
+    /// Whether the level depends on the neighbors of a pixel.
+    pub fn implicit(&self) -> bool {
+        use LookupKind::*;
+        match self.kind {
+            Sample2D | Volume { .. } | Shadow { .. } | Bias { .. } => true,
+            Array { lod, .. }
+            | Any(Access {
+                lod, fetch: false, ..
+            }) => matches!(lod, ArrayLod::Implicit | ArrayLod::Bias(_)),
+            Lod { .. } | Grad { .. } | Fetch { .. } | Any(_) => false,
+        }
+    }
     pub fn for_each_source(self, mut f: impl FnMut(usize)) {
         f(self.uv[0]);
         f(self.uv[1]);

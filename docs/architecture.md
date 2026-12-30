@@ -154,8 +154,14 @@ shader once and makes a graph of scalar values of it.
 
 - Functions are put in the place of their calls. They can change parameters and
   outputs, return early, discard and take samplers.
-- Both arms of an `if` are computed unless the condition is a constant. What
-  they store depends on the condition.
+- What only one arm of an `if` needs is a
+  [block](../crates/compiler/src/glsl/graphics/emit/general/skips.rs) that
+  pixels can jump over, if that saves more than the jump costs. Both arms of a
+  short `if` are computed, and a selection takes one of the results. A lookup
+  finds its level from the coordinates of the neighbors. With one in the block,
+  the four pixels of a quad jump together or not at all, so that they still get
+  the right level at the border of an arm. The checks `skip-*` of `glcheck` look
+  for that.
 - A loop with few iterations is copied. Any other loop runs on the GPU if
   nothing speaks against it.
 - Structures, arrays and matrices are sets of scalars. An index that is known

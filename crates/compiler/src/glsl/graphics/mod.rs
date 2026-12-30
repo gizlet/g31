@@ -18,6 +18,7 @@ use g31_bifrost::texel::Class as TexelClass;
 mod spirv;
 mod spirv_glsl;
 mod targets;
+mod terms;
 pub use emit::{
     AlphaTest, Attribute, DrawParameters, FeedbackOutput, FeedbackProgram, FeedbackVarying,
     PolygonProgram, Program, Uniform, UniformGuard, VsSpecUniform, clear_target, copy_target,

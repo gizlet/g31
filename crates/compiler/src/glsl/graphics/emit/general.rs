@@ -4,6 +4,7 @@
 use super::*;
 use crate::Type;
 mod offset;
+mod skips;
 mod spill;
 mod tiles;
 use crate::glsl::graphics::{
@@ -16,6 +17,7 @@ use crate::glsl::graphics::{
         MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS, MAX_SAMPLERS, MAX_VARYINGS, Varying,
     },
     lookups,
+    terms::Terms,
 };
 use g31_bifrost::isa::schedule::general as sched;
 pub use tiles::TilePosition;
@@ -180,6 +182,8 @@ struct GenEmitter<'a> {
     any_tile_load: bool,
     tex_skip_mask: Lookups,
     quad_hint: Option<u8>,
+    /// A lookup and the registers where its result is needed.
+    arm_quad: Option<(usize, u8)>,
     wide_regs: bool,
     compact_alu: bool,
     r03_lits: [Option<u32>; 4],
@@ -189,15 +193,22 @@ struct GenEmitter<'a> {
     /// so narrow skinning shaders share `ClampIndex + Shl + ubuf_lo` across columns
     /// without needing to hold all 12–16 matrix lanes simultaneously.
     mat_base_cache: Vec<MatBaseEntry>,
-    /// Roots that the code after the current phase needs. A branch must not
-    /// drop their values, and must not sample a texture in one arm only if
-    /// they read it.
-    later: Vec<usize>,
-    /// Selections that enclosing branches replace. What they need in the
-    /// current arm is a target of its own.
-    replaced: Vec<bool>,
-    /// Whether a branch may skip one side of a selection.
-    branches: bool,
+    /// What has to hold for each node to matter, if blocks may be skipped.
+    demand: Option<&'a skips::Demand>,
+    /// What the current block is for.
+    held: Terms,
+    /// What holds for each pixel that gets here. A block for a whole quad also
+    /// runs in pixels that do not need it.
+    sure: Terms,
+    /// Number of blocks around the current instruction.
+    blocks: u8,
+    /// The same for the instruction that gave each node its register.
+    bound_in: Vec<u8>,
+    /// Loops around the current instruction, one bit for each.
+    open_loops: u8,
+    /// The jumps over blocks, and the registers that keep their value then.
+    #[cfg(test)]
+    jumps: Vec<(usize, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -429,43 +440,6 @@ impl<'a> GenEmitter<'a> {
         }
     }
 
-    /// Mark every node that has to be known for `roots`, but nothing behind
-    /// values in registers and those that `stop` names.
-    fn mark_needed(&self, marked: &mut [bool], roots: Vec<usize>, stop: &[bool]) {
-        let mut stack = roots;
-        while let Some(i) = stack.pop() {
-            if i >= marked.len() || std::mem::replace(&mut marked[i], true) {
-                continue;
-            }
-            if self.node_reg[i].is_some() || self.replaced[i] || stop[i] {
-                continue;
-            }
-            let node = self.shader.nodes[i];
-            stack.extend(node.sources());
-            if let Some(lookup) = self.shader.lookup_of(node)
-                && let Expr::Input(_, slot) = node
-                && !self.lookup_done[usize::from(slot - GENERAL_LOOKUP_BASE) / 4]
-            {
-                lookup.for_each_source(|s| stack.push(s));
-            }
-            if let Some(id) = self.shader.loop_of(node)
-                && !self.loop_done[id]
-            {
-                let l = &self.shader.general_loops[id];
-                stack.extend(l.reads(|j| self.live_nodes[l.phis[j]]));
-            }
-        }
-    }
-
-    /// Evaluate `targets` without losing what `then` needs.
-    fn eval_before(&mut self, targets: &[usize], then: &[usize]) -> Result<()> {
-        let known = self.later.len();
-        self.later.extend_from_slice(then);
-        let done = self.eval_phase(targets);
-        self.later.truncate(known);
-        done
-    }
-
     fn emit_loop(&mut self, lid: usize) -> Result<()> {
         self.flush_mat_base_cache();
         self.loop_done[lid] = true;
@@ -574,6 +548,8 @@ impl<'a> GenEmitter<'a> {
                 });
             }
         }
+        let tests = self.loop_tests(&live_outs);
+        pre_targets.extend(tests.iter().map(|&(cond, _)| cond));
         self.eval_phase(&pre_targets)?;
 
         // Allocate dedicated loop-carried registers and initialize them from `live_init`.
@@ -628,6 +604,8 @@ impl<'a> GenEmitter<'a> {
         let l_body = self.alloc_label();
         let l_check = self.alloc_label();
         let l_exit = self.alloc_label();
+        let sure = self.sure;
+        self.test_loop(&live_outs, l_exit, loop_regs_mask)?;
         // Loop rotation: jump once to the condition check at the bottom so each
         // loop iteration ends with a single conditional back-edge `BRANCHZ.ne`
         // (eliminating the per-iteration unconditional `JUMP`).
@@ -635,6 +613,7 @@ impl<'a> GenEmitter<'a> {
         self.emit(Op::Label(l_body))?;
         let prev_in_loop = self.in_loop;
         self.in_loop = true;
+        self.open_loops |= 1 << lid;
 
         // Evaluate early-break exit before the loop body when safe so `broken`
         // short-circuits immediately without executing the rest of the iteration
@@ -642,7 +621,7 @@ impl<'a> GenEmitter<'a> {
         if lp.early_break
             && let Some(b) = lp.broken
         {
-            self.eval_before(&[b], &live_next)?;
+            self.eval_phase(&[b])?;
             let (rb, tb) = self.materialize(b, 0)?;
             self.emit(Op::BranchIfZero {
                 cond: rb,
@@ -733,6 +712,8 @@ impl<'a> GenEmitter<'a> {
         }
         self.emit(Op::Label(l_exit))?;
         self.in_loop = prev_in_loop;
+        self.open_loops &= !(1 << lid);
+        self.sure = sure;
 
         // Restore pre-loop allocator state, retire loop-only invariants, and bind `lp.outs`.
         self.lookup_done = saved_lookup_done;
@@ -758,741 +739,6 @@ impl<'a> GenEmitter<'a> {
             }
         }
         Ok(())
-    }
-
-    fn compute_node_lookups(&self, need: &[bool]) -> Vec<Lookups> {
-        let n = self.shader.nodes.len();
-        let mut lks = vec![0; n];
-        for (i, &e) in self.shader.nodes.iter().enumerate() {
-            if !need[i] || self.node_reg[i].is_some() {
-                continue;
-            }
-            if let Expr::Input(_, slot) = e
-                && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
-            {
-                let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
-                if k < self.shader.lookups.len() && !self.lookup_done[k] {
-                    lks[i] = 1 << k;
-                }
-            } else {
-                let mut m = 0;
-                for s in e.sources() {
-                    m |= lks[s];
-                }
-                lks[i] = m;
-            }
-        }
-        lks
-    }
-
-    fn emit_branch_target(
-        &mut self,
-        vals: &[usize],
-        dst_regs: &[u8],
-        live_after_mask: u64,
-        l_join: u16,
-        force_split: bool,
-        line: usize,
-    ) -> Result<()> {
-        let mut shared_cond: Option<usize> = None;
-        let mut can_split = true;
-        for &v in vals {
-            if let Expr::FSelect { cond, .. } = self.shader.nodes[v] {
-                if let Some(prev) = shared_cond {
-                    if prev != cond {
-                        can_split = false;
-                        break;
-                    }
-                } else {
-                    shared_cond = Some(cond);
-                }
-            }
-        }
-        if can_split && let Some(cond) = shared_cond {
-            let n = self.shader.nodes.len();
-            let mut sub_need = vec![false; n];
-            for &v in vals {
-                if self.node_reg[v].is_none() {
-                    sub_need[v] = true;
-                }
-            }
-            for i in (0..n).rev() {
-                if sub_need[i] && self.node_reg[i].is_none() {
-                    for s in self.shader.nodes[i].sources() {
-                        if self.node_reg[s].is_none() {
-                            sub_need[s] = true;
-                        }
-                    }
-                }
-            }
-            let lks = self.compute_node_lookups(&sub_need);
-            if lks[cond] == 0 {
-                let mut yes_vals = Vec::with_capacity(vals.len());
-                let mut no_vals = Vec::with_capacity(vals.len());
-                let mut y_lks = 0;
-                let mut n_lks = 0;
-                for &v in vals {
-                    if let Expr::FSelect { cond: c, yes, no } = self.shader.nodes[v]
-                        && c == cond
-                    {
-                        yes_vals.push(yes);
-                        no_vals.push(no);
-                        y_lks |= lks[yes];
-                        n_lks |= lks[no];
-                    } else {
-                        yes_vals.push(v);
-                        no_vals.push(v);
-                    }
-                }
-                if force_split || (y_lks ^ n_lks) != 0 {
-                    self.eval_before(&[cond], &[&yes_vals[..], &no_vals].concat())?;
-                    let (rc, tc) = self.materialize(cond, live_after_mask)?;
-                    let l_else = self.alloc_label();
-                    self.emit(Op::BranchIfZero {
-                        cond: rc,
-                        invert: false,
-                        target: l_else,
-                    })?;
-                    if tc {
-                        self.free_temp(rc);
-                    } else if !self.is_remat(self.shader.nodes[cond]) {
-                        self.dec_use(cond);
-                    }
-
-                    let snap_node_reg = self.node_reg.clone();
-                    let snap_owner = self.owner;
-                    let snap_rem_uses = self.rem_uses.clone();
-                    let snap_lookup_done = self.lookup_done;
-                    let snap_var_done = self.var_done;
-                    let snap_attr_done = self.attr_done;
-                    let snap_point_coord = self.point_coord_loaded;
-                    let snap_tile_loaded = self.tile_loaded;
-                    let snap_reserved = self.reserved_mask;
-
-                    self.reserved_mask |= live_after_mask;
-                    self.emit_branch_target(
-                        &yes_vals,
-                        dst_regs,
-                        live_after_mask,
-                        l_join,
-                        false,
-                        line,
-                    )?;
-                    self.emit(Op::Jump { target: l_join })?;
-
-                    self.node_reg = snap_node_reg;
-                    self.owner = snap_owner;
-                    self.rem_uses = snap_rem_uses;
-                    self.lookup_done = snap_lookup_done;
-                    self.var_done = snap_var_done;
-                    self.attr_done = snap_attr_done;
-                    self.point_coord_loaded = snap_point_coord;
-                    self.tile_loaded = snap_tile_loaded;
-                    self.reserved_mask = snap_reserved | live_after_mask;
-                    self.emit(Op::Label(l_else))?;
-                    self.emit_branch_target(
-                        &no_vals,
-                        dst_regs,
-                        live_after_mask,
-                        l_join,
-                        false,
-                        line,
-                    )?;
-                    return Ok(());
-                }
-            }
-        }
-
-        if let Some(&base) = dst_regs.first()
-            && self.quad_bases().contains(&base)
-            && !vals.is_empty()
-            && vals.len() <= 4
-            && vals.len() == dst_regs.len()
-            && dst_regs
-                .iter()
-                .enumerate()
-                .all(|(k, &r)| usize::from(r) == usize::from(base) + k)
-            && ((0xfu64 << base) & (self.reserved_mask | self.pending_dead_mask())) == 0
-            && (0..4).all(|j| self.owner[usize::from(base + j)] != Some(TEMP_SENTINEL))
-            && let Expr::Input(_, first_slot) = self.shader.nodes[vals[0]]
-            && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&first_slot)
-            && (first_slot - GENERAL_LOOKUP_BASE).is_multiple_of(4)
-        {
-            let k = usize::from(first_slot - GENERAL_LOOKUP_BASE) / 4;
-            if k < self.shader.lookups.len()
-                && !self.lookup_done[k]
-                && matches!(self.shader.lookups[k].kind, lookups::LookupKind::Sample2D)
-                && vals.iter().enumerate().all(|(pos, &v)| {
-                    matches!(self.shader.nodes[v], Expr::Input(_, s) if s == first_slot + pos as u16)
-                })
-                && let Some(unit) = self.lookup_unit[k].filter(|&unit| unit < SHORT_UNITS)
-                && let (Some(ru), Some(rv)) = (
-                    self.node_reg[self.shader.lookups[k].uv[0]],
-                    self.node_reg[self.shader.lookups[k].uv[1]],
-                )
-            {
-                // Leaf branch directly yields lanes 0..vals.len() of a single `Sample2D`
-                // into a quad that is dead past the merge; `TEXS.2D` reads `uv`
-                // synchronously before writing `dst_base`, eliminating branch-end moves.
-                self.lookup_done[k] = true;
-                self.emit(Op::Sample2DInto {
-                    unit,
-                    dst_base: base,
-                    uv: [ru, rv],
-                    skip: (self.tex_skip_mask & (1 << k)) != 0,
-                })?;
-                for j in 0..4u8 {
-                    let r = usize::from(base + j);
-                    if let Some(old) = self.owner[r].take()
-                        && old != TEMP_SENTINEL
-                    {
-                        self.node_reg[old] = None;
-                    }
-                }
-                return Ok(());
-            }
-        }
-
-        let prev_hint = self.quad_hint;
-        if let Some(&base) = dst_regs.first()
-            && self.quad_bases().contains(&base)
-            && dst_regs
-                .iter()
-                .enumerate()
-                .all(|(k, &r)| usize::from(r) == usize::from(base) + k)
-        {
-            self.quad_hint = Some(base);
-        }
-        // The moves below are one more use, also where an arm reads the
-        // selection that this branch replaces.
-        for &v in vals {
-            self.rem_uses[v] = self.rem_uses[v].saturating_add(1);
-        }
-        let res = self.eval_phase(vals);
-        self.quad_hint = prev_hint;
-        res?;
-        self.move_nodes_to_regs(vals, dst_regs, line)?;
-        for &v in vals {
-            self.rem_uses[v] -= 1;
-        }
-        Ok(())
-    }
-
-    fn try_emit_branching_selects(&mut self, targets: &[usize], need: &[bool]) -> Result<bool> {
-        // A vertex shader computes one output after the other. A lookup inside
-        // of a branch would be missing for the next one.
-        if self.shader.stage == Stage::Vertex && !self.shader.lookups.is_empty() {
-            return Ok(false);
-        }
-        let n = self.shader.nodes.len();
-        let lks = self.compute_node_lookups(need);
-
-        // Prefer the texture-guarding `FSelect` that skips the most exclusive
-        // lookups while sharing the fewest lookups between its two arms (so
-        // inner conditional sample blocks like `warp`/`aberr` split before an
-        // outer optional sample like `paper` hoists all of them unconditionally).
-        let mut pivot: Option<(usize, usize, bool)> = None;
-        let mut best_score: Option<(u32, u32, usize)> = None;
-        let mut seen_conds: Vec<usize> = Vec::new();
-        for i in (0..n).rev() {
-            if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
-                continue;
-            }
-            if let Expr::FSelect { cond, yes, no } = self.shader.nodes[i]
-                && lks[cond] == 0
-                && (lks[yes] ^ lks[no]) != 0
-                && !seen_conds.contains(&cond)
-            {
-                seen_conds.push(cond);
-                let mut g_cnt = 0usize;
-                let mut gy = 0;
-                let mut gn = 0;
-                for j in 0..n {
-                    if need[j]
-                        && self.node_reg[j].is_none()
-                        && self.rem_uses[j] > 0
-                        && let Expr::FSelect {
-                            cond: c,
-                            yes: y,
-                            no: nn,
-                        } = self.shader.nodes[j]
-                        && c == cond
-                        && (lks[y] ^ lks[nn]) != 0
-                    {
-                        g_cnt += 1;
-                        gy |= lks[y];
-                        gn |= lks[nn];
-                    }
-                }
-                let excl_cnt = (gy ^ gn).count_ones();
-                if g_cnt == 0 || g_cnt > 4 || excl_cnt == 0 {
-                    continue;
-                }
-                let shared_cnt = (gy & gn).count_ones();
-                // Maximize excl_cnt, minimize shared_cnt, break ties by highest i.
-                let score = (excl_cnt, u32::MAX - shared_cnt, i);
-                if best_score.is_none_or(|b| score > b) {
-                    best_score = Some(score);
-                    pivot = Some((i, cond, true));
-                }
-            }
-        }
-        // In fragment shaders (outside loops), lower a uniform-condition `FSelect`
-        // that guards a dynamic `UniformLoad` (with a cheap <= 2-op alternate arm)
-        // so uniform early-outs skip index arithmetic and `LOAD.i128` memory reads.
-        if pivot.is_none() && self.shader.stage == Stage::Fragment && !self.in_loop {
-            let mut is_uniform = vec![false; n];
-            let mut has_dyn_uload = vec![false; n];
-            for (k, &ek) in self.shader.nodes.iter().enumerate() {
-                has_dyn_uload[k] = matches!(
-                    ek,
-                    Expr::UniformLoad {
-                        dynamic_index: Some(_),
-                        ..
-                    }
-                ) || ek.sources().any(|s| has_dyn_uload[s]);
-                is_uniform[k] = match ek {
-                    Expr::Literal(..) => true,
-                    Expr::Input(_, slot) => (4..=59).contains(&slot),
-                    Expr::UniformLoad { dynamic_index, .. } => {
-                        dynamic_index.is_none_or(|d| is_uniform[d])
-                    }
-                    Expr::GlobalInvocationX | Expr::LaneId | Expr::ClperOld(..) => false,
-                    _ => ek.sources().all(|s| is_uniform[s]),
-                };
-            }
-            for i in (0..n).rev() {
-                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
-                    continue;
-                }
-                if let Expr::FSelect { cond, yes, no } = self.shader.nodes[i]
-                    && lks[cond] == 0
-                    && is_uniform[cond]
-                    && (has_dyn_uload[yes] ^ has_dyn_uload[no])
-                {
-                    let cheap = if has_dyn_uload[yes] { no } else { yes };
-                    let mut rc = vec![false; n];
-                    rc[cheap] = true;
-                    let mut cnt = 0usize;
-                    for k in (0..n).rev() {
-                        if rc[k] && self.node_reg[k].is_none() {
-                            let ek = self.shader.nodes[k];
-                            if !self.is_remat(ek) && !matches!(ek, Expr::Input(..)) {
-                                cnt += 1;
-                                if cnt > 2 {
-                                    break;
-                                }
-                            }
-                            for s in ek.sources() {
-                                if self.node_reg[s].is_none() {
-                                    rc[s] = true;
-                                }
-                            }
-                        }
-                    }
-                    if cnt <= 2 {
-                        pivot = Some((i, cond, false));
-                        break;
-                    }
-                }
-            }
-        }
-        // In vertex shaders (outside loops), lower heavy single-sided `FSelect`
-        // groups (one arm <= 3 exclusive ops, the other >= 18 exclusive ALU ops,
-        // e.g. optional grass sway or per-vertex lamp lighting) to `BRANCHZ` so
-        // untaken warps skip the heavy body completely in both IDVS stages.
-        if pivot.is_none()
-            && self.shader.stage == Stage::Vertex
-            && !self.in_loop
-            && !self.wide_regs
-            && self.shader.fast_opt
-        {
-            let mut seen_vs_conds: Vec<usize> = Vec::new();
-            for i in 0..n {
-                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
-                    continue;
-                }
-                let Expr::FSelect { cond, .. } = self.shader.nodes[i] else {
-                    continue;
-                };
-                if seen_vs_conds.contains(&cond) {
-                    continue;
-                }
-                seen_vs_conds.push(cond);
-                let mut g = Vec::new();
-                let mut total_stage_selects = 0usize;
-                for j in 0..n {
-                    if self.live_nodes[j]
-                        && self.node_reg[j].is_none()
-                        && self.rem_uses[j] > 0
-                        && matches!(self.shader.nodes[j], Expr::FSelect { cond: c, .. } if c == cond)
-                    {
-                        total_stage_selects += 1;
-                        if need[j] {
-                            g.push(j);
-                        }
-                    }
-                }
-                // Only split when the current phase covers every live select on `cond`
-                // (avoiding duplicating a shared heavy arm across separate VS output phases).
-                if g.is_empty() || g.len() > 4 || g.len() != total_stage_selects {
-                    continue;
-                }
-                let mut in_g = vec![false; n];
-                for &id in &g {
-                    in_g[id] = true;
-                }
-                let mut ry = vec![false; n];
-                let mut rn = vec![false; n];
-                for &id in &g {
-                    if let Expr::FSelect { yes, no, .. } = self.shader.nodes[id] {
-                        ry[yes] = true;
-                        rn[no] = true;
-                    }
-                }
-                for r in [&mut ry, &mut rn] {
-                    for k in (0..n).rev() {
-                        if r[k] && self.node_reg[k].is_none() {
-                            for s in self.shader.nodes[k].sources() {
-                                if self.node_reg[s].is_none() {
-                                    r[s] = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                // Do not split if `cond` itself depends on an arm (impossible in SSA)
-                // or if another unmaterialized `FSelect` sits inside the heavy arm
-                // before it has had a chance to split? No, forward order handles inner first.
-                let mut out_need = vec![false; n];
-                if cond < n && self.node_reg[cond].is_none() {
-                    out_need[cond] = true;
-                }
-                for &t in targets {
-                    if t < n && !in_g[t] && self.node_reg[t].is_none() {
-                        out_need[t] = true;
-                    }
-                }
-                for k in (0..n).rev() {
-                    if out_need[k] && self.node_reg[k].is_none() {
-                        for s in self.shader.nodes[k].sources() {
-                            if !in_g[s] && self.node_reg[s].is_none() {
-                                out_need[s] = true;
-                            }
-                        }
-                    }
-                }
-                let count_excl = |a: &[bool], b: &[bool]| -> usize {
-                    (0..n)
-                        .filter(|&k| {
-                            a[k] && !b[k]
-                                && !out_need[k]
-                                && self.node_reg[k].is_none()
-                                && !self.is_remat(self.shader.nodes[k])
-                                && !matches!(self.shader.nodes[k], Expr::Input(..))
-                        })
-                        .count()
-                };
-                let cy = count_excl(&ry, &rn);
-                let cn = count_excl(&rn, &ry);
-                if (cy >= 18 && cn <= 3) || (cn >= 18 && cy <= 3) {
-                    pivot = Some((g[0], cond, false));
-                    break;
-                }
-            }
-        }
-        // Inside loops, also short-circuit `FSelect` with one cheap side (<= 2 ops)
-        // and one heavy exclusive ALU side (>= 6 ops, e.g. `c_mid && (i % 3 == cell_mod3)`).
-        if pivot.is_none() && self.in_loop {
-            for i in 0..n {
-                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
-                    continue;
-                }
-                if let Expr::FSelect { cond, yes, no } = self.shader.nodes[i] {
-                    // Only split inside a loop on a condition that is already materialized
-                    // (e.g. a hoisted loop-invariant) so we never evaluate and discard an
-                    // expensive condition before the branch only to recompute it after merge.
-                    if self.node_reg[cond].is_none() {
-                        continue;
-                    }
-                    let mut ry = vec![false; n];
-                    let mut rn = vec![false; n];
-                    ry[yes] = true;
-                    rn[no] = true;
-                    for r in [&mut ry, &mut rn] {
-                        for k in (0..n).rev() {
-                            if r[k] && self.node_reg[k].is_none() {
-                                for s in self.shader.nodes[k].sources() {
-                                    if self.node_reg[s].is_none() {
-                                        r[s] = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let mut out_need = vec![false; n];
-                    for &t in targets {
-                        if t < n && t != i && self.node_reg[t].is_none() {
-                            out_need[t] = true;
-                        }
-                    }
-                    for k in (0..n).rev() {
-                        if out_need[k] && self.node_reg[k].is_none() {
-                            for s in self.shader.nodes[k].sources() {
-                                if s != i && self.node_reg[s].is_none() {
-                                    out_need[s] = true;
-                                }
-                            }
-                        }
-                    }
-                    let count_excl = |a: &[bool], b: &[bool]| -> usize {
-                        (0..n)
-                            .filter(|&k| {
-                                a[k] && !b[k]
-                                    && !out_need[k]
-                                    && self.node_reg[k].is_none()
-                                    && !self.is_remat(self.shader.nodes[k])
-                                    && !matches!(self.shader.nodes[k], Expr::Input(..))
-                            })
-                            .count()
-                    };
-                    let cy = count_excl(&ry, &rn);
-                    let cn = count_excl(&rn, &ry);
-                    if (cy >= 5 && cn <= 1) || (cn >= 5 && cy <= 1) {
-                        pivot = Some((i, cond, false));
-                        break;
-                    }
-                }
-            }
-        }
-        let Some((_, cond, is_tex_pivot)) = pivot else {
-            return Ok(false);
-        };
-        self.flush_mat_base_cache();
-
-        let mut group = Vec::new();
-        for i in 0..n {
-            if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
-                continue;
-            }
-            if let Expr::FSelect { cond: c, yes, no } = self.shader.nodes[i]
-                && c == cond
-                && (!is_tex_pivot || (lks[yes] ^ lks[no]) != 0)
-            {
-                group.push(i);
-            }
-        }
-        let mut in_group = vec![false; n];
-        for &g in &group {
-            in_group[g] = true;
-        }
-        // Leave out selections that only an arm of the others reads.
-        let mut outside_need = vec![false; n];
-        let roots = targets.iter().chain(&self.later).copied().collect();
-        self.mark_needed(&mut outside_need, roots, &in_group);
-        group.retain(|&g| outside_need[g]);
-        if group.is_empty() || group.len() > 4 {
-            return Ok(false);
-        }
-        in_group.fill(false);
-        for &g in &group {
-            in_group[g] = true;
-            outside_need[g] = false;
-        }
-
-        let mut all_y = 0;
-        let mut all_n = 0;
-        for &g in &group {
-            if let Expr::FSelect { yes, no, .. } = self.shader.nodes[g] {
-                all_y |= lks[yes];
-                all_n |= lks[no];
-            }
-        }
-        let excl = all_y ^ all_n;
-        if is_tex_pivot && excl == 0 {
-            return Ok(false);
-        }
-
-        for i in 0..n {
-            if outside_need[i]
-                && let Expr::Input(_, slot) = self.shader.nodes[i]
-                && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
-            {
-                let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
-                if (excl & (1 << k)) != 0 {
-                    return Ok(false);
-                }
-            }
-        }
-
-        // Hoist shared pure subexpressions used by BOTH `yes` and `no` (e.g. `luv`, `idx`, `band`)
-        // plus any lookup shared by both branches ONCE before the ladder.
-        let mut reach_y = vec![false; n];
-        let mut reach_n = vec![false; n];
-        for &g in &group {
-            if let Expr::FSelect { yes, no, .. } = self.shader.nodes[g] {
-                reach_y[yes] = true;
-                reach_n[no] = true;
-            }
-        }
-        for reach in [&mut reach_y, &mut reach_n] {
-            for i in (0..n).rev() {
-                if reach[i] && self.node_reg[i].is_none() {
-                    for s in self.shader.nodes[i].sources() {
-                        reach[s] = true;
-                    }
-                    if let Expr::Input(_, slot) = self.shader.nodes[i]
-                        && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
-                    {
-                        let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
-                        if k < self.shader.lookups.len() {
-                            self.shader.lookups[k].for_each_source(|s| reach[s] = true);
-                        }
-                    }
-                }
-            }
-        }
-        let mut hoist = Vec::new();
-        for i in 0..n {
-            let shared_arms = reach_y[i] && reach_n[i];
-            let shared_vs_out =
-                self.shader.stage == Stage::Vertex && (reach_y[i] || reach_n[i]) && outside_need[i];
-            if (shared_arms || shared_vs_out)
-                && lks[i] == 0
-                && self.node_reg[i].is_none()
-                && !self.is_remat(self.shader.nodes[i])
-                && !matches!(
-                    self.shader.nodes[i],
-                    Expr::Input(..) | Expr::FCompare(..) | Expr::FSelect { .. }
-                )
-            {
-                hoist.push(i);
-            }
-        }
-        // Its registers are fixed. Loaded in an arm, it could overwrite a value
-        // that is needed after the branch.
-        if self.shader.stage == Stage::Fragment && !self.point_coord_loaded {
-            hoist.extend((0..n).filter(|&i| {
-                (reach_y[i] || reach_n[i])
-                    && self.node_reg[i].is_none()
-                    && matches!(self.shader.nodes[i], Expr::Input(_, slot)
-                        if (GENERAL_POINT_COORD..GENERAL_POINT_COORD + 2).contains(&slot))
-            }));
-        }
-        let shared_lks = all_y & all_n;
-        if shared_lks != 0 {
-            for (i, node) in self.shader.nodes.iter().enumerate().take(n) {
-                if let Expr::Input(_, slot) = *node
-                    && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
-                {
-                    let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
-                    if (shared_lks & (1 << k)) != 0 {
-                        hoist.push(i);
-                    }
-                }
-            }
-        }
-        if !hoist.is_empty() {
-            self.eval_before(&hoist, targets)?;
-        }
-
-        let mut live_after_mask = self.reserved_mask;
-        for &r in self.pool() {
-            if let Some(u) = self.owner[usize::from(r)]
-                && (u == TEMP_SENTINEL
-                    || outside_need[u]
-                    || (self.shader.stage == Stage::Vertex && self.rem_uses[u] > 0)
-                    || (self.reserved_mask & (1u64 << r)) != 0)
-            {
-                live_after_mask |= 1u64 << r;
-            }
-        }
-
-        let l_join = self.alloc_label();
-        let mut dst_regs = Vec::with_capacity(group.len());
-        let mut dst_mask = 0u64;
-        for _ in 0..group.len() {
-            let r = self
-                .pool()
-                .iter()
-                .copied()
-                .find(|&r| ((live_after_mask | self.reserved_mask | dst_mask) & (1u64 << r)) == 0)
-                .ok_or(error(1, "no destination registers for conditional branch"))?;
-            dst_regs.push(r);
-            dst_mask |= 1u64 << r;
-        }
-
-        let pre_owner = self.owner;
-        let pre_node_reg = self.node_reg.clone();
-        let pre_rem_uses = (self.shader.stage == Stage::Vertex).then(|| self.rem_uses.clone());
-        let pre_reserved = self.reserved_mask;
-        let pre_var_done = self.var_done;
-        let pre_attr_done = self.attr_done;
-        let pre_point_coord = self.point_coord_loaded;
-        let pre_tile_loaded = self.tile_loaded;
-        let pre_lookup_done = self.lookup_done;
-        let pre_pending_dead = self.pending_tex_dead;
-
-        let known = self.later.len();
-        self.later.extend_from_slice(targets);
-        for &g in &group {
-            self.replaced[g] = true;
-        }
-        // The condition comes first. It may use up a value that the code after
-        // the branch reads again, but must not reuse its register.
-        self.reserved_mask |= live_after_mask;
-        self.emit_branch_target(&group, &dst_regs, live_after_mask, l_join, true, 1)?;
-        for &g in &group {
-            self.replaced[g] = false;
-        }
-        self.later.truncate(known);
-        self.emit(Op::Label(l_join))?;
-
-        self.reserved_mask = pre_reserved;
-        if let Some(rem) = pre_rem_uses {
-            self.rem_uses = rem;
-        }
-        self.var_done = pre_var_done;
-        self.attr_done = pre_attr_done;
-        self.point_coord_loaded = pre_point_coord;
-        self.tile_loaded = pre_tile_loaded;
-        self.lookup_done = pre_lookup_done;
-        self.pending_tex_dead = pre_pending_dead;
-        self.owner = [None; 64];
-        self.node_reg = vec![None; n];
-        for &r in self.pool() {
-            if (live_after_mask & (1u64 << r)) != 0
-                && let Some(u) = pre_owner[usize::from(r)]
-            {
-                self.owner[usize::from(r)] = Some(u);
-                if u != TEMP_SENTINEL {
-                    self.node_reg[u] = pre_node_reg[u];
-                }
-            }
-        }
-        if self.shader.stage == Stage::Vertex {
-            for (idx, &node) in self.shader.nodes.iter().enumerate() {
-                if self.rem_uses[idx] > 0
-                    && self.node_reg[idx].is_none()
-                    && let Expr::Input(_, slot) = node
-                    && (ATTRIBUTE_BASE..ATTRIBUTE_END).contains(&slot)
-                {
-                    let a = usize::from(slot - ATTRIBUTE_BASE) / 4;
-                    if a < self.attr_done.len() {
-                        self.attr_done[a] = false;
-                    }
-                }
-            }
-        }
-        for k in 0..self.shader.lookups.len() {
-            if (excl & (1 << k)) != 0 {
-                self.lookup_done[k] = true;
-            }
-        }
-        for (&g, &r) in group.iter().zip(&dst_regs) {
-            self.bind_node(g, r);
-        }
-        Ok(true)
     }
 
     fn alloc_reg(&mut self, avoid_mask: u64, line: usize) -> Result<u8> {
@@ -1559,8 +805,10 @@ impl<'a> GenEmitter<'a> {
 
     fn bind_node(&mut self, node: usize, reg: u8) {
         debug_assert!(self.owner[usize::from(reg)].is_none());
+        debug_assert!(self.is_allowed(node), "somebody else reads {node}");
         self.owner[usize::from(reg)] = Some(node);
         self.node_reg[node] = Some(reg);
+        self.bound_in[node] = self.blocks;
     }
 
     fn free_node(&mut self, node: usize) {
@@ -1597,6 +845,9 @@ impl<'a> GenEmitter<'a> {
                     return Err(error(line, "cannot vacate pinned temporary register"));
                 }
                 Some(node) => {
+                    if !self.is_movable(node) {
+                        return Err(error(line, "register in use by code after a block"));
+                    }
                     let dst = self.alloc_reg(avoid, line)?;
                     self.emit(Op::Move { dst, src: r })?;
                     self.owner[usize::from(r)] = None;
@@ -1649,7 +900,11 @@ impl<'a> GenEmitter<'a> {
             if (mask & pinned) != 0 {
                 continue;
             }
-            if (0..4).any(|k| self.owner[usize::from(base + k)] == Some(TEMP_SENTINEL)) {
+            let owners = (0..4).filter_map(|k| self.owner[usize::from(base + k)]);
+            if owners
+                .into_iter()
+                .any(|node| node == TEMP_SENTINEL || !self.is_movable(node))
+            {
                 continue;
             }
             let busy = (0..4)
@@ -1947,6 +1202,9 @@ impl<'a> GenEmitter<'a> {
     fn eval_phase(&mut self, targets: &[usize]) -> Result<()> {
         let n = self.shader.nodes.len();
         'restart: loop {
+            if self.emit_block(targets)? {
+                continue 'restart;
+            }
             let mut need = vec![false; n];
             for &t in targets {
                 if t < n && self.node_reg[t].is_none() {
@@ -2001,35 +1259,9 @@ impl<'a> GenEmitter<'a> {
             // Emit any needed `GeneralLoop` in program order before evaluating post-loop nodes.
             for (lid, &want) in need_loop.iter().enumerate() {
                 if want && !self.loop_done[lid] {
-                    let known = self.later.len();
-                    self.later.extend_from_slice(targets);
                     self.emit_loop(lid)?;
-                    self.later.truncate(known);
                     continue 'restart;
                 }
-            }
-            // Lower conditional texture / uniform-gated dynamic-UBO `FSelect` trees
-            // (or heavy loop-internal branches) to `BRANCHZ`.
-            let has_dyn_uload = self.shader.stage == Stage::Fragment
-                && !self.in_loop
-                && need.iter().enumerate().any(|(i, &w)| {
-                    w && self.node_reg[i].is_none()
-                        && matches!(
-                            self.shader.nodes[i],
-                            Expr::UniformLoad {
-                                dynamic_index: Some(_),
-                                ..
-                            }
-                        )
-                });
-            if self.branches
-                && ((self.shader.stage == Stage::Fragment
-                    && (need_lookup.iter().any(|&b| b) || has_dyn_uload))
-                    || (self.shader.stage == Stage::Vertex && self.shader.fast_opt)
-                    || self.in_loop)
-                && self.try_emit_branching_selects(targets, &need)?
-            {
-                continue 'restart;
             }
             // Pre-issue concurrent vertex attribute loads when register pressure is low
             // so Bifrost hardware overlaps all LD_ATTR messages across scoreboard slots.
@@ -2875,6 +2107,8 @@ impl<'a> GenEmitter<'a> {
         let pin_u = pinned | (1u64 << ru);
         let (rv, tv) = self.materialize(lookup.uv[1], uv_pin | (1u64 << ru))?;
         let pin_uv = pin_u | (1u64 << rv);
+        let wanted = self.arm_quad.filter(|&(lookup, _)| lookup == k);
+        let outer = std::mem::replace(&mut self.quad_hint, wanted.map(|(_, base)| base));
         let dst_base = match lookup.kind {
             lookups::LookupKind::Sample2D if unit >= SHORT_UNITS => {
                 self.emit_access(lookups::Access::PLAIN, unit, [ru, rv], pin_uv, lookup.line)?
@@ -3413,6 +2647,7 @@ impl<'a> GenEmitter<'a> {
                 }
             },
         };
+        self.quad_hint = outer;
         if tu {
             self.free_temp(ru);
         } else {
@@ -3659,8 +2894,7 @@ impl<'a> GenEmitter<'a> {
                 let mut cols = [[None::<usize>; 4]; 4];
                 let mut col_counts = [0usize; 4];
                 for (i, &e) in self.shader.nodes.iter().enumerate() {
-                    if self.live_nodes[i]
-                        && self.rem_uses[i] > 0
+                    if self.is_open(i)
                         && self.node_reg[i].is_none()
                         && let Expr::UniformLoad {
                             base_word: b,
@@ -4091,8 +3325,7 @@ impl<'a> GenEmitter<'a> {
                 let mut row_counts = [0usize; 4];
                 let mut row_idx = [None::<(usize, bool)>; 4];
                 for (i, &e) in self.shader.nodes.iter().enumerate() {
-                    if self.live_nodes[i]
-                        && self.rem_uses[i] > 0
+                    if self.is_open(i)
                         && self.node_reg[i].is_none()
                         && let Expr::UniformLoad {
                             base_word: b,
@@ -4381,8 +3614,7 @@ impl<'a> GenEmitter<'a> {
             let mut group_count = 0usize;
             if wide {
                 for (i, &e) in self.shader.nodes.iter().enumerate() {
-                    if self.live_nodes[i]
-                        && self.rem_uses[i] > 0
+                    if self.is_open(i)
                         && self.node_reg[i].is_none()
                         && let Expr::UniformLoad {
                             base_word: b,
@@ -4561,11 +3793,7 @@ impl<'a> GenEmitter<'a> {
             };
             add_node(chunk_word, usize::from(word & 3), node);
             for (i, &e) in self.shader.nodes.iter().enumerate() {
-                if i == node
-                    || !self.live_nodes[i]
-                    || self.rem_uses[i] == 0
-                    || self.node_reg[i].is_some()
-                {
+                if i == node || !self.is_open(i) || self.node_reg[i].is_some() {
                     continue;
                 }
                 if let Expr::UniformLoad {
@@ -4713,7 +3941,7 @@ impl<'a> GenEmitter<'a> {
             });
         if free_regs >= 8 && group.iter().any(Option::is_none) {
             for (i, &e) in self.shader.nodes.iter().enumerate() {
-                if !self.live_nodes[i] || self.rem_uses[i] == 0 || self.node_reg[i].is_some() {
+                if !self.is_open(i) || self.node_reg[i].is_some() {
                     continue;
                 }
                 if let Some(w) = static_uniform_linked_word(
@@ -5139,14 +4367,13 @@ impl Samplers {
     }
 }
 
-fn mark_general_live_roots(
+/// The nodes that a shader, or the part of a vertex shader, exports.
+fn general_roots(
     shader: &Shader<'_>,
     include_pos: bool,
     packed_vs_varyings: &[PackedVarying],
     include_point_size: bool,
-) -> (Vec<bool>, Vec<bool>, Vec<u32>) {
-    let n = shader.nodes.len();
-    let mut live = vec![false; n];
+) -> Vec<usize> {
     let mut roots = Vec::new();
     if shader.stage == Stage::Vertex {
         if include_pos {
@@ -5170,6 +4397,18 @@ fn mark_general_live_roots(
             roots.push(z);
         }
     }
+    roots
+}
+
+fn mark_general_live_roots(
+    shader: &Shader<'_>,
+    include_pos: bool,
+    packed_vs_varyings: &[PackedVarying],
+    include_point_size: bool,
+) -> (Vec<bool>, Vec<bool>, Vec<u32>) {
+    let n = shader.nodes.len();
+    let mut live = vec![false; n];
+    let roots = general_roots(shader, include_pos, packed_vs_varyings, include_point_size);
     for &r in &roots {
         if r < n {
             live[r] = true;
@@ -5350,6 +4589,8 @@ pub(in crate::glsl::graphics) struct Version {
     pub slots: Vec<Push>,
     /// What the hardware loads into r4 and those behind it before the start.
     pub message: u16,
+    /// Jumps over blocks, and the registers that keep their value then.
+    pub jumps: Vec<(usize, u64)>,
 }
 #[cfg(test)]
 thread_local! {
@@ -5364,6 +4605,7 @@ impl GenEmitter<'_> {
             ops: self.ops.clone(),
             slots: self.slots.clone(),
             message,
+            jumps: self.jumps.clone(),
         };
         VERSIONS.with_borrow_mut(|versions| versions.push(version));
     }
@@ -6061,21 +5303,20 @@ fn build_general_stage(
         && colors.secondary.is_none();
     // Retry narrow allocation on register exhaustion. The wide retry targets
     // spill traffic and only runs after saving a working wide program.
-    // Values can still get lost where the arms of a branch meet. As the last
-    // resort, evaluate both sides of every selection.
-    let mut branched = false;
-    let attempts = [true, false].into_iter().flat_map(|branches| {
-        [
-            (branches, false, false, false),
-            (branches, false, false, true),
-            (branches, true, false, false),
-            (branches, true, false, true),
-            (branches, true, true, false),
-        ]
-    });
-    for (branches, wide_regs, joint_varyings, compact_alu) in attempts {
-        if !branches && (!branched || fallback.is_some()) {
-            break;
+    let roots = general_roots(shader, true, packed_vs_varyings, true);
+    let demand = skips::Demand::new(shader, &live_nodes, &roots, fs_var_loc);
+    let attempts = [
+        (true, false, false, false),
+        (true, true, false, false),
+        (false, false, false, false),
+        (false, false, false, true),
+        (false, true, false, false),
+        (false, true, false, true),
+        (false, true, true, false),
+    ];
+    for (skips, wide_regs, joint_varyings, compact_alu) in attempts {
+        if skips && demand.is_none() {
+            continue;
         }
         if compact_alu && (!can_reorder || (wide_regs && fallback.is_none())) {
             continue;
@@ -6119,14 +5360,20 @@ fn build_general_stage(
             any_tile_load: false,
             tex_skip_mask,
             quad_hint: None,
+            arm_quad: None,
             wide_regs,
             compact_alu,
             r03_lits: [None; 4],
             mrt_reused_lit: false,
             mat_base_cache: Vec::new(),
-            later: Vec::new(),
-            replaced: vec![false; n],
-            branches,
+            demand: demand.as_ref().filter(|_| skips),
+            held: 0,
+            sure: 0,
+            blocks: 0,
+            bound_in: vec![0; n],
+            open_loops: 0,
+            #[cfg(test)]
+            jumps: Vec::new(),
         };
 
         let mut message_preload_2 = 0;
@@ -6268,14 +5515,6 @@ fn build_general_stage(
                         }
                     }
                 }
-                let lanes = |entry: usize| {
-                    let value = shader.outputs.entries[entry].value.as_ref();
-                    value.map_or(&[][..], |v| &v.idx[..v.len])
-                };
-                emitter.later.extend(shader.frag_depth);
-                for entry in colors.primary.into_iter().chain([colors.secondary]) {
-                    emitter.later.extend(entry.map_or(&[][..], lanes));
-                }
                 if !shader.discards.is_empty() {
                     let mut d_roots = Vec::with_capacity(shader.discards.len() * 2);
                     for d in &shader.discards {
@@ -6350,8 +5589,6 @@ fn build_general_stage(
                         src_nodes.push(node);
                         dst_regs.push(4 + lane as u8);
                     }
-                    emitter.later.clear();
-                    emitter.later.extend(shader.frag_depth);
                     emitter.eval_phase(&src_nodes)?;
                     emitter.move_nodes_to_regs(&src_nodes, &dst_regs, 1)?;
                     let prim_len = prim_val.map_or(0, |pv| pv.len.min(4));
@@ -6388,11 +5625,6 @@ fn build_general_stage(
                         let val = shader.outputs.entries[*entry_i]
                             .value
                             .ok_or(error(1, "unassigned fragment output"))?;
-                        emitter.later.clear();
-                        emitter.later.extend(shader.frag_depth.filter(|_| idx == 0));
-                        for &(_, entry) in &targets[idx + 1..] {
-                            emitter.later.extend(lanes(entry));
-                        }
                         emitter.place_outputs_opts(
                             &val.idx[..val.len],
                             true,
@@ -6419,7 +5651,6 @@ fn build_general_stage(
             Ok(())
         })();
         if let Err(err) = emit_res {
-            branched |= emitter.next_label != 0;
             if compact_alu {
                 continue;
             }
@@ -6517,6 +5748,10 @@ fn build_general_stage(
     Err(last_reg_err.unwrap_or_else(|| error(1, "register pressure exceeds 60-register limit")))
 }
 
+/// Whether to skip blocks, and whether to use all registers.
+const STAGE_ATTEMPTS: [(bool, bool); 4] =
+    [(true, false), (true, true), (false, false), (false, true)];
+
 /// Emit split Bifrost v7 IDVS Position + Varying vertex shaders sharing the
 /// unified VS push-uniform layout and attribute slots. Each sub-stage chooses
 /// 32-reg (`wide=false`) when it fits, falling back independently to 64-reg.
@@ -6539,7 +5774,12 @@ fn build_general_idvs(
     // 1. Position VS (primary): only gl_Position, r58..r59 reserved for IDVS pos addr.
     let (pos_live_base, _, pos_rem_base) = mark_general_live_roots(vertex, true, &[], false);
     let mut pos_result: Option<(usize, bool)> = None;
-    for try_wide in [false, true] {
+    let roots = general_roots(vertex, true, &[], false);
+    let demand = skips::Demand::new(vertex, &pos_live_base, &roots, &[]);
+    for (skips, try_wide) in STAGE_ATTEMPTS {
+        if skips && demand.is_none() {
+            continue;
+        }
         code.truncate(start);
         let mut pos_em = GenEmitter {
             shader: vertex,
@@ -6574,14 +5814,20 @@ fn build_general_idvs(
             any_tile_load: false,
             tex_skip_mask: 0,
             quad_hint: None,
+            arm_quad: None,
             wide_regs: try_wide,
             compact_alu: false,
             r03_lits: [None; 4],
             mrt_reused_lit: false,
             mat_base_cache: Vec::new(),
-            later: Vec::new(),
-            replaced: vec![false; n],
-            branches: true,
+            demand: demand.as_ref().filter(|_| skips),
+            held: 0,
+            sure: 0,
+            blocks: 0,
+            bound_in: vec![0; n],
+            open_loops: 0,
+            #[cfg(test)]
+            jumps: Vec::new(),
         };
         let pos = vertex.main;
         if pos_em.place_outputs(&pos.idx[..4], false, 0x1f, 1).is_err() {
@@ -6670,7 +5916,12 @@ fn build_general_idvs(
     let (var_live_base, _, var_rem_base) =
         mark_general_live_roots(vertex, false, packed_vs_varyings, false);
     let mut var_result: Option<(usize, bool)> = None;
-    for try_wide in [false, true] {
+    let roots = general_roots(vertex, false, packed_vs_varyings, false);
+    let demand = skips::Demand::new(vertex, &var_live_base, &roots, &[]);
+    for (skips, try_wide) in STAGE_ATTEMPTS {
+        if skips && demand.is_none() {
+            continue;
+        }
         code.truncate(var_start);
         let mut var_em = GenEmitter {
             shader: vertex,
@@ -6705,14 +5956,20 @@ fn build_general_idvs(
             any_tile_load: false,
             tex_skip_mask: 0,
             quad_hint: None,
+            arm_quad: None,
             wide_regs: try_wide,
             compact_alu: false,
             r03_lits: [None; 4],
             mrt_reused_lit: false,
             mat_base_cache: Vec::new(),
-            later: Vec::new(),
-            replaced: vec![false; n],
-            branches: true,
+            demand: demand.as_ref().filter(|_| skips),
+            held: 0,
+            sure: 0,
+            blocks: 0,
+            bound_in: vec![0; n],
+            open_loops: 0,
+            #[cfg(test)]
+            jumps: Vec::new(),
         };
         let mut var_ok = true;
         for (i, pv) in packed_vs_varyings.iter().enumerate() {

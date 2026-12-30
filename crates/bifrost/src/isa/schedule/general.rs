@@ -341,12 +341,21 @@ enum MsgKind {
     BlendF16(u8),
     BranchZ {
         cond: u8,
-        invert: bool,
+        test: Test,
         target: u16,
     },
     Jump {
         target: u16,
     },
+}
+
+/// When a branch is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Test {
+    Zero,
+    NotZero,
+    /// Not zero in any lane of the quad.
+    AllNotZero,
 }
 
 impl MsgKind {
@@ -958,7 +967,12 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
             target,
         } if is_work_reg(cond) => Lowered::Msg(MsgKind::BranchZ {
             cond,
-            invert,
+            test: if invert { Test::NotZero } else { Test::Zero },
+            target,
+        }),
+        BranchIfAll { cond, target } if is_work_reg(cond) => Lowered::Msg(MsgKind::BranchZ {
+            cond,
+            test: Test::AllNotZero,
             target,
         }),
         Jump { target } => Lowered::Msg(MsgKind::Jump { target }),
@@ -2540,9 +2554,14 @@ fn pack_tuple_bits(
                 let s0 = sel_of(srcs[0]); // r60 coverage
                 0xca960 | s0
             }
-            MsgKind::BranchZ { invert, .. } => {
+            MsgKind::BranchZ { test, .. } => {
                 let s0 = sel_of(srcs[0]);
-                (if invert { 0x6f800 } else { 0x6f808 }) | s0 | (5 << 6)
+                let operation = match test {
+                    Test::Zero => 0x6f808,
+                    Test::NotZero => 0x6f800,
+                    Test::AllNotZero => 0x6f638,
+                };
+                operation | s0 | (5 << 6)
             }
             MsgKind::Jump { .. } => 0x6fe34 | (5 << 6),
         },

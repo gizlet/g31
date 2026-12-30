@@ -143,9 +143,13 @@ fn close(a: &[f32], b: &[f32]) -> bool {
     })
 }
 
+/// The most lookups of a pixel, if no other one in its quad needs another part
+/// of the shader, and if others need all parts.
+type Lookups = [usize; 2];
+
 /// Compare the graphs with all versions of the instructions. The error is what
 /// the compiler or the comparison says.
-fn check(vertex: &str, fragment: &str, seeds: u32) -> std::result::Result<(), String> {
+fn check(vertex: &str, fragment: &str, seeds: u32) -> std::result::Result<Lookups, String> {
     let reason = |e: Diagnostic| format!("line {}: {}", e.line, e.reason);
     let mut vertex = compile_general_shader(Stage::Vertex, vertex).map_err(reason)?;
     let mut fragment = compile_general_shader(Stage::Fragment, fragment).map_err(reason)?;
@@ -160,6 +164,7 @@ fn check(vertex: &str, fragment: &str, seeds: u32) -> std::result::Result<(), St
     let faster = [opt::optimize(&vertex), opt::optimize(&fragment)];
     let vertex_graph = faster[0].as_ref().unwrap_or(&vertex);
     let fragment_graph = faster[1].as_ref().unwrap_or(&fragment);
+    let mut lookups = [0; 2];
 
     for seed in 0..seeds {
         let mut inputs = Inputs::new(seed, &vertex, &fragment, &program);
@@ -184,11 +189,13 @@ fn check(vertex: &str, fragment: &str, seeds: u32) -> std::result::Result<(), St
             // Those for only a part of the outputs share the constants.
             let slots = Some(&version.slots).filter(|s| !s.is_empty());
             let push = machine::constants(slots.unwrap_or(&main.slots), &inputs.uniforms);
-            for noise in [0x3f51_7cc1, 0xc2b2_ae35] {
+            for (noise, company) in [(0x3f51_7cc1, 0), (0xc2b2_ae35, !0)] {
                 let start = machine::Start {
                     attributes: inputs.attributes.clone(),
                     uniforms: inputs.uniforms.clone(),
                     noise,
+                    jumps: version.jumps.clone(),
+                    company,
                     ..Default::default()
                 };
                 let found = machine::run(&version.ops, &push, &start).stored;
@@ -212,28 +219,36 @@ fn check(vertex: &str, fragment: &str, seeds: u32) -> std::result::Result<(), St
             .collect();
         for version in of(Stage::Fragment) {
             let push = machine::constants(&version.slots, &inputs.uniforms);
-            let start = machine::Start {
-                varyings: varyings.clone(),
-                uniforms: inputs.uniforms.clone(),
-                back: Some(false),
-                message: version.message,
-                noise: 0x3f51_7cc1,
-                ..Default::default()
-            };
-            let found = machine::run(&version.ops, &push, &start).color;
-            let same = match (&color, &found) {
-                (None, None) => true,
-                (Some(a), Some(b)) => close(a, b),
-                _ => false,
-            };
-            if !same {
-                return Err(format!(
-                    "seed {seed}, color: {found:?} instead of {color:?}"
-                ));
+            for company in [0, !0, 0x9a4c_61d3] {
+                let start = machine::Start {
+                    varyings: varyings.clone(),
+                    uniforms: inputs.uniforms.clone(),
+                    back: Some(false),
+                    message: version.message,
+                    noise: 0x3f51_7cc1,
+                    jumps: version.jumps.clone(),
+                    company,
+                    ..Default::default()
+                };
+                let end = machine::run(&version.ops, &push, &start);
+                if let Some(most) = [0, !0].iter().position(|&c| c == company) {
+                    lookups[most] = end.lookups.max(lookups[most]);
+                }
+                let found = end.color;
+                let same = match (&color, &found) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => close(a, b),
+                    _ => false,
+                };
+                if !same {
+                    return Err(format!(
+                        "seed {seed}, color: {found:?} instead of {color:?}"
+                    ));
+                }
             }
         }
     }
-    Ok(())
+    Ok(lookups)
 }
 
 const FRAGMENT: &str = "#version 300 es
@@ -297,6 +312,61 @@ fn instructions_mean_the_same_as_their_graphs() {
     }
 }
 
+#[test]
+fn a_pixel_runs_only_the_arms_that_it_needs() {
+    let vertex = "#version 300 es
+        in vec2 at; out vec2 uv; out float depth; out vec3 tint;
+        void main() { uv = at; depth = at.x * at.y; tint = vec3(at, 1.0); gl_Position = vec4(at, 0.0, 1.0); }";
+    let several = |lookup: &str, level: &str| {
+        format!(
+            "if (band == 0) {{ texel = {lookup}(a, uv{level}); }}
+            else if (band == 1) {{ texel = {lookup}(b, uv.yx{level}); }}
+            else if (band == 2) {{ texel = {lookup}(a, uv * 0.5{level}) * depth; }}
+            else {{ vec4 hdr = {lookup}(b, uv * 0.25{level}); texel = hdr / (1.0 + hdr); }}"
+        )
+    };
+    for (body, lookups) in [
+        // The four pixels of a quad jump together, or each for itself.
+        (several("texture", ""), [1, 4]),
+        (several("textureLod", ", 0.0"), [1, 1]),
+        // The block writes over the old value, which it also reads.
+        ("if (band > 1) { vec4 more = texture(a, texel.xy); texel = fract(texel * 1.7 + more); }".into(), [1, 1]),
+        // Two blocks of one condition, and a selection between them.
+        ("bool far = depth > 0.1;
+          if (far) { texel += texture(a, uv); }
+          texel.x = fract(texel.x * 9.0 + (far ? texel.y : 0.3));
+          if (far) { texel += texture(b, texel.xy); }".into(), [2, 2]),
+        // One arm inside of the other, with a value for both.
+        ("float k = 1.0;
+          if (band != 0) { k = 0.5; if (band != 1) { texel = texture(a, uv * k); k = texel.y; } }
+          texel *= k;".into(), [1, 1]),
+        // A loop must not start with what a block has left out.
+        ("float end = 0.0;
+          if (band > 0) { end = floor(texture(a, uv).x * 4.0 + 2.0); texel = fract(texel * 3.0 + end); }
+          if (band > 0) { for (float i = 0.0; i < end; i++) { texel = fract(texel * 1.3 + 0.1 * i); } }".into(), [1, 1]),
+        // The same condition again in an arm has one answer there.
+        ("if (band > 1) { texel = band > 1 ? texture(a, uv) : texture(b, uv); }".into(), [1, 1]),
+    ] {
+        let fragment = format!(
+            "#version 300 es
+            precision highp float;
+            in vec2 uv; in float depth; in vec3 tint;
+            uniform sampler2D a; uniform sampler2D b;
+            out vec4 color;
+            void main() {{
+                int band = int(fract(uv.x * 7.0) * 4.0);
+                vec4 texel = vec4(tint, depth);
+                {body}
+                color = texel * 0.5;
+            }}"
+        );
+        match check(vertex, &fragment, 32) {
+            Ok(found) => assert_eq!(found, lookups, "{fragment}"),
+            Err(why) => panic!("{why}\n{fragment}"),
+        }
+    }
+}
+
 /// For collections of real shaders. `G31_PAIRS` is a folder with the names of
 /// the programs in `index.txt`, one per line in front of a space, and two files
 /// for each, `NAME.vert` and `NAME.frag`.
@@ -312,7 +382,7 @@ fn programs_of_a_folder_mean_the_same_as_their_graphs() {
         let [vertex, fragment] = ["vert", "frag"].map(|end| read(format!("{name}.{end}")));
         let result = std::panic::catch_unwind(|| check(&vertex, &fragment, 4));
         match result {
-            Ok(Ok(())) => right += 1,
+            Ok(Ok(_)) => right += 1,
             Ok(Err(why)) => {
                 others += 1;
                 println!("{line}: {why}");

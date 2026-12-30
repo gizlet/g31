@@ -71,6 +71,7 @@ impl GenEmitter<'_> {
         // Branch and loop emitters snapshot register ownership. They would
         // need path-specific spill maps and dominance checks at each merge.
         if self.shader.stage != Stage::Fragment
+            || self.demand.is_some()
             || self.next_label != 0
             || !self.shader.general_loops.is_empty()
             || self.in_loop

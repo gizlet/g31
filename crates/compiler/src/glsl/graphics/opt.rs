@@ -18,6 +18,7 @@ mod selector_tests;
 mod shifted;
 use crate::Type;
 use crate::quick::{Map, Set};
+use terms::Needs;
 
 const SINCOS_BIAS: f32 = f32::from_bits(0x4940_0000); // 1.5 * 2^19 = 786432.0
 const FRAC_2_PI: f32 = std::f32::consts::FRAC_2_PI;
@@ -2693,7 +2694,8 @@ fn compact_live(
     Some((out_nodes, out_lines))
 }
 
-fn collect_roots(shader: &Shader<'_>) -> Vec<usize> {
+/// What the shader hands on.
+fn exports(shader: &Shader<'_>) -> Vec<usize> {
     let mut roots = Vec::new();
     roots.extend_from_slice(&shader.main.idx[..shader.main.len]);
     if let Some(v) = shader.varying {
@@ -2727,6 +2729,11 @@ fn collect_roots(shader: &Shader<'_>) -> Vec<usize> {
             roots.extend_from_slice(&v.idx[..v.len]);
         }
     }
+    roots
+}
+
+fn collect_roots(shader: &Shader<'_>) -> Vec<usize> {
+    let mut roots = exports(shader);
     for l in &shader.lookups {
         l.for_each_source(|s| roots.push(s));
     }
@@ -2942,14 +2949,6 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         }
     }
 
-    if shader.general
-        && shader.stage == Stage::Fragment
-        && shader.general_loops.is_empty()
-        && let Some(packed) = byte_select::pack(&nodes, &lines, &mut roots, max_nodes)
-    {
-        (nodes, lines) = packed;
-    }
-
     let mut out = Shader {
         stage: shader.stage,
         language: shader.language,
@@ -3006,7 +3005,14 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         general_loops: shader.general_loops.clone(),
     };
     write_roots(&mut out, &roots);
-    if !out.general_loops.is_empty() && optimize_general_loops(&mut out, max_nodes) {
+    let mut changed = !out.general_loops.is_empty() && optimize_general_loops(&mut out, max_nodes);
+    // What a round removes can leave more selections with one possible arm.
+    const ROUNDS: usize = 4;
+    for _ in 0..ROUNDS {
+        changed |= out.general && settle(&mut out);
+        if !std::mem::take(&mut changed) {
+            break;
+        }
         let mut roots = collect_roots(&out);
         let mut nodes = std::mem::take(&mut out.nodes);
         let mut lines = std::mem::take(&mut out.lines);
@@ -3027,6 +3033,13 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         out.lines = lines;
         write_roots(&mut out, &roots);
     }
+    if out.general && out.stage == Stage::Fragment && out.general_loops.is_empty() {
+        let mut roots = collect_roots(&out);
+        if let Some(packed) = byte_select::pack(&out.nodes, &out.lines, &mut roots, max_nodes) {
+            (out.nodes, out.lines) = packed;
+            write_roots(&mut out, &roots);
+        }
+    }
     if out.stage == Stage::Fragment {
         let mut roots = collect_roots(&out);
         let mut nodes = std::mem::take(&mut out.nodes);
@@ -3042,6 +3055,35 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         write_roots(&mut out, &roots);
     }
     Some(out)
+}
+
+/// Replace selections that matter only in one arm of another selection on the
+/// same condition by what they are there.
+fn settle(shader: &mut Shader<'_>) -> bool {
+    let live = vec![true; shader.nodes.len()];
+    // A loop has to end in pixels that do not need it, too.
+    let Some(needs) = Needs::new(shader, &live, &exports(shader), true) else {
+        return false;
+    };
+    let mut map: Vec<usize> = (0..live.len()).collect();
+    let mut found = false;
+    for i in 0..map.len() {
+        if let Some(arm) = needs.only_arm(shader, i) {
+            map[i] = map[arm];
+            found = true;
+        }
+    }
+    if found {
+        for node in &mut shader.nodes {
+            *node = node.remap(&map);
+        }
+        let mut roots = collect_roots(shader);
+        for r in &mut roots {
+            *r = map[*r];
+        }
+        write_roots(shader, &roots);
+    }
+    found
 }
 
 /// Split repeated `Fma(x, pow2_k, c_i)` (same `(x, k)` appearing >= 2 times)
@@ -3409,39 +3451,7 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
         .collect();
     let mut used_out_node = vec![false; n];
     // Mark all roots outside loop bodies.
-    let mut ext_roots = Vec::new();
-    ext_roots.extend_from_slice(&shader.main.idx[..shader.main.len]);
-    if let Some(v) = &shader.varying {
-        ext_roots.extend_from_slice(&v.idx[..v.len]);
-    }
-    for (_, val) in &shader.extra {
-        if let Some(v) = val {
-            ext_roots.extend_from_slice(&v.idx[..v.len]);
-        }
-    }
-    for entry in &shader.outputs.entries {
-        if let Some(v) = &entry.value {
-            ext_roots.extend_from_slice(&v.idx[..v.len]);
-        }
-    }
-    for d in &shader.discards {
-        ext_roots.push(d.left);
-        ext_roots.push(d.right);
-    }
-    if let Some(ps) = shader.point_size {
-        ext_roots.push(ps);
-    }
-    if let Some(fd) = shader.frag_depth {
-        ext_roots.push(fd);
-    }
-    for c in shader.clip.into_iter().flatten() {
-        ext_roots.push(c);
-    }
-    for varying in &shader.general_varyings_out {
-        if let Some(v) = varying.value {
-            ext_roots.extend_from_slice(&v.idx[..v.len]);
-        }
-    }
+    let mut ext_roots = exports(shader);
     for l in &shader.lookups {
         l.for_each_source(|s| ext_roots.push(s));
     }

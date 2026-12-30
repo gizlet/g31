@@ -176,15 +176,20 @@ impl Shader<'_> {
     /// Marks the nodes that can change while a loop with these carried values
     /// runs. A texture result changes with its coordinates. A loop with a
     /// changing input is nested, and all its values belong to the outer loop.
+    /// Loops that enclose this one carry theirs on after it has ended.
     pub(in crate::glsl::graphics) fn changes_with(&self, phis: &[usize]) -> Vec<bool> {
         let mut changes = vec![false; self.nodes.len()];
+        let start = phis.iter().min().copied().unwrap_or(0);
         for &phi in phis {
             changes[phi] = true;
         }
         loop {
             let mut found = false;
             for l in &self.general_loops {
-                if !changes[l.outs[0]] && l.reads(|_| true).any(|s| changes[s]) {
+                if l.phis[0] >= start
+                    && !changes[l.outs[0]]
+                    && l.reads(|_| true).any(|s| changes[s])
+                {
                     for &value in l.outs.iter().chain(&l.phis) {
                         changes[value] = true;
                     }
