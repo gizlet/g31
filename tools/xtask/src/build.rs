@@ -186,6 +186,7 @@ fn cargo(target: &Path, kind: Kind) -> Result<Command> {
         Kind::Driver => profile::uses(&root)?,
         Kind::Recorder => profile::RECORDS.into(),
     };
+    profile::build_with_plain_names(&mut c)?;
     if kind == Kind::Recorder && !native() {
         profile::build_with_zig(&mut c)?;
     }

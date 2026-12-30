@@ -5,7 +5,7 @@ use crate::run;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     env,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
@@ -18,6 +18,8 @@ const FILE: &str = "tools/pgo/driver.profdata";
 const COMPILER: &str = "tools/pgo/rustc.txt";
 /// Set while this program stands in for `zig`, to where that is.
 const ZIG: &str = "G31_REAL_ZIG";
+/// Set while this program stands in for `rustc`.
+const NAMES: &str = "G31_PLAIN_NAMES";
 
 /// Flags for the ordinary build.
 pub fn uses(root: &Path) -> Result<String> {
@@ -58,23 +60,49 @@ pub fn build_with_zig(cargo: &mut Command) -> Result<()> {
     Ok(())
 }
 
-/// Run `zig` without that option, if this is what the program is for.
+/// Give the functions of the workspace the same names on every host. Cargo
+/// tells crates apart by hashes that become part of the names. With a build
+/// script among the dependencies they depend on the host, so that a record
+/// from one would leave out the most important functions on another.
+pub fn build_with_plain_names(cargo: &mut Command) -> Result<()> {
+    cargo
+        .env(NAMES, "1")
+        .env("RUSTC_WORKSPACE_WRAPPER", env::current_exe()?);
+    Ok(())
+}
+
+/// An option of `rustc` without the hash.
+fn plain(arg: OsString) -> OsString {
+    match arg.to_str() {
+        Some(a) if a.starts_with("metadata=") => "metadata=g31".into(),
+        _ => arg,
+    }
+}
+
+/// Run `rustc` or `zig` with other options, if this is what the program is
+/// for.
 pub fn stand_in() -> Option<ExitCode> {
-    let zig = env::var_os(ZIG)?;
-    let mut command = Command::new(zig);
-    command.env_remove(ZIG);
-    let mut args = env::args_os().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "-u" {
-            args.next();
-        } else {
-            command.arg(arg);
+    let mut args = env::args_os().skip(1).peekable();
+    let is_rustc = |first: &OsString| Path::new(first).file_stem() == Some(OsStr::new("rustc"));
+    let mut command;
+    if env::var_os(NAMES).is_some() && args.peek().is_some_and(is_rustc) {
+        command = Command::new(args.next()?);
+        command.args(args.map(plain));
+    } else {
+        command = Command::new(env::var_os(ZIG)?);
+        command.env_remove(ZIG);
+        while let Some(arg) = args.next() {
+            if arg == "-u" {
+                args.next();
+            } else {
+                command.arg(arg);
+            }
         }
     }
     let code = match command.status() {
         Ok(status) => status.code().unwrap_or(1),
         Err(e) => {
-            eprintln!("zig: {e}");
+            eprintln!("{}: {e}", command.get_program().display());
             1
         }
     };
@@ -166,6 +194,21 @@ fn the_record_is_for_the_compiler_of_the_workspace() {
         compiler.starts_with(&format!("rustc {channel} ")),
         "make a new record, see tools/pgo/README.md"
     );
+}
+
+#[test]
+fn only_the_hash_of_a_crate_is_replaced() {
+    for (from, to) in [
+        ("metadata=3f2a9c0d1e4b5a67", "metadata=g31"),
+        (
+            "extra-filename=-3f2a9c0d1e4b5a67",
+            "extra-filename=-3f2a9c0d1e4b5a67",
+        ),
+        ("--crate-name", "--crate-name"),
+        ("crates/core/src/lib.rs", "crates/core/src/lib.rs"),
+    ] {
+        assert_eq!(plain(from.into()), to);
+    }
 }
 
 #[test]
