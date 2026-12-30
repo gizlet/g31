@@ -103,8 +103,9 @@ encoder does not take, such as a D16 attachment, goes the older ways that the
 other sections describe.
 
 Three things keep the work for each draw small. A draw that differs from the
-one before only in vertices and uniforms [takes everything else over](../crates/core/src/gl/objects/repeat.rs).
-Other draws [share their state](../crates/core/src/gl/vertex/recent.rs) with an
+one before only in vertices, uniforms and textures
+[takes everything else over](../crates/core/src/gl/objects/repeat.rs). Other
+draws [share their state](../crates/core/src/gl/vertex/recent.rs) with an
 earlier draw of the pass. The encoder then knows from the address alone that a
 state is there already.
 

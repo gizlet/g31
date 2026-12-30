@@ -15,7 +15,10 @@ mod sampler;
 mod srgb;
 pub(super) mod texels;
 use super::framebuffer::{Plane, synchronize};
-use super::{dispatch::current, objects::*};
+use super::{
+    dispatch::{current, within},
+    objects::*,
+};
 use crate::interop::{self, Image};
 use g31_linux::{Device, Filter, SampledImage, Sampler, SamplerParams, Wrap};
 use parameter::Params;
@@ -2705,13 +2708,14 @@ impl Units {
     fn unit(&self, i: usize) -> &Slot {
         self.textures[i].as_ref().unwrap_or(&self.default_texture)
     }
-    /// Counts up whenever something changes in the texture that a sampler of
-    /// this kind reads. None if several counts would be needed.
+    /// The texture that a sampler of this kind reads, and a number that counts
+    /// up whenever something changes in it. None if several counts would be
+    /// needed.
     pub(super) fn changes(
         &self,
         unit: i32,
         kind: g31_compiler::graphics::SamplerKind,
-    ) -> Option<u64> {
+    ) -> Option<(usize, u64)> {
         use g31_compiler::graphics::SamplerKind;
         let i = usize::try_from(unit).ok().filter(|&i| i < UNITS)?;
         let slot = match kind {
@@ -2720,7 +2724,8 @@ impl Units {
             SamplerKind::Tex3D => self.volume_unit(i),
             _ => return None,
         };
-        Some(combined_mut_epoch(Arc::as_ptr(slot) as usize))
+        let slot = Arc::as_ptr(slot) as usize;
+        Some((slot, combined_mut_epoch(slot)))
     }
     fn cube_unit(&self, i: usize) -> &Slot {
         self.cubes[i].as_ref().unwrap_or(&self.default_cube)
@@ -3212,7 +3217,13 @@ extern "C" fn is_texture(id: u32) -> u8 {
     })
 }
 extern "C" fn bind(target: u32, id: u32) {
-    current(|c| {
+    within(|c| {
+        if target == TARGET && !c.compatibility {
+            // The next draw finds out by itself which one it has.
+            c.repeat.change_texture();
+        } else {
+            c.repeat.forget();
+        }
         if !matches!(
             target,
             TARGET | buffer::TARGET | TEXTURE_CUBE_MAP | TEXTURE_2D_ARRAY | TEXTURE_3D

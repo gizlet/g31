@@ -2419,11 +2419,15 @@ impl Draw {
     /// # Safety
     /// The same as for `record`.
     unsafe fn record_again(&self, c: &mut Binding, mode: u32) -> Result<bool> {
-        let Some(last) = c.repeat.take() else {
+        if !matches!(mode, TRIANGLES | 5 | 6) {
+            // Lines and points between the meshes change nothing for these.
+            return Ok(false);
+        }
+        let Some(mut last) = c.repeat.take() else {
             return Ok(false);
         };
         // SAFETY: the caller has made the same promise.
-        let done = unsafe { self.record_like(c, mode, &last) };
+        let done = unsafe { self.record_like(c, mode, &mut last) };
         if !matches!(done, Ok(false)) {
             c.repeat.keep(last);
         }
@@ -2432,7 +2436,12 @@ impl Draw {
 
     /// # Safety
     /// The same as for `record`.
-    unsafe fn record_like(&self, c: &mut Binding, mode: u32, last: &repeat::Last) -> Result<bool> {
+    unsafe fn record_like(
+        &self,
+        c: &mut Binding,
+        mode: u32,
+        last: &mut repeat::Last,
+    ) -> Result<bool> {
         let [first, count, instances] = [self.first, self.count, self.instances];
         if first < 0
             || count < 3
@@ -2454,12 +2463,8 @@ impl Draw {
             return Ok(false);
         }
         vao::require(c)?;
-        let Some(values) = c.repeat_uniforms(last)? else {
+        let Some(state) = c.repeat(last)? else {
             return Ok(false);
-        };
-        let state = Recorded {
-            source: last.source.clone(),
-            values,
         };
         // SAFETY: the caller has made the same promise.
         let found = unsafe {

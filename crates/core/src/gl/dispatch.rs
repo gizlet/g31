@@ -351,8 +351,8 @@ pub(super) fn current<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>) 
     })
 }
 /// The same for draws and for commands that change nothing for them but their
-/// vertices, the buffers of those and uniforms. The next draw can then take
-/// over everything else from the last one.
+/// vertices, the buffers of those, uniforms and textures. The next draw can then
+/// take over everything else from the last one.
 #[inline(always)]
 pub(super) fn within<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>) -> T {
     let ptr = CURRENT_STATE.replace(null_mut());

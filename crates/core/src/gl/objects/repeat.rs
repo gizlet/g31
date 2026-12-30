@@ -1,10 +1,11 @@
 //! What a draw has in common with the one before.
 //!
 //! Programs draw many meshes in a row that differ in nothing but their
-//! vertices and uniforms. Such a draw takes the program, the textures and the
-//! state over from the last one instead of capturing them again. Any command
-//! that can change one of them makes the context forget the last draw first:
-//! all of `dispatch::current`, but not those of `dispatch::within`.
+//! vertices, uniforms and textures. Such a draw takes the program and the state
+//! over from the last one instead of capturing them again, and the textures if
+//! they are the same. Any command that can change something else makes the
+//! context forget the last draw first: all of `dispatch::current`, but not those
+//! of `dispatch::within`.
 use super::*;
 use crate::gl::raster::Captured;
 
@@ -22,8 +23,10 @@ pub(in crate::gl) struct Last {
     pub attributes: u8,
     /// Texture units of the samplers that the program has.
     units: SamplerUnits,
-    /// Changes that the textures had seen by then.
-    textures: [u64; MAX_SAMPLERS],
+    /// These textures, and the changes that they had seen by then.
+    textures: [(usize, u64); MAX_SAMPLERS],
+    /// The program can take other textures without more changes.
+    exchangeable: bool,
     variant: Option<(SpecKey, Option<SpecVariant>)>,
 }
 
@@ -31,6 +34,13 @@ impl Repeat {
     #[inline]
     pub fn forget(&mut self) {
         if self.last.is_some() {
+            self.last = None;
+        }
+    }
+    /// A sampler gets another texture.
+    #[inline]
+    pub fn change_texture(&mut self) {
+        if self.last.as_ref().is_some_and(|last| !last.exchangeable) {
             self.last = None;
         }
     }
@@ -97,41 +107,62 @@ impl Binding {
             Some((key, variant))
         };
         let units = src.samplers;
-        let mut textures = [0; MAX_SAMPLERS];
+        let mut textures = [(0, 0); MAX_SAMPLERS];
         for (i, seen) in textures[..count].iter_mut().enumerate() {
             *seen = self
                 .textures
                 .changes(units[i], bin.program.sampler_kind(i))?;
         }
+        // A variant can read fewer of them, and some programs know the size.
+        let exchangeable =
+            variant.is_none() && source.textures().count() == count && bin.texture_sizes.is_empty();
         Some(Box::new(Last {
             source: source.clone(),
             raster: raster.clone(),
             attributes,
             units,
             textures,
+            exchangeable,
             variant,
         }))
     }
 
-    /// The uniforms of a draw that is like `last` otherwise. None if the
-    /// program takes another form with them, or reads other textures.
-    pub(in crate::gl) fn repeat_uniforms(&self, last: &Last) -> Result<Option<SmallValues>> {
+    /// Textures and uniforms of a draw that is like `last` otherwise. None if
+    /// the program takes another form with them.
+    pub(in crate::gl) fn repeat(&self, last: &mut Last) -> Result<Option<Recorded>> {
         let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
         let bin = bin.graphics()?;
         let count = bin.program.sampler_count();
-        for i in 0..count {
-            let seen = self
-                .textures
-                .changes(last.units[i], bin.program.sampler_kind(i));
-            if seen != Some(last.textures[i]) {
+        if lock(&bin.values).samplers[..count] != last.units[..count] {
+            return Ok(None);
+        }
+        let mut textures = last.textures;
+        for (i, seen) in textures[..count].iter_mut().enumerate() {
+            let kind = bin.program.sampler_kind(i);
+            let Some(now) = self.textures.changes(last.units[i], kind) else {
+                return Ok(None);
+            };
+            *seen = now;
+        }
+        if textures != last.textures {
+            if !last.exchangeable {
                 return Ok(None);
             }
+            let take = |i: usize| self.capture_unit(last.units[i], bin.program.sampler_kind(i));
+            let source = Source {
+                program: last.source.program.clone(),
+                locations: last.source.locations,
+                all_locations: last.source.all_locations,
+                texture: Some(take(0)?),
+                second_texture: (count > 1).then(|| take(1).map(Box::new)).transpose()?,
+                extra_textures: (2..count).map(take).collect::<Result<_>>()?,
+                texel_extent: None,
+            };
+            last.source = self.inputs.share_source(source);
+            last.textures = textures;
         }
         let gathers = !bin.gather.is_empty();
         let mut src = lock(&bin.values);
-        if src.samplers[..count] != last.units[..count] {
-            return Ok(None);
-        }
         let mut values = match &last.variant {
             Some((key, variant)) => {
                 if bin.specialization(&src.numeric) != Some(*key) {
@@ -152,6 +183,9 @@ impl Binding {
             values.resize(program.uniform_words(), 0.);
             blocks::Gather::fill(&bin.gather, self, program, &bindings, &mut values[base..])?;
         }
-        Ok(Some(values))
+        Ok(Some(Recorded {
+            source: last.source.clone(),
+            values,
+        }))
     }
 }
