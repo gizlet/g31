@@ -159,12 +159,14 @@ encoded inside `vkQueueSubmit` if nothing is ahead of it, which saves waking a
 thread. A present belongs to the second part. It waits for the picture and
 does not hold back later submissions.
 
-Only passes, blits and image copies of the general graphics path stay in
-flight, at most 32 of them. The [session](../crates/core/src/graphics/vk_fast.rs)
+Only passes, blits, clears and image copies of the general graphics path stay
+in flight, at most 32 of them. The [session](../crates/core/src/graphics/vk_fast.rs)
 in the core keeps the last fence of every image and has the GPU wait where
 commands depend on each other, no matter which submission they come from.
-Everything else waits for the whole session first: compute jobs, queries,
+Everything else waits for the whole session first: compute jobs, timestamps,
 events, and the buffer copies, updates and fills that the CPU carries out.
+[Queries that count samples](#queries-that-count-samples) wait only when a
+command copies their results.
 
 The end of a submission is a [mark](../crates/core/src/graphics/vk_fast/mark.rs),
 a list of the fences in flight at that moment. `GRAPHICS_VK_MARK` (bit 57)
@@ -204,7 +206,38 @@ pass have ended by then, those of the same submission too. A command can have
 
 Pipelines can have a depth bias, fixed or dynamic, without the clamp.
 
-`vkcheck push indirect- depthbias- samples4-` tests this on a board.
+Vertices can come in all formats of 8, 16 and 32 bits per component that Vulkan
+has, normalized, scaled or whole, and in those of 10 bits.
+
+Both stages can read textures. A texture that both read is one entry in the
+table of the draw. Only the encoder above has a table for vertex shaders, and
+passes with 16 bits of depth do not go there yet.
+
+`vkcheck push indirect- depthbias- samples4- input- pulled-` tests this on a
+board.
+
+## Texel buffers
+
+A [view](../crates/vulkan/src/device/texels.rs) of a buffer is a texture with a
+single row of up to 65,536 texels. `texelFetch` in both stages reads them where
+they are, so whatever the application has written to the memory before the
+submission counts. Views start at multiples of 64 bytes, and buffers for them
+have the same alignment. There are 43 formats: all that Vulkan asks for, and
+the normalized ones of 16 bits. Shaders read whole numbers with
+`isamplerBuffer` and `usamplerBuffer`. Images have no such formats yet.
+
+`vkcheck texels-` tests this on a board.
+
+## Clears of images
+
+`vkCmdClearColorImage` and `vkCmdClearDepthStencilImage` work on any levels and
+layers. If a pass can draw to the image, the [clear](../crates/vulkan/src/device/image_ops/clear.rs)
+is a pass without draws. The GPU does it in the order of the other passes, and
+it leaves a compressed image compressed. A clear of depth or stencil alone
+keeps the other. Other images, levels and layers get their texels from the CPU
+or the copy job, like an upload.
+
+`vkcheck clear-` tests this on a board.
 
 ## Draw-uniform branches
 
@@ -662,6 +695,10 @@ requested subset.
 | `privateData` | Two independent slots hold 64-bit values for a device, queue, buffer, image and pipeline cache. Values start at zero. Object destruction, implicit pool release and slot destruction remove the appropriate data before address reuse. |
 | `pipelineCreationCacheControl` | Compute and graphics batches support fail-on-compile-required and early return. Empty caches, hits, merge, partial output, import, feedback and lifetimes are checked. Both the cached draw and the cached compute dispatch run after destroying the cache. |
 
+All commands of Vulkan 1.0 have an entry point. No resource is sparse: queries
+for sparse memory return nothing, and `vkQueueBindSparse` accepts only empty
+binds, whose semaphores and fence take their turn.
+
 Memory requirement queries use the same validation and layout calculations
 as resource creation. The new query commands work independently of shader
 feature enablement. Within the supported shader subset, enabling maintenance4
@@ -873,8 +910,8 @@ The diagnostic ICD supports timestamp pools with up to 65,536 slots,
 host and queue resets, both timestamp write commands, host results and
 buffer copies. `hostQueryReset` must be enabled through the standalone
 or Vulkan 1.2 feature structure before calling `vkResetQueryPool`.
-`vkCmdWriteTimestamp2` requires synchronization2. Occlusion, pipeline
-statistics and calibrated timestamp extensions remain unsupported.
+`vkCmdWriteTimestamp2` requires synchronization2. Pipeline statistics and
+calibrated timestamp extensions remain unsupported.
 
 ### Device clock
 
@@ -935,6 +972,26 @@ The loader injects known clock values and records transfer payloads.
 Lavapipe independently checks the pixels, compute output, copied query
 bytes and guards at two software vector widths. Neither source measures
 G31 performance.
+
+## Queries that count samples
+
+`GRAPHICS_VK_COUNT` (bit 58) adds a table with
+[counters](../crates/core/src/graphics/vk_fast/count.rs) and a call for passes
+whose draws add to them. A [query](../crates/vulkan/src/device/sync/query/samples.rs)
+of the type `OCCLUSION` gets a new counter each time a submission begins it.
+So a query that is used in every frame never makes one frame wait for the one
+before. The counts are exact, with four samples too, and `occlusionQueryPrecise`
+is reported.
+
+The queue goes through resets and ends in the order of the commands while it
+hands the passes to the GPU. After an end the query has its counter, which knows
+by itself when the passes are done. `vkGetQueryPoolResults` asks the counters.
+`vkCmdCopyQueryPoolResults` is work for the CPU and waits for the passes that
+count, not for the others. A query must begin and end in the same subpass, or
+outside of all passes. Commands of secondary buffers inside of a query are
+refused.
+
+`vkcheck query-` tests this on a board.
 
 ## Direct vector compute
 
@@ -1341,7 +1398,8 @@ private `G31_COMPUTE_UNIFORMS` capability protects the extended compute
 table while preserving the original 80-byte prefix.
 
 [Update templates](../crates/vulkan/src/device/template.rs) retain a layout
-and checked entry spans. Ordinary descriptors honor the source stride.
+and checked entry spans, for buffers, images, samplers and texel buffers.
+Ordinary descriptors honor the source stride.
 Inline descriptors consume contiguous bytes. Pools account separately for
 set count, descriptor types, inline bytes and inline bindings. Failed batch
 allocation rolls back all handles before returning. The release-build
