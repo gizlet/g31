@@ -42,6 +42,19 @@ impl Allocation {
     pub(crate) fn live(&self) -> bool {
         self.live.load(Ordering::Acquire)
     }
+
+    /// Copy out what the memory holds now.
+    pub(super) fn read(&self, offset: u64, out: &mut [u8]) -> std::result::Result<(), Error> {
+        let render = self.render.as_ref().ok_or(Error::DeviceLost)?;
+        // SAFETY: the allocation owns the BO, and the core checks the range.
+        let status =
+            unsafe { (render.api.transfer)(self.bo, offset, out.as_mut_ptr(), out.len(), false) };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(Error::DeviceLost)
+        }
+    }
 }
 
 impl Drop for Allocation {

@@ -358,8 +358,11 @@ impl MsgKind {
             | InterpolateClip(_)
             | InterpolateFlat(_)
             | InterpolateInto { .. }
-            | FragCoordInto { .. }
+            | FragCoordInto { w: true, .. }
             | PointCoord => 1,
+            // The depth comes from another unit than the varyings, although
+            // the instruction is the same. The wrong one never answers.
+            FragCoordInto { w: false, .. } => 12,
             Sample2D(_) | Sample2DInto { .. } | Sample2DF16 { .. } | Texc { .. } | SampleDepth => 3,
             ThreadLocal { store: false, .. } | LoadUniform { .. } => 5,
             ThreadLocal { store: true, .. } => 6,
@@ -5400,6 +5403,13 @@ mod tests {
             clauses[0].msg,
             Some(MsgKind::ThreadLocal { store: true, .. })
         ));
+    }
+
+    #[test]
+    fn the_depth_of_a_pixel_comes_from_the_depth_unit() {
+        let kind = |w| MsgKind::FragCoordInto { dst: 2, w }.message_type();
+        assert_eq!(kind(true), MsgKind::PointCoord.message_type());
+        assert_eq!(kind(false), MsgKind::EmitDepth(0).message_type());
     }
 
     #[test]

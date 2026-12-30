@@ -243,6 +243,84 @@ fn the_number_of_the_vertex_is_an_input() {
     assert!(program.program.reads_instance_id());
 }
 
+// Ids of push constants, which are an array of vec4 or a single one.
+const BLOCK: u32 = 40;
+const ROW: u32 = 41;
+const LENGTH: u32 = 42;
+const BLOCK_POINTER: u32 = 43;
+const PUSH: u32 = 44;
+const ROW_POINTER: u32 = 45;
+const FIRST: u32 = 46;
+
+fn pushed(stage: Stage, builtin: Option<u32>, rows: Option<u32>, at: u32, body: Code) -> Vec<u32> {
+    let place = [BLOCK, 0, 35, at];
+    let mut names = vec![(72, &place[..]), (71, &[BLOCK, 2])];
+    let length = [INT, LENGTH, rows.unwrap_or(1)];
+    let mut constants = vec![(43, &[INT, FIRST, 0][..]), (43, &length)];
+    if rows.is_some() {
+        names.push((71, &[ROW, 6, 16]));
+        constants.push((28, &[ROW, VEC4, LENGTH]));
+        constants.push((30, &[BLOCK, ROW]));
+    } else {
+        constants.push((30, &[BLOCK, VEC4]));
+    }
+    constants.push((32, &[BLOCK_POINTER, 9, BLOCK]));
+    constants.push((32, &[ROW_POINTER, 9, VEC4]));
+    constants.push((59, &[BLOCK_POINTER, PUSH, 9]));
+    module(stage, builtin, &names, &constants, body)
+}
+
+#[test]
+fn push_constants_are_a_buffer_of_their_own() {
+    let copy = |src_word, dst_word, words| SpirvUniformCopy {
+        set: PUSH_SET,
+        binding: 0,
+        src_word,
+        dst_word,
+        words,
+    };
+    // A single member behind others that only the other stage knows.
+    let body: Code = &[
+        (65, &[ROW_POINTER, 100, PUSH, FIRST]),
+        (61, &[VEC4, 101, 100]),
+        (62, &[OUTPUT, 101]),
+    ];
+    let single = pushed(Stage::Fragment, None, None, 32, body);
+    let program = link_spirv_general(&vertex(None), "main", &single, "main").unwrap();
+    assert_eq!(program.uniform_copies, [copy(8, 0, 4)]);
+
+    // Elements that are known at run time, from arrays of different lengths.
+    let by_vertex: Code = &[
+        (61, &[INT, 100, INPUT]),
+        (65, &[ROW_POINTER, 101, PUSH, FIRST, 100]),
+        (61, &[VEC4, 102, 101]),
+        (62, &[OUTPUT, 102]),
+        (79, &[VEC2, 103, 102, 102, 0, 1]),
+        (62, &[VARYING, 103]),
+    ];
+    let by_color: Code = &[
+        (61, &[VEC2, 100, INPUT]),
+        (81, &[FLOAT, 101, 100, 0]),
+        (110, &[INT, 102, 101]),
+        (65, &[ROW_POINTER, 103, PUSH, FIRST, 102]),
+        (61, &[VEC4, 104, 103]),
+        (62, &[OUTPUT, 104]),
+    ];
+    let first = pushed(Stage::Vertex, Some(42), Some(3), 0, by_vertex);
+    for rows in [2, 3, 7] {
+        let second = pushed(Stage::Fragment, None, Some(rows), 0, by_color);
+        let program = link_spirv_general(&first, "main", &second, "main").unwrap();
+        let words = 4 * rows.max(3);
+        assert_eq!(program.uniform_copies, [copy(0, 0, words)], "{rows}");
+    }
+    // Or only one of them, next to a plain member.
+    let program = link_spirv_general(&first, "main", &single, "main").unwrap();
+    let mut copies = program.uniform_copies.clone();
+    copies.sort_by_key(|c| c.src_word);
+    assert_eq!(copies.iter().map(|c| c.words).sum::<u32>(), 12 + 4);
+    assert!(copies.contains(&copy(8, copies[1].dst_word, 4)));
+}
+
 #[test]
 fn a_fragment_shader_can_read_its_side() {
     const SIDE: u32 = FREE;

@@ -12,6 +12,11 @@ pub const MAX_INPUT_ATTACHMENTS: u32 = 8;
 pub const KIND_INPUT_ATTACHMENT: u32 = 5;
 pub const MAX_MIPS: usize = 15;
 
+/// The set of the push constants in `UboBinding` and `BoundUbo`, with the
+/// binding 0. The latter holds the address of the bytes instead of a buffer.
+/// A core without them compiles no program that has any.
+pub const PUSH_SET: u32 = u32::MAX;
+
 pub const LOAD_OP_LOAD: u32 = 0;
 pub const LOAD_OP_CLEAR: u32 = 1;
 pub const LOAD_OP_DONT_CARE: u32 = 2;
@@ -145,6 +150,7 @@ impl Default for BoundTexture {
 pub struct BoundUbo {
     pub set: u32,
     pub binding: u32,
+    /// The bytes themselves for `PUSH_SET`.
     pub bo: Handle,
     pub offset: u64,
     pub range: u64,

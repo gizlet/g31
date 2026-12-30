@@ -14,6 +14,10 @@ mod variants;
 /// has none, since the draw paths fetch at least one.
 pub const VERTEX_INDEX: u32 = u32::MAX;
 
+/// The descriptor set that stands for the push constants. They are read like
+/// a uniform buffer with the binding 0.
+pub const PUSH_SET: u32 = u32::MAX;
+
 /// One combined `(image, sampler)` pair referenced by a linked Vulkan program.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SpirvSampler {
@@ -28,8 +32,9 @@ pub struct SpirvSampler {
     pub name: String,
 }
 
-/// One uniform buffer slice to copy from a bound Vulkan descriptor buffer into
-/// the linked `Program`'s flat uniform word array.
+/// One uniform buffer slice to copy from a bound Vulkan descriptor buffer, or
+/// from the push constants (`PUSH_SET`), into the linked `Program`'s flat
+/// uniform word array.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpirvUniformCopy {
     pub set: u32,
@@ -1144,8 +1149,14 @@ impl<'a> Emitter<'a> {
         // Scan all functions to detect dynamic indexing into each UBO.
         let mut ubo_dynamic: HashSet<u32> = HashSet::new();
         for g in &m.globals {
-            if g.sc == 2 {
+            // Uniform buffers and push constants.
+            if matches!(g.sc, 2 | 9) {
                 let d = m.dec(g.id).cloned().unwrap_or_default();
+                let (set, binding) = if g.sc == 9 {
+                    (PUSH_SET, 0)
+                } else {
+                    (d.set.unwrap_or(0), d.binding.unwrap_or(0))
+                };
                 let bytes = m.type_size_bytes(g.pointee)?;
                 let total_vec4 = bytes.div_ceil(16).max(1);
                 let mut inner = g.pointee;
@@ -1176,8 +1187,8 @@ impl<'a> Emitter<'a> {
                 ubo_plans.insert(
                     g.id,
                     UboPlan {
-                        set: d.set.unwrap_or(0),
-                        binding: d.binding.unwrap_or(0),
+                        set,
+                        binding,
                         total_vec4,
                         mat_array,
                         use_push: total_vec4 <= 12 && mat_array.is_none(),
@@ -1225,6 +1236,25 @@ impl<'a> Emitter<'a> {
             body: String::new(),
             local_decls: String::new(),
         })
+    }
+
+    /// The stages may declare a buffer with different members, or the push
+    /// constants up to the last one that each of them needs. The linked
+    /// program has one block for both, so give them the same.
+    fn share_blocks(&mut self, other: &mut Self) {
+        for a in self.ubo_plans.values_mut().filter(|p| !p.use_push) {
+            for b in other.ubo_plans.values_mut().filter(|p| !p.use_push) {
+                if (a.set, a.binding) == (b.set, b.binding)
+                    && (a.total_vec4, a.mat_array) != (b.total_vec4, b.mat_array)
+                {
+                    let total = a.total_vec4.max(b.total_vec4);
+                    for plan in [&mut *a, b] {
+                        plan.total_vec4 = total;
+                        plan.mat_array = None;
+                    }
+                }
+            }
+        }
     }
 
     fn get_sampler(
@@ -1505,7 +1535,7 @@ impl<'a> Emitter<'a> {
                         Addr::Expr(name, g.pointee)
                     }
                 }
-                2 => Addr::Ubo {
+                2 | 9 => Addr::Ubo {
                     var_id: g.id,
                     pointee_ty: g.pointee,
                     base_bytes: 0,
@@ -4534,8 +4564,11 @@ pub fn link_spirv_general(
 ) -> Result<SpirvProgram> {
     let vm = parse_spv(Stage::Vertex, vertex, vertex_entry)?;
     let fm = parse_spv(Stage::Fragment, fragment, fragment_entry)?;
-    let (vs_glsl, _, _vs_ubos, raw_inputs) = Emitter::new(&vm)?.finish()?;
-    let (fs_glsl, fs_samplers, _fs_ubos, _) = Emitter::new(&fm)?.finish()?;
+    let mut vertex = Emitter::new(&vm)?;
+    let mut fragment = Emitter::new(&fm)?;
+    vertex.share_blocks(&mut fragment);
+    let (vs_glsl, _, _vs_ubos, raw_inputs) = vertex.finish()?;
+    let (fs_glsl, fs_samplers, _fs_ubos, _) = fragment.finish()?;
 
     let mut vs = super::general::compile_translated(Stage::Vertex, &vs_glsl)?;
     let mut fs = super::general::compile_translated(Stage::Fragment, &fs_glsl)?;
@@ -4544,6 +4577,11 @@ pub fn link_spirv_general(
 
     // Link with all 8 MRT slots enabled so `layout(location = k)` outputs bind cleanly.
     let program = emit::link_with_indexed_targets(&vs, &fs, 0, &[], 0xff)?;
+    // Both stages number their samplers from zero, and nobody looks at the
+    // descriptors of the first one yet.
+    if program.samples_in_vertices() {
+        return Err(error(1, "textures in vertex shaders"));
+    }
 
     // Build uniform copy table from reflected push uniforms (`_u{s}_{b}_{slot}`)
     // and `std140` uniform block declarations (`_U{s}_{b}`).

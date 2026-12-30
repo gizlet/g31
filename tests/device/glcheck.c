@@ -2574,6 +2574,62 @@ static void many(int which) {
     for (int i = 0; i < 16; i++) glVertexAttribDivisor(i, 0);
 }
 
+// ------------------------------------------------- the place and depth of a pixel
+
+enum { P_PLAIN, P_TESTED, P_WRITTEN, P_SAME, P_DISCARD, P_ES2, PIXELS };
+static const char *const pixels_of[] = {"coord", "coord-tested", "depth", "depth-same", "depth-discard", "depth-es2"};
+
+// A plane whose depth grows upwards from 0.2 to 0.8, and whose w grows from 1
+// to 3 on the way to the right. With a depth of its own, a plane of the depth
+// 0.5 shows where it lies in front.
+static void pixel_coord(int what) {
+    static struct target t;
+    static const char *const vs =
+        "attribute vec2 p;\nvoid main() {\nfloat w = 1.0 + 2.0 * p.x;\n"
+        "gl_Position = vec4(p * 2.0 - 1.0, 1.2 * p.y - 0.6, 1.0) * w;\n}";
+    static const char *const fs[] = {
+        "precision highp float;\nvoid main() { gl_FragColor = vec4(gl_FragCoord.z, 0.5, gl_FragCoord.w, 1.0); }",
+        "precision highp float;\nvoid main() { gl_FragColor = vec4(gl_FragCoord.z, 0.5, gl_FragCoord.w, 1.0); }",
+        "void main() { gl_FragDepth = 1.0 - gl_FragCoord.z; o = vec4(0.2, 0.6, 0.4, 1.0); }",
+        "void main() { gl_FragDepth = gl_FragCoord.z; o = vec4(0.2, 0.6, 0.4, 1.0); }",
+        "void main() { gl_FragDepth = 1.0 - gl_FragCoord.z;\nif (gl_FragCoord.x < 32.0) discard;\no = vec4(0.2, 0.6, 0.4, 1.0); }",
+        "#extension GL_EXT_frag_depth : require\nprecision highp float;\nvoid main() { gl_FragDepthEXT = 1.0 - gl_FragCoord.z; gl_FragColor = vec4(0.2, 0.6, 0.4, 1.0); }",
+    };
+    char text[2][1024];
+    int modern = what >= P_WRITTEN && what <= P_DISCARD;
+    if (what == P_ES2 && !strstr((const char *)glGetString(GL_EXTENSIONS), "GL_EXT_frag_depth")) skip("no GL_EXT_frag_depth");
+    sprintf(text[0], "%s%s", modern ? "#version 300 es\n#define attribute in\n" : "", vs);
+    sprintf(text[1], "%s%s", modern ? "#version 300 es\nprecision highp float;\nout vec4 o;\n" : "", fs[what]);
+    if (!make(&t, RGBA8, depth_buffer())) return;
+    GLuint pr = program(text[0], text[1]), flat = program(RECT_VS, PLAIN_FS);
+    if (glGetAttribLocation(pr, "p")) skip("the only attribute is not the first one");
+    clear(&t, D, 1);
+    if (what != P_PLAIN) glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glUseProgram(pr);
+    glBindVertexArray(unit_square());
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if (what >= P_WRITTEN) {
+        glUseProgram(flat);
+        glUniform4fv(glGetUniformLocation(flat, "color"), 1, B);
+        draw_rect(flat, 0, 0, W, H, 0);
+    }
+    no_error("the draws");
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            float z = 0.2f + 0.6f * (y + 0.5f) / H, w = 1 - (x + 0.5f) / W * 2 / 3;
+            color c = {z, 0.5f, w, 1};
+            if (what >= P_WRITTEN) {
+                if (what != P_SAME) z = 1 - z;
+                if (what == P_DISCARD && x < 32) z = 1;
+                memcpy(c, 0.5f < z ? B : A, sizeof c);
+            }
+            put(&t, x, y, x + 1, y + 1, c);
+        }
+    check(&t, "after the draws");
+    glDisable(GL_DEPTH_TEST);
+}
+
 // ------------------------------------------------------ textures for vertices
 
 enum { V_FETCH, V_HALF, V_LEVELS, V_DRAWN, V_BOTH, V_ES2, VERTEX_TEXTURES };
@@ -2951,6 +3007,7 @@ int main(int argc, char **argv) {
         add(many, i * MANY + M_ELEMENTS, "attributes-%d-elements", i);
     }
     for (int i = 0; i < VERTEX_TEXTURES; i++) add(vertex_texture, i, "vertextexture-%s", vertex_textures[i]);
+    for (int i = 0; i < PIXELS; i++) add(pixel_coord, i, "pixel-%s", pixels_of[i]);
     for (int i = 0; i < 4 * CHANGES; i++)
         if (i % 4 > 1 || i / 4 < X_BLOCK || i / 4 > X_BLOCKDATA)
             add(alike, i, "alike-%s%s%s", changes[i / 4], i & 1 ? "-elements" : "", i & 2 ? "-block" : "");

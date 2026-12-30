@@ -77,11 +77,14 @@ unsafe fn record(
                     &vp,
                     state,
                     scope,
-                    count,
-                    instances,
-                    first,
-                    base,
-                    first_instance,
+                    vk_fast::Arguments::Direct(vk_fast::Numbers {
+                        count,
+                        instances,
+                        first,
+                        vertex_offset: base.unwrap_or(0),
+                        first_instance,
+                    }),
+                    base.is_some(),
                 );
             }
             if scope.vk.as_ref().is_some_and(|v| v.used) {

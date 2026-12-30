@@ -31,7 +31,7 @@ pub use general::{
 };
 pub use spirv::{link_spirv, link_spirv_with_draw_parameters};
 pub use spirv_glsl::{
-    SpirvProgram, SpirvSampler, SpirvTextureSize, SpirvUniformCopy, VERTEX_INDEX,
+    PUSH_SET, SpirvProgram, SpirvSampler, SpirvTextureSize, SpirvUniformCopy, VERTEX_INDEX,
     link_spirv_general,
 };
 use targets::{Builtin, Outputs};

@@ -119,6 +119,38 @@ def PUSH_FS(s):
     s.output(("float", 4), 0).store(s.member(push, 1, ("float", 4)).load())
 
 
+def pushed_colors(s, count):
+    row = ("array", ("float", 4), count)
+    s.stride(row, 16)
+    return s.block("Push", [row], [0], PUSH)
+
+
+@shader("vertex")
+def PUSH_ARRAY_VS(s):
+    """The number of the cell picks one of the five colors."""
+    v = s.builtin("int", VERTEX)
+    colors = pushed_colors(s, 5)
+    place(s, v // 6, *square(v % 6))
+    s.output(("float", 4), 0).store(s.element(colors, 0, v // 6 % 5, ("float", 4)).load())
+    s.output("float", 1).store((v // 6 % 5).to("float"))
+
+
+@shader("fragment")
+def PUSH_ARRAY_FS(s):
+    """The color of the vertex shader, mixed with the next one, from an array that is longer."""
+    c, n = s.input(("float", 4), 0), s.input("float", 1)
+    colors = pushed_colors(s, 7)
+    s.output(("float", 4), 0).store((c + s.element(colors, 0, (n + 0.5).to("int") + 1, ("float", 4)).load()) * 0.5)
+
+
+@shader("fragment")
+def PUSH_LAST_FS(s):
+    """The color of the vertex shader and a member behind its array."""
+    c = s.input(("float", 4), 0)
+    push = s.block("Last", [("float", 4)], [80], PUSH)
+    s.output(("float", 4), 0).store((c + s.member(push, 0, ("float", 4)).load()) * 0.5)
+
+
 @shader("fragment")
 def SAME2_FS(s):
     c = s.input(("float", 4), 0)

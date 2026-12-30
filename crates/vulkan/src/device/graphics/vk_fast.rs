@@ -4,8 +4,15 @@
 use super::*;
 use g31_abi::{GraphicsVk, GraphicsVkMark, Handle as Token, vk as abi};
 use g31_execution::Waker;
-use std::sync::{Weak, atomic::Ordering};
+use std::{
+    borrow::Cow,
+    mem::MaybeUninit,
+    sync::{Weak, atomic::Ordering},
+};
 use vk::StructureType as Ty;
+
+mod arguments;
+pub(super) use arguments::{Arguments, Numbers, Place};
 
 pub(crate) struct Session {
     render: Arc<Render>,
@@ -678,6 +685,7 @@ struct RecordedVb {
 
 pub(super) struct RecordedDraw {
     pipeline: Weak<VkPipeline>,
+    push: Option<Arc<[u8]>>,
     sets: [Option<binding::Bound>; pipeline::MAX_SETS],
     vbs: [Option<RecordedVb>; abi::MAX_VERTEX_BINDINGS],
     index: Option<(Weak<memory::Backing>, u64, u64, u32)>,
@@ -686,11 +694,7 @@ pub(super) struct RecordedDraw {
     blend_constants: [f32; 4],
     stencil: abi::StencilDesc,
     stencil_back: abi::StencilDesc,
-    count: u32,
-    instances: u32,
-    first: u32,
-    vertex_offset: i32,
-    first_instance: u32,
+    arguments: Arguments<Weak<memory::Backing>>,
 }
 
 pub(super) enum RecordedItem {
@@ -856,16 +860,12 @@ impl ScopeData {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn record_draw(
     p: &Arc<VkPipeline>,
-    state: &State,
+    state: &mut State,
     scope: &mut rendering::Scope,
-    count: u32,
-    instances: u32,
-    first: u32,
-    base: Option<i32>,
-    first_instance: u32,
+    arguments: Arguments<Weak<memory::Backing>>,
+    indexed: bool,
 ) -> Result {
     let vk_scope = scope.vk.as_mut().ok_or(UNSUPPORTED)?;
     if vk_scope.slot != p.slot
@@ -886,9 +886,9 @@ pub(super) fn record_draw(
         return Ok(());
     }
     let scissor = rect.map(|v| v as i32);
-    let index = if let Some(b) = base {
+    let index = if indexed {
         let (inp, width) = state.index.as_ref().ok_or(INVALID)?;
-        Some((inp.binding.clone(), inp.offset, inp.end, *width, b))
+        Some((inp.binding.clone(), inp.offset, inp.end, *width))
     } else {
         None
     };
@@ -905,18 +905,17 @@ pub(super) fn record_draw(
             });
         }
     }
-    let (idx_pair, vertex_offset) = match index {
-        Some((bk, off, end, w, b)) => (Some((bk, off, end, w)), b),
-        None => (None, 0),
-    };
     if p.coverage.mask == 0 {
         // The attachment load and resolve still run for an empty pass.
         return Ok(());
     }
     let pinfo = &p.program.info;
     let mut set_mask = 0u32;
+    let mut push = None;
     for u in &pinfo.ubos[..pinfo.ubo_count as usize] {
-        if (u.set as usize) < state.sets.len() {
+        if u.set == abi::PUSH_SET {
+            push = Some(state.push.share(&p.layout));
+        } else if (u.set as usize) < state.sets.len() {
             set_mask |= 1u32 << u.set;
         }
     }
@@ -968,19 +967,16 @@ pub(super) fn record_draw(
     }
     vk_scope.push_draw(RecordedDraw {
         pipeline: Arc::downgrade(p),
+        push,
         sets,
         vbs,
-        index: idx_pair,
+        index,
         viewport,
         scissor,
         blend_constants,
         stencil,
         stencil_back,
-        count,
-        instances,
-        first,
-        vertex_offset,
-        first_instance,
+        arguments,
     });
     Ok(())
 }
@@ -1099,8 +1095,51 @@ impl<'a, T, const N: usize> IntoIterator for &'a SmallList<T, N> {
     }
 }
 
+/// A vector on the stack as long as `N` elements are enough.
+enum InlineVec<E: Copy, const N: usize> {
+    Stack([MaybeUninit<E>; N], usize),
+    Heap(Vec<E>),
+}
+impl<E: Copy, const N: usize> InlineVec<E, N> {
+    fn with_cap(cap: usize) -> Self {
+        if cap <= N {
+            Self::Stack([MaybeUninit::uninit(); N], 0)
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Stack(_, n) => *n,
+            Self::Heap(v) => v.len(),
+        }
+    }
+    #[inline]
+    fn push(&mut self, val: E) {
+        match self {
+            Self::Stack(buf, n) => {
+                buf[*n].write(val);
+                *n += 1;
+            }
+            Self::Heap(v) => v.push(val),
+        }
+    }
+    #[inline]
+    fn as_slice(&self) -> &[E] {
+        match self {
+            Self::Stack(buf, n) => {
+                // SAFETY: `0..*n` elements were initialized via `push`.
+                unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<E>(), *n) }
+            }
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
 struct ResolvedDraw {
     pipeline: Arc<VkPipeline>,
+    push: Option<Arc<[u8]>>,
     ubos: SmallList<ResolvedUbo, 2>,
     textures: SmallList<ResolvedTex, 2>,
     vbs: SmallList<(BindingInfo, Arc<memory::Allocation>, u64, u64), 2>,
@@ -1110,11 +1149,7 @@ struct ResolvedDraw {
     blend_constants: [f32; 4],
     stencil: abi::StencilDesc,
     stencil_back: abi::StencilDesc,
-    count: u32,
-    instances: u32,
-    first: u32,
-    vertex_offset: i32,
-    first_instance: u32,
+    arguments: Arguments<Arc<memory::Allocation>>,
 }
 
 enum ResolvedItem {
@@ -1228,6 +1263,9 @@ impl RecordedPass {
             let pinfo = &p.program.info;
             let mut set_mask = 0u32;
             for u in &pinfo.ubos[..pinfo.ubo_count as usize] {
+                if u.set == abi::PUSH_SET {
+                    continue;
+                }
                 if (u.set as usize) >= d.sets.len() || (u.set as usize) >= 32 {
                     return Err(Error::StaleObject);
                 }
@@ -1259,6 +1297,9 @@ impl RecordedPass {
             }
             let mut ubos = SmallList::with_capacity(pinfo.ubo_count as usize);
             for u in &pinfo.ubos[..pinfo.ubo_count as usize] {
+                if u.set == abi::PUSH_SET {
+                    continue;
+                }
                 let view = locked[u.set as usize]
                     .as_ref()
                     .unwrap()
@@ -1291,7 +1332,7 @@ impl RecordedPass {
                     if !Arc::ptr_eq(&image, target) || layout != *active {
                         return Err(Error::InvalidSync);
                     }
-                    if d.instances != 0 && d.count >= 3 {
+                    if d.arguments.may_draw() {
                         read_mask |= 1 << s.smp_binding;
                     }
                     image
@@ -1362,6 +1403,7 @@ impl RecordedPass {
             };
             draws.push(ResolvedItem::Draw(Box::new(ResolvedDraw {
                 pipeline: p,
+                push: d.push.clone(),
                 ubos,
                 textures,
                 vbs,
@@ -1371,11 +1413,7 @@ impl RecordedPass {
                 blend_constants: d.blend_constants,
                 stencil: d.stencil,
                 stencil_back: d.stencil_back,
-                count: d.count,
-                instances: d.instances,
-                first: d.first,
-                vertex_offset: d.vertex_offset,
-                first_instance: d.first_instance,
+                arguments: d.arguments.resolve()?,
             })));
         }
         Ok(ResolvedPass {
@@ -1393,7 +1431,49 @@ impl RecordedPass {
 
 impl ResolvedPass {
     pub(crate) fn draw_count(&self) -> usize {
-        self.draws.len()
+        self.draws
+            .iter()
+            .map(|item| match item {
+                ResolvedItem::Draw(d) => d.arguments.most(),
+                ResolvedItem::Clear(_) => 1,
+            })
+            .sum()
+    }
+
+    /// The draws of the pass, each with the place of its item.
+    fn plan(&self) -> std::result::Result<InlineVec<(u32, Numbers), 4>, Error> {
+        let mut plan = InlineVec::with_cap(self.draw_count());
+        for (i, item) in self.draws.iter().enumerate() {
+            let i = i as u32;
+            match item {
+                ResolvedItem::Clear(_) => plan.push((i, Numbers::default())),
+                ResolvedItem::Draw(d) => d
+                    .arguments
+                    .numbers(memory::Allocation::read, |numbers| plan.push((i, numbers)))?,
+            }
+        }
+        Ok(plan)
+    }
+
+    /// The clears refer to the recorded items. An indirect one can stand for
+    /// any number of draws.
+    fn place_clears(&self, plan: &[(u32, Numbers)]) -> Cow<'_, [abi::DepthClear]> {
+        let moved = !self.depth_clears.is_empty() && plan.len() != self.draws.len()
+            || plan
+                .iter()
+                .enumerate()
+                .any(|(i, &(item, _))| i as u32 != item);
+        if !moved {
+            return Cow::Borrowed(&self.depth_clears);
+        }
+        let place = |item: u32| plan.partition_point(|&(i, _)| i < item) as u32;
+        self.depth_clears
+            .iter()
+            .map(|c| abi::DepthClear {
+                before_draw: place(c.before_draw),
+                ..*c
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -1444,6 +1524,7 @@ impl ResolvedPass {
                 ResolvedItem::Clear(_) => true,
                 ResolvedItem::Draw(d) => {
                     d.ubos.iter().all(|u| ok(&u.memory))
+                        && d.arguments.memories().all(ok)
                         && d.textures.iter().all(|t| ok(&t.image.backing.memory))
                         && d.vbs.iter().all(|(_, m, ..)| ok(m))
                         && d.index.as_ref().is_none_or(|(m, ..)| ok(m))
@@ -1463,10 +1544,11 @@ impl ResolvedPass {
         let dst = &next.target;
         let aliases = |memory: &Arc<memory::Allocation>| Arc::ptr_eq(memory, &dst.backing.memory);
         if self.draws.is_empty()
-            || self
-                .draws
-                .iter()
-                .any(|item| matches!(item, ResolvedItem::Clear(_)))
+            || self.draws.iter().any(|item| match item {
+                // The core has to know that there is something to resolve.
+                ResolvedItem::Draw(d) => d.arguments.is_indirect(),
+                ResolvedItem::Clear(_) => true,
+            })
             || next.region.is_some()
             || dst.uid != uid
             || !Arc::ptr_eq(next.resolve_src.as_ref()?, src)
@@ -1502,8 +1584,10 @@ impl ResolvedPass {
         if self.waits.0 {
             session.wait()?;
         }
-        let resolved = self.with_pass_desc(submit_id, |desc, coverage| {
-            session.submit_pass(desc, coverage, dst, &self.depth_clears)
+        let plan = self.plan()?;
+        let clears = self.place_clears(plan.as_slice());
+        let resolved = self.with_plan(plan.as_slice(), submit_id, |desc, coverage| {
+            session.submit_pass(desc, coverage, dst, &clears)
         })?;
         if self.waits.1 {
             session.wait()?;
@@ -1522,54 +1606,22 @@ impl ResolvedPass {
         Ok(resolved)
     }
 
-    /// All referenced arrays live until the synchronous ABI callback returns.
+    #[cfg(test)]
     pub(in crate::device) fn with_pass_desc<T>(
         &self,
         submit_id: u64,
         submit: impl FnOnce(&abi::PassDesc, Option<&[abi::Coverage4]>) -> std::result::Result<T, Error>,
     ) -> std::result::Result<T, Error> {
-        use std::mem::MaybeUninit;
-        enum InlineVec<E: Copy, const N: usize> {
-            Stack([MaybeUninit<E>; N], usize),
-            Heap(Vec<E>),
-        }
-        impl<E: Copy, const N: usize> InlineVec<E, N> {
-            fn with_cap(cap: usize) -> Self {
-                if cap <= N {
-                    Self::Stack([MaybeUninit::uninit(); N], 0)
-                } else {
-                    Self::Heap(Vec::with_capacity(cap))
-                }
-            }
-            #[inline]
-            fn len(&self) -> usize {
-                match self {
-                    Self::Stack(_, n) => *n,
-                    Self::Heap(v) => v.len(),
-                }
-            }
-            #[inline]
-            fn push(&mut self, val: E) {
-                match self {
-                    Self::Stack(buf, n) => {
-                        buf[*n].write(val);
-                        *n += 1;
-                    }
-                    Self::Heap(v) => v.push(val),
-                }
-            }
-            #[inline]
-            fn as_slice(&self) -> &[E] {
-                match self {
-                    Self::Stack(buf, n) => {
-                        // SAFETY: `0..*n` elements were initialized via `push`.
-                        unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<E>(), *n) }
-                    }
-                    Self::Heap(v) => v.as_slice(),
-                }
-            }
-        }
+        self.with_plan(self.plan()?.as_slice(), submit_id, submit)
+    }
 
+    /// All referenced arrays live until the synchronous ABI callback returns.
+    fn with_plan<T>(
+        &self,
+        plan: &[(u32, Numbers)],
+        submit_id: u64,
+        submit: impl FnOnce(&abi::PassDesc, Option<&[abi::Coverage4]>) -> std::result::Result<T, Error>,
+    ) -> std::result::Result<T, Error> {
         let mut color_descs: InlineVec<abi::ColorAttachment, 2> =
             InlineVec::with_cap(self.colors.len());
         for (img, load_op, clear_rgba) in self.colors.iter() {
@@ -1615,7 +1667,7 @@ impl ResolvedPass {
             .draws
             .iter()
             .map(|item| match item {
-                ResolvedItem::Draw(d) => d.ubos.len(),
+                ResolvedItem::Draw(d) => d.ubos.len() + usize::from(d.push.is_some()),
                 ResolvedItem::Clear(_) => 0,
             })
             .sum();
@@ -1647,6 +1699,15 @@ impl ResolvedPass {
                     bo: u.memory.bo,
                     offset: u.offset,
                     range: u.range,
+                });
+            }
+            if let Some(push) = &d.push {
+                all_ubos.push(abi::BoundUbo {
+                    set: abi::PUSH_SET,
+                    binding: 0,
+                    bo: push.as_ptr().cast_mut().cast(),
+                    offset: 0,
+                    range: push.len() as u64,
                 });
             }
             let u1 = all_ubos.len();
@@ -1722,9 +1783,10 @@ impl ResolvedPass {
         }
         let ubos_slice = all_ubos.as_slice();
         let texs_slice = all_texs.as_slice();
-        let mut draw_descs: InlineVec<abi::DrawDesc, 4> = InlineVec::with_cap(self.draws.len());
-        for (item, &(u0, un, t0, tn)) in self.draws.iter().zip(ranges.as_slice()) {
-            let d = match item {
+        let mut draw_descs: InlineVec<abi::DrawDesc, 4> = InlineVec::with_cap(plan.len());
+        for &(i, numbers) in plan {
+            let (u0, un, t0, tn) = ranges.as_slice()[i as usize];
+            let d = match &self.draws[i as usize] {
                 ResolvedItem::Clear(c) => {
                     let mut blends = [abi::BlendDesc::default(); abi::MAX_COLOR_ATTACHMENTS];
                     let blend_count = if let Some((idx, rgba)) = c.color {
@@ -1835,11 +1897,11 @@ impl ResolvedPass {
                 index_width,
                 topology: p.topology,
                 primitive_restart: u32::from(p.primitive_restart),
-                count: d.count,
-                instances: d.instances,
-                first: d.first,
-                vertex_offset: d.vertex_offset,
-                first_instance: d.first_instance,
+                count: numbers.count,
+                instances: numbers.instances,
+                first: numbers.first,
+                vertex_offset: numbers.vertex_offset,
+                first_instance: numbers.first_instance,
                 viewport: d.viewport.0,
                 depth_range: d.viewport.1,
                 scissor: d.scissor,
@@ -1877,9 +1939,8 @@ impl ResolvedPass {
             },
         };
         let coverage = (self.samples == vk::SampleCountFlags::TYPE_4).then(|| {
-            self.draws
-                .iter()
-                .map(|item| match item {
+            plan.iter()
+                .map(|&(i, _)| match &self.draws[i as usize] {
                     ResolvedItem::Draw(d) => d.pipeline.coverage,
                     ResolvedItem::Clear(_) => abi::Coverage4 {
                         mask: 0xf,

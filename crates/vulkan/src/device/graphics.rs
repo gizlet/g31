@@ -128,8 +128,67 @@ pub(super) struct Pipeline {
     scissor: Option<[u32; 4]>,
 }
 
+/// The push constants of the graphics stages.
+pub(super) struct Push {
+    bytes: [u8; pipeline::MAX_PUSH],
+    /// What the draws since the last change share.
+    shared: Option<Arc<[u8]>>,
+}
+
+impl Default for Push {
+    fn default() -> Self {
+        Self {
+            bytes: [0; pipeline::MAX_PUSH],
+            shared: None,
+        }
+    }
+}
+
+impl Push {
+    pub(super) fn write(&mut self, start: usize, values: &[u8]) {
+        let bytes = &mut self.bytes[start..start + values.len()];
+        if *bytes != *values {
+            bytes.copy_from_slice(values);
+            self.shared = None;
+        }
+    }
+
+    pub(super) fn share(&mut self, layout: &pipeline::PipelineLayout) -> Arc<[u8]> {
+        let len = 4 * (64 - layout.graphics_push.leading_zeros() as usize);
+        match &self.shared {
+            Some(bytes) if bytes.len() == len => bytes.clone(),
+            _ => self.shared.insert(self.bytes[..len].into()).clone(),
+        }
+    }
+}
+
+#[test]
+fn draws_share_push_constants_until_they_change() {
+    let layout = |graphics_push| pipeline::PipelineLayout {
+        robust: false,
+        device: vk::Device::null(),
+        sets: Vec::new(),
+        push: 0,
+        push_words: 0,
+        graphics_push,
+    };
+    let (all, few) = (layout(0b1111), layout(0b11));
+    let mut push = Push::default();
+    push.write(4, &[1, 2, 3, 4]);
+    let first = push.share(&all);
+    assert_eq!(first[..], [0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+    push.write(4, &[1, 2, 3, 4]);
+    assert!(Arc::ptr_eq(&first, &push.share(&all)));
+    assert_eq!(push.share(&few).len(), 8);
+    push.write(0, &[9; 4]);
+    assert_eq!(push.share(&all)[..8], [9, 9, 9, 9, 1, 2, 3, 4]);
+    assert_eq!(first[0], 0);
+    assert!(push.share(&layout(0)).is_empty());
+}
+
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) push: Push,
     pipeline: Weak<Pipeline>,
     pub(super) vk_pipeline: Weak<vk_fast::VkPipeline>,
     pub(super) sets: [Option<binding::Bound>; pipeline::MAX_SETS],

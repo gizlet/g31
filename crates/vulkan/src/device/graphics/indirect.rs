@@ -165,8 +165,13 @@ pub(super) fn range(
     record: u64,
     multi: bool,
 ) -> Result {
-    if draws > INDIRECT_DRAWS || (draws > 1 && !multi) {
+    if draws > 1 && !multi {
         return Err(INVALID);
+    }
+    // The core expands these on the GPU, one by one. General pipelines have
+    // no such limit.
+    if draws > INDIRECT_DRAWS {
+        return Err(OOM);
     }
     span(bytes, start, draws, stride, record, false)
 }
@@ -213,6 +218,48 @@ pub(super) unsafe extern "system" fn counted<const INDEXED: bool>(
     unsafe { schedule::<INDEXED>(cmd, buffer, offset, Some((counter, at)), max, stride) }
 }
 
+/// The place of the arguments for a general pipeline, if there are any draws.
+unsafe fn general<const INDEXED: bool>(
+    device: vk::Device,
+    buffer: vk::Buffer,
+    offset: u64,
+    counter: Option<(vk::Buffer, u64)>,
+    draws: u32,
+    stride: u32,
+) -> Result<Option<vk_fast::Place<Weak<memory::Backing>>>> {
+    let usage = vk::BufferUsageFlags::INDIRECT_BUFFER;
+    let source = unsafe { buffer.get()? };
+    let backing = source.backing(device, usage)?;
+    let record = if INDEXED { 20 } else { 16 };
+    span(
+        source.size,
+        offset,
+        draws,
+        stride,
+        record,
+        counter.is_some(),
+    )?;
+    let counter = match counter {
+        Some((buffer, at)) => {
+            let word = unsafe { buffer.get()? };
+            let memory = word.backing(device, usage)?;
+            if !at.is_multiple_of(4) || at.checked_add(4).is_none_or(|end| end > word.size) {
+                return Err(INVALID);
+            }
+            Some((Arc::downgrade(memory), memory.offset + at))
+        }
+        None => None,
+    };
+    Ok((draws != 0).then(|| vk_fast::Place {
+        buffer: Arc::downgrade(backing),
+        start: backing.offset + offset,
+        stride,
+        draws,
+        indexed: INDEXED,
+        counter,
+    }))
+}
+
 unsafe fn schedule<const INDEXED: bool>(
     cmd: vk::CommandBuffer,
     buffer: vk::Buffer,
@@ -237,6 +284,20 @@ unsafe fn schedule<const INDEXED: bool>(
                 return Err(UNSUPPORTED);
             }
             let scope = scope.ok_or(INVALID)?;
+            if let Some(p) = state.vk_pipeline.upgrade() {
+                // The core draws them like any other draws.
+                if counter.is_none() && count > 1 && !logical.multi_draw_indirect {
+                    return Err(INVALID);
+                }
+                let place = general::<INDEXED>(d, buffer, offset, counter, count, stride)?;
+                return match place {
+                    Some(place) => {
+                        let place = vk_fast::Arguments::Indirect(Box::new(place));
+                        vk_fast::record_draw(&p, state, scope, place, INDEXED)
+                    }
+                    None => Ok(()),
+                };
+            }
             let (p, vertex_stride, rect) = state.draw_state(scope)?;
             let [w, h] = scope.target.size;
             if p.sampled.is_some() || rect != [0, 0, w, h] {

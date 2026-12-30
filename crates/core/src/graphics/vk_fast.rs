@@ -3,8 +3,8 @@
 use crate::preload::two_tris_cover_unit_square;
 use g31_abi::{Handle, allocate, release, vk as abi};
 use g31_compiler::graphics::{
-    Program, SamplerKind, SpirvProgram, VERTEX_INDEX, compile_sampled_fragment, compile_uv_vertex,
-    link, link_spirv_general,
+    PUSH_SET, Program, SamplerKind, SpirvProgram, VERTEX_INDEX, compile_sampled_fragment,
+    compile_uv_vertex, link, link_spirv_general,
 };
 use g31_linux::{
     Arithmetic, BatchDraw, BatchPool, BlendMode, Buffer, Channel, ColorAttachment, ColorLoad,
@@ -2275,6 +2275,37 @@ fn map_blend(b: abi::BlendDesc, constants: [f32; 4]) -> BlendMode {
     })
 }
 
+const _: () = assert!(abi::PUSH_SET == PUSH_SET);
+
+/// The first bytes of a uniform buffer or of the push constants. What lies
+/// behind their end stays as it is.
+fn read_bound(bound: &abi::BoundUbo, out: &mut [u8], st: &mut SessionState) -> io::Result<()> {
+    let len = out
+        .len()
+        .min(usize::try_from(bound.range).unwrap_or(usize::MAX));
+    if bound.set == PUSH_SET {
+        if len != 0 {
+            if bound.bo.is_null() {
+                return Err(refused!());
+            }
+            // SAFETY: the caller keeps `range` bytes there during submission.
+            let bytes = unsafe { std::slice::from_raw_parts(bound.bo.cast::<u8>(), len) };
+            out[..len].copy_from_slice(bytes);
+        }
+        return Ok(());
+    }
+    if bound.bo.is_null() || !bound.bo.cast::<Buffer>().is_aligned() {
+        return Err(refused!());
+    }
+    // SAFETY: caller keeps BO live during submission.
+    let bo = unsafe { &*bound.bo.cast::<Buffer>() };
+    let len = len.min(bo.size().saturating_sub(bound.offset) as usize);
+    if len != 0 {
+        st.read_uniforms(bo, bound.offset, &mut out[..len])?;
+    }
+    Ok(())
+}
+
 fn build_uniforms(
     prog: &VkProgram,
     ubos: &[abi::BoundUbo],
@@ -2285,125 +2316,55 @@ fn build_uniforms(
     if prog.ubos.is_empty() {
         return Ok(words);
     }
-    if prog.ubos.len() == 1 && prog.ubo_max_bytes[0] <= 256 {
-        let (set, binding) = prog.ubos[0];
-        let max_b = prog.ubo_max_bytes[0];
-        let Some(bound) = ubos.iter().find(|u| u.set == set && u.binding == binding) else {
-            return Err(refused!());
+    // Read each buffer once, up to the last byte that the program needs.
+    // Most programs need little enough for the stack.
+    let total: usize = prog.ubo_max_bytes.iter().sum();
+    let mut small = [0u8; 512];
+    let mut large = Vec::new();
+    let bytes = if total <= small.len() {
+        &mut small[..total]
+    } else {
+        large = std::mem::take(&mut st.scratch);
+        large.clear();
+        large.resize(total, 0);
+        &mut large[..]
+    };
+    let mut starts = [0usize; abi::MAX_UBOS];
+    let mut at = 0;
+    let mut read = Ok(());
+    for (i, (&(set, binding), &len)) in prog.ubos.iter().zip(&prog.ubo_max_bytes).enumerate() {
+        starts[i] = at;
+        read = match ubos.iter().find(|u| u.set == set && u.binding == binding) {
+            Some(bound) => read_bound(bound, &mut bytes[at..at + len], st),
+            None => Err(refused!()),
         };
-        if bound.bo.is_null() || !bound.bo.cast::<Buffer>().is_aligned() {
-            return Err(refused!());
+        if read.is_err() {
+            break;
         }
-        // SAFETY: caller keeps BO live during submission.
-        let bo = unsafe { &*bound.bo.cast::<Buffer>() };
-        let to_read = max_b
-            .min(bound.range as usize)
-            .min(bo.size().saturating_sub(bound.offset) as usize);
-        let mut stack_buf = [0u8; 256];
-        if to_read > 0 {
-            st.read_uniforms(bo, bound.offset, &mut stack_buf[..to_read])?;
-        }
-        for copy in &prog.inner.uniform_copies {
-            for w in 0..copy.words as usize {
-                let s_off = (copy.src_word as usize + w) * 4;
-                let d_idx = copy.dst_word as usize + w;
-                if s_off + 4 <= max_b && d_idx < n_words {
-                    let bits = u32::from_le_bytes([
-                        stack_buf[s_off],
-                        stack_buf[s_off + 1],
-                        stack_buf[s_off + 2],
-                        stack_buf[s_off + 3],
-                    ]);
-                    words[d_idx] = f32::from_bits(bits);
-                }
-            }
-        }
-        return Ok(words);
+        at += len;
     }
-    let mut scratch = std::mem::take(&mut st.scratch);
-    let res = (|| -> io::Result<InlineUniforms> {
-        if prog.ubos.len() == 1 {
-            let (set, binding) = prog.ubos[0];
-            let max_b = prog.ubo_max_bytes[0];
-            let Some(bound) = ubos.iter().find(|u| u.set == set && u.binding == binding) else {
-                return Err(refused!());
-            };
-            if bound.bo.is_null() || !bound.bo.cast::<Buffer>().is_aligned() {
-                return Err(refused!());
-            }
-            // SAFETY: caller keeps BO live during submission.
-            let bo = unsafe { &*bound.bo.cast::<Buffer>() };
-            let to_read = max_b
-                .min(bound.range as usize)
-                .min(bo.size().saturating_sub(bound.offset) as usize);
-            scratch.clear();
-            scratch.resize(max_b, 0);
-            if to_read > 0 {
-                st.read_uniforms(bo, bound.offset, &mut scratch[..to_read])?;
-            }
-            for copy in &prog.inner.uniform_copies {
-                for w in 0..copy.words as usize {
-                    let s_off = (copy.src_word as usize + w) * 4;
-                    let d_idx = copy.dst_word as usize + w;
-                    if s_off + 4 <= max_b && d_idx < n_words {
-                        let bits = u32::from_le_bytes([
-                            scratch[s_off],
-                            scratch[s_off + 1],
-                            scratch[s_off + 2],
-                            scratch[s_off + 3],
-                        ]);
-                        words[d_idx] = f32::from_bits(bits);
-                    }
-                }
-            }
-            return Ok(words);
-        }
-        // Read each distinct referenced UBO once (contiguous span up to `max_bytes`).
-        let mut slices: Vec<(u32, u32, usize, usize)> = Vec::with_capacity(prog.ubos.len());
-        scratch.clear();
-        for (&(set, binding), &max_b) in prog.ubos.iter().zip(&prog.ubo_max_bytes) {
-            let Some(bound) = ubos.iter().find(|u| u.set == set && u.binding == binding) else {
-                return Err(refused!());
-            };
-            if bound.bo.is_null() || !bound.bo.cast::<Buffer>().is_aligned() {
-                return Err(refused!());
-            }
-            // SAFETY: caller keeps BO live during submission.
-            let bo = unsafe { &*bound.bo.cast::<Buffer>() };
-            let to_read = max_b
-                .min(bound.range as usize)
-                .min(bo.size().saturating_sub(bound.offset) as usize);
-            let start = scratch.len();
-            scratch.resize(start + max_b, 0);
-            if to_read > 0 {
-                st.read_uniforms(bo, bound.offset, &mut scratch[start..start + to_read])?;
-            }
-            slices.push((set, binding, start, max_b));
-        }
+    if read.is_ok() {
+        // The copies are in the order of their buffers.
+        let mut i = 0;
         for copy in &prog.inner.uniform_copies {
-            if let Some(&(_, _, start, len)) = slices
-                .iter()
-                .find(|&&(s, b, _, _)| s == copy.set && b == copy.binding)
-            {
-                for w in 0..copy.words as usize {
-                    let s_off = (copy.src_word as usize + w) * 4;
-                    let d_idx = copy.dst_word as usize + w;
-                    if s_off + 4 <= len && d_idx < n_words {
-                        let bits = u32::from_le_bytes([
-                            scratch[start + s_off],
-                            scratch[start + s_off + 1],
-                            scratch[start + s_off + 2],
-                            scratch[start + s_off + 3],
-                        ]);
-                        words[d_idx] = f32::from_bits(bits);
-                    }
-                }
+            if prog.ubos[i] != (copy.set, copy.binding) {
+                let of = |b: &(u32, u32)| *b == (copy.set, copy.binding);
+                i = prog.ubos.iter().position(of).expect("a buffer per copy");
+            }
+            let from = starts[i] + copy.src_word as usize * 4;
+            let to = copy.dst_word as usize;
+            let len = copy.words as usize;
+            let words = words.get_mut(to..to + len).ok_or_else(|| refused!())?;
+            let (values, _) = bytes[from..from + len * 4].as_chunks::<4>();
+            for (word, &value) in words.iter_mut().zip(values) {
+                *word = f32::from_bits(u32::from_le_bytes(value));
             }
         }
-        Ok(words)
-    })();
-    st.scratch = scratch;
-    res
+    }
+    if total > small.len() {
+        st.scratch = large;
+    }
+    read.map(|()| words)
 }
 
 fn read_indices_as_tris(
