@@ -1,0 +1,598 @@
+//! Functions of GLSL ES 3.00 that are combinations of simpler ones. `math.rs`
+//! has those that need an instruction or an approximation of their own.
+use super::*;
+
+/// The functions here, with their number of arguments.
+fn arguments(name: &str) -> Option<usize> {
+    Some(match name {
+        "radians" | "degrees" | "tan" | "asin" | "acos" | "sinh" | "cosh" | "tanh" | "asinh"
+        | "acosh" | "atanh" | "ceil" | "trunc" | "roundEven" | "isnan" | "isinf"
+        | "packSnorm2x16" | "unpackSnorm2x16" | "packHalf2x16" | "unpackHalf2x16" | "transpose"
+        | "determinant" | "inverse" => 1,
+        "modf" | "reflect" | "matrixCompMult" | "outerProduct" => 2,
+        "faceforward" | "refract" => 3,
+        _ => return None,
+    })
+}
+
+impl<'a> Reader<'a> {
+    fn number(&mut self, v: f32, line: usize) -> Result<usize> {
+        self.p.push(Expr::Literal(Type::F32, v.to_bits()), line)
+    }
+    fn word(&mut self, v: u32, line: usize) -> Result<usize> {
+        self.p.push(Expr::Literal(Type::U32, v), line)
+    }
+
+    /// Call one of the functions here, or return None without reading anything.
+    pub(super) fn builtin(&mut self, depth: usize) -> Result<Option<Value>> {
+        let name = self.p.current();
+        let next = self.p.tokens.get(self.p.at + 1);
+        let Some(count) = arguments(name.text).filter(|_| next.is_some_and(|t| t.text == "("))
+        else {
+            return Ok(None);
+        };
+        let line = name.line;
+        if !self.language.modern()
+            && !matches!(
+                name.text,
+                "radians"
+                    | "degrees"
+                    | "tan"
+                    | "asin"
+                    | "acos"
+                    | "ceil"
+                    | "reflect"
+                    | "refract"
+                    | "faceforward"
+                    | "matrixCompMult"
+            )
+        {
+            return Ok(None);
+        }
+        self.p.take()?;
+        self.p.expect("(")?;
+        let mut args = Vec::with_capacity(count);
+        let mut target = None;
+        for i in 0..count {
+            if i > 0 {
+                self.p.expect(",")?;
+            }
+            if name.text == "modf" && i == 1 {
+                target = self.target(depth)?;
+                if target.is_none() {
+                    return Err(error(line, "modf needs a variable"));
+                }
+                continue;
+            }
+            args.push(self.general_expr(0, depth + 1)?);
+        }
+        self.p.expect(")")?;
+        if !name.text.starts_with("unpack") && self.converts(name.text, &args) {
+            for arg in args.iter_mut().filter(|a| a.class.is_integer()) {
+                *arg = self.cast_float(*arg, line)?;
+            }
+        }
+        let value = self.combined(name.text, &args, line)?;
+        if let Some(target) = target {
+            // `modf` returns the fraction and stores the rest.
+            let mut fraction = args[0];
+            for (dst, whole) in fraction.idx.iter_mut().zip(value.idx).take(value.len) {
+                *dst = self.p.push(Expr::FSub(*dst, whole), line)?;
+            }
+            self.store(&target, value, line)?;
+            return Ok(Some(fraction));
+        }
+        Ok(Some(value))
+    }
+
+    fn combined(&mut self, name: &str, args: &[Value], line: usize) -> Result<Value> {
+        let wrong = error(line, "wrong argument type of a builtin function");
+        let a = args[0];
+        if a.struct_id.is_some() || a.array > 0 {
+            return Err(wrong);
+        }
+        let vector = |v: Value| v.class == Class::Float && v.columns == 1 && v.array == 0;
+        match name {
+            "transpose" | "determinant" | "inverse" | "matrixCompMult" => {
+                if a.columns == 1 {
+                    return Err(wrong);
+                }
+                return match name {
+                    "transpose" => Ok(transposed(a)),
+                    "matrixCompMult" => {
+                        let b = args[1];
+                        if b.ty() != a.ty() {
+                            return Err(wrong);
+                        }
+                        let mut out = a;
+                        for i in 0..a.len {
+                            out.idx[i] = self.p.push(Expr::FMul(a.idx[i], b.idx[i]), line)?;
+                        }
+                        Ok(out)
+                    }
+                    _ if a.len != a.columns * a.columns => Err(wrong),
+                    "determinant" => Ok(Value::single(self.determinant(a, line)?)),
+                    _ => self.inverse(a, line),
+                };
+            }
+            "outerProduct" => {
+                let b = args[1];
+                if !vector(a) || !vector(b) {
+                    return Err(wrong);
+                }
+                let mut out = Value::floats(a.len * b.len, b.len);
+                for c in 0..b.len {
+                    for r in 0..a.len {
+                        out.idx[c * a.len + r] =
+                            self.p.push(Expr::FMul(a.idx[r], b.idx[c]), line)?;
+                    }
+                }
+                return Ok(out);
+            }
+            "unpackSnorm2x16" | "unpackHalf2x16" => {
+                if a.class != Class::Uint || a.len != 1 {
+                    return Err(wrong);
+                }
+                let mut out = Value::floats(2, 1);
+                for (i, dst) in out.idx.iter_mut().enumerate().take(2) {
+                    *dst = if name == "unpackHalf2x16" {
+                        self.unpack_half(a.idx[0], i as u32 * 16, line)?
+                    } else {
+                        self.unpack_snorm(a.idx[0], i as u32 * 16, line)?
+                    };
+                }
+                return Ok(out);
+            }
+            _ => {}
+        }
+        if args.iter().any(|&v| !vector(v)) {
+            return Err(wrong);
+        }
+        match name {
+            "packSnorm2x16" | "packHalf2x16" => {
+                if a.len != 2 {
+                    return Err(wrong);
+                }
+                let mut halves = [0; 2];
+                for (dst, &v) in halves.iter_mut().zip(&a.idx) {
+                    *dst = if name == "packHalf2x16" {
+                        self.pack_half(v, line)?
+                    } else {
+                        self.pack_snorm(v, line)?
+                    };
+                }
+                let shift = self.word(16, line)?;
+                let high = self
+                    .p
+                    .push(Expr::Bitwise(Bitwise::Shl, halves[1], shift), line)?;
+                let mut out = Value::single(
+                    self.p
+                        .push(Expr::Bitwise(Bitwise::Or, halves[0], high), line)?,
+                );
+                out.class = Class::Uint;
+                Ok(out)
+            }
+            "reflect" | "faceforward" | "refract" => {
+                let b = args[1];
+                if b.len != a.len {
+                    return Err(wrong);
+                }
+                match name {
+                    "reflect" => {
+                        // I - 2 dot(N, I) N
+                        let dot = self.dot(b, a, line)?;
+                        let twice = self.p.push(Expr::FAdd(dot, dot), line)?;
+                        self.along(a, b, twice, line)
+                    }
+                    "faceforward" => {
+                        let c = args[2];
+                        if c.len != a.len {
+                            return Err(wrong);
+                        }
+                        let dot = self.dot(c, b, line)?;
+                        let zero = self.number(0.0, line)?;
+                        let keeps = self.p.push(Expr::FCompare(FloatCmp::Gt, zero, dot), line)?;
+                        let mut out = a;
+                        for v in &mut out.idx[..a.len] {
+                            let other = self.p.push(Expr::FSub(zero, *v), line)?;
+                            *v = self.p.push(
+                                Expr::FSelect {
+                                    cond: keeps,
+                                    yes: *v,
+                                    no: other,
+                                },
+                                line,
+                            )?;
+                        }
+                        Ok(out)
+                    }
+                    _ => self.refract(a, b, args[2], line),
+                }
+            }
+            _ => {
+                let mut out = a;
+                for v in &mut out.idx[..a.len] {
+                    *v = self.combined_scalar(name, *v, line)?;
+                }
+                if out.len == 1 {
+                    out.idx = [out.idx[0]; MAX_LANES];
+                }
+                if matches!(name, "isnan" | "isinf") {
+                    out.class = Class::Bool;
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    fn combined_scalar(&mut self, name: &str, x: usize, line: usize) -> Result<usize> {
+        let zero = self.number(0.0, line)?;
+        match name {
+            "radians" | "degrees" => {
+                let factor = if name == "radians" {
+                    1f32.to_radians()
+                } else {
+                    1f32.to_degrees()
+                };
+                let factor = self.number(factor, line)?;
+                self.p.push(Expr::FMul(x, factor), line)
+            }
+            "tan" => {
+                let x = Value::single(x);
+                let sin = self.unary("sin", x, line)?.idx[0];
+                let cos = self.unary("cos", x, line)?.idx[0];
+                let inverse = self.p.push(Expr::Reciprocal(cos), line)?;
+                self.p.push(Expr::FMul(sin, inverse), line)
+            }
+            "asin" | "acos" => {
+                // The other side of a right triangle.
+                let one = self.number(1.0, line)?;
+                let square = self.p.push(Expr::FNma(x, x, one), line)?;
+                let square = self.p.push(Expr::FMax(square, zero), line)?;
+                let other = self.root(square, line)?;
+                if name == "asin" {
+                    self.atan2_scalar(x, other, line)
+                } else {
+                    self.atan2_scalar(other, x, line)
+                }
+            }
+            "sinh" | "cosh" => {
+                let up = self.unary("exp", Value::single(x), line)?.idx[0];
+                let down = self.p.push(Expr::Reciprocal(up), line)?;
+                let sum = if name == "sinh" {
+                    self.p.push(Expr::FSub(up, down), line)?
+                } else {
+                    self.p.push(Expr::FAdd(up, down), line)?
+                };
+                let half = self.number(0.5, line)?;
+                self.p.push(Expr::FMul(sum, half), line)
+            }
+            "tanh" => {
+                // 1 - 2 / (exp(2x) + 1) stays finite for all x.
+                let twice = self.p.push(Expr::FAdd(x, x), line)?;
+                let up = self.unary("exp", Value::single(twice), line)?.idx[0];
+                let one = self.number(1.0, line)?;
+                let sum = self.p.push(Expr::FAdd(up, one), line)?;
+                let inverse = self.p.push(Expr::Reciprocal(sum), line)?;
+                let two = self.number(2.0, line)?;
+                self.p.push(Expr::FNma(two, inverse, one), line)
+            }
+            "asinh" => {
+                let one = self.number(1.0, line)?;
+                let size = self.p.push(Expr::FAbs(x), line)?;
+                let square = self.p.push(Expr::Fma(x, x, one), line)?;
+                let root = self.root(square, line)?;
+                let sum = self.p.push(Expr::FAdd(size, root), line)?;
+                let log = self.unary("log", Value::single(sum), line)?.idx[0];
+                let negative = self.p.push(Expr::FCompare(FloatCmp::Gt, zero, x), line)?;
+                let other = self.p.push(Expr::FSub(zero, log), line)?;
+                self.p.push(
+                    Expr::FSelect {
+                        cond: negative,
+                        yes: other,
+                        no: log,
+                    },
+                    line,
+                )
+            }
+            "acosh" => {
+                let minus = self.number(-1.0, line)?;
+                let square = self.p.push(Expr::Fma(x, x, minus), line)?;
+                let root = self.root(square, line)?;
+                let sum = self.p.push(Expr::FAdd(x, root), line)?;
+                Ok(self.unary("log", Value::single(sum), line)?.idx[0])
+            }
+            "atanh" => {
+                let one = self.number(1.0, line)?;
+                let above = self.p.push(Expr::FAdd(one, x), line)?;
+                let below = self.p.push(Expr::FSub(one, x), line)?;
+                let inverse = self.p.push(Expr::Reciprocal(below), line)?;
+                let ratio = self.p.push(Expr::FMul(above, inverse), line)?;
+                let log = self.unary("log", Value::single(ratio), line)?.idx[0];
+                let half = self.number(0.5, line)?;
+                self.p.push(Expr::FMul(log, half), line)
+            }
+            "roundEven" => self.p.push(Expr::RoundEven(x), line),
+            "ceil" | "trunc" | "modf" => {
+                let below = self.p.push(Expr::FSub(zero, x), line)?;
+                let below = self.p.push(Expr::Floor(below), line)?;
+                let ceil = self.p.push(Expr::FSub(zero, below), line)?;
+                if name == "ceil" {
+                    return Ok(ceil);
+                }
+                let floor = self.p.push(Expr::Floor(x), line)?;
+                let positive = self.p.push(Expr::FCompare(FloatCmp::Gt, x, zero), line)?;
+                self.p.push(
+                    Expr::FSelect {
+                        cond: positive,
+                        yes: floor,
+                        no: ceil,
+                    },
+                    line,
+                )
+            }
+            // Comparisons of numbers cannot tell, but the bits can.
+            _ => {
+                let mask = self.word(0x7fff_ffff, line)?;
+                let infinite = self.word(0x7f80_0000, line)?;
+                let bits = self.p.push(Expr::Bitwise(Bitwise::And, x, mask), line)?;
+                let cmp = if name == "isnan" {
+                    FloatCmp::UGt
+                } else {
+                    FloatCmp::IEq
+                };
+                self.p.push(Expr::FCompare(cmp, bits, infinite), line)
+            }
+        }
+    }
+
+    /// The square root, with that of zero being zero.
+    fn root(&mut self, x: usize, line: usize) -> Result<usize> {
+        Ok(self.unary("sqrt", Value::single(x), line)?.idx[0])
+    }
+
+    /// `a - factor * b`
+    fn along(&mut self, a: Value, b: Value, factor: usize, line: usize) -> Result<Value> {
+        let mut out = a;
+        for i in 0..a.len {
+            out.idx[i] = self.p.push(Expr::FNma(factor, b.idx[i], a.idx[i]), line)?;
+        }
+        Ok(out)
+    }
+
+    fn refract(&mut self, i: Value, n: Value, eta: Value, line: usize) -> Result<Value> {
+        if eta.len != 1 {
+            return Err(error(line, "refract expects a scalar ratio"));
+        }
+        let eta = eta.idx[0];
+        let one = self.number(1.0, line)?;
+        let zero = self.number(0.0, line)?;
+        let dot = self.dot(n, i, line)?;
+        // k = 1 - eta * eta * (1 - dot * dot)
+        let rest = self.p.push(Expr::FNma(dot, dot, one), line)?;
+        let square = self.p.push(Expr::FMul(eta, eta), line)?;
+        let k = self.p.push(Expr::FNma(square, rest, one), line)?;
+        let inside = self.p.push(Expr::FCompare(FloatCmp::Gt, zero, k), line)?;
+        let root = self.root(k, line)?;
+        let factor = self.p.push(Expr::Fma(eta, dot, root), line)?;
+        let mut scaled = i;
+        for v in &mut scaled.idx[..i.len] {
+            *v = self.p.push(Expr::FMul(eta, *v), line)?;
+        }
+        let mut out = self.along(scaled, n, factor, line)?;
+        for v in &mut out.idx[..i.len] {
+            *v = self.p.push(
+                Expr::FSelect {
+                    cond: inside,
+                    yes: zero,
+                    no: *v,
+                },
+                line,
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// The determinant of the matrix without the first of `columns` and one of
+    /// `rows` after the other.
+    fn minor(
+        &mut self,
+        m: &Value,
+        columns: &[usize],
+        rows: &[usize],
+        line: usize,
+    ) -> Result<usize> {
+        let at = |c: usize, r: usize| m.idx[c * m.columns + r];
+        if let ([c], [r]) = (columns, rows) {
+            return Ok(at(*c, *r));
+        }
+        let mut sum = None;
+        for (i, &r) in rows.iter().enumerate() {
+            let others: Vec<_> = rows.iter().copied().filter(|&o| o != r).collect();
+            let rest = self.minor(m, &columns[1..], &others, line)?;
+            let term = self.p.push(Expr::FMul(at(columns[0], r), rest), line)?;
+            sum = Some(match sum {
+                None => term,
+                Some(sum) if i % 2 == 1 => self.p.push(Expr::FSub(sum, term), line)?,
+                Some(sum) => self.p.push(Expr::FAdd(sum, term), line)?,
+            });
+        }
+        sum.ok_or(error(line, "empty matrix"))
+    }
+
+    fn determinant(&mut self, m: Value, line: usize) -> Result<usize> {
+        let all = [0, 1, 2, 3];
+        self.minor(&m, &all[..m.columns], &all[..m.columns], line)
+    }
+
+    fn inverse(&mut self, m: Value, line: usize) -> Result<Value> {
+        let n = m.columns;
+        let without = |k: usize| (0..n).filter(|&i| i != k).collect::<Vec<_>>();
+        let mut out = m;
+        let zero = self.number(0.0, line)?;
+        for c in 0..n {
+            for r in 0..n {
+                // The cofactors, with rows and columns exchanged.
+                let minor = self.minor(&m, &without(r), &without(c), line)?;
+                out.idx[c * n + r] = if (c + r) % 2 == 1 {
+                    self.p.push(Expr::FSub(zero, minor), line)?
+                } else {
+                    minor
+                };
+            }
+        }
+        // Expand the determinant along the first column.
+        let mut sum = None;
+        for r in 0..n {
+            let term = self.p.push(Expr::FMul(m.idx[r], out.idx[r * n]), line)?;
+            sum = Some(match sum {
+                None => term,
+                Some(sum) => self.p.push(Expr::FAdd(sum, term), line)?,
+            });
+        }
+        let scale = self.p.push(
+            Expr::Reciprocal(sum.ok_or(error(line, "empty matrix"))?),
+            line,
+        )?;
+        for v in &mut out.idx[..m.len] {
+            *v = self.p.push(Expr::FMul(*v, scale), line)?;
+        }
+        Ok(out)
+    }
+
+    fn pack_snorm(&mut self, x: usize, line: usize) -> Result<usize> {
+        let (low, high) = (self.number(-1.0, line)?, self.number(1.0, line)?);
+        let x = self.p.push(Expr::FMax(x, low), line)?;
+        let x = self.p.push(Expr::FMin(x, high), line)?;
+        let scale = self.number(32767.0, line)?;
+        let x = self.p.push(Expr::FMul(x, scale), line)?;
+        let x = self.p.push(Expr::RoundEven(x), line)?;
+        let x = self.p.push(
+            Expr::FloatToInt {
+                input: x,
+                signed: true,
+            },
+            line,
+        )?;
+        let mask = self.word(0xffff, line)?;
+        self.p.push(Expr::Bitwise(Bitwise::And, x, mask), line)
+    }
+
+    fn unpack_snorm(&mut self, word: usize, shift: u32, line: usize) -> Result<usize> {
+        let up = self.word(16 - shift, line)?;
+        let down = self.word(16, line)?;
+        let v = self.p.push(Expr::Bitwise(Bitwise::Shl, word, up), line)?;
+        let v = self.p.push(Expr::Bitwise(Bitwise::AShr, v, down), line)?;
+        let v = self.p.push(
+            Expr::IntegerToFloat {
+                input: v,
+                signed: true,
+            },
+            line,
+        )?;
+        let scale = self.number(1.0 / 32767.0, line)?;
+        let v = self.p.push(Expr::FMul(v, scale), line)?;
+        let low = self.number(-1.0, line)?;
+        self.p.push(Expr::FMax(v, low), line)
+    }
+
+    /// Moving the exponent by a multiplication leaves the rest to shifts.
+    fn pack_half(&mut self, x: usize, line: usize) -> Result<usize> {
+        let size = self.p.push(Expr::FAbs(x), line)?;
+        let scale = self.p.push(Expr::Literal(Type::F32, 0x0780_0000), line)?;
+        let scaled = self.p.push(Expr::FMul(size, scale), line)?;
+        // Round to the nearest, and to even between two.
+        let shift = self.word(13, line)?;
+        let one = self.word(1, line)?;
+        let odd = self
+            .p
+            .push(Expr::Bitwise(Bitwise::Shr, scaled, shift), line)?;
+        let odd = self.p.push(Expr::Bitwise(Bitwise::And, odd, one), line)?;
+        let almost = self.word(0xfff, line)?;
+        let up = self.p.push(Expr::IAdd(odd, almost), line)?;
+        let rounded = self.p.push(Expr::IAdd(scaled, up), line)?;
+        let half = self
+            .p
+            .push(Expr::Bitwise(Bitwise::Shr, rounded, shift), line)?;
+        let infinite = self.word(0x7c00, line)?;
+        let above = self
+            .p
+            .push(Expr::FCompare(FloatCmp::UGt, half, infinite), line)?;
+        let half = self.p.push(
+            Expr::FSelect {
+                cond: above,
+                yes: infinite,
+                no: half,
+            },
+            line,
+        )?;
+        // The sign, and NaN.
+        let limit = self.word(0x7f80_0000, line)?;
+        let nan = self
+            .p
+            .push(Expr::FCompare(FloatCmp::UGt, size, limit), line)?;
+        let quiet = self.word(0x7e00, line)?;
+        let half = self.p.push(
+            Expr::FSelect {
+                cond: nan,
+                yes: quiet,
+                no: half,
+            },
+            line,
+        )?;
+        let sixteen = self.word(16, line)?;
+        let sign = self.p.push(Expr::Bitwise(Bitwise::Shr, x, sixteen), line)?;
+        let mask = self.word(0x8000, line)?;
+        let sign = self.p.push(Expr::Bitwise(Bitwise::And, sign, mask), line)?;
+        self.p.push(Expr::Bitwise(Bitwise::Or, half, sign), line)
+    }
+
+    fn unpack_half(&mut self, word: usize, shift: u32, line: usize) -> Result<usize> {
+        let shift = self.word(shift, line)?;
+        let half = self
+            .p
+            .push(Expr::Bitwise(Bitwise::Shr, word, shift), line)?;
+        let mask = self.word(0x7fff, line)?;
+        let size = self.p.push(Expr::Bitwise(Bitwise::And, half, mask), line)?;
+        let up = self.word(13, line)?;
+        let bits = self.p.push(Expr::Bitwise(Bitwise::Shl, size, up), line)?;
+        let scale = self.p.push(Expr::Literal(Type::F32, 0x7780_0000), line)?;
+        let value = self.p.push(Expr::FMul(bits, scale), line)?;
+        // Infinity and NaN keep their bits behind the largest exponent.
+        let largest = self.word(0x7bff, line)?;
+        let special = self
+            .p
+            .push(Expr::FCompare(FloatCmp::UGt, size, largest), line)?;
+        let exponent = self.word(0x7f80_0000, line)?;
+        let other = self
+            .p
+            .push(Expr::Bitwise(Bitwise::Or, bits, exponent), line)?;
+        let value = self.p.push(
+            Expr::FSelect {
+                cond: special,
+                yes: other,
+                no: value,
+            },
+            line,
+        )?;
+        let bit = self.word(0x8000, line)?;
+        let sign = self.p.push(Expr::Bitwise(Bitwise::And, half, bit), line)?;
+        let sixteen = self.word(16, line)?;
+        let sign = self
+            .p
+            .push(Expr::Bitwise(Bitwise::Shl, sign, sixteen), line)?;
+        self.p.push(Expr::Bitwise(Bitwise::Or, value, sign), line)
+    }
+}
+
+fn transposed(m: Value) -> Value {
+    let rows = m.len / m.columns;
+    let mut out = m;
+    out.columns = rows;
+    for c in 0..m.columns {
+        for r in 0..rows {
+            out.idx[r * m.columns + c] = m.idx[c * rows + r];
+        }
+    }
+    out
+}

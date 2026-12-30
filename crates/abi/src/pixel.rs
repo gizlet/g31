@@ -71,7 +71,7 @@ fn channels(format: u32, ty: u32, es: bool) -> Result<&'static [usize]> {
 fn color_channels(format: u32, es: bool) -> Result<&'static [usize]> {
     match format {
         0x1908 => Ok(&[0, 1, 2, 3]),
-        0x80e1 if !es => Ok(&[2, 1, 0, 3]),
+        0x80e1 => Ok(&[2, 1, 0, 3]),
         0x1907 if !es => Ok(&[0, 1, 2]),
         0x80e0 if !es => Ok(&[2, 1, 0]),
         0x8227 if !es => Ok(&[0, 1]),

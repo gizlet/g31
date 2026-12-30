@@ -63,6 +63,10 @@ impl Occlusion {
     pub(in crate::gl) fn allocated(&self) -> Result<&g31_linux::Occlusion> {
         self.0.report.get().ok_or(LOST)
     }
+    /// Where the GPU counts, or zero before `report` succeeds.
+    pub(in crate::gl) fn address(&self) -> u64 {
+        self.0.report.get().map_or(0, g31_linux::Occlusion::address)
+    }
     pub(in crate::gl) fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }

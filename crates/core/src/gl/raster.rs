@@ -1,6 +1,6 @@
 //! State is captured at draw time. Only the final target extent and orientation
 //! are needed to convert GL's lower-left rectangles to storage coordinates.
-use super::{dispatch::current, objects::*};
+use super::{dispatch::current, objects::*, queries::Answer};
 use g31_linux::{
     Advanced, Arithmetic, BlendMode, Channel, Compare, DepthTest, Equation, Factor, LogicOp,
     RasterState, StencilOp, StencilTest,
@@ -24,7 +24,7 @@ const LOGIC: u32 = 0xbf2;
 mod indexed;
 pub(super) mod primitive;
 pub(super) use indexed::ColorUpdate;
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Color {
     blend: bool,
     advanced: Option<Advanced>,
@@ -60,7 +60,7 @@ impl Color {
         })
     }
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct State {
     shape: primitive::Shape,
     pub samples: super::framebuffer::samples::Coverage,
@@ -95,6 +95,59 @@ pub(super) struct State {
     stencil_test: StencilTest,
     stencil_back: StencilTest,
     clear_stencil: u8,
+}
+/// The state of a draw. Several draws share it.
+pub(super) struct Captured {
+    state: State,
+    /// Only passes with several targets and expanded draws need all of them.
+    blends: std::sync::OnceLock<Box<[BlendMode; 8]>>,
+}
+impl Captured {
+    pub fn all_blends(&self) -> &[BlendMode; 8] {
+        self.blends.get_or_init(|| Box::new(self.state.blends()))
+    }
+}
+impl std::ops::Deref for Captured {
+    type Target = State;
+    #[inline]
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+impl State {
+    /// Different for most states that a program switches between.
+    pub(super) fn hash(&self) -> usize {
+        let flags = [
+            self.cull,
+            self.scissor,
+            self.depth,
+            self.depth_test.write,
+            self.stencil,
+        ];
+        let flags = flags.iter().fold(0, |bits, &v| bits << 1 | usize::from(v));
+        let clip = self.clip.unwrap_or_default().map(|v| v as usize);
+        let viewport = self.viewport.unwrap_or_default().map(|v| v as usize);
+        let words = [
+            flags,
+            usize::from(self.blend_mask) << 4 | usize::from(self.color0.mask),
+            self.color0.rgb.src as usize,
+            self.color0.rgb.dst as usize,
+            self.depth_test.compare as usize,
+            clip[0] ^ clip[2] << 8,
+            clip[1] ^ clip[3] << 8,
+            viewport[2] ^ viewport[0] << 8,
+        ];
+        let mixed = words
+            .iter()
+            .fold(0usize, |h, &w| (h ^ w).wrapping_mul(0x9e37_79b1));
+        mixed ^ mixed >> 15
+    }
+    pub(super) fn captured(self) -> std::sync::Arc<Captured> {
+        std::sync::Arc::new(Captured {
+            state: self,
+            blends: Default::default(),
+        })
+    }
 }
 impl Default for State {
     fn default() -> Self {
@@ -174,18 +227,19 @@ pub(super) fn compare(x: u32) -> Result<Compare> {
         .copied()
         .ok_or(INVALID_ENUM)
 }
+const STENCIL_OPS: [(u32, StencilOp); 8] = [
+    (0x1e00, StencilOp::Keep),
+    (0x1e01, StencilOp::Replace),
+    (0, StencilOp::Zero),
+    (0x150a, StencilOp::Invert),
+    (0x8507, StencilOp::IncrementWrap),
+    (0x8508, StencilOp::DecrementWrap),
+    (0x1e02, StencilOp::IncrementClamp),
+    (0x1e03, StencilOp::DecrementClamp),
+];
 fn stencil_op(x: u32) -> Result<StencilOp> {
-    Ok(match x {
-        0x1e00 => StencilOp::Keep,
-        0x1e01 => StencilOp::Replace,
-        0 => StencilOp::Zero,
-        0x150a => StencilOp::Invert,
-        0x8507 => StencilOp::IncrementWrap,
-        0x8508 => StencilOp::DecrementWrap,
-        0x1e02 => StencilOp::IncrementClamp,
-        0x1e03 => StencilOp::DecrementClamp,
-        _ => return Err(INVALID_ENUM),
-    })
+    let op = STENCIL_OPS.iter().find(|(key, _)| *key == x);
+    op.map(|&(_, op)| op).ok_or(INVALID_ENUM)
 }
 impl State {
     #[inline]
@@ -561,6 +615,44 @@ impl State {
             0x0b46 => self.winding as i32,
             _ => return Err(INVALID_ENUM),
         })
+    }
+    /// State that a program can read back and that nothing else returns.
+    pub(super) fn answer(&self, name: u32) -> Option<Answer> {
+        let one = |v: u32| Some(Answer::numbers([v]));
+        let rect = |r: Option<[i32; 4]>| Some(Answer::numbers(r.unwrap_or_default()));
+        let compare = |c: Compare| one(0x200 + c as u32);
+        let op = |op: StencilOp| {
+            let key = STENCIL_OPS.iter().find(|(_, v)| *v == op);
+            one(key.map_or(0, |(key, _)| *key))
+        };
+        let (front, back) = (&self.stencil_test, &self.stencil_back);
+        match name {
+            0x0b70 => Some(Answer::normalized(self.range)),
+            DEPTH => one(self.depth.into()),
+            0x0b72 => one(self.depth_test.write.into()),
+            0x0b73 => Some(Answer::normalized([self.clear_depth])),
+            0x0b74 => compare(self.depth_test.compare),
+            STENCIL => one(self.stencil.into()),
+            0x0b91 => one(self.clear_stencil.into()),
+            0x0b92 => compare(front.compare),
+            0x0b93 => one(front.compare_mask.into()),
+            0x0b94 => op(front.fail),
+            0x0b95 => op(front.depth_fail),
+            0x0b96 => op(front.pass),
+            0x0b97 => one(front.reference.into()),
+            0x0b98 => one(front.write_mask.into()),
+            0x8800 => compare(back.compare),
+            0x8801 => op(back.fail),
+            0x8802 => op(back.depth_fail),
+            0x8803 => op(back.pass),
+            0x8ca3 => one(back.reference.into()),
+            0x8ca4 => one(back.compare_mask.into()),
+            0x8ca5 => one(back.write_mask.into()),
+            0x0ba2 => rect(self.viewport),
+            0x0c10 => rect(self.clip),
+            SCISSOR => one(self.scissor.into()),
+            _ => None,
+        }
     }
     fn flag(&mut self, cap: u32) -> Result<&mut bool> {
         match cap {

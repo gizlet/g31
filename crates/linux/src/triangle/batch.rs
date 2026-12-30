@@ -3,6 +3,8 @@
 //! that can execute work. Only tilers serialize on the shared polygon list.
 pub(super) mod blends;
 mod checksums;
+mod direct;
+pub use direct::{DrawTarget, DrawTargets, PassOp, PassWaits};
 mod draw;
 pub use draw::IndirectBatch;
 mod fast_pass;
@@ -12,13 +14,13 @@ pub use host::HostBatch;
 mod indirect;
 pub(super) mod packed;
 pub use fast_pass::PreparedFastSubmit;
-pub use packed::compatible as is_packable_program;
 pub use packed::{
-    DirectBuf, GeneralMesh, IndexType, IndexedMesh, ListDraw, ListSubmitOpts, MAX_DIRECT_BUFFERS,
-    MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES,
-    PreparedLists, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf, TriangleArrays,
-    clear_quad_program, color_preload_program, decode_raw_attr_bits, depth_only_restore_program,
-    depth_restore_program, f16_to_f32, is_packable_draw, is_packable_draw_state,
+    Corners, DirectBuf, DrawState, GeneralMesh, IndexType, IndexedMesh, Integers, ListDraw,
+    ListSubmitOpts, MAX_ATTRIBUTES, MAX_DIRECT_BUFFERS, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS,
+    MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, PreparedLists, RawAttrFmt, RawAttrSpec,
+    RawBuf, RawMesh, SharedBuf, TriangleArrays, clear_quad_program, color_preload_program,
+    decode_raw_attr_bits, depth_only_restore_program, depth_restore_program, f16_to_f32,
+    is_packable_draw, is_packable_draw_state, is_packable_program,
 };
 mod pool;
 pub use pool::{BatchPool, MeshFrame, PackedClearOp};
@@ -73,8 +75,26 @@ fn init_strict_audit(cell: &std::sync::atomic::AtomicU8) -> bool {
     strict
 }
 
+#[cfg(test)]
+thread_local! {
+    static AS_RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `test` with the branches that a release build takes.
+#[cfg(test)]
+pub(crate) fn as_released<T>(test: impl FnOnce() -> T) -> T {
+    let before = AS_RELEASED.replace(true);
+    let result = test();
+    AS_RELEASED.set(before);
+    result
+}
+
 #[inline(always)]
 pub(crate) fn strict_audit() -> bool {
+    #[cfg(test)]
+    if AS_RELEASED.get() {
+        return false;
+    }
     if cfg!(any(test, debug_assertions)) {
         return true;
     }
@@ -262,6 +282,9 @@ pub(super) fn vertex_bindings(program: &Program, state: &RasterState) -> io::Res
     }
     if program.vertex_only() {
         return Err(invalid("capture-only vertices cannot enter a tiler pass"));
+    }
+    if program.samples_in_vertices() {
+        return Err(invalid("textures for vertices need whole draws"));
     }
     if state.programmable_point_size
         && (!program.writes_point_size() || state.primitive != crate::Primitive::Points)
@@ -1577,6 +1600,7 @@ impl<'a> Plan<'a> {
                     .map_err(io::Error::other)?;
             }
             if program.is_general() {
+                let integers = program.integer_inputs();
                 let attr_count = program.general_attributes().len();
                 if self.stream.is_some() || polygon.is_some() {
                     return Err(invalid("conflicting general attribute fetches"));
@@ -1586,7 +1610,7 @@ impl<'a> Plan<'a> {
                         .packed
                         .is_some_and(|lists| lists.blocks[i].general_mesh.is_some())
                 {
-                    triangle::bind_general_input_table(geom, geometry, attr_count)
+                    triangle::bind_general_input_table(geom, geometry, attr_count, integers)
                         .map_err(io::Error::other)?;
                 } else {
                     if attr_count > 4 {
@@ -1610,7 +1634,7 @@ impl<'a> Plan<'a> {
                             .ok_or_else(|| invalid("unbound general attributes"))?;
                         rows[1..attr_count].copy_from_slice(&attrs[..(attr_count - 1)]);
                     }
-                    triangle::bind_general_inputs(geom, geometry, &rows[..attr_count])
+                    triangle::bind_general_inputs(geom, geometry, &rows[..attr_count], integers)
                         .map_err(io::Error::other)?;
                 }
             } else if program.four_attributes().is_some() {
@@ -3143,9 +3167,10 @@ impl<'a> Plan<'a> {
                     .map_err(io::Error::other)?;
             }
             if program.is_general() {
+                let integers = program.integer_inputs();
                 let attr_count = program.general_attributes().len();
                 if lists.blocks[i].general_mesh.is_some() {
-                    triangle::bind_general_input_table(geom, geometry, attr_count)
+                    triangle::bind_general_input_table(geom, geometry, attr_count, integers)
                         .map_err(io::Error::other)?;
                 } else {
                     if attr_count > 4 {
@@ -3169,7 +3194,7 @@ impl<'a> Plan<'a> {
                             .ok_or_else(|| invalid("unbound general attributes"))?;
                         rows[1..attr_count].copy_from_slice(&attrs[..(attr_count - 1)]);
                     }
-                    triangle::bind_general_inputs(geom, geometry, &rows[..attr_count])
+                    triangle::bind_general_inputs(geom, geometry, &rows[..attr_count], integers)
                         .map_err(io::Error::other)?;
                 }
             } else if program.four_attributes().is_some() {
@@ -5596,7 +5621,7 @@ mod tests {
         };
         let mut image = TextureInfo::probe(base);
         image.levels = 4;
-        image.source = TextureSource::UTiled(None);
+        image.source = TextureSource::UTiled(None, crate::Packing::RGBA8);
         image.sampler.mip = Some(crate::Filter::Linear);
         let view = image.rebound(
             Mapping {
@@ -5625,7 +5650,7 @@ mod tests {
             map()[4],
         ] {
             plan.textures[1] = Some(TextureInfo {
-                source: TextureSource::UTiled(Some(storage)),
+                source: TextureSource::UTiled(Some(storage), crate::Packing::RGBA8),
                 ..view
             });
             assert!(plan.graph(&data, map()).is_err());
@@ -6913,7 +6938,7 @@ mod tests {
             ListDraw::Arrays(TriangleArrays {
                 program: &p_gen,
                 uniforms: &u_gen0,
-                state,
+                state: state.into(),
                 texture: None,
                 per_instance: 2,
                 points: &pts,
@@ -6925,7 +6950,7 @@ mod tests {
             ListDraw::Arrays(TriangleArrays {
                 program: &p_gen,
                 uniforms: &u_gen1,
-                state,
+                state: state.into(),
                 texture: None,
                 per_instance: 2,
                 points: &pts,
@@ -6937,7 +6962,7 @@ mod tests {
             ListDraw::Arrays(TriangleArrays {
                 program: &p_ubuf,
                 uniforms: &u_ubuf0,
-                state,
+                state: state.into(),
                 texture: None,
                 per_instance: 2,
                 points: &pts,
@@ -6949,7 +6974,7 @@ mod tests {
             ListDraw::Arrays(TriangleArrays {
                 program: &p_ubuf,
                 uniforms: &u_ubuf1,
-                state,
+                state: state.into(),
                 texture: None,
                 per_instance: 2,
                 points: &pts,
@@ -6961,7 +6986,7 @@ mod tests {
             ListDraw::Arrays(TriangleArrays {
                 program: &p_fixed,
                 uniforms: &u_fix0,
-                state,
+                state: state.into(),
                 texture: None,
                 per_instance: 2,
                 points: &pts,
@@ -6973,7 +6998,7 @@ mod tests {
             ListDraw::Arrays(TriangleArrays {
                 program: &p_fixed,
                 uniforms: &u_fix1,
-                state,
+                state: state.into(),
                 texture: None,
                 per_instance: 2,
                 points: &pts,
@@ -7092,7 +7117,7 @@ mod tests {
                     ListDraw::Arrays(TriangleArrays {
                         program,
                         uniforms: &[],
-                        state,
+                        state: state.into(),
                         texture: None,
                         per_instance: 2,
                         points: &points,

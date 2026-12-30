@@ -184,6 +184,28 @@ overtaking the GPU:
 
 `vkcheck overlap- fences many` tests this on a board.
 
+## Draws of the general graphics path
+
+Passes of three and more draws go to the GPU [in one piece](../crates/core/src/graphics/vk_fast/whole.rs)
+of up to 4,096 draws, with the [encoder that OpenGL uses](architecture.md#whole-passes-in-one-buffer).
+Vertices and indices stay where the application has them if a draw has a list
+of triangles, or a strip or fan without indices.
+
+A pipeline layout can give each stage several ranges of push constants. For the
+shader they are uniforms: some are constants of the draw, the others are loaded
+from memory. Each draw keeps the bytes that its pipeline reads, so a later
+`vkCmdPushConstants` changes only the draws after it.
+
+The numbers of an indirect draw are [read by the CPU](../crates/vulkan/src/device/graphics/vk_fast/arguments.rs)
+when its pass is about to go to the core, since the tiler of this GPU takes no
+numbers from memory. The dispatches, buffer copies and image copies before the
+pass have ended by then, those of the same submission too. A command can have
+65,535 draws. The forms with a count read that at the same time.
+
+Pipelines can have a depth bias, fixed or dynamic, without the clamp.
+
+`vkcheck push indirect- depthbias- samples4-` tests this on a board.
+
 ## Draw-uniform branches
 
 For supported translated fragment shaders, the [variant cache](../crates/compiler/src/glsl/graphics/spirv_glsl/variants.rs)
@@ -305,13 +327,13 @@ intersects every static or dynamic scissor with that area while retaining
 the original viewport. Whole-surface load operations use LOAD so pixels
 outside the area survive writeback. On the single-color linear UNORM path,
 a partial CLEAR or DONT_CARE records a GPU rectangle before any draw.
-Targets requiring native batching, including AFBC and depth/stencil, keep
-existing contents for DONT_CARE and reject partial CLEAR. Explicit clears
-inside a partial area cannot interrupt a pending native batch. Clear
+On the general graphics path the area keeps its contents for DONT_CARE, and a
+partial CLEAR is the first command of the pass. Clear
 rectangles must fit the render area and ignore the pipeline scissor.
 At pass end, the optional four-sample resolve
 copies only the matching destination rectangle. Both images retain
 color-attachment usage, even when their allocation lacks transfer usage.
+A partial resolve into a compressed (AFBC) image is refused.
 
 The optional `G31_GRAPHICS_SCISSOR` feature (bit 47) adds one callback
 after the [clear table](../abi/include/g31_core.h). The old prefix and
@@ -676,7 +698,7 @@ requires `G31_GRAPHICS_REVISION` before reading the new revision callback.
 
 With an existing private, absolute `XDG_CACHE_HOME`, a diagnostic device
 can prewarm its internal cache for pipelines created without a Vulkan
-cache handle. The [file layer](../crates/vulkan/src/device/cache/disk.rs)
+cache handle. The [file layer](../crates/cache/src/lib.rs)
 separates applications using executable path, user and group, Vulkan
 application and engine metadata, and available Flatpak or Steam IDs.
 The folder has to belong to the user and be closed to others. The way to it

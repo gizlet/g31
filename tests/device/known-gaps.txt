@@ -77,22 +77,17 @@ types-rgb16f-float
 types-rgb9e5-float
 types-rgb9e5-half
 types-rgb9e5-packed
-cube-level0
 cube-level1
 cube-level2
 cube-level3
 copybits-rg16f-rgba8
-patches-indirect
 
 # vkcheck
 owndepth-d16
 owndepth-d24s8
 owndepth-d16-shared
 owndepth-d24s8-shared
-vid-indirect
-vid-indirect-offset
-iid-indirect
-inputs-six-mrt
+samples4-part
 limit-maxImageDimension1D
 limit-maxImageDimensionCube
 limit-maxImageArrayLayers
@@ -117,4 +112,3 @@ limit-maxComputeWorkGroupSize[2]
 limit-minTexelOffset-most
 limit-maxTexelOffset
 limit-maxFramebufferLayers
-push

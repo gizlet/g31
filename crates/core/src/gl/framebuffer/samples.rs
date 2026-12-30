@@ -3,7 +3,7 @@
 use super::*;
 use g31_linux::RasterState;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::gl) struct Coverage {
     enabled: bool,
     alpha: bool,
@@ -51,7 +51,7 @@ impl Coverage {
     }
     pub(in crate::gl) fn integer(mut self, client: Client, key: u32) -> Result<i32> {
         Ok(match key {
-            0x80aa => (self.value as f64 * f64::from(i32::MAX)).round() as i32,
+            0x80aa => self.value.round() as i32,
             0x80ab => self.invert.into(),
             0x8e59 => 1,
             _ => (*self.flag(client, key)?).into(),

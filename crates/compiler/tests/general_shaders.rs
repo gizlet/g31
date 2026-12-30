@@ -1286,7 +1286,7 @@ fn many_distinct_samples_do_not_alias_coordinates_or_color_inputs() {
     let mut src = String::from(
         "#version 300 es\nprecision highp float; in vec2 fragTexCoord; in vec4 fragColor; out vec4 color; uniform sampler2D tex; void main() { vec4 sum = fragColor;",
     );
-    for i in 0..22 {
+    for i in 0..128 {
         src.push_str(&format!(
             "sum += texture(tex, fragTexCoord + vec2({i}.0, 0.0) * 0.01);\n"
         ));
@@ -1296,7 +1296,7 @@ fn many_distinct_samples_do_not_alias_coordinates_or_color_inputs() {
     fs.enable_fast_opt();
     let program = link(&vs, &fs).unwrap();
     assert_eq!(program.sampler_count(), 1);
-    assert!(program.fragment_tuples() >= 22);
+    assert!(program.fragment_tuples() >= 128);
     src.push_str("color = sum + texture(tex, fragTexCoord.yx); }");
     assert!(compile_general_shader(Stage::Fragment, &src).is_err());
 }

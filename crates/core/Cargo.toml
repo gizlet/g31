@@ -15,3 +15,4 @@ g31-compiler = { path = "../compiler" }
 libc.workspace = true
 g31-abi = {path="../abi"}
 g31-linux = {path="../linux"}
+g31-cache = { path = "../cache" }

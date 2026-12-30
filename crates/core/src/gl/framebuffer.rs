@@ -17,7 +17,7 @@ use super::{
 };
 use crate::interop;
 use g31_abi::{FrameApi, Handle};
-use g31_linux::{Buffer, Device};
+use g31_linux::{Buffer, Contents, Device};
 use std::{
     ffi::c_void,
     os::fd::AsFd,
@@ -416,12 +416,32 @@ impl Plane {
     ) -> Result<Self> {
         Self::texture_for_format(device, size, RGBA8, budget, allow_compressed)
     }
+    /// A linear plane for a caller that writes every texel of it.
+    pub fn texture_to_fill(
+        device: &Device,
+        size: [u32; 2],
+        internal: u32,
+        budget: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Result<Self> {
+        Self::texture_with_contents(device, size, internal, budget, false, Contents::Any)
+    }
     pub fn texture_for_format(
         device: &Device,
         size: [u32; 2],
         internal: u32,
         budget: &Arc<std::sync::atomic::AtomicUsize>,
         allow_compressed: bool,
+    ) -> Result<Self> {
+        let contents = Contents::Zero;
+        Self::texture_with_contents(device, size, internal, budget, allow_compressed, contents)
+    }
+    fn texture_with_contents(
+        device: &Device,
+        size: [u32; 2],
+        internal: u32,
+        budget: &Arc<std::sync::atomic::AtomicUsize>,
+        allow_compressed: bool,
+        contents: Contents,
     ) -> Result<Self> {
         let target_fmt = target_format_for_gl(internal);
         let can_afbc = allow_compressed
@@ -438,6 +458,7 @@ impl Plane {
                     g31_linux::TargetFormat::Rg8,
                     budget,
                     texture::MAX_STORAGE,
+                    contents,
                 )
                 .map_err(|_| OUT_OF_MEMORY)?
         } else if can_afbc {
@@ -448,7 +469,13 @@ impl Plane {
             (b, s)
         } else {
             device
-                .allocate_texture_color_format(size, target_fmt, budget, texture::MAX_STORAGE)
+                .allocate_texture_color_format(
+                    size,
+                    target_fmt,
+                    budget,
+                    texture::MAX_STORAGE,
+                    contents,
+                )
                 .map_err(|_| OUT_OF_MEMORY)?
         };
         let mut plane = Self::owned(size, 0, buffer, stride);
@@ -1370,6 +1397,18 @@ pub(super) struct Bindings {
     pub(super) default_zs_clear: Option<(f32, u8)>,
 }
 impl Bindings {
+    /// Whether a framebuffer has this name. A name that nobody has bound before
+    /// becomes one now.
+    fn exists(&mut self, name: u32, client: Client) -> bool {
+        let Some(frame) = self.names.map.get_mut(&name) else {
+            return false;
+        };
+        frame.get_or_insert_with(|| Frame {
+            desktop: client == Client::Desktop,
+            ..Default::default()
+        });
+        true
+    }
     pub(super) fn default_bound(&self) -> bool {
         self.draw == 0
     }
@@ -1519,6 +1558,16 @@ impl Bindings {
         }
         Ok(())
     }
+    /// Whether deleting the texture takes it off a bound framebuffer.
+    pub fn has_attached(&self, tex: &Slot) -> bool {
+        [self.draw, self.read].iter().any(|id| {
+            let frame = self.names.map.get(id).and_then(Option::as_ref);
+            frame.is_some_and(|f| {
+                let mut slots = f.colors.iter().chain([&f.depth, &f.stencil]);
+                slots.any(|s| matches!(s, Some(Attachment::Texture(t, _)) if Arc::ptr_eq(t, tex)))
+            })
+        })
+    }
     pub fn forget_texture(&mut self, tex: &Slot) {
         for id in [self.draw, self.read] {
             if let Some(Some(f)) = self.names.map.get_mut(&id) {
@@ -1647,6 +1696,41 @@ pub(super) fn synchronize() -> bool {
         return false;
     }
     true
+}
+
+/// Before attachments change or go away: what has been recorded still goes to
+/// the current ones. Passes on their way hold all that they need, so that
+/// nobody waits for them. Some programs attach another texture every frame.
+fn leave_attachments() -> bool {
+    let left = current(|c| {
+        if vertex::lost(c) || vertex::has_flight_or_server_waits(c) {
+            return Ok(None);
+        }
+        let copied = vertex::flush_copy_target(c, true);
+        // Draws to the window have nothing to do with these objects.
+        let recorded = c.frames.draw != 0 && vertex::has_work(c);
+        let status = match copied {
+            Ok(()) if !recorded => Ok(()),
+            Ok(()) if c.fbo_handoff == vertex::handoff::Mode::Off || c.legacy.in_begin() => {
+                return Ok(None);
+            }
+            Ok(()) => match handoff::flush_draw_async(c) {
+                Ok(g31_abi::FRAME_DECLINED) => return Ok(None),
+                Ok(code) => flush_result(code),
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        };
+        Ok(Some(status))
+    });
+    match left {
+        Some(Ok(())) => true,
+        Some(Err(error)) => {
+            super::dispatch::record_error(error);
+            false
+        }
+        None => synchronize(),
+    }
 }
 
 /// A texture upload from a display list or sub-image patch can change the
@@ -1793,16 +1877,8 @@ extern "C" fn bind(target: u32, name: u32) {
     }
     current(|c| {
         c.frames.id(target)?;
-        if name != 0 {
-            c.frames
-                .names
-                .map
-                .get_mut(&name)
-                .ok_or(INVALID_OPERATION)?
-                .get_or_insert_with(|| Frame {
-                    desktop: c.client == Client::Desktop,
-                    ..Default::default()
-                });
+        if name != 0 && !c.frames.exists(name, c.client) {
+            return Err(INVALID_OPERATION);
         }
         if target != READ {
             c.frames.draw = name;
@@ -1888,7 +1964,7 @@ unsafe extern "C" fn generate<const FRAME: bool>(n: i32, out: *mut u32) {
     })
 }
 unsafe extern "C" fn delete<const FRAME: bool>(n: i32, ids: *const u32) {
-    if !synchronize() {
+    if !leave_attachments() {
         return;
     }
     current(|c| {
@@ -1961,10 +2037,11 @@ extern "C" fn renderbuffer_storage(target: u32, format: u32, w: i32, h: i32) {
     renderbuffer_ms(target, 0, format, w, h)
 }
 extern "C" fn renderbuffer_ms(target: u32, requested: i32, format: u32, w: i32, h: i32) {
-    if !synchronize() {
+    if !leave_attachments() {
         return;
     }
     current(|c| {
+        let format = texture::kept_as(c.client, format);
         if target != RBO
             || !(is_color_renderbuffer(format)
                 || matches!(format, D24S8 | DEPTH24 | DEPTH16 | STENCIL8))
@@ -2018,7 +2095,7 @@ extern "C" fn renderbuffer_ms(target: u32, requested: i32, format: u32, w: i32, 
     })
 }
 extern "C" fn bind_image(target: u32, key: Handle) {
-    if !synchronize() {
+    if !leave_attachments() {
         return;
     }
     current(|c| {
@@ -2040,7 +2117,7 @@ extern "C" fn bind_image(target: u32, key: Handle) {
     })
 }
 extern "C" fn attach_buffer(target: u32, attachment: u32, kind: u32, id: u32) {
-    if !synchronize() {
+    if !leave_attachments() {
         return;
     }
     current(|c| {
@@ -2079,7 +2156,7 @@ extern "C" fn attach_buffer(target: u32, attachment: u32, kind: u32, id: u32) {
     })
 }
 extern "C" fn attach_texture(target: u32, attachment: u32, kind: u32, id: u32, level: i32) {
-    if !synchronize() {
+    if !leave_attachments() {
         return;
     }
     current(|c| {

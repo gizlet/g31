@@ -272,11 +272,10 @@ impl Maker<'_> {
 }
 
 impl Program {
-    pub fn new(stage: Stage, random: &mut Random) -> Self {
+    pub fn new(stage: Stage, textured: bool, random: &mut Random) -> Self {
         let texels = random.below(5);
         let mut maker = Maker {
-            // Vertex shaders cannot read textures.
-            texels: if stage == Stage::Fragment { texels } else { 0 },
+            texels: if textured { texels } else { 0 },
             stage,
             loops: 1 + random.below(3),
             random,
@@ -327,7 +326,7 @@ impl Program {
                 ["gl_FragCoord.x", "gl_FragCoord.y"],
             ),
             Stage::Vertex => (
-                "in vec2 p;\nin vec2 at;\nflat out vec4 color;\n",
+                "uniform sampler2D tex;\nin vec2 p;\nin vec2 at;\nflat out vec4 color;\n",
                 "    gl_Position = vec4(p, 0.0, 1.0);\n",
                 ["at.x", "at.y"],
             ),
@@ -397,6 +396,40 @@ float helper(float f0, int i0) {
             f1 + f2 + f3 + ints as f32,
         ))
     }
+}
+
+/// The values of `quarters` in a program with uniforms.
+pub(super) const UNIFORMS: [f32; 17] = {
+    let mut all = [0.0; 17];
+    let mut i = 0;
+    while i < all.len() {
+        all[i] = i as f32 / 4.0;
+        i += 1;
+    }
+    all
+};
+
+/// The same program with a uniform for each small number.
+pub(super) fn with_uniforms(source: &str) -> String {
+    let at = source.find("vec4 pack(").unwrap();
+    let mut text = format!("{}uniform float quarters[17];\n", &source[..at]);
+    let mut rest = &source[at..];
+    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
+        let end = rest[start..].find(|c: char| !c.is_ascii_digit() && c != '.');
+        let end = end.map_or(rest.len(), |end| start + end);
+        let (before, word) = (&rest[..start], &rest[start..end]);
+        text.push_str(before);
+        // Names have numbers, too.
+        let name = before.ends_with(|c: char| c.is_ascii_alphabetic());
+        match word.parse::<f32>() {
+            Ok(v) if !name && word.contains('.') && v <= 4.0 && v.fract() * 4.0 % 1.0 == 0.0 => {
+                write!(text, "quarters[{}]", v * 4.0).unwrap();
+            }
+            _ => text.push_str(word),
+        }
+        rest = &rest[end..];
+    }
+    text + rest
 }
 
 fn pack(a: f32, b: f32) -> [u8; 4] {

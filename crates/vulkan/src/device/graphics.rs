@@ -128,8 +128,67 @@ pub(super) struct Pipeline {
     scissor: Option<[u32; 4]>,
 }
 
+/// The push constants of the graphics stages.
+pub(super) struct Push {
+    bytes: [u8; pipeline::MAX_PUSH],
+    /// What the draws since the last change share.
+    shared: Option<Arc<[u8]>>,
+}
+
+impl Default for Push {
+    fn default() -> Self {
+        Self {
+            bytes: [0; pipeline::MAX_PUSH],
+            shared: None,
+        }
+    }
+}
+
+impl Push {
+    pub(super) fn write(&mut self, start: usize, values: &[u8]) {
+        let bytes = &mut self.bytes[start..start + values.len()];
+        if *bytes != *values {
+            bytes.copy_from_slice(values);
+            self.shared = None;
+        }
+    }
+
+    pub(super) fn share(&mut self, layout: &pipeline::PipelineLayout) -> Arc<[u8]> {
+        let len = 4 * (64 - layout.graphics_push.leading_zeros() as usize);
+        match &self.shared {
+            Some(bytes) if bytes.len() == len => bytes.clone(),
+            _ => self.shared.insert(self.bytes[..len].into()).clone(),
+        }
+    }
+}
+
+#[test]
+fn draws_share_push_constants_until_they_change() {
+    let layout = |graphics_push| pipeline::PipelineLayout {
+        robust: false,
+        device: vk::Device::null(),
+        sets: Vec::new(),
+        push: 0,
+        push_words: 0,
+        graphics_push,
+    };
+    let (all, few) = (layout(0b1111), layout(0b11));
+    let mut push = Push::default();
+    push.write(4, &[1, 2, 3, 4]);
+    let first = push.share(&all);
+    assert_eq!(first[..], [0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+    push.write(4, &[1, 2, 3, 4]);
+    assert!(Arc::ptr_eq(&first, &push.share(&all)));
+    assert_eq!(push.share(&few).len(), 8);
+    push.write(0, &[9; 4]);
+    assert_eq!(push.share(&all)[..8], [9, 9, 9, 9, 1, 2, 3, 4]);
+    assert_eq!(first[0], 0);
+    assert!(push.share(&layout(0)).is_empty());
+}
+
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) push: Push,
     pipeline: Weak<Pipeline>,
     pub(super) vk_pipeline: Weak<vk_fast::VkPipeline>,
     pub(super) sets: [Option<binding::Bound>; pipeline::MAX_SETS],
@@ -141,6 +200,8 @@ pub(super) struct State {
     pub(super) vk_viewport: Option<([f32; 4], [f32; 2])>,
     scissor: Option<[u32; 4]>,
     pub(super) dyn_blend_constants: Option<[f32; 4]>,
+    /// The constant and the slope factor.
+    pub(super) dyn_depth_bias: Option<[f32; 2]>,
     pub(super) dyn_stencil_compare_mask: [Option<u8>; 2],
     pub(super) dyn_stencil_write_mask: [Option<u8>; 2],
     pub(super) dyn_stencil_reference: [Option<u8>; 2],
@@ -913,6 +974,35 @@ unsafe extern "system" fn set_blend_constants(cmd: vk::CommandBuffer, constants:
         })
     }
 }
+unsafe extern "system" fn set_depth_bias(
+    cmd: vk::CommandBuffer,
+    constant: f32,
+    clamp: f32,
+    slope: f32,
+) {
+    unsafe {
+        command::record_graphics(cmd, |_, s, _| {
+            if clamp != 0. {
+                return Err(UNSUPPORTED);
+            }
+            s.dyn_depth_bias = Some([constant, slope]);
+            Ok(())
+        })
+    }
+}
+/// No other width is possible without the feature for it.
+unsafe extern "system" fn set_line_width(cmd: vk::CommandBuffer, width: f32) {
+    unsafe {
+        command::record_graphics(cmd, |_, _, _| match width {
+            1. => Ok(()),
+            _ => Err(UNSUPPORTED),
+        })
+    }
+}
+/// No pipeline can ask for that test.
+unsafe extern "system" fn set_depth_bounds(cmd: vk::CommandBuffer, _: f32, _: f32) {
+    unsafe { command::record_graphics(cmd, |_, _, _| Ok(())) }
+}
 fn apply_stencil_face(dst: &mut [Option<u8>; 2], face: vk::StencilFaceFlags, value: u32) -> Result {
     let valid = vk::StencilFaceFlags::FRONT | vk::StencilFaceFlags::BACK;
     if face.is_empty() || !valid.contains(face) {
@@ -1077,6 +1167,9 @@ pub(super) fn lookup(name: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkCmdSetBlendConstants" => {
             entry!(set_blend_constants, vk::PFN_vkCmdSetBlendConstants)
         }
+        b"vkCmdSetDepthBias" => entry!(set_depth_bias, vk::PFN_vkCmdSetDepthBias),
+        b"vkCmdSetLineWidth" => entry!(set_line_width, vk::PFN_vkCmdSetLineWidth),
+        b"vkCmdSetDepthBounds" => entry!(set_depth_bounds, vk::PFN_vkCmdSetDepthBounds),
         b"vkCmdSetStencilCompareMask" => {
             entry!(set_stencil_compare_mask, vk::PFN_vkCmdSetStencilCompareMask)
         }

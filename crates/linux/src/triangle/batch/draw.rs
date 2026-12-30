@@ -50,18 +50,6 @@ pub struct IndirectBatch<'a> {
 }
 
 impl IndirectBatch<'_> {
-    pub(in crate::triangle) fn validate_gles(
-        &self,
-        size: [u32; 2],
-        mode: SampleMode,
-        state: crate::RasterState,
-    ) -> io::Result<()> {
-        if self.count_buffer.is_some() || self.first_instance || self.draw_index != 0 {
-            return Err(invalid("unsupported GLES indirect command"));
-        }
-        crate::validate_gles_indirect(self.program, size, mode == SampleMode::Layered4, state)
-    }
-
     fn plan(&self, restore: u32) -> io::Result<Plan> {
         if !self.count.is_multiple_of(3)
             || self.indices.is_some_and(|(_, offset, _, w)| {

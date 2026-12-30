@@ -42,12 +42,10 @@ The results say nothing about conformance and do not count as evidence for
 | `blend-rg16f-*`, `blend-rgba16f-*`, `opaque-rg16f` | Blend shaders exist for RGBA8 only, so blending and color masks give wrong values in half-float targets |
 | `blend-srgb8a8-{min,max}` | The same blend shaders compare encoded values |
 | `types-*` | Upload formats without a conversion |
-| `cube-level*` | `textureLod` on a cube map is refused, and only level 0 is sampled |
+| `cube-level*` | Cube maps are sampled at level 0 only, also by `textureLod` |
 | `copybits-rg16f-rgba8` | Copies between half-float and 8-bit textures |
-| `patches-indirect` | `glDrawArraysIndirect` loses the context |
-| `vid-indirect*`, `iid-indirect` | Indirect draws with general graphics pipelines |
-| `push` | Push constants in graphics pipelines |
-| `inputs-six-mrt` | More than four vertex inputs with several color targets |
+| `owndepth-*` | Depth and stencil images that a pass only reads, or that share an allocation with the color |
+| `samples4-part` | A pass with four samples that resolves only a part of its image |
 | `limit-*` | Limits below what Vulkan 1.0 requires, because the features are missing |
 
 ## Changing the shaders of vkcheck

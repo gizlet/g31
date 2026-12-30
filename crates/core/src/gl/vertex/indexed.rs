@@ -104,26 +104,13 @@ impl Capture {
         if raster.expands() || raster.passes() != 1 {
             return Err(INVALID_OPERATION);
         }
-        let packet = Packet {
-            copy_rect: None,
-            occlusion: None,
-            generated: None,
-            per_instance: self.mesh.indices().len() / 3,
-            edges: polygon::Edges::Uniform(7),
-            mrt_blends: std::sync::OnceLock::new(),
-            state,
-            raster,
-            uv: None,
-            vertices: Vec::new(),
-            position_z: None,
-            position_w: None,
-            colors: None,
-            flat_integer: None,
-            extra: None,
+        let per_instance = self.mesh.indices().len() / 3;
+        let rare = Rare {
             indexed: Some(Box::new(self)),
-            general_mesh: None,
+            ..Rare::NONE
         };
-        enqueue(c, packet)
+        let raster = c.inputs.share_raster(raster);
+        enqueue(c, Packet::with(state, raster, per_instance, rare))
     }
     fn indices(&self, v: usize) -> [usize; 3] {
         let ids = self.mesh.indices();
@@ -249,22 +236,19 @@ pub(super) fn eligible_general(c: &Binding, state: &Recorded, triangles: usize) 
     !cfg!(any(test, debug_assertions))
         && !strict_audit()
         && (1..=g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&triangles)
-        && !p.reads_primitive_id()
-        && !p.fragment_reads_instance_id()
-        && (!p.reads_instance_id() || p.hw_instance_id())
-        && p.clip_distance_mask() == 0
-        && (p.flat_mask() == 0 || p.is_general())
-        && (!p.may_discard() || p.is_general())
-        && !p.writes_point_size()
-        && !p.reads_point_coord()
-        && p.feedback().is_none()
-        && p.output_mask() == 1
-        && c.inputs.queries.can_detach()
+        && g31_linux::is_packable_program(p)
+        && p.output_mask() != 0
+        && c.inputs.queries.only_samples()
 }
 
+/// The mesh of a draw, unless its vertices have to be captured one by one.
+///
+/// # Safety
+/// Arrays and indices that are not in buffers have to be readable for all
+/// vertices of the draw.
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub(super) fn try_cached_general(
+pub(super) unsafe fn try_cached_general(
     c: &mut Binding,
     state: &Recorded,
     attr_count: u8,
@@ -281,41 +265,73 @@ pub(super) fn try_cached_general(
     if !eligible_general(c, state, triangles) {
         return Ok(None);
     }
+    // SAFETY: the caller has made the same promise.
+    unsafe {
+        cached_general(
+            c,
+            state,
+            attr_count,
+            index,
+            first,
+            count,
+            instances,
+            mode,
+            restart,
+            base_vertex,
+            triangles,
+            range_hint,
+        )
+    }
+}
+
+/// The mesh of a draw whose program and state are eligible.
+///
+/// # Safety
+/// The same as for `try_cached_general`.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn cached_general(
+    c: &mut Binding,
+    state: &Recorded,
+    attr_count: u8,
+    index: Option<(usize, usize)>,
+    first: usize,
+    count: usize,
+    instances: usize,
+    mode: u32,
+    restart: Option<u32>,
+    base_vertex: i32,
+    triangles: usize,
+    range_hint: Option<(u32, u32)>,
+) -> Result<Option<(GeneralCapture, bool, budget::Usage)>> {
     let allow_direct_quad = c.inputs.clear.is_some() || !c.inputs.pending.is_empty();
     let first_provoking = c.raster.first_provoking();
     let direct_dev = (state.program.is_general() || attr_count != 2)
         .then_some(c.frames.device.as_ref())
         .flatten();
-    let strip4_ebo = if !cfg!(any(test, debug_assertions))
-        && mode == 5
-        && index.is_none()
-        && count == 4
-        && instances == 1
-        && restart.is_none()
-        && !first_provoking
-        && !strict_audit()
-    {
-        direct_dev.and_then(|dev| c.inputs.upload_ring.strip4_ebo(dev))
-    } else {
-        None
+    let uploads = direct_dev.map(|device| vao::Uploads {
+        device,
+        ring: &mut c.inputs.upload_ring,
+        integers: state.program.integer_inputs(),
+    });
+    // SAFETY: the caller has made the same promise.
+    let found = unsafe {
+        c.inputs.vaos.cached_general_mesh(
+            attr_count,
+            state.all_locations,
+            index,
+            first,
+            count,
+            instances,
+            mode,
+            restart,
+            base_vertex,
+            uploads,
+            allow_direct_quad,
+            first_provoking,
+            range_hint,
+        )?
     };
-    let Some((mesh, static_hit, xy_pair0, xyuv_ok)) = c.inputs.vaos.cached_general_mesh(
-        attr_count,
-        state.all_locations,
-        index,
-        first,
-        count,
-        instances,
-        mode,
-        restart,
-        base_vertex,
-        direct_dev,
-        strip4_ebo,
-        allow_direct_quad,
-        first_provoking,
-        range_hint,
-    )?
-    else {
+    let Some((mesh, static_hit, xy_pair0, xyuv_ok)) = found else {
         return Ok(None);
     };
     let tris_ok = if restart.is_some() || mode == 5 {
@@ -536,8 +552,6 @@ impl GeneralCapture {
         draw_slots: u8,
         next: budget::Usage,
     ) -> Result<()> {
-        let tris = self.mesh.triangles();
-        let per_instance = tris / self.mesh.instances().max(1);
         let active = draw_slots & state.program.written_colors();
         let raster = c
             .raster
@@ -545,27 +559,27 @@ impl GeneralCapture {
         if raster.expands() || raster.passes() != 1 {
             return Err(INVALID_OPERATION);
         }
+        let raster = c.inputs.share_raster(raster);
+        self.enqueue_captured(c, state, raster, next)
+    }
+
+    pub(super) fn enqueue_captured(
+        self,
+        c: &mut Binding,
+        state: Recorded,
+        raster: Arc<crate::gl::raster::Captured>,
+        next: budget::Usage,
+    ) -> Result<()> {
+        let per_instance = self.mesh.triangles() / self.mesh.instances().max(1);
         if raster.uses_stencil() {
             c.frames.set_stencil_dirty(true);
         }
         let packet = Packet {
-            copy_rect: None,
-            occlusion: None,
-            generated: None,
-            per_instance,
-            edges: polygon::Edges::Uniform(7),
-            mrt_blends: std::sync::OnceLock::new(),
             state,
             raster,
-            uv: None,
-            vertices: Vec::new(),
-            position_z: None,
-            position_w: None,
-            colors: None,
-            flat_integer: None,
-            extra: None,
-            indexed: None,
+            per_instance,
             general_mesh: Some(self),
+            rare: Rare::for_query(&c.inputs),
         };
         c.inputs.push_general_packet(packet, next)
     }
@@ -584,23 +598,11 @@ impl GeneralCapture {
             return Err(INVALID_OPERATION);
         }
         let packet = Packet {
-            copy_rect: None,
-            occlusion: None,
-            generated: None,
-            per_instance,
-            edges: polygon::Edges::Uniform(7),
-            mrt_blends: std::sync::OnceLock::new(),
             state,
-            raster,
-            uv: None,
-            vertices: Vec::new(),
-            position_z: None,
-            position_w: None,
-            colors: None,
-            flat_integer: None,
-            extra: None,
-            indexed: None,
+            raster: c.inputs.share_raster(raster),
+            per_instance,
             general_mesh: Some(self),
+            rare: Rare::for_query(&c.inputs),
         };
         enqueue(c, packet)
     }

@@ -209,7 +209,7 @@ fn fixture_program(es: bool, vertex: &str, fragment: &str) -> u32 {
             p.feedback().unwrap().strides(),
             [if flat { 36 } else { 20 }]
         );
-        assert_eq!(p.flat_mask(), u8::from(flat));
+        assert_eq!(p.flat_mask(), u16::from(flat));
         assert!(p.writes_point_size());
         assert_eq!(p.reads_point_coord(), fragment == "point_fragment");
         Ok(())

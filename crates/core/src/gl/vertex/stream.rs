@@ -25,12 +25,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// in `packets` reads depth or stencil. Safe only when `store_zs == false`.
 /// Returns `None` for the full target, or `Some([0, 0, 0, 0])` when nothing
 /// reads depth/stencil.
-fn depth_read_bbox(
-    size: [u32; 2],
-    layout: &Layout,
-    packets: &[Packet],
-    precomputed: Option<&[g31_linux::RasterState]>,
-) -> Option<[i32; 4]> {
+fn depth_read_bbox(size: [u32; 2], packets: &[Packet], rasters: &Rasters) -> Option<[i32; 4]> {
     let w = size[0] as i32;
     let h = size[1] as i32;
     let full = [0, 0, w, h];
@@ -39,11 +34,7 @@ fn depth_read_bbox(
     let mut ux1 = i32::MIN;
     let mut uy1 = i32::MIN;
     for (idx, packet) in packets.iter().enumerate() {
-        let state = if let Some(rs) = precomputed {
-            rs[idx]
-        } else {
-            layout.raster(packet, size[1], 0).ok()?
-        };
+        let state = rasters.get(idx);
         if state.stencil.is_none()
             && state.depth.is_none_or(|d| {
                 matches!(
@@ -168,16 +159,17 @@ fn depth_read_bbox(
     }
 }
 
+mod rasters;
 mod tiles;
+pub(super) use rasters::Rasters;
 
 /// Conservative 16×16 tile execution range for a `ColorLoad::Keep` pass with no
 /// FBD color/depth clear and no mid-pass clears. Returns `(aligned_scissor,
 /// [min_tx, min_ty, max_tx, max_ty])` when strictly smaller than the full FBO.
 pub(super) fn pass_tile_bounds(
     size: [u32; 2],
-    layout: &Layout,
     packets: &[Packet],
-    precomputed: Option<&[g31_linux::RasterState]>,
+    rasters: &Rasters,
 ) -> Option<([i32; 4], [u32; 4])> {
     if packets.is_empty() || size[0] == 0 || size[1] == 0 {
         return None;
@@ -185,11 +177,9 @@ pub(super) fn pass_tile_bounds(
     let w = size[0] as i32;
     let h = size[1] as i32;
     let full = [0, 0, w, h];
-    if packets.len() >= 2
-        && let Some(rs) = precomputed
-    {
+    if packets.len() >= 2 {
         for (idx, packet) in packets.iter().enumerate() {
-            let state = &rs[idx];
+            let state = rasters.get(idx);
             let sc = state.scissor.unwrap_or(full);
             let (cx0, cy0, cx1, cy1) = if state.primitive == g31_linux::Primitive::Triangles {
                 let vp = state.viewport.unwrap_or(full);
@@ -242,11 +232,7 @@ pub(super) fn pass_tile_bounds(
     let mut ux1 = i32::MIN;
     let mut uy1 = i32::MIN;
     for (idx, packet) in packets.iter().enumerate() {
-        let state = if let Some(rs) = precomputed {
-            rs[idx]
-        } else {
-            layout.raster(packet, size[1], 0).ok()?
-        };
+        let state = rasters.get(idx);
         let sc = state.scissor.unwrap_or(full);
         let (cx0, cy0, cx1, cy1) = if state.primitive == g31_linux::Primitive::Triangles {
             let vp = state.viewport.unwrap_or(full);
@@ -388,22 +374,30 @@ pub(super) fn pass_tile_bounds(
 }
 
 pub(super) struct Flight {
-    token: gpu_draw::Running,
+    token: running::Running,
     // Retain one reference per run until the vendor regains its target.
     // Otherwise a very fast completion could skip the final poll.
     generations: Vec<query::Occlusion>,
 }
 
+impl Inputs {
+    /// Whether no draw of the pass has to come apart.
+    pub(super) fn draws_whole(&self) -> bool {
+        self.barriers.is_empty()
+            && self.pending.iter().all(|p| {
+                p.generated.is_none()
+                    && !p.raster.expands()
+                    && p.raster.passes() == 1
+                    && g31_linux::is_packable_program(&p.state.program)
+            })
+    }
+}
+
 fn generations(i: &Inputs) -> Result<Vec<query::Occlusion>> {
     let mut set = Vec::<query::Occlusion>::new();
-    set.try_reserve_exact(i.pending.len() + usize::from(i.gpu_draw.is_some()))
+    set.try_reserve_exact(i.pending.len())
         .map_err(|_| OUT_OF_MEMORY)?;
-    for q in i
-        .pending
-        .iter()
-        .filter_map(|p| p.occlusion.as_ref())
-        .chain(i.gpu_draw.as_deref().and_then(gpu_draw::Packet::occlusion))
-    {
+    for q in i.pending.iter().filter_map(|p| p.occlusion.as_ref()) {
         if !set.last().is_some_and(|x| x.ptr_eq(q)) {
             set.push(q.clone());
         }
@@ -498,18 +492,32 @@ pub(in crate::gl) fn before_flush(wait: bool) -> Option<i32> {
 pub(super) fn launch(device: &Device, colors: &Colors, depth: Option<&Plane>, flip_y: bool) -> i32 {
     let result = current(|c| {
         let ready = generations(&c.inputs).and_then(|generations| {
-            let run = match submit_bound(c, device, colors, depth, flip_y, true)? {
-                Flush::Streaming(run) => Ok(run),
-                Flush::Indirect(job) => job.start(),
+            // Tests let another thread wait for one job after the other.
+            let apart = super::audited();
+            let token = match submit_bound(c, device, colors, depth, flip_y, apart)? {
+                Flush::Streaming(run) => run,
                 Flush::Rejected(g31_abi::BUSY) => return Ok(RETRY),
                 Flush::Rejected(code) => return Ok(code),
-                Flush::Active { .. } => unreachable!("deferred pass exported a synchronous fence"),
-            };
-            let Ok(token) = run else {
-                for q in generations {
-                    q.mark_failed();
+                Flush::Active {
+                    fence,
+                    write,
+                    held,
+                    _reads,
+                } => {
+                    let (token, done) = running::Running::pair_completion();
+                    fence.on_complete(move |ok| {
+                        drop(_reads);
+                        if ok {
+                            for lease in write.into_iter().chain(held) {
+                                lease.complete();
+                            }
+                        } else {
+                            drop((write, held));
+                        }
+                        done.complete(ok);
+                    });
+                    token
                 }
-                return Ok(fail(c));
             };
             c.inputs.flight = Some(Flight { token, generations });
             Ok(PENDING)
@@ -584,21 +592,6 @@ impl Layout {
         Ok(state)
     }
 
-    fn list_raster(
-        &self,
-        packet: &Packet,
-        height: u32,
-        samples: u32,
-        precomputed: Option<&g31_linux::RasterState>,
-    ) -> Result<g31_linux::RasterState> {
-        // Captured coverage applies only to user draws. Internal clears and
-        // preloads have their own state. Worker rasters are already resolved.
-        match precomputed {
-            Some(state) => Ok(*state),
-            None => self.raster(packet, height, samples),
-        }
-    }
-
     // Bind each captured program, uniform bank, texture and raster state
     // once. The Linux list writer consumes the already assembled slices
     // directly and validates all columns, including the last instance.
@@ -610,18 +603,14 @@ impl Layout {
         clear: [u8; 4],
         packets: &'a [Packet],
         images: &'a [Option<Prepared>],
+        rasters: &'a Rasters,
     ) -> Result<Option<g31_linux::PreparedLists<'a>>> {
-        self.lists_with_preload(
-            size,
-            stride,
-            0,
-            clear,
-            packets,
-            &[],
-            images,
-            None,
-            Preload::default(),
-        )
+        let images = ImageList::Slice(images);
+        let draws = self.list_draws(size, packets, &[], images, rasters, Preload::default())?;
+        let Some(draws) = draws else {
+            return Ok(None);
+        };
+        self.lists_of(size, stride, clear, &draws)
     }
 
     pub(super) fn prepare_clears(
@@ -679,28 +668,78 @@ impl<'a> ImageList<'a> {
 }
 
 impl Layout {
-    /// Optional fullscreen preload quads prepended before user draws (and
-    /// inline scissored/masked clear quads interleaved at their packet index)
-    /// so `ColorLoad::Keep`, depth-restore, and mid-pass clear passes stay packed.
+    /// A packet as one draw with all of its vertices. None if another job has
+    /// to make them.
+    fn list_draw<'a>(
+        &self,
+        packet: &'a Packet,
+        state: &'a g31_linux::RasterState,
+        image: Option<&'a g31_linux::SampledImage>,
+        size: [u32; 2],
+    ) -> Result<Option<g31_linux::ListDraw<'a>>> {
+        let program = &packet.state.program;
+        let uniforms = &packet.state.values;
+        if let Some(gm) = &packet.general_mesh {
+            return Ok(Some(g31_linux::ListDraw::GeneralMesh {
+                mesh: &gm.mesh,
+                program,
+                uniforms,
+                texture: image,
+                state: state.into(),
+            }));
+        }
+        let (mut state, external) = polygon::state_for(packet, *state, 0, 0, size, self.has_depth)?;
+        if external {
+            return Ok(None);
+        }
+        state.uv = None;
+        state.colors = None;
+        state.position_z = None;
+        if let Some(indexed) = &packet.indexed {
+            if image.is_some() {
+                return Err(INVALID_OPERATION);
+            }
+            return Ok(Some(g31_linux::ListDraw::Indexed {
+                mesh: &indexed.mesh,
+                program,
+                uniforms,
+                state: state.into(),
+            }));
+        }
+        Ok(Some(g31_linux::ListDraw::Arrays(
+            g31_linux::TriangleArrays {
+                program,
+                uniforms,
+                texture: image,
+                state: state.into(),
+                per_instance: packet.per_instance,
+                points: &packet.vertices,
+                z: packet.position_z.as_deref(),
+                uv: packet.uv.as_deref(),
+                colors: packet.colors.as_deref(),
+                extra: packet.extra.as_deref(),
+            },
+        )))
+    }
+
+    /// All draws of a pass with a single target, in order. Optional fullscreen
+    /// preload quads come before those of the program, and clears of a part or
+    /// with a mask between them, so that `ColorLoad::Keep`, depth-restore and
+    /// mid-pass clear passes stay packed.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn with_list_draws<'a, T>(
+    pub(super) fn list_draws<'a>(
         &self,
         size: [u32; 2],
-        samples: u32,
         packets: &'a [Packet],
         clear_ops: &'a [PreparedClear],
         images: ImageList<'a>,
-        precomputed: Option<&[g31_linux::RasterState]>,
+        rasters: &'a Rasters,
         preload: Preload<'a>,
-        f: impl FnOnce(&[g31_linux::ListDraw<'a>], bool) -> Result<Option<T>>,
-    ) -> Result<Option<T>> {
+    ) -> Result<Option<Vec<g31_linux::ListDraw<'a>>>> {
         let extra = usize::from(preload.color.is_some())
             + usize::from(preload.depth_only.is_some())
             + clear_ops.len();
-        if self.multi
-            || images.len() != packets.len()
-            || packets.len() + extra > g31_linux::MAX_PACKED_DRAWS
-        {
+        if self.multi || images.len() != packets.len() {
             return Err(INVALID_OPERATION);
         }
         const FULL_TRI_PTS: [[[f32; 2]; 3]; 1] = [[[-1., -1.], [3., -1.], [-1., 3.]]];
@@ -714,56 +753,45 @@ impl Layout {
             [[1., 0.], [1., 1.], [0., 1.]],
         ];
         type TriSlice = &'static [[[f32; 2]; 3]];
-        let (full_pts, full_uv, full_n): (TriSlice, TriSlice, usize) =
-            if cfg!(any(test, debug_assertions)) {
-                (&FULL_QUAD_PTS, &FULL_QUAD_UV, 2)
-            } else {
-                (&FULL_TRI_PTS, &FULL_TRI_UV, 1)
-            };
-        const INLINE_DRAWS: usize = 16;
-        let cap = packets.len() + extra;
-        let mut stack_arrays: [std::mem::MaybeUninit<g31_linux::ListDraw<'a>>; INLINE_DRAWS] =
-            [const { std::mem::MaybeUninit::uninit() }; INLINE_DRAWS];
-        let mut stack_len = 0usize;
-        let mut heap_arrays = Vec::new();
-        let use_stack = cap <= INLINE_DRAWS;
-        if !use_stack {
-            heap_arrays
-                .try_reserve_exact(cap)
-                .map_err(|_| OUT_OF_MEMORY)?;
-        }
-        macro_rules! push_draw {
-            ($draw:expr) => {
-                if use_stack {
-                    stack_arrays[stack_len].write($draw);
-                    stack_len += 1;
-                } else {
-                    heap_arrays.push($draw);
-                }
-            };
-        }
-        if let Some(color_view) = preload.color {
-            let (points, uv) = preload
-                .color_geometry
-                .map_or((full_pts as &[_], full_uv as &[_]), |g| {
-                    (&g.points[..], &g.uv[..])
-                });
-            let program = g31_linux::color_preload_program().map_err(|_| INVALID_OPERATION)?;
-            push_draw!(g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
+        let (full_pts, full_uv): (TriSlice, TriSlice) = if cfg!(any(test, debug_assertions)) {
+            (&FULL_QUAD_PTS, &FULL_QUAD_UV)
+        } else {
+            (&FULL_TRI_PTS, &FULL_TRI_UV)
+        };
+        let cover = |program: &'a g31_compiler::graphics::Program,
+                     uniforms: &'a [f32],
+                     texture: Option<&'a g31_linux::SampledImage>,
+                     state: g31_linux::RasterState| {
+            g31_linux::TriangleArrays {
                 program,
-                uniforms: &[],
-                texture: Some(color_view),
-                state: g31_linux::RasterState {
-                    scissor: preload.color_scissor,
-                    ..Default::default()
-                },
-                per_instance: points.len(),
-                points,
+                uniforms,
+                texture,
+                state: state.into(),
+                per_instance: full_pts.len(),
+                points: full_pts,
                 z: None,
-                uv: Some(uv),
+                uv: texture.map(|_| full_uv),
                 colors: None,
                 extra: None,
-            }));
+            }
+        };
+        let mut draws = Vec::new();
+        draws
+            .try_reserve_exact(packets.len() + extra)
+            .map_err(|_| OUT_OF_MEMORY)?;
+        if let Some(color_view) = preload.color {
+            let program = g31_linux::color_preload_program().map_err(|_| INVALID_OPERATION)?;
+            let state = g31_linux::RasterState {
+                scissor: preload.color_scissor,
+                ..Default::default()
+            };
+            let mut draw = cover(program, &[], Some(color_view), state);
+            if let Some(geometry) = preload.color_geometry {
+                draw.points = &geometry.points;
+                draw.uv = Some(&geometry.uv);
+                draw.per_instance = geometry.points.len();
+            }
+            draws.push(g31_linux::ListDraw::Arrays(draw));
         }
         if let Some(depth_view) = preload.depth_only {
             let depth_scissor = if preload.depth_full {
@@ -771,172 +799,104 @@ impl Layout {
             } else if cfg!(any(test, debug_assertions)) {
                 None
             } else {
-                depth_read_bbox(size, self, packets, precomputed)
+                depth_read_bbox(size, packets, rasters)
             };
             if depth_scissor != Some([0, 0, 0, 0]) {
                 let (program, state) = if preload.depth_full {
                     (
-                        g31_linux::depth_restore_program().map_err(|_| INVALID_OPERATION)?,
-                        g31_linux::RasterState {
-                            scissor: depth_scissor,
-                            ..g31_linux::RasterState::depth_restore()
-                        },
+                        g31_linux::depth_restore_program(),
+                        g31_linux::RasterState::depth_restore(),
                     )
                 } else {
                     (
-                        g31_linux::depth_only_restore_program().map_err(|_| INVALID_OPERATION)?,
-                        g31_linux::RasterState {
-                            scissor: depth_scissor,
-                            ..g31_linux::RasterState::depth_only_restore()
-                        },
+                        g31_linux::depth_only_restore_program(),
+                        g31_linux::RasterState::depth_only_restore(),
                     )
                 };
-                push_draw!(g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
-                    program,
-                    uniforms: &[],
-                    texture: Some(depth_view),
-                    state,
-                    per_instance: full_n,
-                    points: full_pts,
-                    z: None,
-                    uv: Some(full_uv),
-                    colors: None,
-                    extra: None,
-                }));
+                let program = program.map_err(|_| INVALID_OPERATION)?;
+                let state = g31_linux::RasterState {
+                    scissor: depth_scissor,
+                    ..state
+                };
+                let draw = cover(program, &[], Some(depth_view), state);
+                draws.push(g31_linux::ListDraw::Arrays(draw));
             }
         }
-        let clear_program = if clear_ops.is_empty() {
-            None
-        } else {
-            Some(g31_linux::clear_quad_program().map_err(|_| INVALID_OPERATION)?)
-        };
-        let mut clear_cursor = 0usize;
-        for (idx, packet) in packets.iter().enumerate() {
-            let image = images.get(idx);
-            while let Some(c) = clear_ops.get(clear_cursor) {
-                if c.index != idx {
-                    break;
-                }
-                push_draw!(g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
-                    program: clear_program.unwrap(),
-                    uniforms: &c.rgba,
-                    texture: None,
-                    state: c.state,
-                    per_instance: full_n,
-                    points: full_pts,
-                    z: None,
-                    uv: None,
-                    colors: None,
-                    extra: None,
-                }));
-                clear_cursor += 1;
+        let mut clears = clear_ops.iter().peekable();
+        for idx in 0..=packets.len() {
+            while let Some(c) = clears.next_if(|c| c.index == idx) {
+                let program = g31_linux::clear_quad_program().map_err(|_| INVALID_OPERATION)?;
+                let draw = cover(program, &c.rgba, None, c.state);
+                draws.push(g31_linux::ListDraw::Arrays(draw));
             }
-            let mut state =
-                self.list_raster(packet, size[1], samples, precomputed.map(|rs| &rs[idx]))?;
-            if let Some(gm) = &packet.general_mesh {
-                state.uv = None;
-                state.colors = None;
-                state.position_z = None;
-                push_draw!(g31_linux::ListDraw::GeneralMesh {
-                    mesh: &gm.mesh,
-                    program: &packet.state.program,
-                    uniforms: &packet.state.values,
-                    texture: image,
-                    state,
-                });
-                continue;
-            }
-            let (mut state, external) =
-                polygon::state_for(packet, state, 0, 0, size, self.has_depth)?;
-            if external {
+            let Some(packet) = packets.get(idx) else {
+                break;
+            };
+            let state = rasters.get(idx);
+            let Some(draw) = self.list_draw(packet, state, images.get(idx), size)? else {
                 return Ok(None);
-            }
-            state.uv = None;
-            state.colors = None;
-            state.position_z = None;
-            if let Some(indexed) = &packet.indexed {
-                if image.is_some() {
-                    return Err(INVALID_OPERATION);
-                }
-                push_draw!(g31_linux::ListDraw::Indexed {
-                    mesh: &indexed.mesh,
-                    program: &packet.state.program,
-                    uniforms: &packet.state.values,
-                    state,
-                });
-                continue;
-            }
-            push_draw!(g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
-                program: &packet.state.program,
-                uniforms: &packet.state.values,
-                texture: image,
-                state,
-                per_instance: packet.per_instance,
-                points: &packet.vertices,
-                z: packet.position_z.as_deref(),
-                uv: packet.uv.as_deref(),
-                colors: packet.colors.as_deref(),
-                extra: packet.extra.as_deref(),
-            }));
+            };
+            draws.push(draw);
         }
-        for c in &clear_ops[clear_cursor..] {
-            push_draw!(g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
-                program: clear_program.unwrap(),
-                uniforms: &c.rgba,
-                texture: None,
-                state: c.state,
-                per_instance: full_n,
-                points: full_pts,
-                z: None,
-                uv: None,
-                colors: None,
-                extra: None,
-            }));
-        }
-        let draws: &[g31_linux::ListDraw<'a>] = if use_stack {
-            // SAFETY: `ListDraw` is Copy (no Drop) and the first `stack_len` slots are initialized.
-            unsafe {
-                std::slice::from_raw_parts(
-                    stack_arrays.as_ptr().cast::<g31_linux::ListDraw<'a>>(),
-                    stack_len,
-                )
-            }
-        } else {
-            &heap_arrays
-        };
-        f(draws, self.attached)
+        Ok(Some(draws))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn lists_with_preload<'a>(
+    /// The draws and clears of a pass with several targets or samples. None if
+    /// some of them have to be drawn one primitive at a time.
+    pub(super) fn ops<'a>(
+        &self,
+        dst: &Plane,
+        packets: &'a [Packet],
+        clears: &[Clear],
+        images: ImageList<'a>,
+        rasters: &'a Rasters,
+    ) -> Result<Option<Vec<g31_linux::PassOp<'a>>>> {
+        let height = dst.size[1];
+        let mut ops = Vec::new();
+        ops.try_reserve_exact(packets.len() + clears.len())
+            .map_err(|_| OUT_OF_MEMORY)?;
+        let mut clears = clears.iter().peekable();
+        for idx in 0..=packets.len() {
+            while let Some((_, state, mask, color)) = clears.next_if(|c| c.0 == idx) {
+                ops.push(g31_linux::PassOp::Clear {
+                    clear: state.rect_clear(height, self.flip_y, self.attached, *mask, *color)?,
+                    masks: state.masks(),
+                });
+            }
+            let Some(packet) = packets.get(idx) else {
+                break;
+            };
+            if packet.raster.passes() != 1 {
+                return Ok(None);
+            }
+            let state = rasters.get(idx);
+            let Some(draw) = self.list_draw(packet, state, images.get(idx), dst.size)? else {
+                return Ok(None);
+            };
+            ops.push(g31_linux::PassOp::Draw {
+                draw,
+                blend: packet.blends(),
+                masks: packet.raster.masks(),
+            });
+        }
+        Ok(Some(ops))
+    }
+
+    /// Lists for the general path, if it can draw all of them.
+    pub(super) fn lists_of<'a>(
         &self,
         size: [u32; 2],
         stride: u32,
-        samples: u32,
         clear: [u8; 4],
-        packets: &'a [Packet],
-        clear_ops: &'a [PreparedClear],
-        images: &'a [Option<Prepared>],
-        precomputed: Option<&[g31_linux::RasterState]>,
-        preload: Preload<'a>,
+        draws: &[g31_linux::ListDraw<'a>],
     ) -> Result<Option<g31_linux::PreparedLists<'a>>> {
-        self.with_list_draws(
-            size,
-            samples,
-            packets,
-            clear_ops,
-            ImageList::Slice(images),
-            precomputed,
-            preload,
-            |draws, attached| {
-                g31_linux::PreparedLists::prepare_draws(size, stride, clear, draws, attached)
-                    .map_err(|e| {
-                        if e.kind() == io::ErrorKind::OutOfMemory {
-                            OUT_OF_MEMORY
-                        } else {
-                            INVALID_OPERATION
-                        }
-                    })
+        g31_linux::PreparedLists::prepare_draws(size, stride, clear, draws, self.attached).map_err(
+            |e| {
+                if e.kind() == io::ErrorKind::OutOfMemory {
+                    OUT_OF_MEMORY
+                } else {
+                    INVALID_OPERATION
+                }
             },
         )
     }
@@ -946,7 +906,7 @@ impl Layout {
         dst: &Plane,
         packets: &'a [Packet],
         clears: &[Clear],
-        images: &'a [Option<Prepared>],
+        images: ImageList<'a>,
         expanded: &'a polygon::Prepared,
     ) -> Result<Commands<'a>> {
         let Self {
@@ -957,6 +917,10 @@ impl Layout {
             operations,
             ..
         } = *self;
+        // Each primitive becomes a command of its own.
+        if operations > MAX_TRIANGLES {
+            return Err(OUT_OF_MEMORY);
+        }
         let height = dst.size[1];
         let mut ops = Vec::new();
         let mut mrt = Vec::new();
@@ -967,12 +931,7 @@ impl Layout {
         }
         .map_err(|_| OUT_OF_MEMORY)?;
         let mut clears = clears.iter().peekable();
-        for (index, image) in images
-            .iter()
-            .map(|prepared| prepared.as_ref().map(|p| &p.image))
-            .chain(std::iter::once(None))
-            .enumerate()
-        {
+        for index in 0..=images.len() {
             while clears.peek().is_some_and(|v| v.0 == index) {
                 let Some((_, state, mask, color)) = clears.next() else {
                     break;
@@ -990,6 +949,7 @@ impl Layout {
             let Some(packet) = packets.get(index) else {
                 break;
             };
+            let image = images.get(index);
             let state = self.raster(packet, height, dst.samples)?;
             let extra = packet.fallback_extra()?;
             for v in 0..packet.primitives() {
@@ -1109,7 +1069,7 @@ impl Batch {
                 dst,
                 &self.packets,
                 &self.clears,
-                &self.images,
+                ImageList::Slice(&self.images),
                 &self.expanded,
             )
             .map_err(invalid)?;
@@ -1231,7 +1191,7 @@ impl Submission {
             cursor: Default::default(),
             raster: false,
         };
-        let (token, finish) = gpu_draw::Running::pair();
+        let (token, finish) = running::Running::pair();
         let accepted = permit.start(
             TIMEOUT,
             move |prior| stream.step(prior),
@@ -1293,7 +1253,7 @@ mod tests {
     }
 
     fn start() -> impl FnOnce(bool) + Send + 'static {
-        let (token, notify) = gpu_draw::Running::mock();
+        let (token, notify) = running::Running::mock();
         current(|c| {
             let generations = generations(&c.inputs)?;
             assert_eq!(generations.len(), 1);
@@ -1349,18 +1309,18 @@ mod tests {
                 has_stencil: false,
                 operations: 2,
             };
-            let [a, b] = c.inputs.pending.as_slice() else {
-                panic!()
-            };
-            let first = layout.list_raster(a, 96, 4, None)?;
-            let second = layout.list_raster(b, 96, 4, None)?;
+            let mut rasters = Rasters::new(&layout, &c.inputs.pending, 96, 4)?;
+            rasters.repeat();
+            let [first, second, third] = [0, 1, 2].map(|i| rasters.get(i));
             assert_eq!((first.sample_mask, first.alpha_to_coverage), (5, false));
             assert_eq!((second.sample_mask, second.alpha_to_coverage), (10, true));
-            assert_eq!(layout.list_raster(a, 96, 0, Some(&second))?, second);
-            assert_eq!(
-                layout.list_raster(b, 96, 0, None)?,
-                layout.raster(b, 96, 0)?
-            );
+            assert!(std::ptr::eq(second, third));
+            let mut more = Rasters::new(&layout, &c.inputs.pending[..1], 96, 0)?;
+            let alone = *more.get(0);
+            assert_eq!(alone, layout.raster(&c.inputs.pending[0], 96, 0)?);
+            let second = *second;
+            rasters.append(&mut more);
+            assert_eq!([2, 3].map(|i| *rasters.get(i)), [second, alone]);
             Ok(true)
         }));
     }

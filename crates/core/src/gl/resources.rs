@@ -55,7 +55,7 @@ impl<'a> Interface<'a> {
             .flatten()
             .enumerate()
             .map(|(index, b)| Variable {
-                name: &b.name,
+                name: (&b.name).into(),
                 ty: 0,
                 index,
             });
@@ -68,7 +68,7 @@ impl<'a> Interface<'a> {
             .into_iter()
             .flat_map(|p| p.indexed_targets())
             .map(|(slot, _, name)| Variable {
-                name,
+                name: name.into(),
                 ty: 0x8b52,
                 index: usize::from(slot),
             });
@@ -81,12 +81,12 @@ impl<'a> Interface<'a> {
             })
             .and_then(|(block, member, ty)| match self.kind {
                 BLOCK => Some(Variable {
-                    name: block,
+                    name: block.into(),
                     ty: 0,
                     index: 0,
                 }),
                 MEMBER => Some(Variable {
-                    name: member,
+                    name: member.into(),
                     ty,
                     index: 0,
                 }),
@@ -98,7 +98,7 @@ impl<'a> Interface<'a> {
             .flat_map(super::feedback_program::varyings)
             .enumerate()
             .map(|(index, v)| Variable {
-                name: &v.name,
+                name: (&v.name).into(),
                 ty: super::feedback_program::ty(v),
                 index,
             });
@@ -305,7 +305,7 @@ unsafe extern "C" fn resource_name(
         if kind == ATOMIC {
             return Err(INVALID_ENUM);
         }
-        string_output(list.resource(index)?.name, size, len, out)
+        string_output(&list.resource(index)?.name, size, len, out)
     })
 }
 unsafe extern "C" fn resource_iv(

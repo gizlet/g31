@@ -315,9 +315,8 @@ impl Deferred {
         if work.pending.capacity() < 128 && plen < 128 {
             let _ = work.pending.try_reserve(128 - plen);
         }
-        let rlen = work.rasters.len();
-        if work.rasters.capacity() < 128 && rlen < 128 {
-            let _ = work.rasters.try_reserve(128 - rlen);
+        if work.rasters.capacity() < 128 && plen < 128 {
+            let _ = work.rasters.try_reserve(128 - plen);
         }
         work.worker_slot.finish(WorkerState::Parked);
         self.set_segment(Segment {
@@ -359,7 +358,6 @@ impl Retained {
         incoming_jobs: usize,
         incoming_shader_bytes: usize,
         incoming_large_shader: bool,
-        rasters: &[g31_linux::RasterState],
     ) -> bool {
         let w = &mut self.work;
         let ops = w.layout.operations + layout.operations;
@@ -398,7 +396,7 @@ impl Retained {
             }
         }
         w.pending.try_reserve(c.inputs.pending.len()).is_ok()
-            && w.rasters.try_reserve(rasters.len()).is_ok()
+            && w.rasters.try_reserve(c.inputs.pending.len())
     }
 
     fn commit_append(
@@ -408,7 +406,7 @@ impl Retained {
         incoming_jobs: usize,
         incoming_shader_bytes: usize,
         incoming_large_shader: bool,
-        rasters: &mut Vec<g31_linux::RasterState>,
+        rasters: &mut stream::Rasters,
     ) {
         let w = &mut self.work;
         if let Some((base_longest, base_total)) = &mut self.band_stats {
@@ -637,7 +635,7 @@ fn attach_incoming_reads(
 pub(super) fn resume(
     c: &mut Binding,
     incoming: Incoming<'_>,
-    rasters: &mut Vec<g31_linux::RasterState>,
+    rasters: &mut stream::Rasters,
 ) -> std::io::Result<bool> {
     let Some(mut s) = c.inputs.detached.1.take_segment() else {
         return Ok(false);
@@ -708,7 +706,7 @@ pub(super) fn resume(
                 || color.work.elide_zs != elide_zs
                 || !same_plane(&color.work.dst, dst)
                 || !color.knows_waits(c)
-                || !color.can_append(c, layout, jobs, shader_bytes, any_large_shader, rasters)
+                || !color.can_append(c, layout, jobs, shader_bytes, any_large_shader)
             {
                 s.launch()?;
                 return Ok(false);
@@ -759,7 +757,7 @@ pub(super) fn resume(
         && (!s.main.work.depth_only_restore || !any_writes_zs_or_stencil);
     if compatible
         && s.main
-            .can_append(c, layout, jobs, shader_bytes, any_large_shader, rasters)
+            .can_append(c, layout, jobs, shader_bytes, any_large_shader)
     {
         let color_worker = s.color.as_ref().map(|col| col.work.worker_slot.clone());
         let attached = match attach_incoming_reads(

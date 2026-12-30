@@ -114,15 +114,6 @@ mod tests {
         [1., 0.75, 0., 0.5],
         [1., 1., -0.5, 2.],
     ];
-    const LAYOUT: Layout = Layout {
-        multi: false,
-        opaque: false,
-        flip_y: false,
-        attached: true,
-        has_depth: false,
-        has_stencil: false,
-        operations: 1,
-    };
 
     fn mesh(count: usize, last_w: f32) -> indexed::GeneralCapture {
         let (_, offset, len) = GeneralMesh::staged_layout(4, count * 3, 1).unwrap();
@@ -140,7 +131,7 @@ mod tests {
         {
             *dst = id.to_le_bytes();
         }
-        let mut first = [[[0.; 4]; 3]; 8];
+        let mut first = g31_linux::Corners::default();
         first[0] = TRI;
         let mesh = GeneralMesh::new(4, 1, count * 3, staged, first, true).unwrap();
         indexed::GeneralCapture::new(Arc::new(mesh))
@@ -160,7 +151,7 @@ mod tests {
             let packet = &mut c.inputs.pending[0];
             assert!(packet.state.program.tile_position().is_some());
             let bounds = |p: &Packet, rs| {
-                pass_tile_bounds([129, 97], &LAYOUT, std::slice::from_ref(p), Some(&[rs]))
+                pass_tile_bounds([129, 97], std::slice::from_ref(p), &Rasters::one(rs))
             };
             let expected = Some(([96, 64, 33, 33], [6, 4, 8, 6]));
             assert_eq!(bounds(packet, RasterState::default()), expected);

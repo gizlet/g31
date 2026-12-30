@@ -171,9 +171,11 @@ fn combine_defaults(raw: &mut Program, api: &mut Program) -> Result<()> {
         api.uniforms.push(Uniform {
             name: owned(&u.name)?,
             components: u.components,
+            columns: u.columns,
             array_len: u.array_len,
             word: u.word,
             scalar: u.scalar,
+            initial: u.initial.clone(),
         });
     }
     Ok(())

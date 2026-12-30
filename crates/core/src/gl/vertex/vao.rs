@@ -2,10 +2,14 @@
 //! references are shared. Deleting a name detaches the *current* array,
 //! preserving every inactive VAO and every other context's storage pins.
 use super::*;
+pub(super) mod bindings;
 pub(super) mod conventional;
+mod direct;
+pub(super) use direct::{IndexRanges, Uploads};
 #[cfg(test)]
 mod gather;
 mod indexed;
+use indexed::{XyPair, gl_attr_to_raw_fmt, min_max_u16_le};
 mod integer;
 
 const MAX: usize = super::MAX_ATTRIBS;
@@ -72,6 +76,7 @@ pub(super) struct Array {
     pub element: Option<Store>,
     pub attrs: [Attribute; MAX],
     pub conventional: HashMap<u32, Attribute>,
+    bindings: Option<Box<bindings::Bindings>>,
     mesh_cache: std::cell::RefCell<Option<indexed::CachedMesh>>,
     general_mesh_cache: std::cell::RefCell<indexed::GeneralMeshCache>,
     last_general_hit: std::cell::Cell<usize>,
@@ -79,6 +84,7 @@ pub(super) struct Array {
     next_remap: std::cell::Cell<usize>,
     last_dyn_remap: std::cell::Cell<(usize, u64, usize, usize, usize, i32)>,
     quad_ebo_cache: std::cell::RefCell<Option<indexed::CachedQuadEbo>>,
+    last: std::cell::RefCell<direct::Last>,
 }
 
 #[derive(Clone, Copy)]
@@ -116,13 +122,24 @@ impl Value {
             Self::Unsigned(v) => v.map(|x| x as i32),
         }
     }
-}
-
-pub(super) struct Indirect<'a> {
-    pub vertices: &'a Store,
-    pub offset: usize,
-    pub stride: u32,
-    pub indices: Option<&'a Store>,
+    /// The words that an attribute of integers has.
+    fn words(self) -> [u32; 4] {
+        match self {
+            Self::Initial => [0, 0, 0, 1],
+            Self::Float(v) => v.map(f32::to_bits),
+            Self::Signed(v) => v.map(|x| x as u32),
+            Self::Unsigned(v) => v,
+        }
+    }
+    /// The same bits in the lanes of floats, for a mesh that does not depend
+    /// on the types of a shader. None if a float is not finite.
+    fn lanes(self) -> Option<[f32; 4]> {
+        match self {
+            Self::Initial => Some(self.floats()),
+            Self::Float(v) => v.iter().all(|v| v.is_finite()).then_some(v),
+            Self::Signed(_) | Self::Unsigned(_) => Some(self.words().map(f32::from_bits)),
+        }
+    }
 }
 
 pub(super) struct Arrays {
@@ -160,13 +177,17 @@ impl Arrays {
             .ok_or(INVALID_OPERATION)
     }
     pub fn active_mut(&mut self) -> Result<&mut Array> {
-        if self.bound == 0 {
-            return Ok(&mut self.zero);
-        }
-        self.named
-            .get_mut(&self.bound)
-            .and_then(Option::as_mut)
-            .ok_or(INVALID_OPERATION)
+        let array = if self.bound == 0 {
+            &mut self.zero
+        } else {
+            self.named
+                .get_mut(&self.bound)
+                .and_then(Option::as_mut)
+                .ok_or(INVALID_OPERATION)?
+        };
+        // Its attributes can change.
+        array.last.get_mut().forget();
+        Ok(array)
     }
     fn unmapped_attributes(&self) -> Result<&Array> {
         let array = self.active()?;
@@ -187,39 +208,20 @@ impl Arrays {
         }
         Ok(array)
     }
-    // An indirect call cannot fall back to client memory, even for an
-    // enabled attribute that the current shader happens to omit.
-    pub(super) fn indirect(&self, indexed: bool) -> Result<Indirect<'_>> {
+    /// What indirect draws ask for beyond others: an array object of the
+    /// application, and a buffer for each array that it enables, even if the
+    /// shader omits it.
+    pub(super) fn validate_indirect(&self, indexed: bool) -> Result<()> {
         if self.bound == 0 {
             return Err(INVALID_OPERATION);
         }
-        let a = self.unmapped_attributes()?;
-        if a.attrs.iter().any(|v| v.enabled && v.buffer.is_none()) {
-            return Err(INVALID_OPERATION);
-        }
-        let p = &a.attrs[0];
-        if !p.enabled
-            || p.client
-            || p.integer
-            || p.size != 2
-            || p.ty != FLOAT
-            || p.divisor != 0
-            || p.stride > 2048
-            || !p.stride.is_multiple_of(4)
+        let array = self.unmapped_attributes()?;
+        if array.attrs.iter().any(|v| v.enabled && v.buffer.is_none())
+            || indexed && array.element.is_none()
         {
             return Err(INVALID_OPERATION);
         }
-        Ok(Indirect {
-            vertices: p.buffer.as_ref().ok_or(INVALID_OPERATION)?,
-            offset: p.offset,
-            // GL's traditional pointer call uses zero for tightly packed.
-            stride: if p.stride == 0 { 8 } else { p.stride as u32 },
-            indices: if indexed {
-                Some(a.element.as_ref().ok_or(INVALID_OPERATION)?)
-            } else {
-                None
-            },
-        })
+        Ok(())
     }
 
     pub(super) fn validate_empty_draw(&self, indexed: bool) -> Result<()> {
@@ -284,7 +286,7 @@ impl Arrays {
             let mut gpu_scratch = Vec::new();
             let (ov_idx, ov_base, use_scratch) = match bytes.resolve_range(lo, hi) {
                 Some((oi, base)) => (oi, base, false),
-                None if bytes.read_gpu_range(lo, hi, &mut gpu_scratch) => (None, lo, true),
+                None if bytes.read_ring(lo, hi, &mut gpu_scratch) => (None, lo, true),
                 None => {
                     bytes.flush_overlays();
                     (None, 0, false)
@@ -334,7 +336,7 @@ impl Arrays {
                 let mut gpu_scratch = Vec::new();
                 let (ov_idx, ov_base, use_scratch) = match bytes.resolve_range(lo, hi) {
                     Some((oi, base)) => (oi, base, false),
-                    None if bytes.read_gpu_range(lo, hi, &mut gpu_scratch) => (None, lo, true),
+                    None if bytes.read_ring(lo, hi, &mut gpu_scratch) => (None, lo, true),
                     None => {
                         bytes.flush_overlays();
                         (None, 0, false)
@@ -510,7 +512,7 @@ impl Arrays {
             if end > bytes.data.len() {
                 return Err(INVALID_OPERATION);
             }
-            let min_idx = if bytes.overlays.is_empty() {
+            let min_idx = if !bytes.has_overlays() {
                 0
             } else {
                 order.indices.iter().copied().min().unwrap_or(0)
@@ -519,9 +521,7 @@ impl Arrays {
             let mut gpu_scratch = Vec::new();
             let (ov_idx, ov_base, use_scratch) = match bytes.resolve_range(range_lo, end) {
                 Some((oi, base)) => (oi, base, false),
-                None if bytes.read_gpu_range(range_lo, end, &mut gpu_scratch) => {
-                    (None, range_lo, true)
-                }
+                None if bytes.read_ring(range_lo, end, &mut gpu_scratch) => (None, range_lo, true),
                 None => {
                     bytes.flush_overlays();
                     (None, 0, false)
@@ -678,7 +678,7 @@ impl Arrays {
         let mut use_scratch = false;
         let mut el_base = 0usize;
         if let Some(b) = bytes.as_mut()
-            && !b.overlays.is_empty()
+            && b.has_overlays()
         {
             let range = (|| -> Option<(usize, usize, usize)> {
                 let word = scalar_bytes(attr.ty).ok()?;
@@ -735,7 +735,7 @@ impl Arrays {
                 }
                 None => {
                     if let Some((lo, hi, min_el)) = range
-                        && b.read_gpu_range(lo, hi, &mut gpu_scratch)
+                        && b.read_ring(lo, hi, &mut gpu_scratch)
                     {
                         adj_attr = Some(attr.with_offset(0));
                         el_base = min_el;
@@ -1144,7 +1144,7 @@ impl VertexOrder {
                 }
                 match b.resolve_range(at, end) {
                     Some((oi, base)) => (oi, at - base),
-                    None if b.read_gpu_range(at, end, &mut gpu_scratch) => {
+                    None if b.read_ring(at, end, &mut gpu_scratch) => {
                         use_scratch = true;
                         (None, 0)
                     }
@@ -1237,7 +1237,7 @@ unsafe extern "C" fn generate_vao(n: i32, out: *mut u32) {
     })
 }
 extern "C" fn bind(name: u32) {
-    command(|c| {
+    vertices(|c| {
         let arrays = &mut c.inputs.vaos;
         if name != 0 {
             arrays
@@ -1287,7 +1287,7 @@ fn location(index: u32) -> Result<usize> {
 }
 
 pub(super) fn enable(index: u32, value: bool) {
-    command(|c| {
+    vertices(|c| {
         let i = location(index)?;
         if c.inputs.vaos.bound == 0 {
             if c.client != Client::Es && !c.compatibility {
@@ -1301,10 +1301,14 @@ pub(super) fn enable(index: u32, value: bool) {
     })
 }
 extern "C" fn divisor(index: u32, n: u32) {
-    command(|c| {
+    vertices(|c| {
         let i = location(index)?;
         require(c)?;
-        c.inputs.vaos.active_mut()?.attrs[i].divisor = n;
+        let array = c.inputs.vaos.active_mut()?;
+        array.attrs[i].divisor = n;
+        if array.bindings.is_some() {
+            array.own_binding(i, false);
+        }
         Ok(())
     })
 }
@@ -1351,7 +1355,7 @@ impl Format {
 }
 
 pub(super) fn set(index: u32, format: Format, stride: i32, offset: usize) {
-    command(|c| {
+    vertices(|c| {
         let index = location(index)?;
         if stride < 0 {
             return Err(INVALID_VALUE);
@@ -1368,7 +1372,8 @@ pub(super) fn set(index: u32, format: Format, stride: i32, offset: usize) {
             return Err(INVALID_OPERATION);
         }
         let array_ref = &c.inputs.array;
-        let attr = &mut c.inputs.vaos.active_mut()?.attrs[index];
+        let array = c.inputs.vaos.active_mut()?;
+        let attr = &mut array.attrs[index];
         let Format {
             size,
             ty,
@@ -1382,6 +1387,7 @@ pub(super) fn set(index: u32, format: Format, stride: i32, offset: usize) {
             _ => false,
         };
         if same_buf
+            && array.bindings.is_none()
             && attr.client == client
             && attr.offset == offset
             && attr.size == size
@@ -1402,6 +1408,9 @@ pub(super) fn set(index: u32, format: Format, stride: i32, offset: usize) {
         attr.normalized = normalized;
         attr.integer = integer;
         attr.stride = stride;
+        if array.bindings.is_some() {
+            array.own_binding(index, true);
+        }
         Ok(())
     })
 }
@@ -1594,7 +1603,7 @@ fn set_current(c: &mut Binding, index: usize, value: Value) -> Result<()> {
     }
 }
 fn change(index: u32, value: Value) {
-    current(|c| set_current(c, location(index)?, value))
+    within(|c| set_current(c, location(index)?, value))
 }
 
 extern "C" fn attrib1(index: u32, x: f32) {
@@ -1610,14 +1619,14 @@ extern "C" fn attrib4(index: u32, x: f32, y: f32, z: f32, w: f32) {
     change(index, Value::Float([x, y, z, w]))
 }
 extern "C" fn attrib_i(index: u32, x: i32, y: i32, z: i32, w: i32) {
-    current(|c| set_current(c, location(index)?, Value::Signed([x, y, z, w])))
+    within(|c| set_current(c, location(index)?, Value::Signed([x, y, z, w])))
 }
 extern "C" fn attrib_u(index: u32, x: u32, y: u32, z: u32, w: u32) {
-    current(|c| set_current(c, location(index)?, Value::Unsigned([x, y, z, w])))
+    within(|c| set_current(c, location(index)?, Value::Unsigned([x, y, z, w])))
 }
 
 unsafe extern "C" fn attrib_vec<const N: usize>(index: u32, src: *const f32) {
-    current(|c| {
+    within(|c| {
         let index = location(index)?;
         if src.is_null() {
             return Err(INVALID_VALUE);
@@ -1638,8 +1647,10 @@ fn value(c: &Binding, index: u32, key: u32) -> Result<(Value, usize)> {
         return Ok((c.inputs.vaos.values[i], 4));
     }
     require(c)?;
-    let a = &c.inputs.vaos.active()?.attrs[i];
+    let array = c.inputs.vaos.active()?;
+    let a = &array.attrs[i];
     let n = match key {
+        _ if let Some(n) = bindings::attribute(array, i, key) => n,
         0x8622 => a.enabled as i32,
         0x8623 => a.size,
         0x8624 => a.stride as i32,
@@ -1741,7 +1752,14 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glVertexAttrib4fv" => attrib_vec::<4> as _,
         b"glVertexAttribI4i" => attrib_i as _,
         b"glVertexAttribI4ui" => attrib_u as _,
-        _ => integer::lookup(name),
+        _ => {
+            let f = bindings::lookup(name);
+            if f.is_null() {
+                integer::lookup(name)
+            } else {
+                f
+            }
+        }
     }
 }
 

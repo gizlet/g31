@@ -38,6 +38,11 @@ struct Query {
 }
 
 impl Queries {
+    /// Whether nothing has to count primitives. Passes count samples by
+    /// themselves.
+    pub(super) fn only_samples(&self) -> bool {
+        self.active[..occlusion::SLOT] == [0; occlusion::SLOT]
+    }
     pub(super) fn can_detach(&self) -> bool {
         self.active == [0; 4] && self.occlusion().is_none()
     }

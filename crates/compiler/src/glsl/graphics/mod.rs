@@ -14,21 +14,25 @@ mod loops;
 mod math;
 mod opt;
 mod size;
-use g31_bifrost::texel::Class;
+use g31_bifrost::texel::Class as TexelClass;
 mod spirv;
 mod spirv_glsl;
 mod targets;
+mod terms;
 pub use emit::{
-    AlphaTest, DrawParameters, FeedbackOutput, FeedbackProgram, FeedbackVarying, PolygonProgram,
-    Program, Uniform, UniformGuard, VsSpecUniform, clear_target, copy_target, depth_only_restore,
-    depth_only_restore_uv, depth_restore, depth_restore_uv, link, link_evaluation, link_geometry,
-    link_with_broadcast, link_with_clip_distances, link_with_feedback, link_with_indexed_targets,
-    link_with_targets,
+    AlphaTest, Attribute, DrawParameters, FeedbackOutput, FeedbackProgram, FeedbackVarying,
+    PolygonProgram, Program, Uniform, UniformGuard, VsSpecUniform, clear_target, copy_target,
+    depth_only_restore, depth_only_restore_uv, depth_restore, depth_restore_uv, link,
+    link_evaluation, link_geometry, link_with_broadcast, link_with_clip_distances,
+    link_with_feedback, link_with_indexed_targets, link_with_targets,
 };
-pub use general::{NO_ATTRIBUTE, VERTEX_ID, compile_general_shader};
+pub use general::{
+    MAX_ATTRIBUTES, MAX_SAMPLERS, MAX_VARYINGS, NO_ATTRIBUTE, TEXTURE_SIZE, VERTEX_ID,
+    compile_general_shader,
+};
 pub use spirv::{link_spirv, link_spirv_with_draw_parameters};
 pub use spirv_glsl::{
-    SpirvProgram, SpirvSampler, SpirvTextureSize, SpirvUniformCopy, VERTEX_INDEX,
+    PUSH_SET, SpirvProgram, SpirvSampler, SpirvTextureSize, SpirvUniformCopy, VERTEX_INDEX,
     link_spirv_general,
 };
 use targets::{Builtin, Outputs};
@@ -37,6 +41,40 @@ use super::{MAX_DEPTH, MAX_NODES, Parser, Result, error, lex, reserve};
 use crate::{Expr, Type};
 
 const MAX_NAMES: usize = 256;
+
+/// What the bits of a value mean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    Float,
+    Sint,
+    Uint,
+    /// One of the floating-point numbers 0 and 1. Only the general front end
+    /// tells booleans from other numbers.
+    Bool,
+    /// The number of a sampler, which is always constant.
+    Sampler(SamplerKind),
+}
+impl Class {
+    /// The type of the nodes of such a value.
+    fn node(self) -> Type {
+        match self {
+            Self::Float | Self::Bool => Type::F32,
+            Self::Sint | Self::Uint | Self::Sampler(_) => Type::U32,
+        }
+    }
+    fn is_integer(self) -> bool {
+        matches!(self, Self::Sint | Self::Uint)
+    }
+}
+impl From<TexelClass> for Class {
+    fn from(class: TexelClass) -> Self {
+        match class {
+            TexelClass::Float => Self::Float,
+            TexelClass::Sint => Self::Sint,
+            TexelClass::Uint => Self::Uint,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -78,26 +116,63 @@ struct Value {
     // four scalar nodes, so length alone cannot describe an operand.
     columns: usize,
     struct_id: Option<u16>,
+    // Number of elements, or 0 for a value that is not an array.
+    array: usize,
 }
 
+/// Scalars that one value can have.
+const MAX_LANES: usize = 32;
+
 impl Value {
+    fn boolean(i: usize) -> Self {
+        Self {
+            class: Class::Bool,
+            ..Self::single(i)
+        }
+    }
     fn floats(len: usize, columns: usize) -> Self {
         Self {
             class: Class::Float,
-            idx: [0; 32],
+            idx: [0; MAX_LANES],
             len,
             columns,
             struct_id: None,
+            array: 0,
         }
     }
     fn single(i: usize) -> Self {
         Self {
             class: Class::Float,
-            idx: [i; 32],
+            idx: [i; MAX_LANES],
             len: 1,
             columns: 1,
             struct_id: None,
+            array: 0,
         }
+    }
+    /// A value of the type, without its scalars.
+    fn of(ty: general::Ty) -> Self {
+        Self {
+            class: ty.class,
+            struct_id: ty.struct_id,
+            array: ty.array,
+            ..Self::floats(ty.lanes(), ty.columns)
+        }
+    }
+    fn ty(&self) -> general::Ty {
+        general::Ty {
+            class: self.class,
+            width: self.len / self.array.max(1),
+            columns: self.columns,
+            struct_id: self.struct_id,
+            array: self.array,
+        }
+    }
+    /// The part of type `ty` that starts at scalar `first`.
+    fn part(&self, first: usize, ty: general::Ty) -> Self {
+        let mut part = Self::of(ty);
+        part.idx[..part.len].copy_from_slice(&self.idx[first..first + part.len]);
+        part
     }
     fn component(self, lane: usize) -> usize {
         self.idx[if self.len == 1 { 0 } else { lane }]
@@ -219,7 +294,7 @@ pub struct Shader<'a> {
     sampler: Option<&'a str>,
     second_sampler: Option<&'a str>,
     lookups: Vec<lookups::Lookup>,
-    buffer_sampler: Option<Class>,
+    buffer_sampler: Option<TexelClass>,
     fetch: Option<Fetch>,
     sampled_binding: Option<(u32, u32)>,
     uv: Option<Decl<'a>>,
@@ -230,12 +305,12 @@ pub struct Shader<'a> {
     clip: [Option<usize>; 8],
     clip_count: u8,
     general: bool,
-    general_attrs: Vec<(Decl<'a>, Option<u8>)>,
-    general_varyings_in: Vec<(Decl<'a>, Class)>,
-    general_varyings_out: Vec<(Decl<'a>, Class, Option<Value>)>,
-    general_samplers: Vec<(&'a str, SamplerKind)>,
+    general_attrs: Vec<general::Attribute<'a>>,
+    general_varyings_in: Vec<general::Varying<'a>>,
+    general_varyings_out: Vec<general::Varying<'a>>,
+    general_samplers: Vec<(std::borrow::Cow<'a, str>, SamplerKind)>,
     general_uniforms: Vec<general::GeneralUniform<'a>>,
-    general_ubo_members: Vec<blocks::GeneralMember>,
+    general_ubo_slices: Vec<blocks::Slice>,
     general_loops: Vec<general::GeneralLoop>,
 }
 
@@ -390,23 +465,23 @@ pub const COMPAT_MVP: &str = "gl_ModelViewProjectionMatrix";
 // Uniform inputs occupy slots 4..60. Fragment inputs 0..4 denote the
 // primary interpolant or sampled texel. Keep separate dependency bits for
 // the secondary interpolant and hardware point-coordinate system value.
-const COLOR_INPUT: u8 = 60;
-const POINT_INPUT: u8 = 64;
-const PRIMITIVE_INPUT: u8 = 66;
-const DRAW_INPUT: u8 = 67;
+const COLOR_INPUT: u16 = 60;
+const POINT_INPUT: u16 = 64;
+const PRIMITIVE_INPUT: u16 = 66;
+const DRAW_INPUT: u16 = 67;
 // One dependency bit for all block loads. The node identity, not a
 // truncated shader input number, identifies each logical block word.
-const BLOCK_INPUT: u8 = 70;
+const BLOCK_INPUT: u16 = 70;
 // These are not extra physical uniform slots. All candidates precede
 // their selector node, allowing the ordinary backward liveness pass to
 // mark just the lanes which survive swizzles and unused outputs.
-const TABLE_INPUT: u8 = 71;
+const TABLE_INPUT: u16 = 71;
 // GL numbers instances from zero within a draw. This is separate from
 // SPIR-V InstanceIndex and from the Vulkan draw parameter input slots.
-const INSTANCE_INPUT: u8 = 72;
-const SIZE_INPUT: u8 = 73;
+const INSTANCE_INPUT: u16 = 72;
+const SIZE_INPUT: u16 = 73;
 // Four vertex attributes use disjoint liveness bits, never FAU slots.
-const ATTRIBUTE_BASE: u8 = 80;
+const ATTRIBUTE_BASE: u16 = 80;
 const ATTRIBUTE_WIDTHS: [usize; 4] = [3, 3, 4, 4];
 #[derive(Debug)]
 struct Table {
@@ -436,7 +511,7 @@ struct Reader<'a> {
     sampler: Option<&'a str>,
     second_sampler: Option<&'a str>,
     lookups: Vec<lookups::Lookup>,
-    buffer_sampler: Option<Class>,
+    buffer_sampler: Option<TexelClass>,
     sampler_precisions: [bool; 3],
     sizes: size::Sizes<'a>,
     fetch: Option<Fetch>,
@@ -448,18 +523,23 @@ struct Reader<'a> {
     locations: [Option<u8>; 3],
     attributes: Vec<(Decl<'a>, Option<u8>)>,
     trig_ops: Vec<(usize, usize, bool)>,
-    general_attrs: Vec<(Decl<'a>, Option<u8>)>,
-    general_varyings_in: Vec<(Decl<'a>, Class)>,
-    general_varyings_out: Vec<(Decl<'a>, Class, Option<Value>)>,
-    general_out_values: Vec<(&'a str, Value)>,
-    general_samplers: Vec<(&'a str, SamplerKind)>,
+    general_attrs: Vec<general::Attribute<'a>>,
+    general_varyings_in: Vec<general::Varying<'a>>,
+    general_varyings_out: Vec<general::Varying<'a>>,
+    /// Variables of outputs, and the nodes of those without a value.
+    general_outputs: Vec<general::OutputVariable>,
+    undefined: [usize; 2],
+    discards: Vec<Predicate>,
+    general_samplers: Vec<(std::borrow::Cow<'a, str>, SamplerKind)>,
     general_uniforms: Vec<general::GeneralUniform<'a>>,
-    general_ubo_members: Vec<blocks::GeneralMember>,
+    general_ubo_slices: Vec<blocks::Slice>,
     general_loops: Vec<general::GeneralLoop>,
     helpers: Vec<general::HelperFunc<'a>>,
     structs: Vec<general::StructDef<'a>>,
     local_arrays: Vec<general::LocalArray<'a>>,
     general_locals: Vec<bool>,
+    /// What the function has to return that is being read.
+    returns: Option<general::Ty>,
     cf: general::CtrlFlow,
     path_conds: Vec<(usize, bool)>,
     /// Ranges of the counters of loops that are being parsed, by node.
@@ -467,7 +547,8 @@ struct Reader<'a> {
     /// How many real loops the parser is in.
     real_loops: usize,
     tried_loops: Vec<general::Tried>,
-    globals_len: usize,
+    /// Variables and arrays that all functions see.
+    globals: general::Scope,
     ext_blend_func_extended: bool,
 }
 
@@ -746,7 +827,7 @@ impl<'a> Reader<'a> {
         for lane in 0..v.len {
             v.idx[lane] = self
                 .p
-                .push(Expr::Input(Type::F32, (first + lane) as u8), d.line)?;
+                .push(Expr::Input(Type::F32, (first + lane) as u16), d.line)?;
         }
         self.define(d, v)?;
         Ok(v)
@@ -852,14 +933,10 @@ impl<'a> Reader<'a> {
     fn texel(&mut self, line: usize) -> Result<Value> {
         self.sampled = true;
         let mut value = Value::floats(4, 1);
-        value.class = self.buffer_sampler.unwrap_or(Class::Float);
-        let ty = if value.class == Class::Float {
-            Type::F32
-        } else {
-            Type::U32
-        };
+        value.class = self.buffer_sampler.map_or(Class::Float, Class::from);
+        let ty = value.class.node();
         for (i, node) in value.idx[..4].iter_mut().enumerate() {
-            *node = self.p.push(Expr::Input(ty, i as u8), line)?;
+            *node = self.p.push(Expr::Input(ty, i as u16), line)?;
         }
         Ok(value)
     }
@@ -1410,7 +1487,7 @@ impl<'a> Reader<'a> {
                 self.p.expect(";")?;
                 continue;
             }
-            if self.assign_local(Some(&locals))? {
+            if self.assign_local(&locals)? {
                 self.p.expect(";")?;
                 continue;
             }
@@ -1614,7 +1691,7 @@ impl<'a> Reader<'a> {
             general_varyings_out: Vec::new(),
             general_samplers: Vec::new(),
             general_uniforms: Vec::new(),
-            general_ubo_members: Vec::new(),
+            general_ubo_slices: Vec::new(),
             general_loops: Vec::new(),
         };
         shader.check_integer(tail.line)?;
@@ -1808,21 +1885,24 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         general_attrs: Vec::new(),
         general_varyings_in: Vec::new(),
         general_varyings_out: Vec::new(),
-        general_out_values: Vec::new(),
+        general_outputs: Vec::new(),
+        undefined: [usize::MAX; 2],
+        discards: Vec::new(),
         general_samplers: Vec::new(),
         general_uniforms: Vec::new(),
-        general_ubo_members: Vec::new(),
+        general_ubo_slices: Vec::new(),
         general_loops: Vec::new(),
         helpers: Vec::new(),
         structs: Vec::new(),
         local_arrays: Vec::new(),
         general_locals: Vec::new(),
+        returns: None,
         cf: general::CtrlFlow::default(),
         path_conds: Vec::new(),
         loop_tmp_bounds: Vec::new(),
         real_loops: 0,
         tried_loops: Vec::new(),
-        globals_len: 0,
+        globals: (0, 0, 0),
         ext_blend_func_extended,
     }
     .parse()

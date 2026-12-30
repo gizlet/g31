@@ -119,7 +119,12 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    fn new(info: &DeviceInfo, per_thread: u32, used: usize, mrt: bool) -> io::Result<Self> {
+    pub(super) fn new(
+        info: &DeviceInfo,
+        per_thread: u32,
+        used: usize,
+        mrt: bool,
+    ) -> io::Result<Self> {
         let threads = u32::try_from(if info.thread_tls_alloc == 0 {
             info.max_threads
         } else {

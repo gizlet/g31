@@ -202,13 +202,14 @@ impl Emitter<'_> {
             Expr::Input(_, slot @ 80..=95) if resident.is_some() => {
                 // Only LD_ATTR writes r8..11 while computing mesh outputs.
                 let index = (slot - super::super::ATTRIBUTE_BASE) / 4;
+                let index = index as u8;
                 let fresh = resident.replace(index) != Some(index);
                 if fresh {
                     self.emit(Op::AttributeAt(index))?;
                 }
                 self.emit(Op::Move {
                     dst,
-                    src: 8 + slot % 4,
+                    src: 8 + (slot % 4) as u8,
                 })?;
             }
             Expr::Input(_, _) if self.shader.stage == Stage::Vertex => {
@@ -540,11 +541,11 @@ impl Emitter<'_> {
             }
             if let Expr::Input(_, slot @ (0..4 | COLOR_INPUT..=65)) = node {
                 let r = if slot < 4 {
-                    8 + slot
+                    8 + slot as u8
                 } else if slot >= POINT_INPUT {
-                    12 + (slot - POINT_INPUT)
+                    12 + (slot - POINT_INPUT) as u8
                 } else {
-                    12 + (slot - COLOR_INPUT)
+                    12 + (slot - COLOR_INPUT) as u8
                 };
                 if fixed & (1 << r) != 0 {
                     return Err(error(source.lines[i], "duplicate vector input"));
@@ -665,8 +666,9 @@ impl Emitter<'_> {
         if preloaded_attrs {
             let mut attr_order = [u8::MAX; 4];
             let mut n_attrs = 0usize;
-            let mut record_attr = |slot: u8| {
+            let mut record_attr = |slot: u16| {
                 let idx = (slot - super::super::ATTRIBUTE_BASE) / 4;
+                let idx = idx as u8;
                 if !attr_order[..n_attrs].contains(&idx) {
                     attr_order[n_attrs] = idx;
                     n_attrs += 1;
@@ -709,7 +711,7 @@ impl Emitter<'_> {
                 if let Expr::Input(_, slot @ 80..=95) = node {
                     let idx = (slot - super::super::ATTRIBUTE_BASE) / 4;
                     let lane = (slot - super::super::ATTRIBUTE_BASE) % 4;
-                    regs[i] = base_for_attr[usize::from(idx)] + lane;
+                    regs[i] = base_for_attr[usize::from(idx)] + lane as u8;
                 }
             }
             for &idx in &attr_order[..n_attrs] {

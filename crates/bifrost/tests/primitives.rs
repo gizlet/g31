@@ -203,7 +203,8 @@ fn point_coordinate_orientation_and_flat_reads_survive_blend_restarts() {
         assert_eq!((bits >> 107) & 255, 1);
         assert_eq!(bits >> 118, 1);
     }
-    assert_eq!(InterpolateFlat(6).encode(next), Err(Error::InvalidTarget));
+    assert!(InterpolateFlat(31).encode(next).is_ok());
+    assert_eq!(InterpolateFlat(32).encode(next), Err(Error::InvalidTarget));
 }
 
 #[test]

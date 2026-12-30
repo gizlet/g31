@@ -79,9 +79,9 @@ fn utiled_policy_is_frozen_per_draw_and_scoped_to_complete_private_mips() {
 
 #[test]
 fn utiled_selection_and_sampler_lifetimes_charge_distinct_pages() {
-    use g31_linux::{TextureCharge, utiled_texture_bytes};
+    use g31_linux::{Packing, TextureCharge, utiled_texture_bytes};
     use std::cell::Cell;
-    let bytes = utiled_texture_bytes([1024, 1024], 11).unwrap();
+    let bytes = utiled_texture_bytes([1024, 1024], 11, Packing::RGBA8).unwrap();
     for page in [4096, 16384, 65536] {
         let root = bytes.next_multiple_of(page) as usize;
         let budget = Arc::new(AtomicUsize::new(0));

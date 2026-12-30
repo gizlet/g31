@@ -179,6 +179,8 @@ ICD exposes platform extensions only in explicit diagnostic mode.
 - [Checks on a board](tests/device/README.md) draw with OpenGL ES and Vulkan
   on real hardware and compare the pixels. `cargo xtask build-checks` builds
   them. Run them after a change to submission, formats or shaders.
+- [The profile](tools/pgo/README.md) tells the compiler which code of the
+  driver runs often. `cargo xtask build` uses it.
 - [Bifrost vectors](crates/bifrost/tests/v7/README.md) and
   [shader fixtures](crates/compiler/tests/shaders/README.md) describe
   hardware-independent checks.

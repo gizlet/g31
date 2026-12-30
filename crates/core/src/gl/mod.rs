@@ -3,6 +3,18 @@ const MAX_ATTRIBS: usize = 16;
 /// The location inside the driver of the attributes that a shader does not
 /// declare. They have the number of the vertex as their value.
 const VERTEX_NUMBER: usize = MAX_ATTRIBS;
+/// Vectors that a program can read for each vertex.
+const MAX_INPUTS: usize = g31_linux::MAX_ATTRIBUTES;
+/// For each of them, the number of the array that it comes from.
+type Locations = [u8; MAX_INPUTS];
+/// The arrays of the first inputs of a program that has no others.
+fn locations<const N: usize>(first: [u8; N]) -> Locations {
+    std::array::from_fn(|i| *first.get(i).unwrap_or(&0))
+}
+/// Samplers of a program.
+const MAX_SAMPLERS: usize = g31_compiler::graphics::MAX_SAMPLERS;
+/// For each of them, the unit of its texture.
+type SamplerUnits = [i32; MAX_SAMPLERS];
 
 #[derive(Default)]
 pub(in crate::gl) struct U32Hasher(u64);
@@ -22,6 +34,20 @@ impl std::hash::Hasher for U32Hasher {
         self.0 ^ (self.0 >> 32)
     }
 }
+/// Zeros that take up memory only once something else is written there.
+pub(in crate::gl) fn untouched(n: usize) -> Option<Vec<u8>> {
+    let layout = std::alloc::Layout::array::<u8>(n).ok()?;
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    // SAFETY: the layout has a size. A vector may own what the allocator of the
+    // program gives out for as many bytes as the vector has room for.
+    unsafe {
+        let bytes = std::alloc::alloc_zeroed(layout);
+        (!bytes.is_null()).then(|| Vec::from_raw_parts(bytes, n, n))
+    }
+}
+
 pub(in crate::gl) type U32BuildHasher = std::hash::BuildHasherDefault<U32Hasher>;
 pub(in crate::gl) type FastMap<V> = std::collections::HashMap<u32, V, U32BuildHasher>;
 
@@ -35,6 +61,7 @@ mod legacy;
 mod legacy_draw;
 pub mod objects;
 mod pack;
+mod queries;
 mod raster;
 mod resources;
 mod texture;

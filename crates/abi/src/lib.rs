@@ -10,6 +10,37 @@ pub mod vk;
 use std::ffi::c_void;
 use std::ptr;
 
+/// In a driver that records which code runs, see tools/pgo/README.md. Each
+/// library counts for itself.
+#[cfg(all(g31_profile, target_os = "linux"))]
+mod record {
+    use std::{thread, time::Duration};
+
+    unsafe extern "C" {
+        static __llvm_profile_runtime: i32;
+        fn __llvm_profile_write_file() -> i32;
+    }
+
+    /// Brings in what sets the counters up.
+    #[used]
+    static RUNTIME: &i32 = unsafe { &__llvm_profile_runtime };
+
+    /// Write them down now and then, as many programs do not end by themselves.
+    extern "C" fn start() {
+        thread::spawn(|| {
+            loop {
+                thread::sleep(Duration::from_secs(5));
+                // SAFETY: the function takes a lock of its own.
+                unsafe { __llvm_profile_write_file() };
+            }
+        });
+    }
+
+    #[used]
+    #[unsafe(link_section = ".init_array")]
+    static START: extern "C" fn() = start;
+}
+
 pub const MAJOR: u16 = 1;
 pub const MINOR: u16 = 0;
 pub const LINEAR: u64 = 1;
@@ -97,6 +128,10 @@ pub const FRAME_DECLINED: i32 = 1;
 /// Sentinel target for `FrameHandoff::try_bind` requesting an asynchronous
 /// flush of the currently bound user framebuffer without changing bindings.
 pub const FRAME_FLUSH_ASYNC: u32 = 0;
+/// Sentinel target for `FrameHandoff::try_bind` that says that the window is
+/// going to show what has been drawn. Its depth and stencil have no meaning
+/// after that. Always declined.
+pub const FRAME_END: u32 = 1;
 /// Submitted, with completion and attachment publication still outstanding.
 pub const OCCLUSION_PENDING: i32 = 1;
 /// No new batch accepted. Keep the recorded commands for another poll.
@@ -1452,6 +1487,19 @@ pub struct GlApi {
     pub finish_compute: extern "C" fn() -> u32,
     pub read_pixels:
         unsafe extern "C" fn(pixel::Request, pixel::Source, Handle, pixel::Fetch) -> u32,
+}
+
+impl GlApi {
+    /// Tell the core about the clear color, which is in its queries.
+    pub fn clear_color(&self, [r, g, b, a]: [f32; 4]) {
+        // SAFETY: the name is NUL-terminated, and the table resident.
+        let f = unsafe { (self.get_proc)(c"glClearColor".as_ptr()) };
+        if !f.is_null() {
+            // SAFETY: the function of this name takes four floats.
+            let f: extern "C" fn(f32, f32, f32, f32) = unsafe { std::mem::transmute(f) };
+            f(r, g, b, a)
+        }
+    }
 }
 
 #[repr(C)]

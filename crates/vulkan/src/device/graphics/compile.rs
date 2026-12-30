@@ -57,24 +57,10 @@ impl Description for vk::GraphicsPipelineCreateInfo<'_> {
         (self.flags, self.p_next)
     }
     unsafe fn build(&self, request: &mut Request<'_>) -> Result<pipeline::Pipeline> {
-        if request.logical.vk_fast {
-            // Keep existing four-sample color pipelines on the direct vertex
-            // path, which also supports indirect draws, partial render areas
-            // and standalone clears between draws. Depth and blend require
-            // the general streamed pass.
-            if !self.render_pass.is_null()
-                && self.subpass == 0
-                && unsafe { rendering::pass_samples(request.device, self.render_pass) }
-                    .is_ok_and(|s| s == vk::SampleCountFlags::TYPE_4)
-            {
-                return match unsafe { compile(self, request) } {
-                    Err(UNSUPPORTED) => unsafe { vk_fast::try_compile(self, request) },
-                    result => result,
-                };
-            }
-            if let Ok(p) = unsafe { vk_fast::try_compile(self, request) } {
-                return Ok(p);
-            }
+        if request.logical.vk_fast
+            && let Ok(p) = unsafe { vk_fast::try_compile(self, request) }
+        {
+            return Ok(p);
         }
         unsafe { compile(self, request) }
     }

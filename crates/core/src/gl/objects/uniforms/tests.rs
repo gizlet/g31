@@ -1,0 +1,138 @@
+use super::*;
+
+const VERTEX: &str = "in vec2 p; void main() { gl_Position = vec4(p, 0.0, 1.0); }";
+
+/// A context that uses a program of these two shaders.
+fn using(client: Client, header: &str, fragment: &str) -> Binding {
+    let mut gl = Binding::new(client, Group::default());
+    let mut table = lock(&gl.objects);
+    let p = table.new_program().unwrap();
+    for (stage, body) in [(Stage::Vertex, VERTEX), (Stage::Fragment, fragment)] {
+        let id = table.new_shader(stage).unwrap();
+        let shader = table.shader_mut(id).unwrap();
+        shader.source = Arc::from(format!("{header}{body}"));
+        shader.compile(client);
+        assert!(shader.compiled(), "{}", shader.log);
+        table.attach(p, id, client).unwrap();
+    }
+    drop(table);
+    gl.link(p).unwrap();
+    gl.use_program(p).unwrap();
+    gl
+}
+
+impl Binding {
+    fn executable(&self) -> &Executable {
+        self.bound.as_ref().unwrap().1.graphics().unwrap()
+    }
+    fn location(&self, name: &str) -> i32 {
+        let program = &self.executable().program;
+        let uniforms = program.uniforms();
+        let samplers = (0..program.sampler_count()).map(|i| program.sampler_at(i).unwrap());
+        let mut names = uniforms.iter().map(|u| &u.name[..]).chain(samplers);
+        names.position(|n| n == name).unwrap() as i32
+    }
+    /// The words of a uniform.
+    fn words(&self, name: &str) -> Vec<u32> {
+        let bin = self.executable();
+        let u = &bin.program.uniforms()[self.location(name) as usize];
+        let count = usize::from(u.components) * usize::from(u.array_len);
+        let values = lock(&bin.values);
+        let words = &values.numeric[usize::from(u.word)..][..count];
+        words.iter().map(|v| v.to_bits()).collect()
+    }
+    fn numbers(&self, name: &str) -> Vec<f32> {
+        self.words(name).into_iter().map(f32::from_bits).collect()
+    }
+}
+
+#[test]
+fn uniforms_start_with_the_values_of_the_shader() {
+    let gl = using(
+        Client::Desktop,
+        "#version 330 core\n",
+        "uniform float gain = 0.5, plain; uniform vec3 tint = vec3(1, 2.5, -1.0) * 2.0;
+        uniform float list[3] = float[](1.0, 2.0, 4.0); uniform ivec2 cell = ivec2(3, -4);
+        uniform bool on = true; uniform mat2 turn = mat2(3.0); out vec4 color;
+        void main() {
+            color = vec4(tint * turn[0].x, gain + plain) * list[cell.x & 1] * float(on);
+            color.x += float(cell.y);
+        }",
+    );
+    assert_eq!(gl.numbers("gain"), [0.5]);
+    assert_eq!(gl.numbers("plain"), [0.0]);
+    assert_eq!(gl.numbers("tint"), [2.0, 5.0, -2.0]);
+    assert_eq!(gl.numbers("list"), [1.0, 2.0, 4.0]);
+    assert_eq!(gl.words("cell"), [3, -4i32 as u32]);
+    assert_eq!(gl.numbers("on"), [1.0]);
+    assert_eq!(gl.numbers("turn"), [3.0, 0.0, 0.0, 3.0]);
+    // OpenGL ES has no such values.
+    let mut table = Objects::default();
+    let id = table.new_shader(Stage::Fragment).unwrap();
+    let shader = table.shader_mut(id).unwrap();
+    shader.source = Arc::from(
+        "#version 300 es\nprecision highp float; uniform float gain = 0.5; out vec4 color;
+        void main() { color = vec4(gain); }",
+    );
+    shader.compile(Client::Es);
+    assert!(!shader.compiled());
+}
+
+#[test]
+fn every_type_takes_the_functions_that_belong_to_it() {
+    let gl = using(
+        Client::Es,
+        "#version 300 es\nprecision highp float; precision highp int;\n",
+        "uniform ivec3 cell; uniform uvec2 bits[3]; uniform bvec2 flags; uniform mat3x2 turn[2];
+        uniform float gain; uniform sampler2D images[3], other; out vec4 color;
+        void main() {
+            color = vec4(cell, bits[cell.x & 1].y) + vec4(turn[cell.y & 1][2], flags) * gain;
+            color += texture(images[1], color.xy) + texture(other, color.xy);
+        }",
+    );
+    let at = |name: &str, element: i32| gl.location(name) | element << 16;
+    let wrong = |result: Result<()>| assert_eq!(result, Err(INVALID_OPERATION));
+
+    gl.set_integers(at("cell", 0), 3, true, &[1, 2, !0])
+        .unwrap();
+    assert_eq!(gl.words("cell"), [1, 2, !0]);
+    wrong(gl.set_integers(at("cell", 0), 2, true, &[1, 2]));
+    wrong(gl.set_integers(at("cell", 0), 3, false, &[1, 2, 3]));
+    wrong(gl.set_integers(at("cell", 0), 3, true, &[0; 6]));
+    wrong(gl.uniform(at("cell", 0), &[1.0; 3]));
+
+    // What does not fit into the array is left out.
+    gl.set_integers(at("bits", 1), 2, false, &[5, 6, 7, 8, 9, 10])
+        .unwrap();
+    assert_eq!(gl.words("bits"), [0, 0, 5, 6, 7, 8]);
+    wrong(gl.set_integers(at("bits", 3), 2, false, &[1, 2]));
+
+    for (signed, words) in [(true, [7, 0]), (false, [0, 7])] {
+        gl.set_integers(at("flags", 0), 2, signed, &words).unwrap();
+        assert_eq!(gl.numbers("flags"), words.map(|w| f32::from(w != 0)));
+    }
+    gl.uniform(at("flags", 0), &[0.5, 0.0]).unwrap();
+    assert_eq!(gl.numbers("flags"), [1.0, 0.0]);
+
+    let numbers = [1., 2., 3., 4., 5., 6.];
+    gl.set_matrices(at("turn", 1), [3, 2], false, &numbers)
+        .unwrap();
+    assert_eq!(gl.numbers("turn")[6..], numbers);
+    gl.set_matrices(at("turn", 0), [3, 2], true, &numbers)
+        .unwrap();
+    assert_eq!(gl.numbers("turn")[..6], [1., 4., 2., 5., 3., 6.]);
+    wrong(gl.set_matrices(at("turn", 0), [2, 3], false, &numbers));
+    wrong(gl.set_matrices(at("gain", 0), [3, 2], false, &numbers));
+
+    // An array of samplers has all of its units, although one is in use.
+    let samplers = || lock(&gl.executable().values).samplers;
+    let first = at("images[0]", 0);
+    gl.set_integers(first, 1, true, &[4, 5, 6]).unwrap();
+    gl.set_integers(at("other", 0), 1, true, &[9]).unwrap();
+    assert_eq!(samplers()[..4], [4, 5, 6, 9]);
+    gl.set_integers(first + 1, 1, true, &[1, 2, 3]).unwrap();
+    assert_eq!(samplers()[..4], [4, 1, 2, 9]);
+    wrong(gl.set_integers(at("other", 0), 1, true, &[1, 2]));
+    wrong(gl.set_integers(first, 1, false, &[1]));
+    gl.set_integers(-1, 1, true, &[1]).unwrap();
+}

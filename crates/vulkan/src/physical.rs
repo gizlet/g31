@@ -363,7 +363,7 @@ unsafe extern "system" fn properties(
         }
         l.max_vertex_input_attributes = 1;
         if device.indirect_draw() {
-            l.max_draw_indirect_count = g31_abi::INDIRECT_DRAWS;
+            l.max_draw_indirect_count = u16::MAX.into();
         }
         l.max_vertex_input_bindings = 1;
         l.max_vertex_input_attribute_offset = 2047;

@@ -66,7 +66,14 @@ impl Declarations {
             {
                 return Err(error(line, "unsupported array dimensions"));
             }
-            let n = p.decimal()?;
+            let name = p.current().text;
+            let n = match self.constants.iter().find(|(c, _)| c == name) {
+                Some(&(_, n)) => {
+                    p.take()?;
+                    n
+                }
+                None => p.decimal()?,
+            };
             if n == 0 {
                 return Err(error(line, "expected a positive array length"));
             }
@@ -162,6 +169,23 @@ impl Declarations {
         Ok(fields)
     }
 
+    /// `struct Name { .. }`, up to the closing brace.
+    pub(in super::super) fn structure(&mut self, p: &mut Parser<'_>) -> Result<()> {
+        let line = p.current().line;
+        p.expect("struct")?;
+        let ty = self.language.identifier(p)?;
+        self.global(ty, line)?;
+        let fields = self.fields(p, false)?;
+        self.structures.push((
+            ty.to_owned(),
+            [
+                Node::record(ty, &fields, 0, line)?,
+                Node::record(ty, &fields, 1, line)?,
+            ],
+        ));
+        Ok(())
+    }
+
     pub(in super::super) fn declaration(&mut self, p: &mut Parser<'_>) -> Result<bool> {
         let line = p.current().line;
         if p.eat("precision") {
@@ -236,18 +260,8 @@ impl Declarations {
             return Err(error(line, "uniform block language version"));
         }
         if structure {
-            p.take()?;
-            let ty = self.language.identifier(p)?;
-            self.global(ty, line)?;
-            let fields = self.fields(p, false)?;
+            self.structure(p)?;
             p.expect(";")?;
-            self.structures.push((
-                ty.to_owned(),
-                [
-                    Node::record(ty, &fields, 0, line)?,
-                    Node::record(ty, &fields, 1, line)?,
-                ],
-            ));
             return Ok(true);
         }
         let layout = p.current().text == "layout";

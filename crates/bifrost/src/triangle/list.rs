@@ -42,7 +42,11 @@ pub enum Inputs {
     XyzUv,
     PositionUvColor,
     Four,
-    General { attrs: u8, streams: u8 },
+    General {
+        attrs: u8,
+        streams: u8,
+        integers: Integers,
+    },
 }
 
 type Record = [u8; GEOMETRY_BYTES];
@@ -90,7 +94,12 @@ impl Layout {
         if !(1..=8).contains(&attrs) || streams > 6 {
             return Err(Error::InvalidTarget);
         }
-        Self::with_inputs(vertices, Inputs::General { attrs, streams })
+        let inputs = Inputs::General {
+            attrs,
+            streams,
+            integers: Integers::default(),
+        };
+        Self::with_inputs(vertices, inputs)
     }
 
     /// Construct a packed list layout for non-triangle primitives (`verts_per_prim`
@@ -516,7 +525,10 @@ impl Layout {
             return Err(Error::InvalidStride);
         }
         for i in 0..attrs {
-            let fmt = (191 << 22) | if ext { 1 << 9 } else { 0 };
+            let fmt = match self.inputs {
+                Inputs::General { integers, .. } => integers.vector(i),
+                _ => (191 << 22) | if ext { 1 << 9 } else { 0 },
+            };
             if get(b, table + 8 * i) != fmt || get(b, table + 8 * i + 4) != (16 * i) as u32 {
                 return Err(Error::InvalidStride);
             }
@@ -874,6 +886,55 @@ impl AttrFormat {
         let (_, fmt, order, _) = self.encode();
         (fmt << 22) | (order << 10) | (1 << 9) | buf_idx
     }
+
+    /// How many lanes of 32 bits it has, if it has any.
+    const fn words(self) -> Option<usize> {
+        match self {
+            Self::R32F | Self::R32Uint | Self::R32Sint => Some(1),
+            Self::Rg32F | Self::Rg32Uint | Self::Rg32Sint => Some(2),
+            Self::Rgb32F | Self::Rgb32Uint | Self::Rgb32Sint => Some(3),
+            Self::Rgba32F | Self::Rgba32Uint | Self::Rgba32Sint => Some(4),
+            _ => None,
+        }
+    }
+}
+
+/// The inputs that a vertex shader reads as integers, a bit for each. All
+/// others are floats.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Integers {
+    pub signed: u16,
+    pub unsigned: u16,
+}
+
+impl Integers {
+    pub const fn contains(self, slot: usize) -> bool {
+        (self.signed | self.unsigned) >> slot & 1 != 0
+    }
+
+    /// The format for an input. Vectors of 32 bits come as floats when the CPU
+    /// has collected them, and an application can have the sign wrong. Neither
+    /// may change their bits, as a conversion would.
+    pub const fn format(self, slot: usize, format: AttrFormat) -> AttrFormat {
+        use AttrFormat as F;
+        let formats = if self.signed >> slot & 1 != 0 {
+            [F::R32Sint, F::Rg32Sint, F::Rgb32Sint, F::Rgba32Sint]
+        } else if self.unsigned >> slot & 1 != 0 {
+            [F::R32Uint, F::Rg32Uint, F::Rgb32Uint, F::Rgba32Uint]
+        } else {
+            return format;
+        };
+        match format.words() {
+            Some(lanes) => formats[lanes - 1],
+            None => format,
+        }
+    }
+
+    /// The first word of the descriptor for a vector of four lanes in the
+    /// first buffer.
+    pub const fn vector(self, slot: usize) -> u32 {
+        self.format(slot, AttrFormat::Rgba32F).word0(0)
+    }
 }
 
 /// Native compact vertex attribute layout (single- or multi-instance).
@@ -882,27 +943,34 @@ impl AttrFormat {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompactAttrs {
     pub stride: u16,
-    pub formats: [AttrFormat; 8],
-    pub offsets: [u16; 8],
+    pub formats: [AttrFormat; MAX_ATTRIBUTES],
+    pub offsets: [u16; MAX_ATTRIBUTES],
 }
 
 impl CompactAttrs {
     /// Returns `(sint_mask, uint_mask)` for active attribute slots `0..attrs`.
-    pub const fn class_masks(self, attrs: u8) -> (u8, u8) {
-        let mut sint = 0u8;
-        let mut uint = 0u8;
+    pub const fn class_masks(self, attrs: u8) -> (u16, u16) {
+        let mut sint = 0;
+        let mut uint = 0;
         let mut s = 0u8;
-        while s < attrs && s < 8 {
+        while s < attrs && (s as usize) < MAX_ATTRIBUTES {
             match self.formats[s as usize].class() {
                 AttrClass::Float => {}
-                AttrClass::Sint => sint |= 1u8 << s,
-                AttrClass::Uint => uint |= 1u8 << s,
+                AttrClass::Sint => sint |= 1 << s,
+                AttrClass::Uint => uint |= 1 << s,
             }
             s += 1;
         }
         (sint, uint)
     }
 }
+
+/// Vectors that a vertex shader can read.
+pub const MAX_ATTRIBUTES: usize = 16;
+/// Vectors that it can write next to the position.
+pub const MAX_STREAMS: usize = 16;
+/// Room for the table that `GeneralMeshLayout::write_inputs` fills.
+pub const MAX_INPUT_BUFFERS_BYTES: usize = 32 * MAX_DIRECT_BUFFERS + 16;
 
 /// Maximum number of client attribute buffer streams bound directly via
 /// `VARYING_DATA` (`1920..2112`, 192 bytes = `6 * 32`-byte slots with NPOT
@@ -923,9 +991,12 @@ pub struct DirectInputs {
     pub divisors: [u32; MAX_DIRECT_BUFFERS],
     pub count: u8,
     /// Attribute buffer of each attribute slot.
-    pub buffer_of: [u8; 8],
+    pub buffer_of: [u8; MAX_ATTRIBUTES],
     /// Byte offset or GPU VA of the first index.
     pub index_offset: u64,
+    /// The number of the first vertex in an index, negated. The buffers start
+    /// at that vertex.
+    pub index_bias: i32,
     /// True when `buffers[i].0` and `index_offset` are already absolute GPU VAs.
     pub absolute_va: bool,
 }
@@ -939,13 +1010,19 @@ pub struct GeneralMeshLayout {
     pub instances: usize,
     pub padded: usize,
     pub attrs: u8,
-    pub inst_mask: u8,
+    pub inst_mask: u16,
     pub streams: u8,
+    pub integers: Integers,
     pub compact: Option<CompactAttrs>,
     pub direct: Option<DirectInputs>,
 }
 
 impl GeneralMeshLayout {
+    /// The same vertices for a shader that reads some inputs as integers.
+    pub fn reading(self, integers: Integers) -> Self {
+        Self { integers, ..self }
+    }
+
     pub fn new(vertices: usize, indices: usize, attrs: u8, streams: u8) -> Result<Self, Error> {
         Self::new_instanced(vertices, indices, 1, attrs, 0, streams)
     }
@@ -955,7 +1032,7 @@ impl GeneralMeshLayout {
         indices: usize,
         instances: usize,
         attrs: u8,
-        inst_mask: u8,
+        inst_mask: u16,
         streams: u8,
     ) -> Result<Self, Error> {
         Self::new_instanced_typed(
@@ -973,6 +1050,47 @@ impl GeneralMeshLayout {
         )
     }
 
+    /// Vertices of any primitive, each of them `attrs` vectors.
+    pub fn rows(vertices: usize, attrs: u8) -> Result<Self, Error> {
+        if vertices == 0
+            || vertices > 3 * super::native::MAX_TRIANGLES
+            || !(1..=MAX_ATTRIBUTES).contains(&usize::from(attrs))
+        {
+            return Err(Error::InvalidExtent);
+        }
+        Ok(Self {
+            vertices,
+            indices: 0,
+            index_type: IndexType::None,
+            instances: 1,
+            padded: vertices,
+            attrs,
+            inst_mask: 0,
+            streams: 0,
+            integers: Integers::default(),
+            compact: None,
+            direct: None,
+        })
+    }
+
+    /// Two vectors for each vertex and two for each instance, with indices of
+    /// 16 bits. All of it is in one piece, as `native::Layout` has it.
+    pub fn pairs(mesh: super::native::Layout) -> Self {
+        Self {
+            vertices: mesh.vertices(),
+            indices: mesh.indices(),
+            index_type: IndexType::U16,
+            instances: mesh.instances(),
+            padded: mesh.padded_vertices(),
+            attrs: 4,
+            inst_mask: 0b1100,
+            streams: 1,
+            integers: Integers::default(),
+            compact: None,
+            direct: None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new_instanced_typed(
         vertices: usize,
@@ -980,14 +1098,13 @@ impl GeneralMeshLayout {
         index_type: IndexType,
         instances: usize,
         attrs: u8,
-        inst_mask: u8,
+        inst_mask: u16,
         streams: u8,
     ) -> Result<Self, Error> {
-        let mask_valid = ((1u16 << attrs) - 1) as u8;
-        if !(1..=8).contains(&attrs)
-            || streams > 6
+        if !(1..=MAX_ATTRIBUTES).contains(&usize::from(attrs))
+            || usize::from(streams) > MAX_STREAMS
             || instances == 0
-            || (inst_mask & !mask_valid) != 0
+            || u32::from(inst_mask) >> attrs != 0
             || (instances == 1 && inst_mask != 0)
             || (indices > 0) != (index_type != IndexType::None)
         {
@@ -1001,7 +1118,7 @@ impl GeneralMeshLayout {
         if indices > 0 {
             let max_v = match index_type {
                 IndexType::U8 => usize::from(u8::MAX) + 1,
-                IndexType::U16 => usize::from(u16::MAX),
+                IndexType::U16 => usize::from(u16::MAX) + 1,
                 IndexType::U32 => 6 * max_tris,
                 IndexType::None => return Err(Error::InvalidTarget),
             };
@@ -1038,6 +1155,7 @@ impl GeneralMeshLayout {
             attrs,
             inst_mask,
             streams,
+            integers: Integers::default(),
             compact: None,
             direct: None,
         })
@@ -1061,7 +1179,7 @@ impl GeneralMeshLayout {
             .iter()
             .zip(&direct.divisors[..count])
         {
-            if stride == 0 || bytes > u32::MAX - 64 {
+            if stride == 0 && div != 0 || bytes > u32::MAX - 64 {
                 return Err(Error::InvalidExtent);
             }
             if div > 0 && self.instances == 1 {
@@ -1092,7 +1210,11 @@ impl GeneralMeshLayout {
             };
             let end = u64::from(c.offsets[s]) + c.formats[s].bytes() as u64;
             let need = (elems - 1) * u64::from(stride) + end;
-            if end > u64::from(stride) || need > u64::from(bytes) || c.offsets[s] > u16::MAX - 64 {
+            // Without a stride all vertices read the same.
+            if stride != 0 && end > u64::from(stride)
+                || need > u64::from(bytes)
+                || c.offsets[s] > u16::MAX - 64
+            {
                 return Err(Error::InvalidExtent);
             }
         }
@@ -1153,11 +1275,7 @@ impl GeneralMeshLayout {
     }
 
     pub const fn instance_bytes(self) -> usize {
-        if self.instances > 1 && self.inst_attrs() > 0 {
-            self.instances * self.inst_stride()
-        } else {
-            0
-        }
+        self.instances * self.inst_stride()
     }
 
     pub const fn index_offset(self) -> usize {
@@ -1209,9 +1327,137 @@ impl GeneralMeshLayout {
         }
     }
 
+    /// Vertices that the shader stores outputs for, those between the
+    /// instances included.
+    pub const fn stored_vertices(&self) -> usize {
+        self.padded * self.instances
+    }
+
+    /// The encoded number of vertices from one instance to the next, as the
+    /// flags of a draw have it.
+    pub fn instance_flags(&self) -> u32 {
+        if self.instances == 1 {
+            0
+        } else {
+            u32::from(super::native::encode_padded(self.padded)) << 16
+        }
+    }
+
+    /// What the hardware adds to each index.
+    pub fn index_bias(&self) -> i32 {
+        self.direct.map_or(0, |d| d.index_bias)
+    }
+
+    /// Address of the first index, or zero.
+    pub fn index_address(&self, inputs_gpu: u64) -> u64 {
+        match &self.direct {
+            _ if self.indices == 0 => 0,
+            Some(d) if d.absolute_va => d.index_offset,
+            Some(d) => inputs_gpu + d.index_offset,
+            None => inputs_gpu + self.index_offset() as u64,
+        }
+    }
+
+    /// Write what the vertex shader reads its inputs through: a table of
+    /// buffers with an empty one at the end, and one descriptor for each
+    /// input. Returns the bytes of the first table.
+    pub fn write_inputs(
+        &self,
+        inputs_gpu: u64,
+        buffers: &mut [u8; MAX_INPUT_BUFFERS_BYTES],
+        attributes: &mut [u8; 8 * MAX_ATTRIBUTES],
+    ) -> usize {
+        // An instanced draw can need two entries for a buffer. The hardware
+        // counts entries.
+        let multi = self.instances > 1;
+        let size = if multi { 32 } else { 16 };
+        let mut buffer = |i: usize, va: u64, stride: usize, bytes: usize, divisor: usize| {
+            let at = i * size;
+            buffers[at..at + size].fill(0);
+            let (mode, shift) = if !multi {
+                (1, 0)
+            } else if divisor == 0 {
+                (3, super::native::encode_padded(self.padded))
+            } else {
+                let step = self.padded * divisor;
+                if step.is_power_of_two() {
+                    (2, step.trailing_zeros() as u8)
+                } else {
+                    let (shift, numerator) = super::native::npot(step);
+                    word(buffers, at + 16, 32);
+                    word(buffers, at + 20, numerator);
+                    word(buffers, at + 28, divisor as u32);
+                    (4, shift)
+                }
+            };
+            // Buffers start on 64 bytes. The inputs make up for the rest.
+            let rest = va & 63;
+            double(buffers, at, (va & !63) | mode | (u64::from(shift) << 56));
+            word(buffers, at + 8, stride as u32);
+            word(buffers, at + 12, (bytes + rest as usize) as u32);
+            rest as u32
+        };
+        let mut input = |slot: usize, format: AttrFormat, buffer: usize, offset: u32| {
+            let format = self.integers.format(slot, format);
+            word(
+                attributes,
+                8 * slot,
+                format.word0((buffer * size / 16) as u32),
+            );
+            word(attributes, 8 * slot + 4, offset);
+        };
+        let attrs = usize::from(self.attrs);
+        let count = if let (Some(d), Some(c)) = (&self.direct, &self.compact) {
+            let count = usize::from(d.count);
+            let base = if d.absolute_va { 0 } else { inputs_gpu };
+            let mut rest = [0; MAX_DIRECT_BUFFERS];
+            for i in 0..count {
+                let (offset, stride, bytes) = d.buffers[i];
+                let divisor = d.divisors[i] as usize;
+                rest[i] = buffer(i, base + offset, stride as usize, bytes as usize, divisor);
+            }
+            for slot in 0..attrs {
+                let from = usize::from(d.buffer_of[slot]);
+                let offset = u32::from(c.offsets[slot]) + rest[from];
+                input(slot, c.formats[slot], from, offset);
+            }
+            count
+        } else {
+            buffer(0, inputs_gpu, self.stride(), self.vertex_bytes(), 0);
+            let instanced = self.inst_attrs() > 0;
+            if instanced {
+                // A single instance reads the same vectors for all vertices.
+                let stride = if multi { self.inst_stride() } else { 0 };
+                let va = inputs_gpu + self.instance_offset() as u64;
+                buffer(1, va, stride, self.instance_bytes(), 1);
+            }
+            let mut next = [0u32; 2];
+            for slot in 0..attrs {
+                let from = usize::from(self.inst_mask & (1 << slot) != 0);
+                match &self.compact {
+                    Some(c) if from == 0 => {
+                        input(slot, c.formats[slot], 0, c.offsets[slot].into());
+                    }
+                    _ => input(slot, AttrFormat::Rgba32F, from, 16 * next[from]),
+                }
+                next[from] += 1;
+            }
+            1 + usize::from(instanced)
+        };
+        let end = count * size;
+        buffers[end..end + 16].fill(0);
+        end + 16
+    }
+
+    /// Whether a `Record` has room for all inputs and outputs.
+    pub const fn fits_record(&self) -> bool {
+        self.attrs <= 8 && self.streams <= 6
+    }
+
     /// Fast release bind relocating input fetches to a persistent `inputs_gpu`
     /// buffer and writable VS outputs (positions + varyings) to `outputs_gpu`.
     pub fn bind_split_fast(self, b: &mut Record, gpu: u64, inputs_gpu: u64, outputs_gpu: u64) {
+        assert!(self.fits_record());
         let multi = self.instances > 1;
         let base_va = if self.direct.is_some_and(|d| d.absolute_va) {
             0
@@ -1236,6 +1482,7 @@ impl GeneralMeshLayout {
             );
             if self.indices > 0 {
                 b[233] = (b[233] & !3) | self.index_type.hw_code();
+                word(b, 236, self.index_bias() as u32);
                 word(b, 244, (self.indices - 1) as u32);
                 double(b, 248, base_va + index_offset);
             } else {
@@ -1272,7 +1519,8 @@ impl GeneralMeshLayout {
                 double(b, 136, gpu + table as u64);
                 for s in 0..usize::from(self.attrs) {
                     let buffer = self.direct.map_or(0, |d| d.buffer_of[s]);
-                    word(b, table + 8 * s, c.formats[s].word0(u32::from(buffer)));
+                    let format = self.integers.format(s, c.formats[s]);
+                    word(b, table + 8 * s, format.word0(u32::from(buffer)));
                     word(
                         b,
                         table + 8 * s + 4,
@@ -1293,6 +1541,7 @@ impl GeneralMeshLayout {
             b[322] = stride_code;
             if self.indices > 0 {
                 b[233] = (b[233] & !3) | self.index_type.hw_code();
+                word(b, 236, self.index_bias() as u32);
                 word(b, 244, (self.indices - 1) as u32);
                 double(b, 248, base_va + index_offset);
             } else {
@@ -1343,11 +1592,8 @@ impl GeneralMeshLayout {
                 for s in 0..usize::from(self.attrs) {
                     let buffer = d.buffer_of[s];
                     // Hardware indexes 32-byte Attribute Buffer slots in 16-byte units.
-                    word(
-                        b,
-                        attr_table + 8 * s,
-                        c.formats[s].word0(u32::from(buffer) * 2),
-                    );
+                    let format = self.integers.format(s, c.formats[s]);
+                    word(b, attr_table + 8 * s, format.word0(u32::from(buffer) * 2));
                     word(
                         b,
                         attr_table + 8 * s + 4,
@@ -1398,6 +1644,7 @@ impl GeneralMeshLayout {
                         v_slot += 1;
                         (0u32, o, AttrFormat::Rgba32F)
                     };
+                    let fmt = self.integers.format(usize::from(s), fmt);
                     word(b, attr_table + 8 * usize::from(s), fmt.word0(buf_idx));
                     word(b, attr_table + 8 * usize::from(s) + 4, off);
                 }
@@ -1465,23 +1712,31 @@ impl GeneralMeshLayout {
 mod compact_tests {
     use super::*;
 
+    /// The values of the first inputs, and zeros or vectors behind them.
+    fn inputs<T: Copy, const N: usize>(first: [T; N], rest: T) -> [T; MAX_ATTRIBUTES] {
+        std::array::from_fn(|i| *first.get(i).unwrap_or(&rest))
+    }
+
     #[test]
     fn direct_inputs_rebase_buffers_and_keep_client_indices() {
         let get = |b: &Record, at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         let get64 = |b: &Record, at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
         let compact = CompactAttrs {
             stride: 28,
-            formats: [
-                AttrFormat::Rgb32F,
-                AttrFormat::Rg32F,
-                AttrFormat::Rgba8Unorm,
-                AttrFormat::Rgba8Unorm,
-                AttrFormat::Rgba8Unorm,
+            formats: inputs(
+                [
+                    AttrFormat::Rgb32F,
+                    AttrFormat::Rg32F,
+                    AttrFormat::Rgba8Unorm,
+                    AttrFormat::Rgba8Unorm,
+                    AttrFormat::Rgba8Unorm,
+                    AttrFormat::Rgba32F,
+                    AttrFormat::Rgba32F,
+                    AttrFormat::Rgba32F,
+                ],
                 AttrFormat::Rgba32F,
-                AttrFormat::Rgba32F,
-                AttrFormat::Rgba32F,
-            ],
-            offsets: [16, 0, 8, 0, 4, 0, 0, 0],
+            ),
+            offsets: inputs([16, 0, 8, 0, 4, 0, 0, 0], 0),
         };
         let direct = DirectInputs {
             buffers: [
@@ -1494,8 +1749,9 @@ mod compact_tests {
             ],
             divisors: [0; MAX_DIRECT_BUFFERS],
             count: 2,
-            buffer_of: [0, 0, 0, 1, 1, 0, 0, 0],
+            buffer_of: inputs([0, 0, 0, 1, 1, 0, 0, 0], 0),
             index_offset: 0xa002,
+            index_bias: 0,
             absolute_va: false,
         };
         let base = GeneralMeshLayout::new(100, 180, 5, 0)
@@ -1572,17 +1828,20 @@ mod compact_tests {
         // PPSSPP skin6_i8 layout: 36 bytes/vert instead of 96 bytes/vert.
         let compact = CompactAttrs {
             stride: 36,
-            formats: [
-                AttrFormat::Rgb32F,
-                AttrFormat::Rgba8Snorm,
-                AttrFormat::Rg32F,
-                AttrFormat::Rgba8Unorm,
-                AttrFormat::Rgba8Unorm,
-                AttrFormat::Rgba8Unorm,
+            formats: inputs(
+                [
+                    AttrFormat::Rgb32F,
+                    AttrFormat::Rgba8Snorm,
+                    AttrFormat::Rg32F,
+                    AttrFormat::Rgba8Unorm,
+                    AttrFormat::Rgba8Unorm,
+                    AttrFormat::Rgba8Unorm,
+                    AttrFormat::Rgba32F,
+                    AttrFormat::Rgba32F,
+                ],
                 AttrFormat::Rgba32F,
-                AttrFormat::Rgba32F,
-            ],
-            offsets: [0, 12, 16, 24, 28, 32, 0, 0],
+            ),
+            offsets: inputs([0, 12, 16, 24, 28, 32, 0, 0], 0),
         };
         let layout = GeneralMeshLayout::new(100, 180, 6, 2)
             .unwrap()
@@ -1663,6 +1922,73 @@ mod compact_tests {
     }
 
     #[test]
+    fn integers_keep_their_bits_on_the_way_to_the_shader() {
+        use AttrFormat as F;
+        let integers = Integers {
+            signed: 0b0010,
+            unsigned: 0b1100,
+        };
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(|slot| integers.contains(slot)),
+            [false, true, true, true, false]
+        );
+        for (slot, stored, read) in [
+            // The CPU puts all numbers into vectors of four floats.
+            (0, F::Rgba32F, F::Rgba32F),
+            (1, F::Rgba32F, F::Rgba32Sint),
+            (2, F::Rgba32F, F::Rgba32Uint),
+            // The shader decides about the sign, not the array.
+            (1, F::R32Uint, F::R32Sint),
+            (2, F::Rgb32Sint, F::Rgb32Uint),
+            (3, F::Rg32Uint, F::Rg32Uint),
+            // Smaller ones are extended by the sign that they have.
+            (1, F::Rgba8Uint, F::Rgba8Uint),
+            (2, F::Rg16Sint, F::Rg16Sint),
+            (3, F::Rgb10A2Uint, F::Rgb10A2Uint),
+            // Floats of a buffer with integers.
+            (0, F::R32Uint, F::R32Uint),
+        ] {
+            assert_eq!(integers.format(slot, stored), read, "input {slot}");
+        }
+
+        // Every way of describing the inputs of a draw.
+        let expected = [191, 221, 157, 157].map(|id: u32| id << 22 | 1 << 9);
+        let word =
+            |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let gpu = 0x0200_0000;
+        let mut record: Record = [0; GEOMETRY_BYTES];
+        crate::triangle::bind_general_input_table(&mut record, gpu, 4, integers).unwrap();
+        for (slot, expected) in expected.into_iter().enumerate() {
+            assert_eq!(word(&record, EXTENDED_INPUT + 8 * slot), expected);
+        }
+        let mut record: Record = [0; GEOMETRY_BYTES];
+        let rows = [[[f32::NAN; 4]; 3]; 4];
+        crate::triangle::bind_general_inputs(&mut record, gpu, &rows, integers).unwrap();
+        for (slot, expected) in expected.into_iter().enumerate() {
+            assert_eq!(word(&record, EXTENDED_INPUT + 8 * slot), expected);
+        }
+        for instances in [1, 5] {
+            let layout = GeneralMeshLayout::new_instanced(3, 0, instances, 4, 0, 1)
+                .unwrap()
+                .reading(integers);
+            let mut buffers = [0; MAX_INPUT_BUFFERS_BYTES];
+            let mut inputs = [0; 8 * MAX_ATTRIBUTES];
+            layout.write_inputs(gpu, &mut buffers, &mut inputs);
+            for (slot, expected) in expected.into_iter().enumerate() {
+                assert_eq!(word(&inputs, 8 * slot), expected);
+            }
+        }
+        let layout = GeneralMeshLayout::new_instanced(3, 0, 5, 4, 0, 1).unwrap();
+        let mut record: Record = [0; GEOMETRY_BYTES];
+        layout
+            .reading(integers)
+            .bind_split_fast(&mut record, gpu, 2 * gpu, 3 * gpu);
+        for (slot, expected) in expected.into_iter().enumerate() {
+            assert_eq!(word(&record, EXTENDED_INPUT + 8 * slot), expected);
+        }
+    }
+
+    #[test]
     fn v7_attr_format_matrix_and_class_masks() {
         const RGB1: u32 = 16;
         const RGBA: u32 = 0;
@@ -1728,17 +2054,20 @@ mod compact_tests {
         // Rustcraft 12-byte vertex layout: I16×3 @ 0, U8×2 @ 6, U8×4 @ 8.
         let rustcraft = CompactAttrs {
             stride: 12,
-            formats: [
-                AttrFormat::Rgb16Sint,
-                AttrFormat::Rg8Uint,
-                AttrFormat::Rgba8Uint,
+            formats: inputs(
+                [
+                    AttrFormat::Rgb16Sint,
+                    AttrFormat::Rg8Uint,
+                    AttrFormat::Rgba8Uint,
+                    AttrFormat::Rgba32F,
+                    AttrFormat::Rgba32F,
+                    AttrFormat::Rgba32F,
+                    AttrFormat::Rgba32F,
+                    AttrFormat::Rgba32F,
+                ],
                 AttrFormat::Rgba32F,
-                AttrFormat::Rgba32F,
-                AttrFormat::Rgba32F,
-                AttrFormat::Rgba32F,
-                AttrFormat::Rgba32F,
-            ],
-            offsets: [0, 6, 8, 0, 0, 0, 0, 0],
+            ),
+            offsets: inputs([0, 6, 8, 0, 0, 0, 0, 0], 0),
         };
         assert_eq!(rustcraft.class_masks(3), (0b001, 0b110));
         assert_eq!(AttrFormat::Rgb16Sint.comp_align(), 2);
@@ -1754,17 +2083,20 @@ mod compact_tests {
         // bufs 0..4 per-vertex (div=0), buf 4 div=1 (NPOT), buf 5 div=2 (NPOT cont div=2).
         let compact = CompactAttrs {
             stride: 16,
-            formats: [
-                AttrFormat::Rgb32F,
-                AttrFormat::Rgba16F,
-                AttrFormat::Rg8Unorm,
-                AttrFormat::Rgba8Snorm,
+            formats: inputs(
+                [
+                    AttrFormat::Rgb32F,
+                    AttrFormat::Rgba16F,
+                    AttrFormat::Rg8Unorm,
+                    AttrFormat::Rgba8Snorm,
+                    AttrFormat::Rgba32F,
+                    AttrFormat::R16Snorm,
+                    AttrFormat::Rgba32F,
+                    AttrFormat::Rgba32F,
+                ],
                 AttrFormat::Rgba32F,
-                AttrFormat::R16Snorm,
-                AttrFormat::Rgba32F,
-                AttrFormat::Rgba32F,
-            ],
-            offsets: [0; 8],
+            ),
+            offsets: [0; MAX_ATTRIBUTES],
         };
         let direct = DirectInputs {
             buffers: [
@@ -1777,8 +2109,9 @@ mod compact_tests {
             ],
             divisors: [0, 0, 0, 0, 1, 2],
             count: 6,
-            buffer_of: [0, 1, 2, 3, 4, 5, 0, 0],
+            buffer_of: inputs([0, 1, 2, 3, 4, 5, 0, 0], 0),
             index_offset: 0x7004,
+            index_bias: -3,
             absolute_va: true,
         };
         let layout =

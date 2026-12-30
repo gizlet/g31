@@ -1,0 +1,674 @@
+//! Declarations of what a shader exchanges with the application, with the other
+//! stage and with the framebuffer.
+use super::*;
+use std::borrow::Cow;
+
+/// Everything in front of the type of a declaration.
+#[derive(Clone, Copy, Default)]
+struct Qualifiers {
+    location: Option<u32>,
+    index: u8,
+    interpolation: Interpolation,
+    invariant: bool,
+    precision: bool,
+    input: bool,
+    output: bool,
+    uniform: bool,
+}
+
+/// One name of a declaration.
+struct Item<'a> {
+    name: &'a str,
+    /// The interface block that has it as a member, or an empty name.
+    block: &'a str,
+    ty: Ty,
+    line: usize,
+}
+
+pub(super) fn sampler_kind(ty: &str) -> Option<SamplerKind> {
+    Some(match ty {
+        "sampler2D" => SamplerKind::Tex2D,
+        "sampler2DArray" => SamplerKind::Tex2DArray,
+        "sampler3D" => SamplerKind::Tex3D,
+        "sampler2DShadow" => SamplerKind::Tex2DShadow,
+        "samplerCube" => SamplerKind::Cube,
+        _ => return None,
+    })
+}
+
+impl<'a> Reader<'a> {
+    /// Whether the next token is a qualifier of such a declaration.
+    pub(super) fn interface_follows(&self) -> bool {
+        matches!(
+            self.p.current().text,
+            "layout"
+                | "invariant"
+                | "precise"
+                | "flat"
+                | "smooth"
+                | "centroid"
+                | "in"
+                | "out"
+                | "inout"
+                | "attribute"
+                | "varying"
+                | "uniform"
+        )
+    }
+
+    fn qualifiers(&mut self) -> Result<Qualifiers> {
+        let mut q = Qualifiers::default();
+        let modern = self.language.modern();
+        let vertex = self.stage == Stage::Vertex;
+        loop {
+            let t = self.p.current();
+            if t.text == "layout" {
+                let (location, index) = self.layout()?;
+                q.location = location.or(q.location);
+                q.index = index;
+                continue;
+            }
+            let (input, output) = match t.text {
+                "attribute" if vertex && !modern => (true, false),
+                "varying" if !modern => (!vertex, vertex),
+                "in" if modern => (true, false),
+                "out" if modern => (false, true),
+                "inout" if modern && !vertex => (true, true),
+                "uniform" => {
+                    q.uniform = true;
+                    self.p.take()?;
+                    continue;
+                }
+                "invariant" => {
+                    q.invariant = true;
+                    self.p.take()?;
+                    continue;
+                }
+                "highp" | "mediump" | "lowp" => {
+                    q.precision = true;
+                    self.p.take()?;
+                    continue;
+                }
+                "precise" | "centroid" => {
+                    self.p.take()?;
+                    continue;
+                }
+                "flat" | "smooth" => {
+                    q.interpolation = Interpolation::parse(&mut self.p);
+                    continue;
+                }
+                "attribute" | "varying" | "in" | "out" | "inout" => {
+                    return Err(error(t.line, "invalid storage qualifier for this language"));
+                }
+                _ => break,
+            };
+            self.p.take()?;
+            q.input |= input;
+            q.output |= output;
+        }
+        Ok(q)
+    }
+
+    /// A declaration with a storage qualifier.
+    pub(super) fn interface_declaration(&mut self) -> Result<()> {
+        let line = self.p.current().line;
+        let q = self.qualifiers()?;
+        if !(q.input || q.output || q.uniform) {
+            if q.invariant {
+                // Every result here is the same for the same input already.
+                while !self.p.eat(";") {
+                    self.p.take()?;
+                }
+                return Ok(());
+            }
+            return Err(error(line, "expected a storage qualifier"));
+        }
+        let next = self.p.tokens.get(self.p.at + 1).map_or("", |t| t.text);
+        if next == "{" && !q.uniform {
+            return self.interface_block(&q);
+        }
+        let t = self.p.take()?;
+        let ty = self
+            .resolve_type(t.text)
+            .ok_or(error(line, "unsupported declaration type"))?;
+        let ty = match self.array_length()? {
+            Some(array) => Ty { array, ..ty },
+            None => ty,
+        };
+        if !q.precision && !self.default_precision && self.has_floats(ty) && ty.struct_id.is_none()
+        {
+            return Err(error(line, "expected explicit floating-point precision"));
+        }
+        let mut names = 0;
+        loop {
+            let name = self.language.identifier(&mut self.p)?;
+            let ty = match self.array_length()? {
+                Some(_) if ty.array > 0 => {
+                    return Err(error(line, "arrays of arrays unsupported"));
+                }
+                Some(array) => Ty { array, ..ty },
+                None => ty,
+            };
+            names += 1;
+            if q.location.is_some() && names > 1 {
+                return Err(error(line, "one location for several names"));
+            }
+            let item = Item {
+                name,
+                block: "",
+                ty,
+                line,
+            };
+            if q.uniform {
+                let starts = matches!(self.language, Language::Desktop(120..)) && self.p.eat("=");
+                let initial = if starts {
+                    self.start_of(ty, line)?
+                } else {
+                    Vec::new()
+                };
+                self.default_uniform(item)?;
+                if let Some(uniform) = self.general_uniforms.last_mut().filter(|_| starts) {
+                    uniform.initial = initial;
+                }
+            } else {
+                self.stage_variable(&q, item)?;
+            }
+            if !self.p.eat(",") {
+                return self.p.expect(";");
+            }
+        }
+    }
+
+    fn has_floats(&self, ty: Ty) -> bool {
+        let mut classes = Vec::new();
+        self.classes(ty, &mut classes);
+        classes.contains(&Class::Float)
+    }
+
+    /// `out Name { vec2 uv; } instance;` Its members are variables of their own.
+    fn interface_block(&mut self, q: &Qualifiers) -> Result<()> {
+        let t = self.p.take()?;
+        let start = self.p.at;
+        self.p.expect("{")?;
+        if (self.stage == Stage::Vertex) == q.input {
+            return Err(error(t.line, "unsupported interface block"));
+        }
+        if t.text == "gl_PerVertex" {
+            // The usual members have variables already.
+            self.skip_braces(t.line)?;
+            while !self.p.eat(";") {
+                self.p.take()?;
+            }
+            return Ok(());
+        }
+        // The members of an instance are the fields of one variable. Read
+        // them again as such, behind a look at the name.
+        self.skip_braces(t.line)?;
+        let instance = if self.p.eat(";") {
+            None
+        } else {
+            let name = self.language.identifier(&mut self.p)?;
+            if self.array_length()?.is_some() {
+                return Err(error(t.line, "arrays of interface blocks unsupported"));
+            }
+            self.p.expect(";")?;
+            Some(name)
+        };
+        let after = self.p.at;
+        self.p.at = start;
+        let fields = self.struct_fields(true)?;
+        self.p.at = after;
+        let Some(name) = instance else {
+            for (field, interpolation) in fields {
+                let q = Qualifiers {
+                    interpolation,
+                    ..*q
+                };
+                let item = Item {
+                    name: field.name,
+                    block: t.text,
+                    ty: field.ty,
+                    line: t.line,
+                };
+                self.stage_variable(&q, item)?;
+            }
+            return Ok(());
+        };
+        let (fields, interpolations): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
+        let ty = self.add_struct("", fields);
+        let first = self.varyings(q).len();
+        let item = Item {
+            name,
+            block: t.text,
+            ty,
+            line: t.line,
+        };
+        self.varying(q, &item)?;
+        // The other stage can call the instance another name. The vectors count
+        // from the start of the block.
+        let fields = self.structs.last().unwrap().fields.clone();
+        let mut at = first;
+        for (field, interpolation) in fields.into_iter().zip(interpolations) {
+            let mut parts = Vec::new();
+            self.vectors(field.ty, 0, &mut parts);
+            for (part, _) in parts.iter().enumerate() {
+                let varying = &mut self.varyings(q)[at];
+                varying.decl.name = field.name;
+                varying.decl.interpolation = interpolation;
+                varying.part = part as u8;
+                at += 1;
+            }
+        }
+        self.check_varyings(q, first, t.line)
+    }
+
+    fn varyings(&mut self, q: &Qualifiers) -> &mut Vec<Varying<'a>> {
+        if q.output {
+            &mut self.general_varyings_out
+        } else {
+            &mut self.general_varyings_in
+        }
+    }
+
+    fn stage_variable(&mut self, q: &Qualifiers, item: Item<'a>) -> Result<()> {
+        match (self.stage, q.input, q.output) {
+            (Stage::Vertex, true, _) => self.attribute(q, item),
+            (Stage::Vertex, ..) | (Stage::Fragment, true, false) => {
+                let first = self.varyings(q).len();
+                self.varying(q, &item)?;
+                self.check_varyings(q, first, item.line)
+            }
+            (Stage::Fragment, ..) => self.color(q, item),
+        }
+    }
+
+    fn check_varyings(&mut self, q: &Qualifiers, first: usize, line: usize) -> Result<()> {
+        if self.varyings(q).len() > MAX_GENERAL_INTERFACE {
+            return Err(error(line, "too many varyings"));
+        }
+        let wrong = |v: &Varying<'_>| {
+            v.class != Class::Float && v.decl.interpolation != Interpolation::Flat
+        };
+        // Blocks get the qualifiers of their members after this.
+        if self.varyings(q)[first..].iter().any(wrong) {
+            return Err(error(line, "integer varyings must be flat"));
+        }
+        Ok(())
+    }
+
+    fn varying(&mut self, q: &Qualifiers, item: &Item<'a>) -> Result<()> {
+        let mut parts = Vec::new();
+        self.vectors(item.ty, 0, &mut parts);
+        let first = self.varyings(q).len();
+        let simple = parts.len() == 1;
+        for (k, part) in parts.iter().enumerate() {
+            if !matches!(part.ty.class, Class::Float | Class::Sint | Class::Uint) {
+                return Err(error(item.line, "unsupported type between the stages"));
+            }
+            let varying = Varying {
+                decl: Decl {
+                    interpolation: q.interpolation,
+                    name: item.name,
+                    width: part.ty.width,
+                    line: item.line,
+                },
+                block: item.block,
+                class: part.ty.class,
+                part: k as u8,
+                location: q.location.map(|n| (n + k as u32) as u8),
+                value: None,
+            };
+            self.varyings(q).push(varying);
+        }
+        let decl = Decl {
+            interpolation: q.interpolation,
+            name: item.name,
+            width: item.ty.width,
+            line: item.line,
+        };
+        if q.output {
+            return self.vertex_output(decl, item.ty, first);
+        }
+        if first + parts.len() > MAX_GENERAL_INTERFACE {
+            return Err(error(item.line, "too many varyings"));
+        }
+        if simple && item.ty.array == 0 && item.ty.struct_id.is_none() {
+            let base = usize::from(GENERAL_VARYING_BASE) + 4 * first;
+            return self
+                .leaf_with_class(decl, 1, base, item.ty.class)
+                .map(|_| ());
+        }
+        let lanes = self.input_lanes(GENERAL_VARYING_BASE, first, &parts, item.line)?;
+        self.define_lanes(item, &lanes)
+    }
+
+    /// Nodes for the scalars of `parts`, of which each has four slots.
+    fn input_lanes(
+        &mut self,
+        base: u16,
+        first: usize,
+        parts: &[VectorPart],
+        line: usize,
+    ) -> Result<Vec<usize>> {
+        let mut lanes = Vec::new();
+        for (k, part) in parts.iter().enumerate() {
+            for lane in 0..part.ty.width {
+                let slot = base + (4 * (first + k) + lane) as u16;
+                lanes.push(self.p.push(Expr::Input(part.ty.class.node(), slot), line)?);
+            }
+        }
+        Ok(lanes)
+    }
+
+    /// Define an input or uniform whose scalars are `lanes`.
+    fn define_lanes(&mut self, item: &Item<'a>, lanes: &[usize]) -> Result<()> {
+        let element = item.ty.element().value(item.line)?;
+        let mut elems = Vec::new();
+        for lanes in lanes.chunks(element.lanes()) {
+            let mut value = Value::of(element);
+            value.idx[..lanes.len()].copy_from_slice(lanes);
+            if value.len == 1 {
+                value.idx = [lanes[0]; MAX_LANES];
+            }
+            elems.push(value);
+        }
+        if item.ty.array == 0 {
+            return self.define_variable(item.name, elems[0], false, item.line);
+        }
+        self.local_arrays.push(LocalArray {
+            name: item.name,
+            elems,
+            after: self.names.len(),
+            constant: true,
+        });
+        Ok(())
+    }
+
+    fn attribute(&mut self, q: &Qualifiers, item: Item<'a>) -> Result<()> {
+        if item.ty.array > 0 || item.ty.struct_id.is_some() {
+            return Err(error(item.line, "unsupported vertex attribute type"));
+        }
+        if q.location
+            .is_some_and(|s| !self.language.locations() || s >= 16)
+        {
+            return Err(error(item.line, "unsupported vertex attribute location"));
+        }
+        let mut parts = Vec::new();
+        self.vectors(item.ty, 0, &mut parts);
+        let first = self.general_attrs.len();
+        if first + parts.len() > MAX_ATTRIBUTES {
+            return Err(error(item.line, "too many vertex attributes"));
+        }
+        let decl = Decl {
+            interpolation: q.interpolation,
+            name: item.name,
+            width: item.ty.width,
+            line: item.line,
+        };
+        for (k, part) in parts.iter().enumerate() {
+            self.general_attrs.push(Attribute {
+                decl: Decl {
+                    width: part.ty.width,
+                    ..decl
+                },
+                class: part.ty.class,
+                part: k as u8,
+                columns: parts.len() as u8,
+                location: q.location.map(|n| (n + k as u32) as u8),
+            });
+        }
+        if parts.len() == 1 {
+            let base = usize::from(ATTRIBUTE_BASE) + 4 * first;
+            return self
+                .leaf_with_class(decl, 1, base, item.ty.class)
+                .map(|_| ());
+        }
+        let lanes = self.input_lanes(ATTRIBUTE_BASE, first, &parts, item.line)?;
+        self.define_lanes(&item, &lanes)
+    }
+
+    fn color(&mut self, q: &Qualifiers, item: Item<'a>) -> Result<()> {
+        let Item { name, ty, line, .. } = item;
+        if ty.array > 0 || ty.columns > 1 || ty.struct_id.is_some() {
+            return Err(error(line, "unsupported fragment output type"));
+        }
+        if ty.class != Class::Float {
+            return Err(error(line, "integer fragment outputs unsupported"));
+        }
+        let decl = Decl {
+            interpolation: q.interpolation,
+            name,
+            width: ty.width,
+            line,
+        };
+        self.outputs.declare(decl, q.location, q.index)?;
+        if !q.input {
+            return self.color_output(decl, None);
+        }
+        if q.location.unwrap_or(0) != 0 || q.index != 0 {
+            return Err(error(line, "framebuffer fetch requires location 0"));
+        }
+        if ty.width != 4 {
+            return Err(error(line, "framebuffer fetch inout requires vec4"));
+        }
+        let mut tile = Value::floats(4, 1);
+        for (lane, dst) in tile.idx.iter_mut().enumerate().take(4) {
+            let slot = GENERAL_TILE_BASE + lane as u16;
+            *dst = self.p.push(Expr::Input(Type::F32, slot), line)?;
+        }
+        self.color_output(decl, Some(tile))
+    }
+
+    /// The words of the constant that a uniform starts with.
+    fn start_of(&mut self, ty: Ty, line: usize) -> Result<Vec<u32>> {
+        if ty.struct_id.is_some() || matches!(ty.class, Class::Sampler(_)) {
+            return Err(error(line, "unsupported value of a uniform"));
+        }
+        let element = ty.element().value(line)?;
+        let values = if ty.array > 0 {
+            self.array_operand(element, 0)?
+        } else {
+            let value = self.general_expr(0, 0)?;
+            vec![self.coerce_value(value, element, line)?]
+        };
+        if values.len() != ty.array.max(1) {
+            return Err(error(line, "array sizes differ"));
+        }
+        let word = |&node: &usize| match element.class {
+            Class::Float => self.const_f32(node).map(f32::to_bits),
+            // The driver keeps them as numbers.
+            Class::Bool => self.const_bool(node).map(|v| f32::from(v).to_bits()),
+            _ => self.eval_const_u32(node, 0),
+        };
+        let nodes = values.iter().flat_map(|v| &v.idx[..v.len]);
+        let words: Option<Vec<u32>> = nodes.map(word).collect();
+        words.ok_or(error(line, "value of a uniform must be constant"))
+    }
+
+    fn default_uniform(&mut self, item: Item<'a>) -> Result<()> {
+        let Item { name, ty, line, .. } = item;
+        if self.variable(name).is_some() || self.general_uniforms.iter().any(|u| u.name == name) {
+            return Err(error(line, "duplicate uniform declaration"));
+        }
+        if ty.array > 4096 {
+            return Err(error(line, "unsupported uniform array length"));
+        }
+        self.blocks.default_uniform(name, line)?;
+        let plain = ty.struct_id.is_none() && !matches!(ty.class, Class::Sampler(_));
+        if plain && ty.array > 1 {
+            // The buffer has its elements one after the other, so that any
+            // subscript can select one.
+            self.general_uniforms.push(GeneralUniform {
+                name: Cow::Borrowed(name),
+                width: ty.width,
+                columns: ty.columns,
+                array_len: ty.array,
+                line,
+                class: ty.class,
+                push_slot: None,
+                initial: Vec::new(),
+            });
+            return Ok(());
+        }
+        let mut lanes = Vec::new();
+        self.uniform_lanes(Cow::Borrowed(name), ty, line, &mut lanes)?;
+        self.define_lanes(&item, &lanes)
+    }
+
+    /// Create the uniforms that a type consists of, and nodes for their scalars.
+    fn uniform_lanes(
+        &mut self,
+        name: Cow<'a, str>,
+        ty: Ty,
+        line: usize,
+        lanes: &mut Vec<usize>,
+    ) -> Result<()> {
+        if ty.array > 0 && (ty.struct_id.is_some() || matches!(ty.class, Class::Sampler(_))) {
+            for k in 0..ty.array {
+                let name = Cow::Owned(format!("{name}[{k}]"));
+                self.uniform_lanes(name, ty.element(), line, lanes)?;
+            }
+            return Ok(());
+        }
+        if let Some(id) = ty.struct_id {
+            for field in self.structs[usize::from(id)].fields.clone() {
+                let name = Cow::Owned(format!("{name}.{}", field.name));
+                self.uniform_lanes(name, field.ty, line, lanes)?;
+            }
+            return Ok(());
+        }
+        if let Class::Sampler(kind) = ty.class {
+            // The program has room for `MAX_SAMPLERS` of those in use.
+            if self.general_samplers.len() >= MAX_DECLARED_SAMPLERS {
+                return Err(error(line, "too many sampler uniforms"));
+            }
+            let unit = self.general_samplers.len() as u32;
+            self.general_samplers.push((name, kind));
+            lanes.push(self.p.push(Expr::Literal(Type::U32, unit), line)?);
+            return Ok(());
+        }
+        let budget = if self.stage == Stage::Vertex {
+            MAX_GENERAL_VS_PUSH_WORDS
+        } else {
+            MAX_GENERAL_FS_PUSH_WORDS
+        };
+        let push_slot = (ty.array <= 1 && self.uniform_words + ty.width <= budget)
+            .then_some((4 + self.uniform_words) as u8);
+        let index = self.general_uniforms.len();
+        self.general_uniforms.push(GeneralUniform {
+            name,
+            width: ty.width,
+            columns: ty.columns,
+            array_len: ty.array.max(1),
+            line,
+            class: ty.class,
+            push_slot,
+            initial: Vec::new(),
+        });
+        if push_slot.is_some() {
+            self.uniform_words += ty.width;
+        }
+        self.read_uniform(index, lanes)
+    }
+
+    /// Nodes for all scalars of a uniform.
+    fn read_uniform(&mut self, index: usize, lanes: &mut Vec<usize>) -> Result<()> {
+        let u = &self.general_uniforms[index];
+        let (width, count, line) = (u.width, u.array_len, u.line);
+        if let Some(slot) = u.push_slot {
+            let ty = u.class.node();
+            for lane in 0..width as u16 {
+                let input = Expr::Input(ty, u16::from(slot) + lane);
+                lanes.push(self.p.push(input, line)?);
+            }
+            return Ok(());
+        }
+        for element in 0..count as u32 {
+            let element = (count > 1).then_some(Expr::Literal(Type::U32, element));
+            let element = element.map(|e| self.p.push(e, line)).transpose()?;
+            for lane in 0..width as u8 {
+                let load = Expr::UniformLoad {
+                    base_word: index as u16,
+                    dynamic_index: element,
+                    stride_words: if element.is_some() { width as u8 } else { 0 },
+                    lane,
+                    array_len: count as u16,
+                };
+                lanes.push(self.p.push(load, line)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// An array of the default block: an element, all of it, or its length.
+    pub(super) fn uniform_array(&mut self, depth: usize) -> Result<Option<Value>> {
+        let t = self.p.current();
+        if self.variable(t.text).is_some() {
+            return Ok(None);
+        }
+        let mut uniforms = self.general_uniforms.iter();
+        let Some(index) = uniforms.position(|u| u.array_len > 1 && u.name == t.text) else {
+            return Ok(None);
+        };
+        let u = &self.general_uniforms[index];
+        let (width, count) = (u.width, u.array_len);
+        let ty = Ty::plain(u.class, width, u.columns);
+        self.p.take()?;
+        if self.eat_length() {
+            return self.signed_number(count, t.line).map(Some);
+        }
+        let one = self.p.eat("[");
+        let elements = if one {
+            let subscript = self.general_expr(0, depth + 1)?;
+            self.p.expect("]")?;
+            if subscript.len != 1 || subscript.columns != 1 || !subscript.class.is_integer() {
+                return Err(error(t.line, "array index must be scalar integer"));
+            }
+            vec![subscript.idx[0]]
+        } else {
+            Ty { array: count, ..ty }.value(t.line)?;
+            let numbers = (0..count as u32).map(|k| Expr::Literal(Type::U32, k));
+            let numbers = numbers.map(|k| self.p.push(k, t.line));
+            numbers.collect::<Result<_>>()?
+        };
+        let mut values = Vec::with_capacity(elements.len());
+        for element in elements.iter().copied() {
+            let mut value = Value::of(ty);
+            for (lane, dst) in value.idx.iter_mut().enumerate().take(width) {
+                *dst = self.p.push(
+                    Expr::UniformLoad {
+                        base_word: index as u16,
+                        dynamic_index: Some(element),
+                        stride_words: width as u8,
+                        lane: lane as u8,
+                        array_len: count as u16,
+                    },
+                    t.line,
+                )?;
+            }
+            values.push(value);
+        }
+        if one {
+            return Ok(values.pop());
+        }
+        self.join(ty, &values, t.line).map(Some)
+    }
+
+    /// A uniform that the driver sets for every draw.
+    pub(super) fn driver_uniform(
+        &mut self,
+        name: Cow<'a, str>,
+        ty: Ty,
+        line: usize,
+    ) -> Result<Value> {
+        let known = self.general_uniforms.iter().position(|u| u.name == name);
+        let mut lanes = Vec::new();
+        match known {
+            Some(index) => self.read_uniform(index, &mut lanes)?,
+            None => self.uniform_lanes(name, ty, line, &mut lanes)?,
+        }
+        let mut value = Value::of(ty);
+        value.idx[..lanes.len()].copy_from_slice(&lanes);
+        Ok(value)
+    }
+}

@@ -82,6 +82,11 @@ impl TextureTable {
         (self.textures << 16) | self.samplers
     }
 
+    /// Where the textures and the samplers start.
+    fn addresses(&self, va: u64) -> [u64; 2] {
+        [va + self.texture, va + self.sampler]
+    }
+
     fn bind(&self, geom: &mut [u8], va: u64) -> io::Result<()> {
         let texture = va
             .checked_add(self.texture)
@@ -218,9 +223,12 @@ fn vertex_layout(
     if (ptr(g, 456) >> 32) & 0xffff != count as u64 || g[784..800].iter().any(|&b| b != 0) {
         return Err(invalid("invalid vertex attribute buffer"));
     }
-    let wide_fmt = xyz || program.is_some_and(|p| p.is_general());
+    let general = program.filter(|p| p.is_general());
     for i in 0..count {
-        let format = (191 << 22) | (u64::from(wide_fmt) << 9);
+        let format = match general {
+            Some(p) => u64::from(p.integer_inputs().vector(i)),
+            None => (191 << 22) | (u64::from(xyz) << 9),
+        };
         if ptr(g, table + i * 8) != (format | ((i as u64 * 16) << 32)) {
             return Err(invalid("invalid vertex attribute format or offset"));
         }
@@ -865,7 +873,7 @@ fn batch_graph(
                 second.reference(tex_region, level, pointer);
                 let default_off = match info.source {
                     raster::TextureSource::Afbc(_) => sampled::AFBC_PIXELS as u64,
-                    raster::TextureSource::UTiled(_) => sampled::UTILED_PIXELS as u64,
+                    raster::TextureSource::UTiled(..) => sampled::UTILED_PIXELS as u64,
                     _ => sampled::PIXELS as u64,
                 };
                 let mut base = info.plane().map_or(default_off, |p| u64::from(p.offset));
@@ -972,7 +980,7 @@ fn batch_graph(
                 };
                 let default_off = match info.source {
                     raster::TextureSource::Afbc(_) => sampled::AFBC_PIXELS as u64,
-                    raster::TextureSource::UTiled(_) => sampled::UTILED_PIXELS as u64,
+                    raster::TextureSource::UTiled(..) => sampled::UTILED_PIXELS as u64,
                     _ => sampled::PIXELS as u64,
                 };
                 let offset = info.plane().map_or(default_off, |p| u64::from(p.offset));

@@ -146,7 +146,7 @@ impl Device {
         validate_mips(size, levels, format, source.size())?;
         let mut surfaces = [LinearMip::default(); MAX_MIPS];
         surfaces[..levels.len()].copy_from_slice(levels);
-        let buffer = self.allocate(TEXTURE_BYTES as u32, MemoryKind::Data)?;
+        let buffer = self.allocate_unzeroed(TEXTURE_BYTES as u32)?;
         let info = TextureInfo {
             size,
             sampler,

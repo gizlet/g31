@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <sys/time.h>
 // The functions are looked up in the driver, so that building needs no
@@ -24,35 +25,44 @@
     X(eglGetCurrentDisplay, GETCURRENTDISPLAY) X(eglGetError, GETERROR) X(eglInitialize, INITIALIZE) \
     X(eglMakeCurrent, MAKECURRENT)
 #define GL_CALLS(X) \
-    X(glActiveTexture, ACTIVETEXTURE) X(glAttachShader, ATTACHSHADER) X(glBindBuffer, BINDBUFFER) \
-    X(glBindFramebuffer, BINDFRAMEBUFFER) X(glBindRenderbuffer, BINDRENDERBUFFER) X(glBindTexture, BINDTEXTURE) \
+    X(glActiveTexture, ACTIVETEXTURE) X(glAttachShader, ATTACHSHADER) X(glBeginQuery, BEGINQUERY) X(glBindBuffer, BINDBUFFER) \
+    X(glBindBufferBase, BINDBUFFERBASE) X(glBindBufferRange, BINDBUFFERRANGE) \
+    X(glBindFramebuffer, BINDFRAMEBUFFER) X(glBindRenderbuffer, BINDRENDERBUFFER) X(glBindSampler, BINDSAMPLER) X(glBindTexture, BINDTEXTURE) \
     X(glBindVertexArray, BINDVERTEXARRAY) X(glBlendColor, BLENDCOLOR) \
     X(glBlendEquationSeparate, BLENDEQUATIONSEPARATE) X(glBlendFunc, BLENDFUNC) \
-    X(glBlendFuncSeparate, BLENDFUNCSEPARATE) X(glBlitFramebuffer, BLITFRAMEBUFFER) X(glBufferData, BUFFERDATA) \
+    X(glBlendFuncSeparate, BLENDFUNCSEPARATE) X(glBlitFramebuffer, BLITFRAMEBUFFER) X(glBufferData, BUFFERDATA) X(glBufferSubData, BUFFERSUBDATA) \
     X(glCheckFramebufferStatus, CHECKFRAMEBUFFERSTATUS) X(glClear, CLEAR) X(glClearColor, CLEARCOLOR) \
     X(glClearDepthf, CLEARDEPTHF) X(glClearStencil, CLEARSTENCIL) X(glColorMask, COLORMASK) \
     X(glCompileShader, COMPILESHADER) X(glCompressedTexImage2D, COMPRESSEDTEXIMAGE2D) \
     X(glCompressedTexSubImage2D, COMPRESSEDTEXSUBIMAGE2D) X(glCopyTexSubImage2D, COPYTEXSUBIMAGE2D) \
-    X(glCreateProgram, CREATEPROGRAM) X(glCreateShader, CREATESHADER) X(glDeleteSync, DELETESYNC) \
-    X(glDepthFunc, DEPTHFUNC) X(glDepthMask, DEPTHMASK) X(glDisable, DISABLE) X(glDrawArrays, DRAWARRAYS) X(glDrawArraysInstanced, DRAWARRAYSINSTANCED) \
+    X(glCreateProgram, CREATEPROGRAM) X(glCreateShader, CREATESHADER) X(glCullFace, CULLFACE) X(glDeleteBuffers, DELETEBUFFERS) \
+    X(glDeleteFramebuffers, DELETEFRAMEBUFFERS) X(glDeleteRenderbuffers, DELETERENDERBUFFERS) X(glDeleteSync, DELETESYNC) X(glDeleteTextures, DELETETEXTURES) \
+    X(glDepthFunc, DEPTHFUNC) X(glDepthMask, DEPTHMASK) X(glDisable, DISABLE) X(glDispatchCompute, DISPATCHCOMPUTE) X(glDrawArrays, DRAWARRAYS) X(glDrawArraysInstanced, DRAWARRAYSINSTANCED) \
     X(glDrawArraysIndirect, DRAWARRAYSINDIRECT) \
-    X(glDrawBuffers, DRAWBUFFERS) X(glDrawElements, DRAWELEMENTS) X(glDrawElementsInstanced, DRAWELEMENTSINSTANCED) \
-    X(glEnable, ENABLE) X(glEnableVertexAttribArray, ENABLEVERTEXATTRIBARRAY) \
+    X(glDrawBuffers, DRAWBUFFERS) X(glDrawElements, DRAWELEMENTS) X(glDrawElementsIndirect, DRAWELEMENTSINDIRECT) \
+    X(glDrawElementsInstanced, DRAWELEMENTSINSTANCED) \
+    X(glDisableVertexAttribArray, DISABLEVERTEXATTRIBARRAY) X(glEnable, ENABLE) X(glEnableVertexAttribArray, ENABLEVERTEXATTRIBARRAY) X(glEndQuery, ENDQUERY) \
     X(glFenceSync, FENCESYNC) X(glFinish, FINISH) X(glFlush, FLUSH) \
     X(glFramebufferRenderbuffer, FRAMEBUFFERRENDERBUFFER) X(glFramebufferTexture2D, FRAMEBUFFERTEXTURE2D) \
-    X(glGenBuffers, GENBUFFERS) X(glGenFramebuffers, GENFRAMEBUFFERS) X(glGenRenderbuffers, GENRENDERBUFFERS) \
-    X(glGenTextures, GENTEXTURES) X(glGenVertexArrays, GENVERTEXARRAYS) X(glGenerateMipmap, GENERATEMIPMAP) \
+    X(glGenBuffers, GENBUFFERS) X(glGenFramebuffers, GENFRAMEBUFFERS) X(glGenQueries, GENQUERIES) X(glGenRenderbuffers, GENRENDERBUFFERS) \
+    X(glGenSamplers, GENSAMPLERS) X(glGenTextures, GENTEXTURES) X(glGenVertexArrays, GENVERTEXARRAYS) X(glGenerateMipmap, GENERATEMIPMAP) \
     X(glGetAttribLocation, GETATTRIBLOCATION) X(glGetError, GETERROR) X(glGetProgramiv, GETPROGRAMIV) \
-    X(glGetShaderInfoLog, GETSHADERINFOLOG) X(glGetShaderiv, GETSHADERIV) X(glGetString, GETSTRING) \
+    X(glGetQueryObjectuiv, GETQUERYOBJECTUIV) X(glGetShaderInfoLog, GETSHADERINFOLOG) X(glGetShaderiv, GETSHADERIV) X(glGetString, GETSTRING) \
     X(glGetUniformLocation, GETUNIFORMLOCATION) X(glIsEnabled, ISENABLED) X(glLinkProgram, LINKPROGRAM) \
-    X(glPixelStorei, PIXELSTOREI) X(glReadPixels, READPIXELS) X(glRenderbufferStorage, RENDERBUFFERSTORAGE) \
-    X(glScissor, SCISSOR) X(glShaderSource, SHADERSOURCE) X(glStencilFunc, STENCILFUNC) \
+    X(glMapBufferRange, MAPBUFFERRANGE) X(glMemoryBarrier, MEMORYBARRIER) X(glPixelStorei, PIXELSTOREI) X(glReadPixels, READPIXELS) X(glRenderbufferStorage, RENDERBUFFERSTORAGE) \
+    X(glSamplerParameteri, SAMPLERPARAMETERI) X(glScissor, SCISSOR) X(glShaderSource, SHADERSOURCE) X(glStencilFunc, STENCILFUNC) \
     X(glStencilFuncSeparate, STENCILFUNCSEPARATE) X(glStencilOp, STENCILOP) X(glTexImage2D, TEXIMAGE2D) \
     X(glTexParameteri, TEXPARAMETERI) X(glTexStorage2D, TEXSTORAGE2D) X(glTexSubImage2D, TEXSUBIMAGE2D) \
-    X(glUniform1f, UNIFORM1F) X(glUniform1i, UNIFORM1I) X(glUniform2f, UNIFORM2F) X(glUniform4f, UNIFORM4F) \
-    X(glUniform4fv, UNIFORM4FV) X(glUniformMatrix4fv, UNIFORMMATRIX4FV) X(glUseProgram, USEPROGRAM) \
-    X(glVertexAttribDivisor, VERTEXATTRIBDIVISOR) X(glVertexAttribPointer, VERTEXATTRIBPOINTER) \
-    X(glViewport, VIEWPORT) X(glWaitSync, WAITSYNC)
+    X(glUniform1f, UNIFORM1F) X(glUniform1i, UNIFORM1I) X(glUniform1ui, UNIFORM1UI) X(glUniform2f, UNIFORM2F) X(glUniform4f, UNIFORM4F) \
+    X(glFrontFace, FRONTFACE) \
+    X(glGetUniformBlockIndex, GETUNIFORMBLOCKINDEX) \
+    X(glUniformBlockBinding, UNIFORMBLOCKBINDING) \
+    X(glUniform4fv, UNIFORM4FV) X(glUniformMatrix4fv, UNIFORMMATRIX4FV) X(glUnmapBuffer, UNMAPBUFFER) X(glUseProgram, USEPROGRAM) \
+    X(glVertexAttrib4f, VERTEXATTRIB4F) X(glVertexAttrib4fv, VERTEXATTRIB4FV) X(glVertexAttribDivisor, VERTEXATTRIBDIVISOR) X(glVertexAttribPointer, VERTEXATTRIBPOINTER) \
+    X(glViewport, VIEWPORT) X(glWaitSync, WAITSYNC) X(glClientWaitSync, CLIENTWAITSYNC) X(glGetSynciv, GETSYNCIV) X(glIsSync, ISSYNC) \
+    X(glBindVertexBuffer, BINDVERTEXBUFFER) X(glVertexAttribBinding, VERTEXATTRIBBINDING) X(glVertexAttribFormat, VERTEXATTRIBFORMAT) \
+    X(glVertexAttribIFormat, VERTEXATTRIBIFORMAT) X(glVertexBindingDivisor, VERTEXBINDINGDIVISOR) \
+    X(glVertexAttribIPointer, VERTEXATTRIBIPOINTER) X(glVertexAttribI4ui, VERTEXATTRIBI4UI) X(glProgramUniform1i, PROGRAMUNIFORM1I) X(glProgramUniform4f, PROGRAMUNIFORM4F) X(glProgramUniformMatrix4fv, PROGRAMUNIFORMMATRIX4FV)
 #define DECLARE_EGL(name, NAME) static PFNEGL##NAME##PROC name;
 #define DECLARE_GL(name, NAME) static PFNGL##NAME##PROC name;
 EGL_CALLS(DECLARE_EGL)
@@ -451,6 +461,41 @@ static void renderbuffer(int i) { // the same from a renderbuffer
     compare(&t, got, 1, 0, "read back");
 }
 
+static void blue_first(int texture) { // a texture or a renderbuffer of GL_EXT_texture_format_BGRA8888
+    static struct target t;
+    static unsigned char got[H][W][4], turned[H][W][4];
+    static const struct format f = {"bgra8", GL_BGRA8_EXT, GL_BGRA_EXT, GL_UNSIGNED_BYTE, 4, 1, 0, 1};
+    if (!strstr((const char *)glGetString(GL_EXTENSIONS), "GL_EXT_texture_format_BGRA8888")) skip("no GL_EXT_texture_format_BGRA8888");
+    GLuint name;
+    t.f = &f;
+    glGenFramebuffers(1, &t.fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    if (texture) {
+        glGenTextures(1, &name);
+        glBindTexture(GL_TEXTURE_2D, name);
+        glTexStorage2D(GL_TEXTURE_2D, 1, f.internal, W, H);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, name, 0);
+    } else {
+        glGenRenderbuffers(1, &name);
+        glBindRenderbuffer(GL_RENDERBUFFER, name);
+        glRenderbufferStorage(GL_RENDERBUFFER, f.internal, W, H);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, name);
+    }
+    no_error("creating the image");
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) fail("cannot be rendered to");
+    clear(&t, A, -1);
+    rect(&t, 10, 10, 50, 40, 0, B);
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    no_error("glReadPixels");
+    compare(&t, got, 1, 0, "read back");
+    glReadPixels(0, 0, W, H, GL_BGRA_EXT, GL_UNSIGNED_BYTE, turned);
+    no_error("glReadPixels as BGRA");
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            for (int i = 0; i < 4; i++) got[y][x][i] = turned[y][x][i < 3 ? 2 - i : 3];
+    compare(&t, got, 1, 0, "read back with blue first");
+}
+
 static void copied(struct target *to, int x, int y, struct target *from, int sx, int sy, int w, int h) {
     for (int j = 0; j < h; j++) memcpy(to->want[y + j][x], from->want[sy + j][sx], w * sizeof(color));
 }
@@ -590,6 +635,7 @@ static const struct upload uploads[] = {
     {"rgb-ubyte", GL_RGB, GL_RGB, GL_UNSIGNED_BYTE, 3, 1, "rgb1"},
     {"rgb-565", GL_RGB, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, 3, 5, "rgb1"},
     {"rgba-ubyte", GL_RGBA, GL_RGBA, GL_UNSIGNED_BYTE, 4, 1, "rgba"},
+    {"bgra-ubyte", GL_BGRA_EXT, GL_BGRA_EXT, GL_UNSIGNED_BYTE, 4, 1, "rgba"},
     {"rgba-4444", GL_RGBA, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, 4, 9, "rgba"},
     {"rgba-5551", GL_RGBA, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1, 4, 5, "rgba"},
     {"luminance", GL_LUMINANCE, GL_LUMINANCE, GL_UNSIGNED_BYTE, 1, 1, "rrr1"},
@@ -651,6 +697,7 @@ static int encode(const struct upload *u, const color c, unsigned char *out) {
     }
     }
     int n = 0;
+    if (u->format == GL_BGRA_EXT) return encode(&(struct upload){.format = GL_RGBA, .type = u->type, .parts = 4}, (const color){c[2], c[1], c[0], c[3]}, out);
     for (int i = 0; i < u->parts; i++) {
         if (u->type == GL_FLOAT) memcpy(out + n, &c[i], 4), n += 4;
         else if (u->type == GL_HALF_FLOAT) v = half(c[i]), memcpy(out + n, &v, 2), n += 2;
@@ -1059,7 +1106,7 @@ static void many_textures(int per_draw) { // more buffers than the small pass ho
     clear(&t, A, -1);
     glUseProgram(p);
     for (int i = 0; i < per_draw; i++) {
-        char name[8];
+        char name[16];
         sprintf(name, "t%d", i);
         glUniform1i(glGetUniformLocation(p, name), i);
     }
@@ -1536,7 +1583,7 @@ static void patches(int arg) { // 1: also between the draws of one pass, 2: draw
             for (int i = 0; i < (half ? late : 3); i++) {
                 seed = seed * 1103515245 + 12345;
                 int c = (n + i + half) % 4, w = 8 + (seed >> 8 & 31), h = 8 + (seed >> 16 & 15);
-                int x = i ? (seed >> 12) % (SIDE - w) : fx + 10 + n % 16, y = i ? (seed >> 20) % (SIDE - h) : fy + 5; // the first one is seen
+                int x = i ? (int)((seed >> 12) % (SIDE - w)) : fx + 10 + n % 16, y = i ? (int)((seed >> 20) % (SIDE - h)) : fy + 5; // the first one is seen
                 glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, f->format, f->type, data[c]);
                 for (int k = 0; k < h; k++) memset(&have[y + k][x], c, w);
             }
@@ -1821,7 +1868,7 @@ static void layers(int draws) { // 0: one draw with an instance for each square
     glReadPixels(0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, got);
     int wrong = 0, first = 0;
     for (int i = 0; i < WIDTH * HEIGHT * 4; i++)
-        if (got[0][0][i] != N && !wrong++) first = i;
+        if (((unsigned char *)got)[i] != N && !wrong++) first = i;
     if (wrong) fail("%d values wrong, first at %d,%d: %d instead of %d", wrong, first / 4 % WIDTH, first / 4 / WIDTH, got[0][0][first], N);
 }
 
@@ -1931,6 +1978,1066 @@ static void instance_id(int indexed) { // four quarters in one draw
     for (int k = 0; k < 4; k++) put(&t, k % 2 * W / 2, k / 2 * H / 2, (k % 2 + 1) * W / 2, (k / 2 + 1) * H / 2, palette[k]);
     no_error("drawing");
     check(&t, "from gl_InstanceID");
+}
+
+// The numbers of a draw come from a buffer. A quarter of the target has room
+// for four instances, but not every command draws all of them.
+enum { I_ELEMENTS = 1, I_REWRITTEN = 2, I_DISPATCHED = 4 };
+static void indirect(int how) {
+    enum { FIRST = 6, BASE = 4 };
+    static struct target t;
+    static const float corners[] = {0, 0, 1, 0, 0, 1, 1, 1};
+    static const char fill[] = // one of the few forms that this driver accepts
+        "#version 310 es\nprecision highp int;\nlayout(local_size_x = 5) in;\nlayout(location = 0) uniform uint c;\n"
+        "layout(location = 1) uniform uint m;\nlayout(location = 2) uniform uint n;\nlayout(location = 3) uniform uint d;\n"
+        "layout(std430, binding = 0) writeonly buffer Output { uint value[]; } dst;\n"
+        "void main() { uint i = gl_GlobalInvocationID.x;\n"
+        "  dst.value[i] = (4u - i) * (c + i * (m + (i - 1u) * (n - (i - 2u) * d))); }\n";
+    static const GLuint terms[2][2][2] = { // of two or four instances, with an offset of the vertices or without one
+        {{0xaaaaaaac, 0x55555556}, {0x55555556, 0xaaaaaaab}}, {{0xaaaaaaac, 0xaaaaaaac}, {0x55555556, 1}}};
+    int elements = how & I_ELEMENTS, base = elements ? BASE : 0;
+    float vertices[FIRST + 4][2];
+    GLuint commands[4][6], vao, b[3], tex, writer = 0;
+    color all[4];
+    GLuint p = program("#version 310 es\nlayout(location = 0) in vec2 p;\nuniform vec4 rect;\nuniform int n;\nflat out int which;\n"
+                       "void main() { which = (n + gl_InstanceID) & 3;\n"
+                       "  gl_Position = vec4(mix(rect.xy, rect.zw, vec2((p.x + float(gl_InstanceID)) / 4.0, p.y)), 0.0, 1.0); }\n",
+                       "#version 310 es\nprecision highp float;\nuniform highp sampler2D t;\nflat in int which;\nout vec4 o;\n"
+                       "void main() { o = texelFetch(t, ivec2(which, 0), 0); }\n");
+    if (how & I_DISPATCHED) {
+        GLuint s = glCreateShader(GL_COMPUTE_SHADER);
+        const char *text = fill;
+        GLint ok;
+        glShaderSource(s, 1, &text, 0);
+        glCompileShader(s);
+        glAttachShader(writer = glCreateProgram(), s);
+        glLinkProgram(writer);
+        glGetProgramiv(writer, GL_LINK_STATUS, &ok);
+        char log[200] = "";
+        glGetShaderInfoLog(s, sizeof log, 0, log);
+        if (!ok) fail("the compute shader does not link: %s", log);
+    }
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, A, -1);
+    for (int k = 0; k < 4; k++) memcpy(all[k], palette[k], sizeof all[k]);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 4, 1, 0, GL_RGBA, GL_FLOAT, all);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    for (int i = 0; i < FIRST + 4; i++) { // what no command asks for would cover everything
+        int c = i - (elements ? BASE : FIRST);
+        for (int j = 0; j < 2; j++) vertices[i][j] = c >= 0 && c < 4 ? corners[2 * c + j] : 9.f * (i % 3 == j) - 4;
+    }
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(3, b);
+    glBindBuffer(GL_ARRAY_BUFFER, b[0]);
+    glBufferData(GL_ARRAY_BUFFER, sizeof vertices, vertices, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, 0);
+    glEnableVertexAttribArray(0);
+    for (int k = 0; k < 4; k++) {
+        GLuint one[] = {4, k & 1 ? 4 : 2, FIRST, base, 0, 0xffffffff};
+        memcpy(commands[k], one, sizeof one);
+    }
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, b[1]);
+    glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof commands, commands, GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b[2]);
+    for (int k = 0; k < 4; k++) {
+        int x = k % 2 * W / 2, y = k / 2 * H / 2, one = how & (I_REWRITTEN | I_DISPATCHED), wide = k % 3;
+        void *at = (void *)(one ? 0 : k * sizeof *commands);
+        if (how & I_DISPATCHED) {
+            GLuint n = terms[!elements][k & 1][0], c[] = {1, 1 - n, n, terms[!elements][k & 1][1]};
+            glUseProgram(writer);
+            for (int i = 0; i < 4; i++) glUniform1ui(i, c[i]);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, b[1]);
+            glDispatchCompute(1, 1, 1);
+            glMemoryBarrier(GL_COMMAND_BARRIER_BIT);
+        } else if (one) {
+            glBufferSubData(GL_DRAW_INDIRECT_BUFFER, 0, sizeof *commands, commands[k]);
+        }
+        glUseProgram(p);
+        glUniform4f(glGetUniformLocation(p, "rect"), x * 2.f / W - 1, y * 2.f / H - 1, (x + W / 2) * 2.f / W - 1,
+                    (y + H / 2) * 2.f / H - 1);
+        glUniform1i(glGetUniformLocation(p, "n"), k);
+        if (elements) {
+            unsigned char list[4 * (FIRST + 4)] = {0};
+            for (int i = 0; i < 4; i++) {
+                if (wide == 0) list[FIRST + i] = i;
+                else if (wide == 1) ((GLushort *)list)[FIRST + i] = i;
+                else ((GLuint *)list)[FIRST + i] = i;
+            }
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof list, list, GL_STREAM_DRAW);
+            glDrawElementsIndirect(GL_TRIANGLE_STRIP, GL_UNSIGNED_BYTE + 2 * wide, at);
+        } else {
+            glDrawArraysIndirect(GL_TRIANGLE_STRIP, at);
+        }
+        for (int j = 0; j < (k & 1 ? 4 : 2); j++) put(&t, x + j * W / 8, y, x + (j + 1) * W / 8, y + H / 2, palette[(k + j) & 3]);
+    }
+    no_error("drawing");
+    check(&t, "with the numbers of a buffer");
+}
+
+// Draws whose vertices and indices are new each time, in the ways that programs
+// hand them over.
+enum { V_SUBDATA, V_DATA, V_MAP, V_MAPWHOLE, V_RING, V_RINGMAP, V_ROUND, V_NEW, V_CLIENT, V_CLIENTINDEX, V_KEPT, V_WAYS };
+static const char *const stream_ways[] = {"subdata", "data", "map", "mapwhole", "ring", "ringmap", "round", "new", "client", "clientindex", "kept"};
+enum { V_ARRAYS, V_BYTES, V_SHORTS, V_INTS, V_STRIP, V_KINDS };
+static const char *const stream_kinds[] = {"arrays", "bytes", "shorts", "ints", "strip"};
+enum { V_CONSTANT = 1, V_APART = 2, V_LAYOUTS };
+static const char *const stream_layouts[] = {"", "-constant", "-apart"};
+static const int stream_sizes[] = {1, 10, 60}; // squares of a draw
+enum { V_SIZES = 3, STREAMS = V_WAYS * V_KINDS * V_LAYOUTS * V_SIZES, V_ROOM = 1 << 15 };
+
+struct stream { // a buffer, or memory of the application
+    GLenum target;
+    GLuint b;
+    int head;
+    const char *at; // what to pass to the draw or as a pointer
+    char *memory;
+};
+static void hand_over(struct stream *s, int way, const void *data, int bytes) {
+    if (way == V_CLIENT || (way == V_CLIENTINDEX && s->target == GL_ELEMENT_ARRAY_BUFFER)) {
+        if (!s->memory) s->memory = malloc(V_ROOM);
+        memcpy(s->memory, data, bytes);
+        s->at = s->memory;
+        glBindBuffer(s->target, 0);
+        return;
+    }
+    if (way == V_NEW) {
+        glDeleteBuffers(1, &s->b);
+        s->b = 0;
+    }
+    int whole = way == V_DATA || way == V_NEW || way == V_KEPT;
+    if (!s->b) {
+        glGenBuffers(1, &s->b);
+        glBindBuffer(s->target, s->b);
+        if (!whole) glBufferData(s->target, way == V_MAPWHOLE ? bytes : V_ROOM, 0, GL_DYNAMIC_DRAW);
+    }
+    glBindBuffer(s->target, s->b);
+    int ring = way == V_RING || way == V_RINGMAP || way == V_ROUND;
+    if (ring && s->head + bytes > V_ROOM) { // back to the start, where only V_ROUND finds the old contents
+        if (way != V_ROUND) glBufferData(s->target, V_ROOM, 0, GL_DYNAMIC_DRAW);
+        s->head = 0;
+    }
+    int from = ring ? s->head : 0;
+    s->head += (bytes + 15) & ~15;
+    s->at = (const char *)(size_t)from;
+    if (whole) glBufferData(s->target, bytes, data, way == V_DATA ? GL_STREAM_DRAW : GL_STATIC_DRAW);
+    else if (way == V_SUBDATA || way == V_RING || way == V_ROUND) glBufferSubData(s->target, from, bytes, data);
+    else {
+        void *m = glMapBufferRange(s->target, from, bytes, GL_MAP_WRITE_BIT | (way == V_MAPWHOLE ? GL_MAP_INVALIDATE_BUFFER_BIT : GL_MAP_INVALIDATE_RANGE_BIT | (ring ? GL_MAP_UNSYNCHRONIZED_BIT : 0)));
+        if (!m) fail("glMapBufferRange returns nothing, GL error 0x%x", glGetError());
+        memcpy(m, data, bytes);
+        if (!glUnmapBuffer(s->target)) fail("glUnmapBuffer fails");
+    }
+}
+static void streamed(int arg) {
+    int way = arg % V_WAYS, kind = arg / V_WAYS % V_KINDS, layout = arg / V_WAYS / V_KINDS % V_LAYOUTS;
+    int size = stream_sizes[arg / V_WAYS / V_KINDS / V_LAYOUTS], corners = kind == V_ARRAYS ? 6 : 4;
+    enum { SIDE = 16, SQUARES = SIDE * SIDE };
+    struct vertex { float p[2]; unsigned char c[4]; } mixed[SQUARES * 6];
+    float places[SQUARES * 6][2];
+    unsigned char colors[SQUARES * 6][4], bytes[SQUARES * 6];
+    unsigned short shorts[SQUARES * 6];
+    unsigned ints[SQUARES * 6];
+    static struct target t;
+    struct stream s[3] = {{.target = GL_ARRAY_BUFFER}, {.target = GL_ARRAY_BUFFER}, {.target = GL_ELEMENT_ARRAY_BUFFER}};
+    GLuint vao = 0, p = program("#version 300 es\nlayout(location = 0) in vec2 p;\nlayout(location = 1) in vec4 c;\nout vec4 tint;\n"
+                                "void main() { tint = c; gl_Position = vec4(p / 32.0 - 1.0, 0.0, 1.0); }\n",
+                                "#version 300 es\nprecision highp float;\nin vec4 tint;\nout vec4 o;\nvoid main() { o = tint; }\n");
+    if (!make(&t, RGBA8, 0)) return;
+    if (way != V_CLIENT && way != V_CLIENTINDEX) glGenVertexArrays(1, &vao); // only the array object 0 takes pointers
+    glBindVertexArray(vao);
+    glEnableVertexAttribArray(0);
+    if (layout == V_CONSTANT) glDisableVertexAttribArray(1); else glEnableVertexAttribArray(1);
+    for (int round = 0; round < 3; round++) {
+        clear(&t, D, -1);
+        glUseProgram(p);
+        glBindVertexArray(vao);
+        for (int first = 0; first < SQUARES; first += size) {
+            static const int order[6] = {0, 1, 2, 2, 1, 3};
+            int n = 0, squares = SQUARES - first < size ? SQUARES - first : size;
+            for (int i = 0; i < squares; i++) {
+                int at = first + i, x = at % SIDE * 4, y = at / SIDE * 4;
+                const float *c = palette[((layout == V_CONSTANT ? first : at) * 7 / 3 + round) % 3];
+                for (int k = 0; k < corners; k++, n++) {
+                    int j = corners == 6 ? order[k] : k;
+                    mixed[n] = (struct vertex){{x + (j & 1) * 4, y + (j >> 1) * 4}, {0}};
+                    for (int m = 0; m < 4; m++) mixed[n].c[m] = lroundf(c[m] * 255);
+                    memcpy(places[n], mixed[n].p, sizeof *places);
+                    memcpy(colors[n], mixed[n].c, sizeof *colors);
+                }
+                for (int k = 0; k < 6; k++) bytes[6 * i + k] = shorts[6 * i + k] = ints[6 * i + k] = 4 * i + order[k];
+                put(&t, x, y, x + 4, y + 4, c);
+                if (layout == V_CONSTANT) glVertexAttrib4fv(1, c);
+            }
+            if (layout == V_APART) {
+                hand_over(s, way, places, n * sizeof *places);
+                glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, s->at);
+                hand_over(s + 1, way, colors, n * sizeof *colors);
+                glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, 1, 0, s[1].at);
+            } else {
+                hand_over(s, way, mixed, n * sizeof *mixed);
+                glVertexAttribPointer(0, 2, GL_FLOAT, 0, sizeof *mixed, s->at);
+                if (!layout) glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, 1, sizeof *mixed, s->at + 8);
+            }
+            int count = 6 * squares;
+            if (kind == V_BYTES) hand_over(s + 2, way, bytes, count);
+            else if (kind == V_SHORTS) hand_over(s + 2, way, shorts, 2 * count);
+            else if (kind == V_INTS) hand_over(s + 2, way, ints, 4 * count);
+            for (int times = way == V_KEPT ? 20 : 1; times; times--) { // often enough to be worth a buffer of its own
+                if (kind == V_ARRAYS) glDrawArrays(GL_TRIANGLES, 0, n);
+                else if (kind == V_STRIP) glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                else glDrawElements(GL_TRIANGLES, count, kind == V_BYTES ? GL_UNSIGNED_BYTE : kind == V_SHORTS ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, s[2].at);
+            }
+        }
+        no_error("drawing");
+        check(&t, round ? "in a later round" : "in the first round");
+    }
+}
+
+static void patched(int how) { // changes parts of a buffer and draws other parts of it; 1: with indices, 2: maps the parts
+    enum { SIDE = 16, SQUARES = SIDE * SIDE };
+    static struct target t;
+    struct vertex { float p[2]; unsigned char c[4]; } all[SQUARES][6];
+    unsigned ints[SQUARES][6], seed = 5;
+    int shown[SQUARES], now[SQUARES];
+    GLuint vao, b[2], p = program("#version 300 es\nlayout(location = 0) in vec2 p;\nlayout(location = 1) in vec4 c;\nout vec4 tint;\n"
+                                  "void main() { tint = c; gl_Position = vec4(p / 32.0 - 1.0, 0.0, 1.0); }\n",
+                                  "#version 300 es\nprecision highp float;\nin vec4 tint;\nout vec4 o;\nvoid main() { o = tint; }\n");
+#define RANDOM(n) (int)((seed = seed * 1103515245 + 12345) / 65536 % (n))
+    if (!make(&t, RGBA8, 0)) return;
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(2, b);
+    glBindBuffer(GL_ARRAY_BUFFER, b[0]);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b[1]);
+    for (int i = 0; i < SQUARES; i++) {
+        static const int order[6] = {0, 1, 2, 2, 1, 3};
+        shown[i] = -1, now[i] = 0;
+        for (int k = 0; k < 6; k++) {
+            all[i][k] = (struct vertex){{(i % SIDE + (order[k] & 1)) * 4, (i / SIDE + (order[k] >> 1)) * 4}, {0}};
+            for (int m = 0; m < 4; m++) all[i][k].c[m] = lroundf(A[m] * 255);
+            ints[i][k] = 6 * i + k;
+        }
+    }
+    glBufferData(GL_ARRAY_BUFFER, sizeof all, all, GL_DYNAMIC_DRAW);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof ints, ints, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, sizeof **all, 0);
+    glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, 1, sizeof **all, (void *)8);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    clear(&t, D, -1);
+    for (int step = 1; step <= 600; step++) {
+        int n = 1 + RANDOM(step % 3 ? 20 : 120), first = RANDOM(SQUARES - n + 1), k = RANDOM(3), bytes = n * sizeof *all;
+        for (int i = first; i < first + n; i++) {
+            now[i] = k;
+            for (int v = 0; v < 6; v++) for (int m = 0; m < 4; m++) all[i][v].c[m] = lroundf(palette[k][m] * 255);
+        }
+        if (how & 2) {
+            void *m = glMapBufferRange(GL_ARRAY_BUFFER, first * sizeof *all, bytes, GL_MAP_WRITE_BIT | (step % 2 ? GL_MAP_INVALIDATE_RANGE_BIT : 0));
+            if (!m) fail("glMapBufferRange returns nothing, GL error 0x%x", glGetError());
+            memcpy(m, all + first, bytes);
+            glUnmapBuffer(GL_ARRAY_BUFFER);
+        } else glBufferSubData(GL_ARRAY_BUFFER, first * sizeof *all, bytes, all + first);
+        n = 1 + RANDOM(step % 4 ? 30 : SQUARES), first = RANDOM(SQUARES - n + 1);
+        glUseProgram(p);
+        glBindVertexArray(vao);
+        if (how & 1) glDrawElements(GL_TRIANGLES, 6 * n, GL_UNSIGNED_INT, (void *)(first * sizeof *ints));
+        else glDrawArrays(GL_TRIANGLES, 6 * first, 6 * n);
+        for (int i = first; i < first + n; i++) shown[i] = now[i];
+        if (step % 60) continue;
+        no_error("drawing");
+        for (int i = 0; i < SQUARES; i++)
+            if (shown[i] >= 0) put(&t, i % SIDE * 4, i / SIDE * 4, i % SIDE * 4 + 4, i / SIDE * 4 + 4, palette[shown[i]]);
+        check(&t, "after some steps");
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        glViewport(0, 0, W, H);
+        glBindBuffer(GL_ARRAY_BUFFER, b[0]);
+    }
+#undef RANDOM
+}
+
+// Buffers that keep parts of what they were given while the program writes many
+// other megabytes. 1: they start with zeros, 2: which are not their first contents
+static void lasting(int how) {
+    enum { SIDE = 16, SQUARES = SIDE * SIDE, BUFFERS = 64, EACH = SQUARES / BUFFERS, APART = 1024, OTHERS = 640 << 10 };
+    struct vertex { float p[2]; unsigned char c[4], unused[4]; };
+    static struct vertex all[BUFFERS][EACH * APART], none[EACH * APART]; // 64 KB each
+    static char others[OTHERS];
+    static struct target t;
+    int shown[SQUARES], now[SQUARES];
+    unsigned seed = 11;
+    GLuint vao[BUFFERS], b[BUFFERS], other, p = program("#version 300 es\nlayout(location = 0) in vec2 p;\nlayout(location = 1) in vec4 c;\nout vec4 tint;\n"
+                                                        "void main() { tint = c; gl_Position = vec4(p / 32.0 - 1.0, 0.0, 1.0); }\n",
+                                                        "#version 300 es\nprecision highp float;\nin vec4 tint;\nout vec4 o;\nvoid main() { o = tint; }\n");
+#define RANDOM(n) (int)((seed = seed * 1103515245 + 12345) / 65536 % (n))
+    if (!make(&t, RGBA8, 0)) return;
+    glGenVertexArrays(BUFFERS, vao);
+    glGenBuffers(BUFFERS, b);
+    glGenBuffers(1, &other);
+    for (int i = 0; i < SQUARES; i++) shown[i] = now[i] = -1; // nothing to see
+    for (int i = 0; i < BUFFERS; i++) {
+        memset(all[i], 0, sizeof *all);
+        glBindVertexArray(vao[i]);
+        glBindBuffer(GL_ARRAY_BUFFER, b[i]);
+        if (how == 2) {
+            struct vertex *full = malloc(sizeof *all);
+            memset(full, 0x3f, sizeof *all);
+            glBufferData(GL_ARRAY_BUFFER, sizeof *all, full, GL_DYNAMIC_DRAW);
+            free(full);
+        }
+        if (how) glBufferData(GL_ARRAY_BUFFER, sizeof *all, none, GL_DYNAMIC_DRAW);
+        glVertexAttribPointer(0, 2, GL_FLOAT, 0, sizeof(struct vertex), 0);
+        glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, 1, sizeof(struct vertex), (void *)8);
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(1);
+    }
+    clear(&t, D, -1);
+    for (int round = 0; round < 6; round++) {
+        for (int i = 0; i < BUFFERS; i++) {
+            int kind = round || how ? RANDOM(4) : 1, one = RANDOM(EACH), k = RANDOM(3);
+            for (int j = 0; j < EACH; j++) {
+                static const int order[6] = {0, 1, 2, 2, 1, 3};
+                int square = i * EACH + j;
+                if (kind == 0 || (kind > 1 && j != one)) continue;
+                now[square] = k;
+                for (int v = 0; v < 6; v++) {
+                    struct vertex *to = &all[i][j * APART + v];
+                    to->p[0] = (square % SIDE + (order[v] & 1)) * 4, to->p[1] = (square / SIDE + (order[v] >> 1)) * 4;
+                    for (int m = 0; m < 4; m++) to->c[m] = lroundf(palette[k][m] * 255);
+                }
+            }
+            glBindBuffer(GL_ARRAY_BUFFER, b[i]);
+            if (kind == 1 && !how && !round) glBufferData(GL_ARRAY_BUFFER, sizeof *all, all[i], GL_DYNAMIC_DRAW);
+            else if (kind == 1) glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof *all, all[i]);
+            else if (kind) glBufferSubData(GL_ARRAY_BUFFER, one * sizeof *all / EACH, sizeof *all / EACH, all[i] + one * APART);
+            others[RANDOM(OTHERS)]++;
+            glBindBuffer(GL_ARRAY_BUFFER, other);
+            glBufferData(GL_ARRAY_BUFFER, OTHERS, others, GL_STREAM_DRAW);
+            for (int times = RANDOM(3); times; times--) {
+                int which = RANDOM(round || how ? BUFFERS : i + 1), j = RANDOM(EACH);
+                glUseProgram(p);
+                glBindVertexArray(vao[which]);
+                glDrawArrays(GL_TRIANGLES, j * APART, 6);
+                if (now[which * EACH + j] >= 0) shown[which * EACH + j] = now[which * EACH + j];
+            }
+        }
+        for (int i = 0; i < SQUARES && round % 2; i++) { // all of them
+            glUseProgram(p);
+            glBindVertexArray(vao[i / EACH]);
+            glDrawArrays(GL_TRIANGLES, i % EACH * APART, 6);
+            shown[i] = now[i];
+        }
+        no_error("drawing");
+        for (int i = 0; i < SQUARES; i++)
+            if (shown[i] >= 0) put(&t, i % SIDE * 4, i / SIDE * 4, i % SIDE * 4 + 4, i / SIDE * 4 + 4, palette[shown[i]]);
+        check(&t, "with buffers that stay");
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        glViewport(0, 0, W, H);
+    }
+#undef RANDOM
+}
+
+// Strips and fans. Each of their triangles has the color of its last vertex.
+enum { R_STATIC, R_DATA, R_RING, R_CLIENT, R_ELEMENTS, R_WAYS };
+static const char *const row_ways[] = {"static", "data", "ring", "client", "elements"};
+static const int row_sizes[] = {3, 4, 5, 18, 5000, 65536}; // vertices
+enum { R_SIZES = sizeof row_sizes / sizeof *row_sizes, R_FAN = 1, R_FIRST = 2, R_INSTANCES = 4, R_NUMBER = 8, R_FORMS = 16 };
+
+static int within(const float a[2], const float b[2], const float c[2], float x, float y) {
+    const float *p[4] = {a, b, c, a};
+    int left = 0;
+    for (int i = 0; i < 3; i++) left += (p[i + 1][0] - p[i][0]) * (y - p[i][1]) > (p[i + 1][1] - p[i][1]) * (x - p[i][0]);
+    return left % 3 == 0;
+}
+static void rows(int arg) {
+    enum { SHOWN = 16, BAND = 8, SKIPPED = 7 };
+    int form = arg % R_FORMS, way = arg / R_FORMS % R_WAYS, n = row_sizes[arg / R_FORMS / R_WAYS];
+    int fan = form & R_FAN, before = form & R_FIRST ? SKIPPED : 0, copies = form & R_INSTANCES ? 3 : 1;
+    int shown = n - 2 < SHOWN ? n - 2 : SHOWN, draws = H / BAND / copies, each = before + n; // the others have no area
+    struct corner { float p[2]; unsigned char c[4]; } *all = malloc(draws * each * sizeof *all);
+    unsigned *list = malloc(draws * each * sizeof *list);
+    static struct target t;
+    static const float shifts[] = {0, BAND, 2 * BAND};
+    GLuint vao = 0, b[3];
+    char vs[500];
+    int numbered = form & R_NUMBER; // the color depends on gl_VertexID
+    snprintf(vs, sizeof vs, "#version 300 es\nlayout(location = 0) in vec2 p;\n%s\n%s"
+             "flat out vec4 tint;\nvoid main() { tint = %s; gl_Position = vec4((p + vec2(0.0, %s)) / 32.0 - 1.0, 0.0, 1.0); }\n",
+             numbered ? "uniform int zero;\nuniform vec4 colors[4];" : "layout(location = 1) in vec4 c;",
+             copies > 1 ? "layout(location = 2) in float shift;\n" : "", numbered ? "colors[(gl_VertexID - zero) & 3]" : "c",
+             copies > 1 ? "shift" : "0.0");
+    GLuint p = program(vs, "#version 300 es\nprecision highp float;\nflat in vec4 tint;\nout vec4 o;\nvoid main() { o = tint; }\n");
+    if (!make(&t, RGBA8, 0)) return;
+    if (way != R_CLIENT) glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(3, b);
+    glEnableVertexAttribArray(0);
+    if (!numbered) glEnableVertexAttribArray(1);
+    if (copies > 1) {
+        glBindBuffer(GL_ARRAY_BUFFER, way == R_CLIENT ? 0 : b[1]);
+        if (way != R_CLIENT) glBufferData(GL_ARRAY_BUFFER, sizeof shifts, shifts, GL_STATIC_DRAW);
+        glVertexAttribPointer(2, 1, GL_FLOAT, 0, 0, way == R_CLIENT ? shifts : 0);
+        glVertexAttribDivisor(2, 1);
+        glEnableVertexAttribArray(2);
+    }
+    clear(&t, D, -1);
+    int bytes = each * sizeof *all, stays = way == R_STATIC || way == R_ELEMENTS, head = 0;
+    for (int round = 0; round < 3; round++) { // the later ones keep the picture
+        for (int d = 0; d < draws; d++) {
+            float at[SHOWN + 2][2];
+            const float *tints[SHOWN + 2];
+            for (int k = 0; k < shown + 2; k++) { // edges stay away from the centers of pixels
+                float x = fan ? k == 0 ? 0 : k == 1 ? W : W - 4 * (k - 2) : k / 2 * 8, y = fan ? k > 1 ? BAND : 0 : k % 2 * BAND;
+                at[k][0] = x + (fan ? .53125f : .37f), at[k][1] = y + d * copies * BAND + (fan ? .46875f : .21f);
+                tints[k] = palette[(k + d + (stays ? 0 : round)) % 4];
+            }
+            for (int j = 0; j < each; j++) {
+                static const float everywhere[3][2] = {{-500, -500}, {1500, -500}, {-500, 1500}};
+                struct corner *v = all + d * each + j;
+                int k = j - before, late = k - (n - 2 - shown), least = fan && k > 0;
+                if (late < least) late = least;
+                memcpy(v->p, k < 0 ? everywhere[j % 3] : at[late], sizeof v->p);
+                for (int m = 0; m < 4; m++) v->c[m] = k < 0 ? 255 : lroundf(tints[late][m] * 255);
+                list[d * each + j] = d * each + j;
+            }
+            for (int copy = 0; copy < copies; copy++)
+                for (int y = 0; y < H; y++)
+                    for (int x = 0; x < W; x++)
+                        for (int i = 0; i < shown; i++)
+                            if (within(at[fan ? 0 : i], at[i + 1], at[i + 2], x + .5f, y + .5f - copy * BAND))
+                                memcpy(t.want[y][x], tints[i + 2], sizeof(color));
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        glViewport(0, 0, W, H);
+        glUseProgram(p);
+        glBindVertexArray(vao);
+        for (int d = 0; d < draws; d++) {
+            const char *from = 0;
+            int first = before;
+            glBindBuffer(GL_ARRAY_BUFFER, way == R_CLIENT ? 0 : b[0]);
+            if (stays) {
+                if (!round && !d) {
+                    glBufferData(GL_ARRAY_BUFFER, draws * bytes, all, GL_STATIC_DRAW);
+                    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b[2]);
+                    glBufferData(GL_ELEMENT_ARRAY_BUFFER, draws * each * sizeof *list, list, GL_STATIC_DRAW);
+                }
+                first += d * each;
+            } else if (way == R_DATA) {
+                glBufferData(GL_ARRAY_BUFFER, bytes, all + d * each, GL_STREAM_DRAW);
+            } else if (way == R_RING) {
+                int room = (draws + 1) * each;
+                if (!round && !d) glBufferData(GL_ARRAY_BUFFER, room * sizeof *all, 0, GL_DYNAMIC_DRAW);
+                if (head + each > room) head = 0;
+                glBufferSubData(GL_ARRAY_BUFFER, head * sizeof *all, bytes, all + d * each);
+                first += head;
+                head += each;
+            } else from = (const char *)(all + d * each);
+            glVertexAttribPointer(0, 2, GL_FLOAT, 0, sizeof *all, from);
+            glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, 1, sizeof *all, from + 8);
+            if (numbered) {
+                color four[4];
+                for (int i = 0; i < 4; i++) memcpy(four[i], palette[i], sizeof four[i]);
+                glUniform4fv(glGetUniformLocation(p, "colors"), 4, four[0]);
+                glUniform1i(glGetUniformLocation(p, "zero"), first + n - 2 - shown - d - (stays ? 0 : round));
+            }
+            GLenum mode = fan ? GL_TRIANGLE_FAN : GL_TRIANGLE_STRIP;
+            void *indices = (void *)(first * sizeof *list);
+            if (way == R_ELEMENTS && copies > 1) glDrawElementsInstanced(mode, n, GL_UNSIGNED_INT, indices, copies);
+            else if (way == R_ELEMENTS) glDrawElements(mode, n, GL_UNSIGNED_INT, indices);
+            else if (copies > 1) glDrawArraysInstanced(mode, first, n, copies);
+            else glDrawArrays(mode, first, n);
+        }
+        no_error("drawing");
+        check(&t, round ? "in a later round" : "in the first round");
+    }
+}
+
+// Two squares whose vertices are far apart in their buffer, once for each cell
+// of the picture.
+static void sparse(int how) {
+    enum { FAR = 65600, CELLS = 16 };
+    struct corner { float p[2]; unsigned char c[4]; } *all = calloc(FAR + 4, sizeof *all);
+    static struct target t;
+    int copies = how & 1 ? CELLS : 1, changes = how & 2;
+    GLuint vao, b[2], p = program(
+        "#version 300 es\nlayout(location = 0) in vec2 p;\nlayout(location = 1) in vec4 c;\nuniform int first;\nflat out vec4 tint;\n"
+        "void main() { int i = first + gl_InstanceID; tint = c; gl_Position = vec4((p + vec2(i % 4, i / 4) * 16.0) / 32.0 - 1.0, 0.0, 1.0); }\n",
+        "#version 300 es\nprecision highp float;\nflat in vec4 tint;\nout vec4 o;\nvoid main() { o = tint; }\n");
+    static const unsigned list[] = {0, 1, 2, 2, 1, 3, FAR, FAR + 1, FAR + 2, FAR + 2, FAR + 1, FAR + 3};
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(2, b);
+    glBindBuffer(GL_ARRAY_BUFFER, b[0]);
+    glBufferData(GL_ARRAY_BUFFER, (FAR + 4) * sizeof *all, all, changes ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, sizeof *all, 0);
+    glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, 1, sizeof *all, (void *)8);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b[1]);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof list, list, GL_STATIC_DRAW);
+    glUseProgram(p);
+    for (int round = 0; round < 3; round++) {
+        for (int side = 0; side < 2 && (changes || !round); side++) {
+            struct corner four[4];
+            const float *tint = palette[(side + round) % 4];
+            for (int k = 0; k < 4; k++) {
+                four[k].p[0] = 8 * side + k % 2 * 8;
+                four[k].p[1] = k / 2 * 16;
+                for (int m = 0; m < 4; m++) four[k].c[m] = lroundf(tint[m] * 255);
+            }
+            glBufferSubData(GL_ARRAY_BUFFER, side * FAR * sizeof *all, sizeof four, four);
+            for (int i = 0; i < CELLS; i++) put(&t, i % 4 * 16 + 8 * side, i / 4 * 16, i % 4 * 16 + 8 * side + 8, i / 4 * 16 + 16, tint);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        glViewport(0, 0, W, H);
+        glUseProgram(p);
+        glBindVertexArray(vao);
+        for (int i = 0; i < CELLS; i += copies) {
+            glUniform1i(glGetUniformLocation(p, "first"), i);
+            if (copies > 1) glDrawElementsInstanced(GL_TRIANGLES, 12, GL_UNSIGNED_INT, 0, copies);
+            else glDrawElements(GL_TRIANGLES, 12, GL_UNSIGNED_INT, 0);
+        }
+        no_error("drawing");
+        check(&t, round ? "in a later round" : "in the first round");
+        glBindBuffer(GL_ARRAY_BUFFER, b[0]);
+    }
+}
+
+// Textures that change, or go away, right after a draw that samples them.
+enum { G_UPDATE, G_PART, G_IMAGE, G_SIZE, G_NEW, G_STORAGE, G_DRAWN, G_COPY, G_MIPMAP, G_ATTACHED, G_WAYS };
+static const char *const change_ways[] = {"update", "part", "image", "size", "new", "storage", "drawn", "copy", "mipmap", "attached"};
+static void changed_texture(int arg) {
+    enum { SIDE = 8, SQUARES = SIDE * SIDE, SIZE = 32 };
+    int way = arg % G_WAYS;
+    const struct format *f = &formats[arg / G_WAYS];
+    static struct target t;
+    struct target other; // where a copy comes from
+    GLuint tex = 0, fbo, p = program("#version 300 es\nlayout(location = 0) in vec2 p;\nuniform vec4 rect;\nout vec2 uv;\n"
+                                     "void main() { uv = p; gl_Position = vec4(mix(rect.xy, rect.zw, p), 0.0, 1.0); }\n",
+                                     "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nin vec2 uv;\nout vec4 o;\n"
+                                     "void main() { o = texture(t, uv); }\n");
+    const float *half[2] = {A, A};
+    if ((way >= G_DRAWN && way != G_MIPMAP) || !f->renders)
+        if (!make(&other, arg / G_WAYS, 0)) return;
+    if (!make(&t, RGBA8, 0)) return;
+    struct format shown = {f->name, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, f->parts, f->tol + 1, 0, 1};
+    t.f = &shown; // colors come back as exact as the texture stores them
+    glGenFramebuffers(1, &fbo);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    clear(&t, D, -1);
+    for (int step = 0; step < 4 * SQUARES; step++) {
+        int size = way == G_SIZE ? 8 << step % 3 : SIZE, at = step % SQUARES, x = at % SIDE * 8, y = at / SIDE * 8;
+        const float *c = palette[(step * 5 / 3 + step / SQUARES) % 3];
+        void *data = texels(f, size * size, c);
+        int fresh = !tex || way == G_NEW || way == G_STORAGE || way == G_ATTACHED;
+        if (fresh) {
+            glDeleteTextures(1, &tex);
+            glGenTextures(1, &tex);
+        }
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        if (fresh) {
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, way == G_MIPMAP ? GL_NEAREST_MIPMAP_NEAREST : GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        }
+        half[1] = c;
+        if (way != G_PART || step % 2 == 0) half[0] = c;
+        if (way == G_PART && step) glTexSubImage2D(GL_TEXTURE_2D, 0, step % 2 ? size / 2 : 0, 0, step % 2 ? size / 2 : size, size, f->format, f->type, data);
+        else if (fresh && way != G_NEW && way != G_IMAGE && way != G_SIZE) {
+            glTexStorage2D(GL_TEXTURE_2D, way == G_MIPMAP ? 6 : 1, f->internal, size, size);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, size, size, f->format, f->type, data);
+        } else if (way == G_UPDATE || way == G_MIPMAP) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, size, size, f->format, f->type, data);
+        else if (way == G_DRAWN) {
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+            glClearColor(c[0], c[1], c[2], c[3]);
+            glClear(GL_COLOR_BUFFER_BIT);
+        } else if (way == G_COPY) {
+            clear(&other, c, -1);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 7, 9, size, size);
+        } else glTexImage2D(GL_TEXTURE_2D, 0, f->internal, size, size, 0, f->format, f->type, data);
+        free(data);
+        if (way == G_MIPMAP) glGenerateMipmap(GL_TEXTURE_2D);
+        if (way == G_ATTACHED) { // the framebuffer keeps the image
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        glViewport(0, 0, W, H);
+        glUseProgram(p);
+        glUniform4f(glGetUniformLocation(p, "rect"), x * 2.f / W - 1, y * 2.f / H - 1, (x + 8) * 2.f / W - 1, (y + 8) * 2.f / H - 1);
+        glBindVertexArray(unit_square());
+        if (way != G_ATTACHED) glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        else {
+            glDeleteTextures(1, &tex);
+            tex = 0;
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+            glBlitFramebuffer(3, 5, 11, 13, x, y, x + 8, y + 8, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            half[0] = c;
+        }
+        put(&t, x, y, x + 4, y + 8, half[0]);
+        put(&t, x + 4, y, x + 8, y + 8, half[1]);
+        if (at != SQUARES - 1) continue;
+        no_error("drawing");
+        check(&t, step < SQUARES ? "in the first round" : "in a later round");
+    }
+}
+
+// Attributes that name a binding for their buffer, as in OpenGL ES 3.1.
+enum { BIND_OFFSET, BIND_APART, BIND_INSTANCES, BIND_CONSTANT, BIND_INTEGERS, BIND_POINTER, BIND_WAYS };
+static const char *const binding_ways[] = {"offset", "apart", "instances", "constant", "integers", "pointer"};
+static void bindings(int way) {
+    struct vertex { float at[2]; unsigned char c[4]; };
+    static struct target t;
+    struct vertex both[16];
+    unsigned char colors[16][4];
+    float corners[4][2], places[4][2];
+    unsigned numbers[4];
+    GLuint vao, b[5];
+    char vs[600];
+    for (int i = 0; i < 16; i++) { // four squares after each other
+        both[i].at[0] = (i / 4 % 2 + i % 2) * .5f, both[i].at[1] = (i / 8 + i / 2 % 2) * .5f;
+        for (int k = 0; k < 4; k++) both[i].c[k] = colors[i][k] = lroundf(palette[i / 4][k] * 255);
+        if (i < 4) memcpy(corners[i], both[i].at, sizeof *corners);
+    }
+    for (int i = 0; i < 4; i++) places[i][0] = i % 2 * .5f, places[i][1] = i / 2 * .5f, numbers[i] = i;
+    snprintf(vs, sizeof vs, "#version 300 es\nlayout(location = 0) in vec2 p;\nlayout(location = 1) in %s c;\nlayout(location = 2) in vec2 shift;\n"
+             "uniform vec4 colors[4];\nflat out vec4 v;\nvoid main() { gl_Position = vec4((p + shift) * 2.0 - 1.0, 0.0, 1.0); v = %s; }\n",
+             way == BIND_INTEGERS ? "uint" : "vec4", way == BIND_INTEGERS ? "colors[c]" : "c");
+    GLuint p = program(vs, "#version 300 es\nprecision highp float;\nflat in vec4 v;\nout vec4 o;\nvoid main() { o = v; }\n");
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    const void *data[5] = {both, corners, colors, places, numbers};
+    const size_t sizes[5] = {sizeof both, sizeof corners, sizeof colors, sizeof places, sizeof numbers};
+    glGenBuffers(5, b);
+    for (int i = 0; i < 5; i++) glBindBuffer(GL_ARRAY_BUFFER, b[i]), glBufferData(GL_ARRAY_BUFFER, sizes[i], data[i], GL_STATIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glEnableVertexAttribArray(0), glEnableVertexAttribArray(1);
+    glVertexAttribFormat(0, 2, GL_FLOAT, 0, 0);
+    if (way == BIND_INTEGERS) glVertexAttribIFormat(1, 1, GL_UNSIGNED_INT, 0);
+    else glVertexAttribFormat(1, 4, GL_UNSIGNED_BYTE, 1, way == BIND_OFFSET || way == BIND_POINTER ? 8 : 0);
+    glVertexAttribBinding(0, 3);
+    glVertexAttribBinding(1, way == BIND_OFFSET || way == BIND_POINTER ? 3 : 5);
+    if (way == BIND_INSTANCES || way == BIND_INTEGERS) {
+        glEnableVertexAttribArray(2);
+        glVertexAttribFormat(2, 2, GL_FLOAT, 0, 0);
+        glVertexAttribBinding(2, 7);
+        glBindVertexBuffer(3, b[1], 0, 8);
+        glBindVertexBuffer(7, b[3], 0, 8);
+        for (int i = 0; i < 4 && way == BIND_INTEGERS; i++) {
+            char name[16];
+            snprintf(name, sizeof name, "colors[%d]", i);
+            glUniform4fv(glGetUniformLocation(p, name), 1, palette[i]);
+        }
+        glBindVertexBuffer(5, way == BIND_INTEGERS ? b[4] : b[2], 0, way == BIND_INTEGERS ? 4 : 16);
+        glVertexBindingDivisor(5, 1), glVertexBindingDivisor(7, 1);
+        glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, 4);
+    } else for (int i = 0; i < 4; i++) {
+        if (way == BIND_OFFSET || way == BIND_POINTER) glBindVertexBuffer(3, b[0], i * 4 * sizeof *both, sizeof *both);
+        else glBindVertexBuffer(3, b[0], i * 4 * sizeof *both, sizeof *both), glBindVertexBuffer(5, b[2], i * 16, way == BIND_CONSTANT ? 0 : 4);
+        if (way == BIND_POINTER && i % 2) { // the color comes from another buffer for this square
+            glBindBuffer(GL_ARRAY_BUFFER, b[2]);
+            glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, 1, 0, (void *)(intptr_t)(i * 16));
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+        } else if (way == BIND_POINTER) {
+            glVertexAttribFormat(1, 4, GL_UNSIGNED_BYTE, 1, 8);
+            glVertexAttribBinding(1, 3);
+        }
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+    no_error("drawing");
+    for (int i = 0; i < 4; i++) put(&t, i % 2 * 32, i / 2 * 32, i % 2 * 32 + 32, i / 2 * 32 + 32, palette[i]);
+    check(&t, "with bindings for the buffers");
+}
+
+// Integers for the vertices, in types of all sizes. The shader puts together a color from their bits.
+static const struct { const char *name; GLenum type; int bytes, parts; } integer_types[] = {
+    {"u8", GL_UNSIGNED_BYTE, 1, 4}, {"i8", GL_BYTE, 1, 4}, {"u16", GL_UNSIGNED_SHORT, 2, 2}, {"i16", GL_SHORT, 2, 3},
+    {"u32", GL_UNSIGNED_INT, 4, 1}, {"i32", GL_INT, 4, 4}, {"u32x3", GL_UNSIGNED_INT, 4, 3},
+};
+enum { INTEGER_TYPES = sizeof integer_types / sizeof *integer_types };
+static void integer_vertices(int arg) {
+    int kind = arg / 2, indexed = arg % 2, bytes = integer_types[kind].bytes, parts = integer_types[kind].parts;
+    int is_signed = integer_types[kind].name[0] == 'i', stride = 8 + 16;
+    static struct target t;
+    unsigned char data[64 * 6 * 24];
+    unsigned short order[64 * 6];
+    char vs[700];
+    GLuint vao, b[2];
+    memset(data, 0x5a, sizeof data);
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    for (int i = 0; i < 64 * 6; i++) {
+        static const float corner[6][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 0}, {1, 1}, {0, 1}};
+        int cell = i / 6, x = cell % 8, y = cell / 8, at = i * stride;
+        float place[2] = {(x + corner[i % 6][0]) / 4 - 1, (y + corner[i % 6][1]) / 4 - 1};
+        color want = {0, 0, 0, 1};
+        memcpy(data + at, place, 8);
+        for (int k = 0; k < parts; k++) { // numbers with the top bit set in half of the cells
+            long long v = (cell * 37 + k * 11) % 100 + (cell % 2 ? is_signed ? -128 : 1ll << (bytes * 8 - 1) : 0);
+            memcpy(data + at + 8 + k * bytes, &v, bytes);
+            if (k < 3) want[k] = ((cell * 37 + k * 11) % 100 + (cell % 2 ? 128 : 0)) / 255.f;
+        }
+        put(&t, x * 8, y * 8, x * 8 + 8, y * 8 + 8, want);
+        order[i] = i;
+    }
+    // The small number and whether there was a large part, for each component.
+    snprintf(vs, sizeof vs, "#version 300 es\nlayout(location = 0) in vec2 p;\nlayout(location = 3) in highp %svec4 n;\nflat out vec4 v;\n"
+             "void main() {\n    %svec4 low = n & %s;\n    bvec4 top = %s;\n    vec4 all = vec4(low) + mix(vec4(0.0), vec4(128.0), top);\n"
+             "    v = vec4(all.xyz / 255.0 * vec3(1.0, %d.0, %d.0), 1.0);\n    gl_Position = vec4(p, 0.0, 1.0);\n}\n",
+             is_signed ? "i" : "u", is_signed ? "i" : "u", is_signed ? "127" : "127u",
+             is_signed ? "lessThan(n, ivec4(0))" : bytes == 1 ? "greaterThan(n, uvec4(127u))" : bytes == 2 ? "greaterThan(n, uvec4(32767u))" : "greaterThan(n, uvec4(2147483647u))",
+             parts > 1, parts > 2);
+    GLuint p = program(vs, "#version 300 es\nprecision highp float;\nflat in vec4 v;\nout vec4 o;\nvoid main() { o = v; }\n");
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(2, b);
+    glBindBuffer(GL_ARRAY_BUFFER, b[0]), glBufferData(GL_ARRAY_BUFFER, sizeof data, data, GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b[1]), glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof order, order, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0), glEnableVertexAttribArray(3);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, stride, 0);
+    glVertexAttribIPointer(3, parts, integer_types[kind].type, stride, (void *)8);
+    glUseProgram(p);
+    for (int half = 0; half < 2; half++) {
+        if (indexed) glDrawElements(GL_TRIANGLES, 32 * 6, GL_UNSIGNED_SHORT, (void *)(intptr_t)(half * 32 * 6 * 2));
+        else glDrawArrays(GL_TRIANGLES, half * 32 * 6, 32 * 6);
+    }
+    no_error("drawing");
+    check(&t, "with integers for the vertices");
+}
+
+// Colors that are integers. Many of these look like floats that are no numbers.
+enum { I_POINTS, I_LINES, I_SQUARES, I_INDEXED, I_STREAMED, I_SHAPES };
+static const char *const integer_shapes_names[] = {"points", "lines", "squares", "squares-indexed", "squares-streamed"};
+static void integer_shapes(int shape) {
+    int lines = shape == I_LINES, squares = shape >= I_SQUARES;
+    static struct target t;
+    static const unsigned colors[8] = {0xffffffff, 0xff00ff00, 0x7f8000ff, 0xffc00000, 0x800000ff, 0xff7f80ff, 0x000000ff, 0xffffff00};
+    struct { float at[2]; float unused; unsigned color; } data[48];
+    unsigned short order[48];
+    GLuint vao, b, p = program("#version 300 es\nlayout(location = 0) in vec2 p;\nlayout(location = 1) in highp uint c;\nlayout(location = 2) in float unused;\n"
+                               "flat out vec4 v;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); gl_PointSize = 8.0 + unused; v = vec4(uvec4(c, c >> 8, c >> 16, c >> 24) & 255u) / 255.0; }\n",
+                               "#version 300 es\nprecision highp float;\nflat in vec4 v;\nout vec4 o;\nvoid main() { o = v; }\n");
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    for (int i = 0; i < 8; i++) {
+        color c;
+        for (int k = 0; k < 4; k++) c[k] = (colors[i] >> 8 * k & 255) / 255.f;
+        for (int end = 0; end < (squares ? 6 : 1 + lines); end++) {
+            int at = squares ? i * 6 + end : lines ? i * 2 + end : i;
+            data[at].at[0] = lines ? end ? 1.2f : -1.2f : (i * 8 + 4) / 32.f - 1;
+            data[at].at[1] = (i * 8 + (lines ? 4.5f : 4)) / 32.f - 1;
+            if (squares) data[at].at[0] += end == 1 || end == 3 || end == 4 ? .125f : -.125f, data[at].at[1] += end == 2 || end > 3 ? .125f : -.125f;
+            order[at] = at;
+            data[at].unused = 0, data[at].color = colors[i];
+        }
+        if (lines) put(&t, 0, i * 8 + 4, W, i * 8 + 5, c); // one pixel high
+        else put(&t, i * 8, i * 8, i * 8 + 8, i * 8 + 8, c);
+    }
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &b);
+    glBindBuffer(GL_ARRAY_BUFFER, b);
+    glBufferData(GL_ARRAY_BUFFER, sizeof data, data, shape == I_STREAMED ? GL_STREAM_DRAW : GL_STATIC_DRAW);
+    for (int i = 0; i < 3; i++) glEnableVertexAttribArray(i);
+    if (shape == I_INDEXED) glGenBuffers(1, &b), glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b), glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof order, order, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, sizeof *data, 0);
+    glVertexAttribIPointer(1, 1, GL_UNSIGNED_INT, sizeof *data, (void *)12);
+    glVertexAttribPointer(2, 1, GL_FLOAT, 0, sizeof *data, (void *)8);
+    glUseProgram(p);
+    if (shape == I_INDEXED) glDrawElements(GL_TRIANGLES, 48, GL_UNSIGNED_SHORT, 0);
+    else glDrawArrays(squares ? GL_TRIANGLES : lines ? GL_LINES : GL_POINTS, 0, squares ? 48 : lines ? 16 : 8);
+    no_error("drawing");
+    check(&t, "with integers for the colors");
+}
+
+// Integers in the first attribute, with fewer parts than the shader reads, and in attributes without an array.
+enum { N_POINTS, N_LINES, N_SQUARES, N_INDEXED, N_CONSTANT, N_NUMBERED };
+static const struct { const char *name; int shape, parts, streamed; } integer_inputs[] = {
+    {"first-points", N_POINTS, 4, 0}, {"first-points-pair", N_POINTS, 2, 0}, {"first-lines", N_LINES, 4, 0}, {"first-lines-pair", N_LINES, 2, 0},
+    {"first-squares", N_SQUARES, 4, 0}, {"first-squares-indexed", N_INDEXED, 4, 0}, {"first-squares-streamed", N_SQUARES, 3, 1},
+    {"constant", N_CONSTANT, 4, 0}, {"constant-streamed", N_CONSTANT, 4, 1}, {"numbered", N_NUMBERED, 4, 0},
+};
+enum { INTEGER_INPUTS = sizeof integer_inputs / sizeof *integer_inputs };
+static void integer_input(int arg) {
+    int shape = integer_inputs[arg].shape, parts = integer_inputs[arg].parts, streamed = integer_inputs[arg].streamed;
+    int lines = shape == N_LINES, squares = shape == N_SQUARES || shape == N_INDEXED || shape == N_CONSTANT, corners = squares ? 6 : 1 + lines;
+    static struct target t;
+    static const unsigned colors[8] = {0xffffffff, 0xff00ff00, 0x7f8000ff, 0xffc00000, 0x800000ff, 0xff7f80ff, 0x000000ff, 0xffffff00};
+    struct { short at[2]; unsigned color; } data[48]; // half pixels
+    unsigned short order[48];
+    char vs[700];
+    GLuint vao, b;
+    snprintf(vs, sizeof vs, "#version 300 es\nlayout(location = 0) in highp ivec%d at;\nlayout(location = 1) in highp uint c;\nflat out vec4 v;\nvoid main() {\n"
+             "    vec2 p = vec2(at.xy);\n%s%s    gl_Position = vec4(p / 64.0 - 1.0, 0.0, 1.0);\n    gl_PointSize = 8.0;\n"
+             "    v = vec4(uvec4(c, c >> 8, c >> 16, c >> 24) & 255u) / 255.0;\n}\n",
+             parts, parts > 2 ? parts > 3 ? "    p = (p + float(at.z)) * float(at.w);\n" : "    p += float(at.z);\n" : "",
+             shape == N_NUMBERED ? "    p.x += float(gl_VertexID * 16);\n" : "");
+    GLuint p = program(vs, "#version 300 es\nprecision highp float;\nflat in vec4 v;\nout vec4 o;\nvoid main() { o = v; }\n");
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    for (int i = 0; i < 8; i++) {
+        color c;
+        for (int k = 0; k < 4; k++) c[k] = (colors[i] >> 8 * k & 255) / 255.f;
+        for (int end = 0; end < corners; end++) {
+            int at = i * corners + end, right = end == 1 || end == 3 || end == 4, up = end == 2 || end > 3;
+            data[at].at[0] = lines ? end ? 141 : -13 : squares ? (i + right) * 16 : (shape == N_NUMBERED ? 0 : i * 16) + 8;
+            data[at].at[1] = i * 16 + (lines ? 9 : squares ? up * 16 : 8);
+            data[at].color = colors[i];
+            order[at] = at;
+        }
+        if (lines) put(&t, 0, i * 8 + 4, W, i * 8 + 5, c);
+        else put(&t, i * 8, i * 8, i * 8 + 8, i * 8 + 8, c);
+    }
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &b);
+    glBindBuffer(GL_ARRAY_BUFFER, b);
+    glBufferData(GL_ARRAY_BUFFER, sizeof data, data, streamed ? GL_STREAM_DRAW : GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribIPointer(0, 2, GL_SHORT, sizeof *data, 0);
+    glVertexAttribIPointer(1, 1, GL_UNSIGNED_INT, sizeof *data, (void *)4);
+    if (shape != N_CONSTANT) glEnableVertexAttribArray(1);
+    if (shape == N_INDEXED) glGenBuffers(1, &b), glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b), glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof order, order, GL_STATIC_DRAW);
+    glUseProgram(p);
+    if (shape == N_INDEXED) glDrawElements(GL_TRIANGLES, 48, GL_UNSIGNED_SHORT, 0);
+    else if (shape == N_CONSTANT) for (int i = 0; i < 8; i++) {
+        glVertexAttribI4ui(1, colors[i], 0, 0, 0);
+        glDrawArrays(GL_TRIANGLES, i * 6, 6);
+    } else glDrawArrays(squares ? GL_TRIANGLES : lines ? GL_LINES : GL_POINTS, 0, 8 * corners);
+    glVertexAttribI4ui(1, 0, 0, 0, 1);
+    no_error("drawing");
+    check(&t, "with integers as inputs");
+}
+
+// Uniforms of a program change while another one is in use.
+static void program_uniforms(int arg) {
+    (void)arg;
+    static struct target t;
+    static const char VS[] = "#version 300 es\nlayout(location = 0) in vec2 p;\nuniform mat4 m;\nvoid main() { gl_Position = m * vec4(p, 0.0, 1.0); }\n";
+    static const char FS[] = "#version 300 es\nprecision highp float;\nuniform vec4 color[2];\nuniform int which;\nout vec4 o;\nvoid main() { o = color[which]; }\n";
+    GLuint programs[2] = {program(VS, FS), program(VS, FS)};
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    glBindVertexArray(unit_square());
+    for (int i = 0; i < 16; i++) {
+        GLuint now = programs[i / 2 % 2], other = programs[!(i / 2 % 2)];
+        int x = i % 4 * 16, y = i / 4 * 16;
+        const float *c = palette[(i * 5 + i / 4) % 3];
+        const float m[16] = {.5f, 0, 0, 0, 0, .5f, 0, 0, 0, 0, 1, 0, x / 32.f - 1, y / 32.f - 1, 0, 1};
+        glUseProgram(other); // the one that does not draw
+        glProgramUniform4f(now, glGetUniformLocation(now, i % 2 ? "color[1]" : "color[0]"), c[0], c[1], c[2], c[3]);
+        glProgramUniform1i(now, glGetUniformLocation(now, "which"), i % 2);
+        if (i % 3) glUseProgram(now);
+        glProgramUniformMatrix4fv(now, glGetUniformLocation(now, "m"), 1, 0, m);
+        if (i % 3 == 0) glUseProgram(now);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        put(&t, x, y, x + 16, y + 16, c);
+    }
+    no_error("drawing");
+    check(&t, "with uniforms set by the name of the program");
+}
+
+// A fence is done when the work before it is, and not earlier.
+static void fence_state(int waits) {
+    static struct target t;
+    GLuint p = program(RECT_VS, "#version 300 es\nprecision highp float;\nuniform vec4 color;\nuniform int n;\nout vec4 o;\n"
+                                "void main() { float s = gl_FragCoord.x; for (int i = 0; i < n; i++) s = fract(s * 1.37 + 0.11);\n"
+                                "o = color + s * 1e-6; }\n");
+    if (!make(&t, RGBA8, 0)) return;
+    GLsync none = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    clear(&t, D, -1);
+    glUseProgram(p);
+    glUniform4fv(glGetUniformLocation(p, "color"), 1, B);
+    glUniform1i(glGetUniformLocation(p, "n"), 20000);
+    draw_rect(p, 0, 0, W, H, 0);
+    put(&t, 0, 0, W, H, B);
+    GLsync f = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    no_error("glFenceSync");
+    if (!f || !none || f == none) fail("glFenceSync returns %p and %p", (void *)none, (void *)f);
+    GLint state = 0, n = 0;
+    glGetSynciv(f, GL_SYNC_STATUS, 1, &n, &state);
+    if (n != 1 || state != GL_UNSIGNALED) fail("status 0x%x at the start of long work", state);
+    GLenum now = glClientWaitSync(f, 0, 0);
+    if (now != GL_TIMEOUT_EXPIRED) fail("the first wait gives 0x%x", now);
+    if (waits) now = glClientWaitSync(f, GL_SYNC_FLUSH_COMMANDS_BIT, 3000000000ull);
+    else for (int i = 0; i < 3000 && state != GL_SIGNALED; i++) usleep(1000), glGetSynciv(f, GL_SYNC_STATUS, 1, 0, &state);
+    if (waits && now != GL_CONDITION_SATISFIED) fail("waiting gives 0x%x", now);
+    glGetSynciv(f, GL_SYNC_STATUS, 1, 0, &state);
+    if (state != GL_SIGNALED) fail("status 0x%x after the wait", state);
+    if (glClientWaitSync(f, 0, 0) != GL_ALREADY_SIGNALED || glClientWaitSync(none, 0, 0) != GL_ALREADY_SIGNALED) fail("not signaled any more");
+    glWaitSync(f, 0, GL_TIMEOUT_IGNORED);
+    if (!glIsSync(f)) fail("glIsSync does not know it");
+    glDeleteSync(f), glDeleteSync(none), glDeleteSync(0);
+    if (glIsSync(f)) fail("a deleted fence is still there");
+    no_error("the commands for fences");
+    check(&t, "after the fence");
+}
+
+// A large texture that gets new parts between the draws, such as one with letters.
+static const struct { const char *name; GLenum internal, format; int bytes; } atlas_formats[] = {
+    {"rgba", GL_RGBA, GL_RGBA, 4}, {"rgb", GL_RGB, GL_RGB, 3}, {"r8", GL_R8, GL_RED, 1}, {"rg8", GL_RG8, GL_RG, 2},
+    {"alpha", GL_ALPHA, GL_ALPHA, 1}, {"luminance", GL_LUMINANCE, GL_LUMINANCE, 1}, {"luminancealpha", GL_LUMINANCE_ALPHA, GL_LUMINANCE_ALPHA, 2},
+};
+enum { T_PARTS, T_WHOLE, T_COPY, T_MIPMAP, T_NEW, T_WAYS, T_FORMATS = sizeof atlas_formats / sizeof *atlas_formats };
+static const char *const atlas_ways[] = {"parts", "whole", "copy", "mipmap", "new"};
+static void atlas_color(GLenum format, const float *c, int copied, float *to) { // what a shader reads
+    float l = c[0], a = copied ? c[3] : c[1];
+    if (format == GL_RGBA) memcpy(to, c, sizeof(color));
+    else if (format == GL_RGB) memcpy(to, (color){c[0], c[1], c[2], 1}, sizeof(color));
+    else if (format == GL_RED) memcpy(to, (color){c[0], 0, 0, 1}, sizeof(color));
+    else if (format == GL_RG) memcpy(to, (color){c[0], c[1], 0, 1}, sizeof(color));
+    else if (format == GL_ALPHA) memcpy(to, (color){0, 0, 0, copied ? c[3] : c[0]}, sizeof(color));
+    else memcpy(to, (color){l, l, l, format == GL_LUMINANCE ? 1 : a}, sizeof(color));
+}
+static void atlas_changed(int arg) {
+    enum { CELLS = 8, CELL = 64, SIDE = W / 8, STEPS = 400 };
+    int way = arg % T_WAYS, bytes = atlas_formats[arg / T_WAYS].bytes, level = way == T_MIPMAP ? 2 : 0;
+    GLenum internal = atlas_formats[arg / T_WAYS].internal, format = atlas_formats[arg / T_WAYS].format;
+    static const color tints[5] = {{.2f, .6f, .4f, .8f}, {.8f, .2f, .6f, .4f}, {.4f, .8f, .2f, 1}, {1, .4f, 0, .6f}, {0, 1, .8f, .2f}};
+    static struct target t, other;
+    static unsigned char data[CELLS * CELL * CELLS * CELL * 4];
+    color cells[CELLS * CELLS];
+    unsigned seed = 17;
+    GLuint tex, p = program("#version 300 es\nlayout(location = 0) in vec2 p;\nuniform vec4 rect;\n"
+                            "void main() { gl_Position = vec4(mix(rect.xy, rect.zw, p), 0.0, 1.0); }\n",
+                            "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nuniform vec4 at;\nout vec4 o;\n"
+                            "void main() { o = textureLod(t, at.xy, at.z); }\n");
+#define RANDOM(n) (int)((seed = seed * 1103515245 + 12345) / 65536 % (n))
+    if (way == T_COPY && !make(&other, RGBA8, 0)) return;
+    if (!make(&t, RGBA8, 0)) return;
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, level ? GL_NEAREST_MIPMAP_NEAREST : GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    memset(data, 0, sizeof data);
+    glTexImage2D(GL_TEXTURE_2D, 0, internal, CELLS * CELL, CELLS * CELL, 0, format, GL_UNSIGNED_BYTE, data);
+    for (int i = 0; i < CELLS * CELLS; i++) atlas_color(format, (color){0}, 0, cells[i]);
+    if (level) glGenerateMipmap(GL_TEXTURE_2D);
+    clear(&t, D, -1);
+    for (int step = 0; step < STEPS; step++) {
+        int whole = (way == T_WHOLE || way == T_NEW) && step % 9 == 8, x = whole ? 0 : RANDOM(CELLS), y = whole ? 0 : RANDOM(CELLS);
+        int w = whole ? CELLS : 1 + RANDOM(CELLS - x), h = whole ? CELLS : 1, copied = way == T_COPY && step % 3 == 2;
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        const float *all = tints[RANDOM(5)];
+        for (int i = 0; i < w * h; i++) {
+            const float *c = copied ? all : tints[RANDOM(5)];
+            atlas_color(format, c, copied, cells[(y + i / w) * CELLS + x + i % w]);
+            for (int k = 0; k < CELL * CELL; k++) {
+                size_t at = (size_t)((i / w * CELL + k / CELL) * w * CELL + i % w * CELL + k % CELL) * bytes;
+                for (int m = 0; m < bytes; m++) data[at + m] = lroundf(c[m] * 255);
+            }
+        }
+        if (copied) {
+            clear(&other, all, -1);
+            for (int i = 0; i < w; i++) glCopyTexSubImage2D(GL_TEXTURE_2D, 0, (x + i) * CELL, y * CELL, 0, 0, CELL, CELL);
+        } else if (whole && way == T_NEW) glTexImage2D(GL_TEXTURE_2D, 0, internal, CELLS * CELL, CELLS * CELL, 0, format, GL_UNSIGNED_BYTE, data);
+        else glTexSubImage2D(GL_TEXTURE_2D, 0, x * CELL, y * CELL, w * CELL, h * CELL, format, GL_UNSIGNED_BYTE, data);
+        if (level) glGenerateMipmap(GL_TEXTURE_2D);
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        glViewport(0, 0, W, H);
+        glUseProgram(p);
+        glBindVertexArray(unit_square());
+        for (int times = RANDOM(4); times; times--) {
+            int i = RANDOM(CELLS * CELLS), sx = RANDOM(SIDE) * 8, sy = RANDOM(SIDE) * 8;
+            glUniform4f(glGetUniformLocation(p, "rect"), sx * 2.f / W - 1, sy * 2.f / H - 1, (sx + 8) * 2.f / W - 1, (sy + 8) * 2.f / H - 1);
+            glUniform4f(glGetUniformLocation(p, "at"), (i % CELLS + .5f) / CELLS, (i / CELLS + .5f) / CELLS, level, 0);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            put(&t, sx, sy, sx + 8, sy + 8, cells[i]);
+        }
+        // The next change finds draws that wait, run or are done.
+        int end = RANDOM(6);
+        if (end == 0) glFlush();
+        else if (end == 1) glFinish();
+        if (step % 100 != 99) continue;
+        no_error("drawing");
+        check(&t, "with a texture that keeps changing");
+    }
+#undef RANDOM
+}
+
+// Textures whose colors would fit into fewer bits, which a driver can make use of.
+enum { C_WHITE, C_GRAY, C_BLACK, C_RED, C_GRAYALPHA, C_4444, C_565, C_5551, C_REDGREEN, C_FULL, C_KINDS };
+static const char *const color_kinds[] = {"white", "gray", "black", "red", "grayalpha", "4444", "565", "5551", "redgreen", "full"};
+enum { C_ONE, C_LEVELS, C_SWIZZLED, C_CHANGED, C_LINEAR, C_HOWS };
+static const char *const color_hows[] = {"", "-levels", "-swizzled", "-changed", "-linear"};
+static void few_colors(int arg) {
+    int kind = arg % C_KINDS, how = arg / C_KINDS, w = how == C_LEVELS ? 74 : 64, h = how == C_LEVELS ? 90 : 64;
+    static struct target t;
+    unsigned char texels[64 * 128][4], shown[64 * 64][4] = {{0}};
+    unsigned seed = 3;
+    int level = how == C_LEVELS, sw = level ? 37 : w, sh = level ? 45 : h; // the size of what is drawn
+    GLuint tex, p = program(RECT_VS, "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nuniform int level;\nuniform vec2 size;\nout vec4 o;\n"
+                                     "void main() { o = level < 0 ? texture(t, gl_FragCoord.xy / size)\n"
+                                     "  : texelFetch(t, ivec2(gl_FragCoord.xy) % textureSize(t, level), level); }\n");
+    if (!make(&t, RGBA8, 0)) return;
+    struct format near = formats[RGBA8];
+    near.tol = how == C_LINEAR ? 3 : 1;
+    t.f = &near;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    for (int i = 0, lw = w, lh = h; i == 0 || (how == C_LEVELS && (lw || lh)); i++, lw /= 2, lh /= 2) {
+        if (!lw) lw = 1;
+        if (!lh) lh = 1;
+        for (int k = 0; k < lw * lh; k++) {
+            int c[4];
+            for (int j = 0; j < 4; j++) c[j] = (seed = seed * 1103515245 + 12345) >> 16 & 255;
+            int five[3] = {c[0] >> 3, c[1] >> 3, c[2] >> 3}, r = c[0], g = c[1], b = c[2], a = c[3];
+            if (kind == C_WHITE) r = g = b = 255;
+            else if (kind == C_GRAY || kind == C_GRAYALPHA) g = b = r;
+            else if (kind == C_BLACK) r = g = b = 0;
+            else if (kind == C_RED) g = b = 0;
+            else if (kind == C_REDGREEN) b = 0;
+            else if (kind == C_4444) r = (r & 15) * 17, g = (g & 15) * 17, b = (b & 15) * 17, a = (a & 15) * 17;
+            else if (kind == C_565 || kind == C_5551) {
+                r = five[0] << 3 | five[0] >> 2, b = five[2] << 3 | five[2] >> 2;
+                g = kind == C_565 ? (g & 0xfc) | g >> 6 : five[1] << 3 | five[1] >> 2;
+                a = a & 1 ? 255 : 0;
+            }
+            if (kind == C_GRAY || kind == C_RED || kind == C_REDGREEN || kind == C_565) a = 255;
+            unsigned char texel[4] = {r, g, b, a};
+            memcpy(texels[k], texel, 4);
+        }
+        glTexImage2D(GL_TEXTURE_2D, i, GL_RGBA8, lw, lh, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+        if (i == level) memcpy(shown, texels, sw * sh * 4);
+        if (lw == 1 && lh == 1) break;
+    }
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, how == C_LEVELS ? GL_NEAREST_MIPMAP_NEAREST : how == C_LINEAR ? GL_LINEAR : GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, how == C_LINEAR ? GL_LINEAR : GL_NEAREST);
+    static const GLenum from[] = {GL_ALPHA, GL_ONE, GL_RED, GL_GREEN};
+    if (how == C_SWIZZLED) for (int j = 0; j < 4; j++) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R + j, from[j]);
+    for (int round = 0; round < 2; round++) {
+        clear(&t, D, -1);
+        glUseProgram(p);
+        glUniform1i(glGetUniformLocation(p, "level"), how == C_LINEAR ? -1 : level);
+        glUniform2f(glGetUniformLocation(p, "size"), W, H);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        draw_rect(p, 0, 0, W, H, 0);
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            const unsigned char *c = shown[y % sh * sw + x % sw];
+            const int turned[4] = {c[3], 255, c[0], c[1]};
+            for (int j = 0; j < 4; j++) t.want[y][x][j] = (how == C_SWIZZLED ? turned[j] : c[j]) / 255.f;
+        }
+        no_error("drawing");
+        check(&t, round ? "after a change" : "from a texture");
+        if (how != C_CHANGED) break;
+        static const unsigned char other[2][4] = {{1, 2, 3, 4}, {250, 131, 77, 129}}; // needs all bits
+        memcpy(shown[5 * sw + 7], other[0], 8);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 7, 5, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, other);
+    }
 }
 
 static void empty_main(int how) { // a shader without outputs still writes depth
@@ -2096,6 +3203,248 @@ static void derivatives(int form) {
     check_blended(&t, form == 1 || form == 2 || form == 6 ? 2 : 1, "derivatives");
 }
 
+// ------------------------------------------------- parts that some pixels skip
+
+// Long arms of an if. Pixels of one quad can need different ones, and a lookup
+// finds its level only with the coordinates of all four.
+enum { K_COLUMNS, K_ROWS, K_ONE, K_THREE, K_FIFTH, K_HALF, K_SHAPES };
+static const char *const skip_shapes[] = {"columns", "rows", "one", "three", "fifth", "half"};
+static const char *const skip_tests[] = {
+    "mod(at.x, 2.0) < 1.0", "mod(at.y, 2.0) < 1.0", "mod(at.x, 2.0) + mod(at.y, 2.0) < 1.0",
+    "mod(at.x, 2.0) + mod(at.y, 2.0) > 0.5", "mod(at.x, 5.0) < 1.0", "at.x > at.y",
+};
+static int skip_wanted(int shape, int x, int y) {
+    switch (shape) {
+    case K_COLUMNS: return x % 2 == 0;
+    case K_ROWS: return y % 2 == 0;
+    case K_ONE: return x % 2 + y % 2 == 0;
+    case K_THREE: return x % 2 + y % 2 > 0;
+    case K_FIFTH: return x % 5 == 0;
+    default: return x > y;
+    }
+}
+enum { K_LEVEL, K_SLOPE, K_NESTED, K_ELSE, K_EXACT, K_LOOP, K_PARTS };
+static const char *const skip_parts[] = {"level", "slope", "nested", "else", "exact", "loop"};
+
+static void skipped_part(int arg) {
+    static struct target t;
+    static unsigned char texels[64 * 64][4];
+    int shape = arg / K_PARTS, part = arg % K_PARTS;
+    // `busy` is long and returns 0. The steps between pixels are 4 and 8 texels.
+    static const char *const bodies[] = {
+        "o = texture(s, at * 0.0625 + busy());",
+        "float v = at.x * 0.125 + at.y * 0.25 + busy(); o = vec4(dFdx(v), dFdy(v), 0.0, 1.0);",
+        "o = texture(s, at * 0.0625 + busy()); if (at.y > 20.5) { vec4 a = texture(s, at * 0.125 + busy()); o = a; }",
+        "o = texture(s, at * 0.0625 + busy()); } else { o = texture(s, at * 0.125 + busy());",
+        "o = textureLod(s, at * 0.0625 + busy(), 4.0);",
+        "float v = busy(); for (int i = 0; i < int(k.w); i++) v += k.x * k.z; o = texture(s, at * 0.0625 + v);",
+    };
+    char fs[1500];
+    snprintf(fs, sizeof fs, "#version 300 es\nprecision highp float;\nuniform vec4 k;\nuniform sampler2D s;\nout vec4 o;\n"
+             "float busy() { float a = k.x, b = k.y; a = a * a + b; b = b * a + k.x; a = a * b + k.y; b = b * b + a; a = a * a + b; b = b * a + k.x; return (a + b) * k.z; }\n"
+             "void main() { vec2 at = floor(gl_FragCoord.xy); o = vec4(0.0, 0.0, 1.0, 1.0);\nif (%s) { %s } }\n", skip_tests[shape], bodies[part]);
+    GLuint p = program(RECT_VS, fs), levels;
+    if (!make(&t, RGBA8, 0)) return;
+    glGenTextures(1, &levels);
+    glBindTexture(GL_TEXTURE_2D, levels);
+    for (int l = 0; l < 7; l++) {
+        const color c = {l * 32 / 255.f, 1 - l * 32 / 255.f, 0, 1};
+        for (int i = 0; i < 64 * 64; i++)
+            for (int k = 0; k < 4; k++) texels[i][k] = c[k] * 255 + .5f;
+        glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA8, 64 >> l, 64 >> l, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+    }
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    clear(&t, D, -1);
+    glUseProgram(p);
+    glUniform4f(glGetUniformLocation(p, "k"), .3f, .2f, 0, 5);
+    draw_rect(p, 0, 0, W, H, 0);
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            int wanted = skip_wanted(shape, x, y), level = 2;
+            if ((part == K_NESTED && y > 20) || (part == K_ELSE && !wanted)) level = 3;
+            if (part == K_EXACT) level = 4;
+            color c = {level * 32 / 255.f, 1 - level * 32 / 255.f, 0, 1};
+            if (part == K_SLOPE) c[0] = .125f, c[1] = .25f;
+            const color other = {0, 0, 1, 1};
+            put(&t, x, y, x + 1, y + 1, wanted || part == K_ELSE ? c : other);
+        }
+    no_error("drawing");
+    check(&t, "parts that some pixels skip");
+}
+
+// ---------------------------------------------- more values than registers
+
+// All of these numbers are needed until the end, and a shader has at most 63
+// registers.
+enum { VALUES = 80, ROUNDS = 3 };
+enum { Z_STRAIGHT, Z_LOOP, Z_ARMS, Z_INNER, Z_TEXELS, Z_FORMS };
+static const char *const spill_forms[] = {"straight", "loop", "arms", "inner", "texels"};
+
+// The texel at x, y has 3 x + 5 y.
+static void spill_code(char *out, int form) {
+    char up[VALUES * 32], down[VALUES * 32], *u = up, *d = down;
+    for (int i = 0; i < VALUES; i++) {
+        out += sprintf(out, "float v%d = mod(at.x * %d.0 + at.y * %d.0 + %d.0, 32.0);\n", i, i % 7 + 1, i % 5 + 2, i);
+        u += sprintf(u, "s = mod(s * 5.0 + v%d, 64.0);\n", i);
+        d += sprintf(d, "t = mod(t * 3.0 + v%d, 64.0);\n", VALUES - 1 - i);
+    }
+    out += sprintf(out, "float s = 1.0, t = 2.0;\n");
+    if (form == Z_STRAIGHT) sprintf(out, "%s", up);
+    else if (form == Z_LOOP) sprintf(out, "for (int j = 0; j < int(k.w); j++) { %s%s }\n", up, down);
+    else if (form == Z_ARMS) sprintf(out, "if (v3 < 16.0) { %s } else { %s }\ns = mod(s + t, 64.0);\n%s", up, down, up);
+    else if (form == Z_INNER) sprintf(out, "for (int j = 0; j < int(k.w); j++) { if (mod(v5 + float(j), 2.0) < 1.0) { %s }\nt = mod(t * 3.0 + s, 64.0); }\n", up);
+    else sprintf(out, "for (int j = 0; j < int(k.w); j++) { %ss = floor(texelFetch(tex, ivec2(s, t), 0).r * 255.0 + 0.5);\nt = mod(t * 3.0 + s, 64.0); }\n", up);
+    strcat(out, down);
+}
+static void spill_result(int form, int x, int y, color c) {
+    int v[VALUES], s = 1, t = 2;
+#define UP for (int i = 0; i < VALUES; i++) s = (s * 5 + v[i]) % 64
+#define DOWN for (int i = VALUES; i-- > 0;) t = (t * 3 + v[i]) % 64
+    for (int i = 0; i < VALUES; i++) v[i] = (x * (i % 7 + 1) + y * (i % 5 + 2) + i) % 32;
+    if (form == Z_STRAIGHT) UP;
+    else if (form == Z_ARMS) {
+        if (v[3] < 16) UP;
+        else DOWN;
+        s = (s + t) % 64;
+        UP;
+    } else
+        for (int j = 0; j < ROUNDS; j++) {
+            if (form != Z_INNER || (v[5] + j) % 2 == 0) UP;
+            if (form == Z_LOOP) { DOWN; continue; }
+            if (form == Z_TEXELS) s = (3 * s + 5 * t) % 64;
+            t = (t * 3 + s) % 64;
+        }
+    DOWN;
+#undef UP
+#undef DOWN
+    c[0] = s / 255.f, c[1] = t / 255.f, c[2] = (s + t) % 64 / 255.f, c[3] = 1;
+}
+
+static void spilled(int arg) { // 1: in the vertex shader
+    static struct target t;
+    static unsigned char texel[H][W][4];
+    static char code[VALUES * 200], text[VALUES * 200 + 1000];
+    int form = arg / 2;
+    static const char *const shapes[] = {
+        "#version 300 es\nprecision highp float;\nuniform vec4 k;\nuniform highp sampler2D tex;\nout vec4 o;\n"
+        "void main() { vec2 at = floor(gl_FragCoord.xy);\n%s o = vec4(s, t, mod(s + t, 64.0), 255.0) / 255.0; }\n",
+        // One square of 4 x 4 pixels for each instance.
+        "#version 300 es\nlayout(location = 0) in vec2 p;\nuniform vec4 k;\nuniform highp sampler2D tex;\nflat out vec4 o;\n"
+        "void main() { vec2 at = vec2(gl_InstanceID %% 16, gl_InstanceID / 16); gl_Position = vec4((at + p) * 0.125 - 1.0, 0.0, 1.0);\n"
+        "%s o = vec4(s, t, mod(s + t, 64.0), 255.0) / 255.0; }\n",
+    };
+    spill_code(code, form);
+    snprintf(text, sizeof text, shapes[arg & 1], code);
+    GLuint p = arg & 1 ? program(text, "#version 300 es\nprecision highp float;\nflat in vec4 o;\nout vec4 c;\nvoid main() { c = o; }\n") : program(RECT_VS, text);
+    if (!make(&t, RGBA8, 0)) return;
+    GLuint tex = texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) texel[y][x][0] = (3 * x + 5 * y) % 64;
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+    clear(&t, D, -1);
+    glUseProgram(p);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glUniform4f(glGetUniformLocation(p, "k"), 0, 0, 0, ROUNDS);
+    if (arg & 1) {
+        glBindVertexArray(unit_square());
+        glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, 256);
+    } else draw_rect(p, 0, 0, W, H, 0);
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            color c;
+            spill_result(form, arg & 1 ? x / 4 : x, arg & 1 ? y / 4 : y, c);
+            put(&t, x, y, x + 1, y + 1, c);
+        }
+    no_error("drawing");
+    check(&t, "more values than registers");
+}
+
+// ----------------------------------------------------------- large meshes
+
+// The hardware can compute all positions first, and what else the vertex
+// shader stores only for triangles that can be seen.
+enum { Y_INSIDE, Y_OUTSIDE, Y_PART, Y_INSTANCES, Y_BEHIND, Y_NUMBER, Y_KINDS };
+static const char *const large_kinds[] = {"inside", "outside", "part", "instances", "behind", "number"};
+enum { Y_SHORT, Y_INT, Y_ARRAYS, Y_HOWS };
+static const char *const large_hows[] = {"short", "int", "arrays"};
+enum { CELLS = 32, EDGE = CELLS + 1, CORNERS = CELLS * CELLS * 6 };
+
+static void large_mesh(int arg) { // 1: back faces are left out, 2: more draws in the pass
+    static struct target t;
+    static float points[EDGE * EDGE][2], apart[CORNERS][2];
+    static uint32_t large[CORNERS];
+    static uint16_t small[CORNERS];
+    int how = arg / 4 % Y_HOWS, kind = arg / 4 / Y_HOWS;
+    GLuint vao, buffers[3], p = program(
+        "#version 300 es\nlayout(location = 0) in vec2 place;\nlayout(location = 1) in float shift;\n"
+        "uniform vec4 rect;\nuniform float z;\nuniform int number;\nout vec2 at;\nflat out vec4 cell;\n"
+        "void main() { vec2 p = place; int i = gl_VertexID / 6, k = gl_VertexID % 6;\n"
+        "  if (number == 1) p = vec2(gl_VertexID % 33, gl_VertexID / 33);\n"
+        "  if (number == 2) p = vec2(i % 32, i / 32) + vec2(k < 2 || k == 3, k == 1 || k == 3 || k == 4);\n"
+        "  at = p / 32.0; gl_Position = vec4(mix(rect.xy, rect.zw, at) + vec2(shift, 0), z, 1.0);\n"
+        "  cell = vec4(mod(p.x * 7.0 + p.y * 3.0, 16.0) / 16.0, mod(p.x * 5.0 + p.y, 16.0) / 16.0, gl_InstanceID, 0.0); }\n",
+        "#version 300 es\nprecision highp float;\nin vec2 at;\nflat in vec4 cell;\nout vec4 o;\n"
+        "void main() { o = vec4(at.x, (at.y + cell.z) * 0.5, cell.xy); }\n");
+    if (!make(&t, RGBA8, depth_buffer())) return;
+    for (int i = 0; i < EDGE * EDGE; i++) points[i][0] = i % EDGE, points[i][1] = i / EDGE;
+    for (int i = 0; i < CORNERS; i++) {
+        // Both triangles of a cell take their number from its first corner.
+        static const int corners[] = {1, EDGE + 1, 0, EDGE + 1, EDGE, 0};
+        large[i] = small[i] = i / 6 / CELLS * EDGE + i / 6 % CELLS + corners[i % 6];
+        memcpy(apart[i], points[large[i]], sizeof *apart);
+    }
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(3, buffers);
+    glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+    if (how == Y_ARRAYS) glBufferData(GL_ARRAY_BUFFER, sizeof apart, apart, GL_STATIC_DRAW);
+    else glBufferData(GL_ARRAY_BUFFER, sizeof points, points, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, 0);
+    if (kind != Y_NUMBER) glEnableVertexAttribArray(0);
+    if (kind == Y_INSTANCES) {
+        static const float shifts[] = {0, 1};
+        glBindBuffer(GL_ARRAY_BUFFER, buffers[2]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof shifts, shifts, GL_STATIC_DRAW);
+        glVertexAttribPointer(1, 1, GL_FLOAT, 0, 0, 0);
+        glVertexAttribDivisor(1, 1);
+        glEnableVertexAttribArray(1);
+    }
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]);
+    if (how == Y_INT) glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof large, large, GL_STATIC_DRAW);
+    else glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof small, small, GL_STATIC_DRAW);
+
+    // Where the mesh is, in pixels. Two kinds draw only the upper half of it.
+    float x0 = kind == Y_OUTSIDE ? -64 : 0, x1 = kind == Y_OUTSIDE ? 128 : kind == Y_INSTANCES ? 32 : 64, y0 = x0, y1 = kind == Y_OUTSIDE ? 128 : 64;
+    int half = kind == Y_PART || kind == Y_NUMBER, first = half ? CORNERS / 2 : 0, instances = kind == Y_INSTANCES ? 2 : 1;
+    clear(&t, D, 1);
+    glEnable(GL_DEPTH_TEST);
+    for (int i = 0; i < 4 && arg & 2; i++) rect(&t, 9 * i, 5 * i, 9 * i + 30, 5 * i + 9, .5f, palette[i % 4]);
+    if (kind == Y_BEHIND) rect(&t, 0, 0, 32, 64, -.5f, B);
+    if (arg & 1) glEnable(GL_CULL_FACE);
+    glUseProgram(p);
+    glUniform1i(glGetUniformLocation(p, "number"), kind != Y_NUMBER ? 0 : how == Y_ARRAYS ? 2 : 1);
+    glBindVertexArray(vao);
+    for (int back = arg & 1; back >= 0; back--) { // nothing is left of the turned one
+        glUniform4f(glGetUniformLocation(p, "rect"), (back ? x1 : x0) / 32 - 1, y0 / 32 - 1, (back ? x0 : x1) / 32 - 1, y1 / 32 - 1);
+        glUniform1f(glGetUniformLocation(p, "z"), back ? -.9f : 0);
+        if (how == Y_ARRAYS) glDrawArraysInstanced(GL_TRIANGLES, first, CORNERS - first, instances);
+        else glDrawElementsInstanced(GL_TRIANGLES, CORNERS - first, how == Y_INT ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
+                                     (void *)(intptr_t)(first * (how == Y_INT ? 4 : 2)), instances);
+    }
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_DEPTH_TEST);
+    for (int y = half ? 32 : 0; y < H; y++)
+        for (int x = kind == Y_BEHIND ? 32 : 0; x < W; x++) {
+            int instance = kind == Y_INSTANCES && x >= 32;
+            float u = (x + .5f - instance * 32 - x0) / (x1 - x0), v = (y + .5f - y0) / (y1 - y0);
+            int cx = u * CELLS, cy = v * CELLS;
+            const color c = {u, (v + instance) * .5f, (cx * 7 + cy * 3) % 16 / 16.f, (cx * 5 + cy) % 16 / 16.f};
+            put(&t, x, y, x + 1, y + 1, c);
+        }
+    no_error("drawing");
+    check(&t, "a large mesh");
+}
+
 // ------------------------------------------------------------- hard conditions
 
 // A pass that keeps the GPU busy for a while, and paints `c`.
@@ -2114,6 +3463,84 @@ static void slow_at(GLuint fbo, int size, const color c, int rounds) {
 static void slow(struct target *t, const color c, int rounds) {
     slow_at(t->fbo, W, c, rounds);
     put(t, 0, 0, W, H, c);
+}
+
+enum { J_TEXTURE, J_DEPTH, J_STORAGE, J_BUFFER, J_FRAMEBUFFER, J_WAYS };
+static const char *const attach_ways[] = {"texture", "depth", "storage", "buffer", "framebuffer"};
+
+// What a framebuffer has changes or goes away while the GPU still draws into it.
+static void attached(int way) {
+    static struct target t[3];
+    GLuint p = program(RECT_VS, "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nout vec4 o;\n"
+                                "void main() { o = vec4(texelFetch(t, ivec2(gl_FragCoord.xy), 0).rgb + 1.0 / 255.0, 1.0); }\n");
+    GLuint depth[2] = {depth_buffer(), depth_buffer()};
+    for (int i = 0; i < 3; i++)
+        if (!make(&t[i], RGBA8, way == J_DEPTH || way == J_BUFFER ? depth[0] : 0)) return;
+    GLuint one = t[0].fbo;
+    if (way == J_TEXTURE)
+        for (int i = 0; i < 12; i++) {
+            struct target *now = &t[i % 3], *before = &t[(i + 2) % 3];
+            const color c = {(i + 1) / 255.f, (30 - i) / 255.f, .5f, 1};
+            glBindFramebuffer(GL_FRAMEBUFFER, one);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, now->tex, 0);
+            slow_at(one, W, c, 128);
+            put(now, 0, 0, W, H, c);
+            if (!i) continue;
+            glBindTexture(GL_TEXTURE_2D, before->tex);
+            draw_rect(p, 16, 16, 48, 48, 0);
+            for (int y = 16; y < 48; y++)
+                for (int x = 16; x < 48; x++)
+                    for (int k = 0; k < 3; k++) now->want[y][x][k] = before->want[y][x][k] + 1 / 255.f;
+        }
+    else if (way == J_DEPTH) {
+        // Each of the two keeps its own depth.
+        clear(&t[0], A, 1);
+        glEnable(GL_DEPTH_TEST);
+        slow_at(one, W, A, 128);
+        rect(&t[0], 0, 0, 32, 64, -.5f, B);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depth[1]);
+        glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        rect(&t[0], 0, 0, 64, 32, 0, C);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depth[0]);
+        flat(D, 0, 0, 64, 64, -.25f);
+        put(&t[0], 32, 0, 64, 64, D);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depth[1]);
+        flat(A, 0, 0, 64, 64, .5f);
+        put(&t[0], 0, 32, 64, 64, A);
+        glDisable(GL_DEPTH_TEST);
+    } else if (way == J_STORAGE) {
+        GLuint color_buffer;
+        glGenRenderbuffers(1, &color_buffer);
+        glBindRenderbuffer(GL_RENDERBUFFER, color_buffer);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, W, H);
+        glBindFramebuffer(GL_FRAMEBUFFER, one);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color_buffer);
+        for (int i = 0; i < 9; i++) {
+            const float *c = palette[i % 4];
+            slow_at(one, W, c, 128);
+            glBindTexture(GL_TEXTURE_2D, t[i % 3].tex);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, W, H);
+            put(&t[i % 3], 0, 0, W, H, c);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, W, H);
+        }
+    } else if (way == J_BUFFER) {
+        clear(&t[0], A, 1);
+        glEnable(GL_DEPTH_TEST);
+        slow_at(one, W, A, 128);
+        rect(&t[0], 0, 0, 32, 64, -.5f, B);
+        flat(D, 0, 0, 64, 64, -.25f);
+        put(&t[0], 32, 0, 64, 64, D);
+        glDeleteRenderbuffers(1, &depth[0]);
+        // Now there is no depth that could hide something.
+        rect(&t[0], 0, 0, 64, 16, .5f, C);
+        glDisable(GL_DEPTH_TEST);
+    } else
+        for (int i = 0; i < 3; i++) {
+            slow(&t[i], palette[i], 256);
+            glDeleteFramebuffers(1, &t[i].fbo);
+        }
+    no_error("drawing");
+    for (int i = 0; i < (way == J_DEPTH || way == J_BUFFER ? 1 : 3); i++) check(&t[i], "changed attachments");
 }
 
 static void many_waits(int n) { // one pass samples what `n` others are still drawing
@@ -2374,6 +3801,902 @@ static void shared_texture(int finish) { // another context draws into the textu
     check(&t, "after sharing a texture");
 }
 
+// Squares behind and in front of a wall. Each is a grid with many triangles.
+static void visible(int how) { // 1: asks for the results all the time, 2: more triangles than one pass once had, 4: in the window
+    enum { SQUARES = 8 };
+    int cells = how & 2 ? 260 : 12, count = cells * cells * 6;
+    static struct target t;
+    GLuint p = program(RECT_VS, PLAIN_FS), vao, b, q[SQUARES + 1];
+    if (!(how & 4 ? window(&t) : make(&t, RGBA8, depth_buffer()))) return;
+    float (*v)[2] = malloc(count * sizeof *v);
+    for (int i = 0; i < count; i++) {
+        static const int corners[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
+        v[i][0] = (i / 6 % cells + corners[i % 6][0]) / (float)cells;
+        v[i][1] = (i / 6 / cells + corners[i % 6][1]) / (float)cells;
+    }
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &b);
+    glBindBuffer(GL_ARRAY_BUFFER, b);
+    glBufferData(GL_ARRAY_BUFFER, count * sizeof *v, v, GL_STATIC_DRAW);
+    free(v);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, 0);
+    glEnableVertexAttribArray(0);
+    glGenQueries(SQUARES + 1, q);
+    glEnable(GL_DEPTH_TEST);
+    for (int frame = 0; frame < 3 && !failures; frame++) {
+        clear(&t, D, 1);
+        rect(&t, 0, 0, W, H / 2, 0, A);
+        glUseProgram(p);
+        glBindVertexArray(vao);
+        for (int i = 0; i < SQUARES; i++) {
+            // Every second one is behind the wall, the last two behind the edge.
+            float z = i % 2 ? 0.5f : -0.5f;
+            int y = i < SQUARES - 2 ? 8 : 26;
+            glUniform4f(glGetUniformLocation(p, "rect"), i * 16.f / W - 1, y * 2.f / H - 1, (i * 8 + 6) * 2.f / W - 1, (y + 12) * 2.f / H - 1);
+            glUniform1f(glGetUniformLocation(p, "z"), z);
+            glUniform4fv(glGetUniformLocation(p, "color"), 1, palette[1 + i % 2]);
+            glBeginQuery(GL_ANY_SAMPLES_PASSED, q[i]);
+            glDrawArrays(GL_TRIANGLES, 0, count);
+            glEndQuery(GL_ANY_SAMPLES_PASSED);
+            put(&t, i * 8, i % 2 && y < H / 2 ? H / 2 : y, i * 8 + 6, y + 12 < H / 2 && i % 2 ? H / 2 : y + 12, palette[1 + i % 2]);
+        }
+        glBeginQuery(GL_ANY_SAMPLES_PASSED, q[SQUARES]);
+        glEndQuery(GL_ANY_SAMPLES_PASSED);
+        for (int i = 0; i <= SQUARES; i++) {
+            GLuint ready = !(how & 1), passed = 7;
+            for (int n = 0; !ready && n < 5000; n++) {
+                glGetQueryObjectuiv(q[i], GL_QUERY_RESULT_AVAILABLE, &ready);
+                if (!ready) usleep(1000);
+            }
+            if (!ready) fail("the result of query %d never comes", i);
+            glGetQueryObjectuiv(q[i], GL_QUERY_RESULT, &passed);
+            unsigned want = i < SQUARES && (i % 2 == 0 || i >= SQUARES - 2);
+            if (passed != want) fail("frame %d: query %d says %u instead of %u, error 0x%x", frame, i, passed, want, glGetError());
+        }
+        no_error("the queries");
+    }
+    glDisable(GL_DEPTH_TEST);
+    if (how & 4) check_window(&t, 0, "after draws with queries");
+    else check(&t, "after draws with queries");
+}
+
+// --------------------------------------------------- uniforms of all kinds
+
+// Each shader compares its uniforms with numbers that it has itself.
+enum { K_STRUCTS, K_BLOCKS, K_NAMES, K_BOOLS, K_SAMPLERS, KINDS };
+static const char *const kinds[] = {"structs", "blocks", "names", "bools", "samplers"};
+
+// The words of the block count up in steps of a half.
+#define SCENE \
+    "struct Light { vec4 color; vec3 at; float reach; };\n" \
+    "struct Group { mat3 turn; Light lights[2]; ivec2 ids; bool on; };\n" \
+    "layout(std140) uniform Scene { float before; Group groups[2]; mat4 last; };\n"
+
+static void uniforms(int kind) {
+    static struct target t, two[2];
+    static const char *const bodies[KINDS] = {
+        SCENE
+        "uniform int pick;\nflat in int seen;\nvoid main() {\n"
+        "  Group g = groups[pick];\n  int k = 1 - pick;\n  float b = float(4 + 32 * pick), l = b + 12.0 + float(8 * k);\n"
+        "  bool ok = seen == 1 && before == 0.0 && g.on == (pick == 1) && g.ids == ivec2(32, 33) + 32 * pick;\n"
+        "  for (int c = 0; c < 3; c++) for (int r = 0; r < 3; r++) ok = ok && groups[pick].turn[c][r] == (b + float(4 * c + r)) * 0.5;\n"
+        "  ok = ok && g.lights[k].color == (vec4(0, 1, 2, 3) + l) * 0.5;\n"
+        "  ok = ok && groups[pick].lights[k].at == (vec3(4, 5, 6) + l) * 0.5 && g.lights[k].reach == (l + 7.0) * 0.5;\n"
+        "  ok = ok && last[2] == (vec4(76, 77, 78, 79)) * 0.5;\n",
+        "uniform int pick;\nuniform Paint { vec4 c[2]; } paints[3];\nvoid main() {\n"
+        "  bool ok = true;\n  float n = float(4 * pick);\n  vec4 v = vec4(0, 1, 2, 3);\n"
+        "  ok = ok && paints[0].c[pick] == v + n;\n  ok = ok && paints[1].c[pick] == v + n + 64.0;\n  ok = ok && paints[2].c[pick] == v + n + 128.0;\n",
+        "struct Light { vec4 color; vec2 at; float reach; };\nuniform Light lights[2];\nuniform mat4 turns[2];\nuniform vec4 list[3];\nuniform int pick;\nvoid main() {\n"
+        "  Light l = lights[pick];\n  float n = float(pick);\n"
+        "  bool ok = l.color == vec4(n + 1.0) && l.at == vec2(n + 2.0, n + 3.0) && lights[pick].reach == n + 4.0;\n"
+        "  for (int c = 0; c < 4; c++) for (int r = 0; r < 4; r++) ok = ok && turns[pick][c][r] == float(16 * pick + 4 * c + r);\n"
+        "  ok = ok && list[pick + 1] == vec4(4, 5, 6, 7) + 4.0 * n;\n",
+        "uniform int pick;\nuniform bool one, other;\nuniform bvec2 both;\nvoid main() {\n"
+        "  bool ok = one == (pick == 1) && other != one && both == bvec2(one, true);\n",
+        "uniform int pick;\nstruct Paint { sampler2D map; float dim; };\nuniform Paint paint;\nuniform sampler2D maps[2];\n"
+        "vec4 at(sampler2D s, float x) { return texture(s, vec2(x)); }\nvoid main() {\n"
+        "  vec4 a = at(maps[0], 0.5), b = at(maps[1], 0.25), c = at(paint.map, 0.75) * paint.dim;\n"
+        "  bool ok = distance(a, vec4(0.2, 0.6, 0.4, 1.0)) < 0.01 && distance(b, vec4(0.8, 0.2, 0.6, 1.0)) < 0.01;\n"
+        "  ok = ok && distance(c, 0.5 * (pick == 1 ? b : a)) < 0.01;\n",
+    };
+    static const char block_vs[] = "#version 300 es\nlayout(location = 0) in vec2 p;\nuniform vec4 rect;\nuniform float z;\n" SCENE
+        "flat out int seen;\nvoid main() {\n"
+        "  seen = groups[1].lights[0].reach == 27.5 && last[3].w == 41.5 ? 1 : 0;\n"
+        "  gl_Position = vec4(mix(rect.xy, rect.zw, p), z, 1.0); }\n";
+    char fs[2000];
+    snprintf(fs, sizeof fs, "#version 300 es\nprecision highp float;\nprecision highp int;\nout vec4 o;\n%s"
+             "  o = ok ? vec4(0.2, 0.6, 0.4, 1.0) : vec4(1.0, 0.0, 0.0, 1.0);\n}\n", bodies[kind]);
+    GLuint p = program(kind == K_STRUCTS ? block_vs : RECT_VS, fs), b;
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    glUseProgram(p);
+    if (kind == K_STRUCTS || kind == K_BLOCKS) {
+        float words[640];
+        glGenBuffers(1, &b);
+        glBindBuffer(GL_UNIFORM_BUFFER, b);
+        for (int i = 0; i < 640; i++) words[i] = kind == K_BLOCKS ? i : i * .5f;
+        for (int g = 0; g < 2 && kind == K_STRUCTS; g++) {
+            int numbers[3] = {32 + 32 * g, 33 + 32 * g, g};
+            memcpy(words + 32 + 32 * g, numbers, sizeof numbers);
+        }
+        glBufferData(GL_UNIFORM_BUFFER, sizeof words, words, GL_STATIC_DRAW);
+        if (kind == K_STRUCTS) glBindBufferBase(GL_UNIFORM_BUFFER, 3, b), glUniformBlockBinding(p, glGetUniformBlockIndex(p, "Scene"), 3);
+        for (int i = 0; i < 3 && kind == K_BLOCKS; i++) {
+            char name[20];
+            snprintf(name, sizeof name, "Paint[%d]", i);
+            glUniformBlockBinding(p, glGetUniformBlockIndex(p, name), 5 - i);
+            glBindBufferRange(GL_UNIFORM_BUFFER, 5 - i, b, 256 * i, 32);
+        }
+    }
+    if (kind == K_NAMES) {
+        float turns[2][16], list[2][4];
+        for (int i = 0; i < 32; i++) turns[i / 16][i % 16] = i;
+        for (int i = 0; i < 8; i++) list[i / 4][i % 4] = 4 + i;
+        for (int i = 0; i < 2; i++) {
+            char name[30];
+            snprintf(name, sizeof name, "lights[%d].color", i);
+            glUniform4f(glGetUniformLocation(p, name), i + 1, i + 1, i + 1, i + 1);
+            snprintf(name, sizeof name, "lights[%d].at", i);
+            glUniform2f(glGetUniformLocation(p, name), i + 2, i + 3);
+            snprintf(name, sizeof name, "lights[%d].reach", i);
+            glUniform1f(glGetUniformLocation(p, name), i + 4);
+        }
+        glUniformMatrix4fv(glGetUniformLocation(p, "turns"), 2, 0, turns[0]);
+        glUniform4fv(glGetUniformLocation(p, "list[1]"), 2, list[0]);
+    }
+    if (kind == K_SAMPLERS) {
+        for (int i = 0; i < 2; i++) {
+            if (!make(&two[i], RGBA8, 0)) return;
+            clear(&two[i], i ? B : A, -1);
+            glActiveTexture(GL_TEXTURE0 + 3 + i);
+            glBindTexture(GL_TEXTURE_2D, two[i].tex);
+            glActiveTexture(GL_TEXTURE0);
+        }
+        glUniform1i(glGetUniformLocation(p, "maps[0]"), 3);
+        glUniform1i(glGetUniformLocation(p, "maps[1]"), 4);
+        glUniform1f(glGetUniformLocation(p, "paint.dim"), .5f);
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    }
+    for (int pick = 0; pick < 2; pick++) {
+        glUniform1i(glGetUniformLocation(p, "pick"), pick);
+        // Every function for numbers can set these.
+        if (pick) glUniform1f(glGetUniformLocation(p, "one"), .25f), glUniform1i(glGetUniformLocation(p, "other"), 0);
+        else glUniform1i(glGetUniformLocation(p, "one"), 0), glUniform1ui(glGetUniformLocation(p, "other"), 7);
+        glUniform2f(glGetUniformLocation(p, "both"), pick, 3);
+        glUniform1i(glGetUniformLocation(p, "paint.map"), 3 + pick);
+        draw_rect(p, 8 + 24 * pick, 8, 32 + 24 * pick, 56, 0);
+        put(&t, 8 + 24 * pick, 8, 32 + 24 * pick, 56, A);
+    }
+    no_error("setting the uniforms");
+    check(&t, "from the uniforms");
+}
+
+static void facing(int how) { // which side of a triangle is seen, and where in a point a pixel is
+    static struct target t;
+    int dot = how == 2;
+    GLuint p = program(RECT_VS, "#version 300 es\nprecision highp float;\nout vec4 o;\n"
+                       "void main() { o = gl_FrontFacing ? vec4(0.2, 0.6, 0.4, 1.0) : vec4(0.8, 0.2, 0.6, 1.0); }\n");
+    GLuint q = program("#version 300 es\nlayout(location = 0) in vec2 p;\nvoid main() { gl_PointSize = 32.0; gl_Position = vec4(p * 0.0, 0.0, 1.0); }\n",
+                       "#version 300 es\nprecision highp float;\nout vec4 o;\nvoid main() { o = vec4(gl_PointCoord, gl_FrontFacing, 1.0); }\n");
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    if (dot) {
+        glUseProgram(q);
+        glBindVertexArray(unit_square());
+        glDrawArrays(GL_POINTS, 0, 1);
+        for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) {
+            const color at = {(x + .5f) / 32, 1 - (y + .5f) / 32, 1, 1};
+            memcpy(t.want[y + H / 2 - 16][x + W / 2 - 16], at, sizeof at);
+        }
+    } else {
+        glFrontFace(how ? GL_CW : GL_CCW);
+        draw_rect(p, 0, 0, 32, 64, 0);
+        draw_rect(p, 64, 0, 32, 64, 0);
+        put(&t, 0, 0, 32, 64, how ? B : A);
+        put(&t, 32, 0, 64, 64, how ? A : B);
+    }
+    no_error("drawing");
+    check(&t, dot ? "in a point" : "of both sides");
+}
+
+// ------------------------------------------------- values that come together
+
+// A shader asks for two varyings or attributes at once, and then for the next
+// two. The sum has to fit the pixel or the vertex. Errors of this kind are
+// rare, so many pixels and vertices are drawn.
+enum { SIDE = 512, POINTS = 256, PAIRS = 4 };
+
+static void together(int how) {
+    static char text[2][8192];
+    static float grid[POINTS * POINTS][2], wide[POINTS * POINTS][8];
+    static unsigned order[(POINTS - 1) * (POINTS - 1) * 6];
+    static unsigned char seen[SIDE * SIDE][4], texels[64 * 64][4];
+    int attributes = how & 1, pairs = how >> 1, cells = POINTS - 1, n = 0, wrong = 0, frames = 12;
+    char *vs = text[0], *fs = text[1];
+    vs += sprintf(vs, "#version 300 es\nlayout(location = 0) in vec2 p;\nout float good;\nout vec4 first;\n");
+    fs += sprintf(fs, "#version 300 es\nprecision highp float;\nuniform sampler2D s;\nout vec4 o;\nin float good;\nin vec4 first;\n");
+    for (int i = 0; i < 2 * pairs; i++) {
+        if (attributes) vs += sprintf(vs, "layout(location = %d) in vec2 a%d;\n", i + 1, i);
+        else vs += sprintf(vs, "out vec4 v%d;\n", i), fs += sprintf(fs, "in vec4 v%d;\n", i);
+    }
+    vs += sprintf(vs, "void main() {\ngl_Position = vec4(p, 0.0, 1.0);\nfirst = vec4(p, p);\nbool ok = true;\n");
+    // While the lookup is on its way, the varyings are loaded.
+    fs += sprintf(fs, "void main() {\nvec4 t = texture(s, first.xy);\nbool ok = good > 0.99;\nvec2 at = gl_FragCoord.xy / %d.0 - 1.0;\n", SIDE / 2);
+    for (int i = 0; i < 2 * pairs; i++) {
+        if (!attributes) vs += sprintf(vs, "v%d = vec4(p, p.yx) * %d.0;\n", i, i + 1);
+        if (i % 2 == 0) continue;
+        if (attributes) vs += sprintf(vs, "ok = ok && a%d + a%d == p * 2.0;\n", i - 1, i);
+        else fs += sprintf(fs, "ok = ok && all(lessThan(abs(v%d + v%d - at.xyyx * %d.0), vec4(%f)));\n", i - 1, i, 2 * i + 1, (2 * i + 1) * 0.5 / SIDE);
+    }
+    sprintf(vs, "good = ok ? 1.0 : 0.0;\n}\n");
+    sprintf(fs, "o = ok ? vec4(1.0) : vec4(1.0, 0.0, 0.0, 1.0);\no += t * 0.00001;\n}\n");
+    GLuint pr = program(text[0], text[1]), b[2 * PAIRS + 2], tex[2], fbo;
+    for (int i = 0; i < POINTS * POINTS; i++) {
+        grid[i][0] = i % POINTS * 2.f / cells - 1;
+        grid[i][1] = i / POINTS * 2.f / cells - 1;
+    }
+    for (int i = 0; i < cells * cells; i++) {
+        unsigned at = i / cells * POINTS + i % cells;
+        unsigned corners[6] = {at, at + 1, at + POINTS, at + POINTS, at + 1, at + POINTS + 1};
+        for (int k = 0; k < 6; k++) order[n++] = corners[k];
+    }
+    // Each attribute lies in a buffer of its own, some closer than others.
+    glGenBuffers(2 * PAIRS + 2, b);
+    for (int i = 0; i <= (attributes ? 2 * pairs : 0); i++) {
+        int step = 2 + i % 4 * 2;
+        for (int k = 0; k < POINTS * POINTS; k++) memcpy((float *)wide + k * step, grid[k], sizeof grid[k]);
+        glBindBuffer(GL_ARRAY_BUFFER, b[i]);
+        glBufferData(GL_ARRAY_BUFFER, POINTS * POINTS * step * 4, wide, GL_STATIC_DRAW);
+        glVertexAttribPointer(i, 2, GL_FLOAT, 0, step * 4, 0);
+        glEnableVertexAttribArray(i);
+    }
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b[2 * PAIRS + 1]);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, n * sizeof *order, order, GL_STATIC_DRAW);
+    glGenTextures(2, tex);
+    glBindTexture(GL_TEXTURE_2D, tex[0]);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, SIDE, SIDE);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[0], 0);
+    glBindTexture(GL_TEXTURE_2D, tex[1]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glViewport(0, 0, SIDE, SIDE);
+    glUseProgram(pr);
+    for (int f = 0; f < frames; f++) {
+        glClearColor(0, 0, 1, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawElements(GL_TRIANGLES, n, GL_UNSIGNED_INT, 0);
+        glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, seen);
+        for (int i = 0; i < SIDE * SIDE; i++) wrong += seen[i][1] != 255;
+    }
+    if (wrong) fail("%d of %d pixels are wrong", wrong, frames * SIDE * SIDE);
+}
+
+// ----------------------------------------------- as much as ES 3.0 asks for
+
+enum { M_ATTRIBUTES, M_BUFFERS, M_ELEMENTS, M_INSTANCES, M_VARYINGS, M_SIZE, M_TEXTURES, M_LOOKUPS, MANY };
+static const char *const many_names[] = {"attributes", "buffers", "elements", "instances", "varyings", "varyings-size", "textures", "lookups"};
+// These many attributes, each in a buffer of its own.
+enum { FEWEST = 4, MOST = 9 };
+
+// A color for each number.
+static void color_of(int n, float *c) {
+    for (int k = 0; k < 4; k++) c[k] = (n * (3 + 2 * k) + 5 * k) % 17 * 15 / 255.f;
+}
+
+static char *add_text(char *at, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    at += vsprintf(at, format, args);
+    va_end(args);
+    return at;
+}
+
+static void many(int which) {
+    int what = which % MANY, few = which / MANY;
+    static struct target t;
+    static char text[2][16384];
+    static const float corners[4][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
+    static const unsigned short order[6] = {0, 1, 2, 2, 1, 3};
+    int inputs = what <= M_INSTANCES, varyings = what == M_VARYINGS || what == M_SIZE, count = few ? few : varyings ? 15 : 16;
+    float colors[17][4];
+    unsigned char image[8][8][4];
+    if (!make(&t, RGBA8, depth_buffer())) return;
+    for (int n = 0; n < 17; n++) color_of(n, colors[n]);
+    char *vs = add_text(text[0], "#version 300 es\nlayout(location = 0) in vec2 p;\nuniform vec4 rect;\nuniform int pick;\nuniform vec4 colors[16];\n");
+    char *fs = add_text(text[1], "#version 300 es\nprecision highp float;\nprecision highp int;\nuniform int pick;\nout vec4 o;\n");
+    for (int i = 1; inputs && i < count; i++) vs = add_text(vs, "layout(location = %d) in vec4 a%d;\n", i, i);
+    for (int i = 0; varyings && i < count; i++) vs = add_text(vs, "out vec4 v%d;\n", i), fs = add_text(fs, "in vec4 v%d;\n", i);
+    for (int i = 0; what == M_TEXTURES && i < count; i++) fs = add_text(fs, "uniform sampler2D s%d;\n", i);
+    if (inputs) vs = add_text(vs, "out vec4 v;\n"), fs = add_text(fs, "in vec4 v;\n");
+    vs = add_text(vs, "void main() {\n");
+    fs = add_text(fs, "%svoid main() {\no = vec4(0.0);\n", what == M_LOOKUPS ? "uniform sampler2D s;\n" : "");
+    if (what == M_INSTANCES) vs = add_text(vs, "vec2 at = vec2(p.x, (p.y + float(gl_InstanceID)) * 0.5);\n");
+    else vs = add_text(vs, "vec2 at = p;\n");
+    vs = add_text(vs, "gl_Position = vec4(mix(rect.xy, rect.zw, at), 0.0, 1.0);\n");
+    if (what == M_SIZE) vs = add_text(vs, "gl_PointSize = 1.0;\n");
+    if (inputs) vs = add_text(vs, "v = vec4(0.0);\n"), fs = add_text(fs, "o = v;\n");
+    for (int i = 1; inputs && i < count; i++) vs = add_text(vs, "v += a%d * float(pick == %d);\n", i, i);
+    for (int i = 0; varyings && i < count; i++) {
+        vs = add_text(vs, "v%d = mix(colors[%d], colors[%d], p.x);\n", i, i, i + 1);
+        fs = add_text(fs, "o += v%d * float(pick == %d);\n", i, i);
+    }
+    for (int i = 0; what == M_TEXTURES && i < count; i++) fs = add_text(fs, "o += texture(s%d, vec2(0.5)) * float(pick == %d);\n", i, i);
+    for (int i = 0; what == M_LOOKUPS && i < 100; i++)
+        fs = add_text(fs, "o += texelFetch(s, (ivec2(gl_FragCoord.xy) + ivec2(%d + pick, %d)) & 7, 0) * 0.01;\n", i % 7, i % 11);
+    add_text(vs, "}\n");
+    add_text(fs, "}\n");
+    GLuint pr = program(text[0], text[1]), vao, b[17], tex[16];
+    glUseProgram(pr);
+    glUniform4fv(glGetUniformLocation(pr, "colors"), 16, colors[0]);
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(17, b);
+    // Interleaved, or everything in a buffer of its own. Instances have the
+    // inputs from 8 on, and the second one has the next color.
+    float row[4][62], single[4][4];
+    for (int v = 0; v < 4; v++) {
+        memcpy(row[v], corners[v], sizeof corners[v]);
+        for (int i = 1; i < 16; i++) memcpy(&row[v][4 * i - 2], colors[i], sizeof colors[i]);
+    }
+    for (int i = 0; i < (inputs ? count : 1); i++) {
+        int own = few || what == M_BUFFERS || what == M_INSTANCES;
+        glBindBuffer(GL_ARRAY_BUFFER, b[own ? i : 0]);
+        if (own) {
+            for (int v = 0; v < 4; v++) memcpy(single[v], i ? colors[what == M_INSTANCES && i >= 8 ? (i + v) % 17 : i] : corners[v], i ? 16 : 8);
+            glBufferData(GL_ARRAY_BUFFER, sizeof single, single, GL_STATIC_DRAW);
+            glVertexAttribPointer(i, i ? 4 : 2, GL_FLOAT, 0, 16, 0);
+            if (what == M_INSTANCES && i >= 8) glVertexAttribDivisor(i, 1);
+        } else {
+            if (!i) glBufferData(GL_ARRAY_BUFFER, sizeof row, row, GL_STATIC_DRAW);
+            glVertexAttribPointer(i, i ? 4 : 2, GL_FLOAT, 0, sizeof *row, (void *)(intptr_t)(i ? 16 * i - 8 : 0));
+        }
+        glEnableVertexAttribArray(i);
+    }
+    if (what == M_ELEMENTS) {
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b[16]);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof order, order, GL_STATIC_DRAW);
+    }
+    if (what >= M_TEXTURES) {
+        glGenTextures(16, tex);
+        srand(7);
+        for (int i = 0; i < 256; i++) ((unsigned char *)image)[i] = rand() >> 8;
+        for (int i = 0; i < (what == M_TEXTURES ? 16 : 1); i++) {
+            char name[16];
+            unsigned char texel[4];
+            for (int k = 0; k < 4; k++) texel[k] = lroundf(colors[i][k] * 255);
+            // The units in another order than the samplers.
+            glActiveTexture(GL_TEXTURE0 + 15 - i);
+            glBindTexture(GL_TEXTURE_2D, tex[i]);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            if (what == M_TEXTURES) glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+            else glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, image);
+            sprintf(name, what == M_TEXTURES ? "s%d" : "s", i);
+            glUniform1i(glGetUniformLocation(pr, name), 15 - i);
+        }
+        glActiveTexture(GL_TEXTURE0);
+    }
+    no_error("the setup");
+
+    clear(&t, D, 1);
+    glUseProgram(pr);
+    glBindVertexArray(vao);
+    for (int i = inputs ? 1 : 0; i < count; i++) {
+        int x = i % 4 * 16 + 1, y = i / 4 * 16 + 1;
+        glUniform4f(glGetUniformLocation(pr, "rect"), x * 2.f / W - 1, y * 2.f / H - 1, (x + 14) * 2.f / W - 1, (y + 14) * 2.f / H - 1);
+        glUniform1i(glGetUniformLocation(pr, "pick"), i);
+        if (what == M_ELEMENTS) glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
+        else if (what == M_INSTANCES) glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, 2);
+        else glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        for (int dy = 0; dy < 14; dy++)
+            for (int dx = 0; dx < 14; dx++) {
+                color c = {0};
+                for (int k = 0; k < 4; k++) {
+                    float at = (dx + 0.5f) / 14;
+                    c[k] = colors[i][k];
+                    if (what == M_INSTANCES && i >= 8 && dy >= 7) c[k] = colors[(i + 1) % 17][k];
+                    if (varyings) c[k] += (colors[i + 1][k] - colors[i][k]) * at;
+                    if (what == M_LOOKUPS) {
+                        c[k] = 0;
+                        for (int n = 0; n < 100; n++) c[k] += image[(y + dy + n % 11) & 7][(x + dx + n % 7 + i) & 7][k] / 25500.f;
+                    }
+                }
+                put(&t, x + dx, y + dy, x + dx + 1, y + dy + 1, c);
+            }
+    }
+    check(&t, "after the draws");
+    for (int i = 0; i < 16; i++) glVertexAttribDivisor(i, 0);
+}
+
+// ------------------------------------------------- the place and depth of a pixel
+
+enum { P_PLAIN, P_TESTED, P_WRITTEN, P_SAME, P_DISCARD, P_ES2, PIXELS };
+static const char *const pixels_of[] = {"coord", "coord-tested", "depth", "depth-same", "depth-discard", "depth-es2"};
+
+// A plane whose depth grows upwards from 0.2 to 0.8, and whose w grows from 1
+// to 3 on the way to the right. With a depth of its own, a plane of the depth
+// 0.5 shows where it lies in front.
+static void pixel_coord(int what) {
+    static struct target t;
+    static const char *const vs =
+        "attribute vec2 p;\nvoid main() {\nfloat w = 1.0 + 2.0 * p.x;\n"
+        "gl_Position = vec4(p * 2.0 - 1.0, 1.2 * p.y - 0.6, 1.0) * w;\n}";
+    static const char *const fs[] = {
+        "precision highp float;\nvoid main() { gl_FragColor = vec4(gl_FragCoord.z, 0.5, gl_FragCoord.w, 1.0); }",
+        "precision highp float;\nvoid main() { gl_FragColor = vec4(gl_FragCoord.z, 0.5, gl_FragCoord.w, 1.0); }",
+        "void main() { gl_FragDepth = 1.0 - gl_FragCoord.z; o = vec4(0.2, 0.6, 0.4, 1.0); }",
+        "void main() { gl_FragDepth = gl_FragCoord.z; o = vec4(0.2, 0.6, 0.4, 1.0); }",
+        "void main() { gl_FragDepth = 1.0 - gl_FragCoord.z;\nif (gl_FragCoord.x < 32.0) discard;\no = vec4(0.2, 0.6, 0.4, 1.0); }",
+        "#extension GL_EXT_frag_depth : require\nprecision highp float;\nvoid main() { gl_FragDepthEXT = 1.0 - gl_FragCoord.z; gl_FragColor = vec4(0.2, 0.6, 0.4, 1.0); }",
+    };
+    char text[2][1024];
+    int modern = what >= P_WRITTEN && what <= P_DISCARD;
+    if (what == P_ES2 && !strstr((const char *)glGetString(GL_EXTENSIONS), "GL_EXT_frag_depth")) skip("no GL_EXT_frag_depth");
+    sprintf(text[0], "%s%s", modern ? "#version 300 es\n#define attribute in\n" : "", vs);
+    sprintf(text[1], "%s%s", modern ? "#version 300 es\nprecision highp float;\nout vec4 o;\n" : "", fs[what]);
+    if (!make(&t, RGBA8, depth_buffer())) return;
+    GLuint pr = program(text[0], text[1]), flat = program(RECT_VS, PLAIN_FS);
+    if (glGetAttribLocation(pr, "p")) skip("the only attribute is not the first one");
+    clear(&t, D, 1);
+    if (what != P_PLAIN) glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glUseProgram(pr);
+    glBindVertexArray(unit_square());
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if (what >= P_WRITTEN) {
+        glUseProgram(flat);
+        glUniform4fv(glGetUniformLocation(flat, "color"), 1, B);
+        draw_rect(flat, 0, 0, W, H, 0);
+    }
+    no_error("the draws");
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            float z = 0.2f + 0.6f * (y + 0.5f) / H, w = 1 - (x + 0.5f) / W * 2 / 3;
+            color c = {z, 0.5f, w, 1};
+            if (what >= P_WRITTEN) {
+                if (what != P_SAME) z = 1 - z;
+                if (what == P_DISCARD && x < 32) z = 1;
+                memcpy(c, 0.5f < z ? B : A, sizeof c);
+            }
+            put(&t, x, y, x + 1, y + 1, c);
+        }
+    check(&t, "after the draws");
+    glDisable(GL_DEPTH_TEST);
+}
+
+// ------------------------------------------------------ textures for vertices
+
+enum { V_FETCH, V_HALF, V_LEVELS, V_DRAWN, V_BOTH, V_ES2, VERTEX_TEXTURES };
+static const char *const vertex_textures[] = {"fetch", "half", "levels", "drawn", "both", "es2"};
+
+// Cells of 16 x 16 pixels whose colors, and with `half` whose places, come from
+// a texture that the vertex shader reads.
+static void vertex_texture(int what) {
+    static struct target t, source;
+    static const char *const vs =
+        "#version 300 es\nlayout(location = 0) in vec2 p;\nuniform highp sampler2D s;\nflat out vec4 v;\nout vec2 uv;\n"
+        "void main() {\nint i = gl_InstanceID;\nvec2 cell = vec2(i & 3, i >> 2);\nuv = (cell + 0.5) / 4.0;\n"
+        "gl_Position = vec4((cell + p) * 0.5 - 1.0, 0.0, 1.0);\n";
+    static const char *const body[] = {
+        "v = texelFetch(s, ivec2(cell), 0);\n",
+        ("vec4 r = texelFetch(s, ivec2(cell), 0);\nv = texelFetch(s, ivec2(cell) + ivec2(4, 0), 0);\n"
+         "gl_Position = vec4(mix(r.xy, r.zw, p) / 32.0 - 1.0, 0.0, 1.0);\n"),
+        "v = i < 4 ? textureLod(s, vec2(0.5), float(i)) : texture(s, vec2(0.5));\n",
+        "v = texture(s, uv);\n",
+        "v = texture(s, uv);\n",
+    };
+    static const char *const fs = "#version 300 es\nprecision highp float;\nflat in vec4 v;\nin vec2 uv;\nout vec4 o;\nvoid main() { o = v; }";
+    static const char *const both = "#version 300 es\nprecision highp float;\nuniform highp sampler2D s;\nflat in vec4 v;\nin vec2 uv;\nout vec4 o;\n"
+                                    "void main() { o = (v + texelFetch(s, ivec2(uv * 4.0), 0).gbra) * 0.5; }";
+    static const char *const old_vs = "attribute vec2 p;\nuniform sampler2D s;\nuniform vec4 rect;\nuniform float level;\nvarying lowp vec4 v;\n"
+                                      "void main() {\ngl_Position = vec4(mix(rect.xy, rect.zw, p), 0.0, 1.0);\nv = texture2DLod(s, vec2(0.3), level);\n}";
+    static const char *const old_fs = "varying lowp vec4 v;\nvoid main() { gl_FragColor = v; }";
+    char text[2048];
+    GLuint tex;
+    unsigned char texels[8 * 8 * 4];
+    int levels = what == V_LEVELS || what == V_ES2, cells = levels ? 5 : 16, rounds = what == V_DRAWN ? 4 : 1;
+    if (!make(&t, RGBA8, depth_buffer())) return;
+    if (what == V_DRAWN && !make(&source, RGBA8, depth_buffer())) return;
+    sprintf(text, "%s%s}", vs, what == V_ES2 ? "" : body[what]);
+    GLuint pr = what == V_ES2 ? program(old_vs, old_fs) : program(text, what == V_BOTH ? both : fs);
+    float colors[17][4];
+    for (int i = 0; i < 17; i++) color_of(i + 3, colors[i]);
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, levels ? GL_NEAREST_MIPMAP_NEAREST : GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    if (levels) {
+        for (int level = 0, size = 8; size; level++, size /= 2) {
+            for (int i = 0; i < size * size * 4; i++) texels[i] = lroundf(colors[level][i & 3] * 255);
+            glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+        }
+    } else if (what == V_HALF) {
+        float half[4][8][4];
+        for (int i = 0; i < 16; i++) {
+            float x = i % 4 * 16 + 1, y = i / 4 * 16 + 2;
+            memcpy(half[i / 4][i % 4], (float[]){x, y, x + 13, y + 12}, 16);
+            memcpy(half[i / 4][i % 4 + 4], colors[i], 16);
+        }
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, 8, 4, 0, GL_RGBA, GL_FLOAT, half);
+    } else {
+        for (int i = 0; i < 64; i++) texels[i] = lroundf(colors[i / 4][i & 3] * 255);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+    }
+    no_error("the setup");
+    GLuint plain = program(RECT_VS, PLAIN_FS);
+    for (int round = 0; round < rounds; round++) {
+        if (what == V_DRAWN) {
+            // Much to do for the pixels, so that a reader without patience
+            // finds the colors of the round before.
+            clear(&source, D, 1);
+            glUseProgram(plain);
+            glUniform4fv(glGetUniformLocation(plain, "color"), 1, B);
+            for (int i = 0; i < 40; i++) draw_rect(plain, 0, 0, W, H, 0);
+            for (int i = 0; i < 16; i++) {
+                glUniform4fv(glGetUniformLocation(plain, "color"), 1, colors[(i + round) % 17]);
+                draw_rect(plain, i % 4 * 16, i / 4 * 16, i % 4 * 16 + 16, i / 4 * 16 + 16, 0);
+            }
+        }
+        clear(&t, D, 1);
+        glBindTexture(GL_TEXTURE_2D, what == V_DRAWN ? source.tex : tex);
+        glUseProgram(pr);
+        glUniform1i(glGetUniformLocation(pr, "s"), 0);
+        glBindVertexArray(unit_square());
+        if (what == V_ES2) {
+            for (int i = 0; i < cells; i++) {
+                float x = i % 4 * 0.5f - 1, y = i / 4 * 0.5f - 1;
+                glUniform4f(glGetUniformLocation(pr, "rect"), x, y, x + 0.5f, y + 0.5f);
+                glUniform1f(glGetUniformLocation(pr, "level"), i < 4 ? i : 0);
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            }
+        } else {
+            glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, cells);
+        }
+        for (int i = 0; i < cells; i++) {
+            int x = i % 4 * 16, y = i / 4 * 16;
+            color c;
+            memcpy(c, colors[levels ? i % 4 : (i + round) % 17], sizeof c);
+            if (what == V_BOTH)
+                for (int k = 0; k < 4; k++) c[k] = (colors[i][k] + colors[i][(int[]){1, 2, 0, 3}[k]]) / 2;
+            if (what == V_HALF) put(&t, x + 1, y + 2, x + 14, y + 14, c);
+            else put(&t, x, y, x + 16, y + 16, c);
+        }
+        if (what == V_DRAWN && round + 1 < rounds) continue;
+        check(&t, "after the draws");
+    }
+}
+
+// ------------------------------------------------------- draws that are alike
+
+// Draws in a row differ only in their uniforms, except that one other command
+// comes in between. The driver takes over from the draw before what it can.
+enum { X_NOTHING, X_BLEND, X_MASK, X_SCISSOR, X_VIEWPORT, X_DEPTH, X_CULL, X_STENCIL, X_TEXTURE, X_UNIT, X_TEXELS, X_FILTER, X_SAMPLER, X_PROGRAM, X_TARGET, X_ARRAY,
+       X_POINTER, X_VERTICES, X_CONSTANT, X_BRANCH, X_BLOCK, X_RANGE, X_BLOCKDATA, X_CLEARED, X_DELETED, CHANGES };
+static const char *const changes[] = {"nothing", "blend", "mask", "scissor", "viewport", "depth", "cull", "stencil", "texture", "unit",
+                                      "texels", "filter", "sampler", "program", "target", "array", "pointer", "vertices", "constant",
+                                      "branch", "block", "range", "blockdata", "cleared", "deleted"};
+static void alike(int arg) { // 1: with indices, 2: with a uniform block
+    static const char VS[] =
+        "#version 300 es\nlayout(location = 0) in vec2 p;\nlayout(location = 1) in vec4 tint;\nuniform vec4 rect;\n"
+        "out vec4 v;\nvoid main() { gl_Position = vec4(mix(rect.xy, rect.zw, p), 0.5, 1.0); v = tint; }\n";
+    static const char HEAD[] = "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nuniform vec4 color;\n"
+                               "uniform int mode;\nin vec4 v;\nout vec4 o;\n";
+    static const char *const more[2] = {"const vec4 more = vec4(1.0);\n", "layout(std140) uniform Block { vec4 more; };\n"};
+    static const color T[2][2] = {{{1, .2f, .6f, 1}, {1, .8f, .6f, 1}}, {{.4f, 1, .2f, 1}, {.6f, 1, .8f, 1}}};
+    static const color BACK = {.2f, .2f, .2f, 1}, WHITE = {1, 1, 1, 1}, TINT = {1, .5f, 1, 1}, MORE = {.5f, 1, 1, 1};
+    static const uint16_t order[] = {0, 1, 2, 2, 1, 3};
+    int form = arg % 4, change = arg / 4;
+    struct target t, other;
+    if (!make(&t, RGBA8, depth_buffer()) || !make(&other, RGBA8, 0)) return;
+    char fs[2][600];
+    GLuint p[2], tex[2], vao[2], b, e, blocks[2], sampler;
+    for (int i = 0; i < 2; i++) {
+        snprintf(fs[i], sizeof fs[i], "%s%svoid main() {\n    vec4 c = color * texture(t, vec2(0.6, 0.5)) * v * more;\n    if (mode == 1) c = c.%s;\n    o = c%s;\n}\n",
+                 HEAD, more[form >> 1], "bgra", i ? ".grba" : "");
+        p[i] = program(VS, fs[i]);
+    }
+    // Two rectangles with tints, the second one covers the lower half only.
+    static const float v[2][4][6] = {{{0, 0, 1, 1, 1, 1}, {1, 0, 1, 1, 1, 1}, {0, 1, 1, 1, 1, 1}, {1, 1, 1, 1, 1, 1}},
+                                     {{0, 0, 1, 1, 1, 1}, {1, 0, 1, 1, 1, 1}, {0, .5f, 1, 1, 1, 1}, {1, .5f, 1, 1, 1, 1}}};
+    glGenVertexArrays(2, vao);
+    glGenBuffers(1, &b);
+    glGenBuffers(1, &e);
+    glBindBuffer(GL_ARRAY_BUFFER, b);
+    glBufferData(GL_ARRAY_BUFFER, sizeof v, v, change == X_VERTICES ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);
+#define POINT(i) \
+    for (int j = 0; j < 2; j++) glVertexAttribPointer(j, j ? 4 : 2, GL_FLOAT, 0, sizeof v[0][0], (void *)(sizeof v[0] * (i) + 8 * j))
+    for (int i = 0; i < 2; i++) {
+        glBindVertexArray(vao[i]);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, e);
+        POINT(i);
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(1);
+    }
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof order, order, GL_STATIC_DRAW);
+    glGenTextures(2, tex);
+    for (int i = 0; i < 2; i++) {
+        unsigned char texel[2][4];
+        for (int j = 0; j < 8; j++) texel[j / 4][j % 4] = lroundf(T[i][j / 4][j % 4] * 255);
+        glActiveTexture(GL_TEXTURE0 + i);
+        glBindTexture(GL_TEXTURE_2D, tex[i]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    }
+    glActiveTexture(GL_TEXTURE0);
+    glGenSamplers(1, &sampler);
+    glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glGenBuffers(2, blocks);
+    static float data[2][64];
+    memcpy(data[0], WHITE, sizeof WHITE);
+    memcpy(data[1], MORE, sizeof MORE);
+    for (int i = 0; i < 2; i++) {
+        glBindBuffer(GL_UNIFORM_BUFFER, blocks[i]);
+        glBufferData(GL_UNIFORM_BUFFER, sizeof data, data[i], GL_DYNAMIC_DRAW);
+        if (!i) glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof data, data);
+    }
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, blocks[0]);
+    no_error("creating the objects");
+    clear(&t, BACK, 1);
+    glVertexAttrib4f(1, TINT[0], TINT[1], TINT[2], TINT[3]);
+    glUseProgram(p[0]);
+    glBindVertexArray(vao[0]);
+    glBindBuffer(GL_ARRAY_BUFFER, b);
+
+    const float *texel = T[0][1], *tint = WHITE, *block = WHITE;
+    color mixed;
+    int top = H, hidden = 0, swapped = 0, blended = 0, masked = 0, current = 0;
+    for (int n = 0; n < 9; n++) {
+        if (n == 3 || n == 6) {
+            int on = n == 3;
+            switch (change) {
+            case X_BLEND: (on ? glEnable : glDisable)(GL_BLEND), glBlendFunc(GL_ONE, GL_ONE), blended = on; break;
+            case X_MASK: glColorMask(1, !on, 1, 1), masked = on; break;
+            case X_SCISSOR: (on ? glEnable : glDisable)(GL_SCISSOR_TEST), glScissor(0, 0, W, H / 2), top = on ? H / 2 : H; break;
+            case X_VIEWPORT: glViewport(0, 0, W, on ? H / 2 : H), top = on ? H / 2 : H; break;
+            case X_DEPTH: (on ? glEnable : glDisable)(GL_DEPTH_TEST), glDepthFunc(on ? GL_GREATER : GL_LEQUAL), hidden = on; break;
+            case X_CULL: (on ? glEnable : glDisable)(GL_CULL_FACE), glCullFace(GL_FRONT), hidden = on; break;
+            case X_STENCIL: (on ? glEnable : glDisable)(GL_STENCIL_TEST), glStencilFunc(GL_NEVER, 0, 255), hidden = on; break;
+            case X_TEXTURE: glBindTexture(GL_TEXTURE_2D, tex[on]), texel = T[on][1]; break;
+            case X_UNIT: glUniform1i(glGetUniformLocation(p[0], "t"), on), texel = T[on][1]; break;
+            case X_TEXELS: {
+                unsigned char one[4];
+                for (int j = 0; j < 4; j++) one[j] = lroundf(T[on][0][j] * 255);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 1, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, one);
+                texel = T[on][0];
+                break;
+            }
+            case X_FILTER:
+            case X_SAMPLER:
+                if (change == X_SAMPLER) glBindSampler(0, on ? sampler : 0);
+                else glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, on ? GL_LINEAR : GL_NEAREST),
+                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, on ? GL_LINEAR : GL_NEAREST);
+                for (int j = 0; j < 4; j++) mixed[j] = .3f * T[0][0][j] + .7f * T[0][1][j];
+                texel = on ? mixed : T[0][1];
+                break;
+            case X_PROGRAM: glUseProgram(p[on]), current = on; break;
+            case X_TARGET: glBindFramebuffer(GL_FRAMEBUFFER, on ? other.fbo : t.fbo), hidden = on; break;
+            case X_ARRAY: glBindVertexArray(vao[on]), top = on ? H / 2 : H; break;
+            case X_POINTER: POINT(on); top = on ? H / 2 : H; break;
+            case X_VERTICES: glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof v[0], v[on]), top = on ? H / 2 : H; break;
+            case X_CONSTANT: (on ? glDisableVertexAttribArray : glEnableVertexAttribArray)(1), tint = on ? TINT : WHITE; break;
+            case X_BRANCH: glUniform1i(glGetUniformLocation(p[0], "mode"), on), swapped = on; break;
+            case X_BLOCK: glBindBufferBase(GL_UNIFORM_BUFFER, 0, blocks[on]), block = on ? MORE : WHITE; break;
+            case X_RANGE: glBindBufferRange(GL_UNIFORM_BUFFER, 0, blocks[0], on * sizeof data[0], 16), block = on ? MORE : WHITE; break;
+            case X_BLOCKDATA:
+                glBindBuffer(GL_UNIFORM_BUFFER, blocks[0]);
+                glBufferSubData(GL_UNIFORM_BUFFER, 0, 16, on ? MORE : WHITE), block = on ? MORE : WHITE;
+                break;
+            case X_CLEARED:
+                glEnable(GL_SCISSOR_TEST);
+                glScissor(0, 0, 14, H / 2);
+                glClearColor(on ? 1 : 0, 1, 0, 1);
+                glClear(GL_COLOR_BUFFER_BIT);
+                glDisable(GL_SCISSOR_TEST);
+                put(&t, 0, 0, 14, H / 2, (color){on ? 1 : 0, 1, 0, 1});
+                break;
+            case X_DELETED:
+                if (on) glDeleteTextures(1, tex), texel = (const color){0, 0, 0, 1};
+                break;
+            }
+            no_error(changes[change]);
+        }
+        if (form < 2) block = WHITE;
+        color c, got;
+        for (int j = 0; j < 4; j++) c[j] = (j == 3 ? 1 : (n * 37 % 11 + j) % 11 / 10.f) * texel[j] * tint[j] * block[j];
+        if (swapped) memcpy(got, (color){c[2], c[1], c[0], c[3]}, sizeof c), memcpy(c, got, sizeof c);
+        if (current) memcpy(got, (color){c[1], c[0], c[2], c[3]}, sizeof c), memcpy(c, got, sizeof c);
+        for (int j = 0; j < 4; j++) {
+            if (blended) c[j] = fminf(c[j] + BACK[j], 1);
+            if (masked && j == 1) c[j] = BACK[j];
+        }
+        glUniform4f(glGetUniformLocation(p[current], "rect"), n * 14.f / W - 1, -1, (n + 1) * 14.f / W - 1, 1);
+        glUniform4f(glGetUniformLocation(p[current], "color"), (n * 37 % 11) / 10.f, (n * 37 % 11 + 1) % 11 / 10.f, (n * 37 % 11 + 2) % 11 / 10.f, 1);
+        if (form & 1) glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
+        else glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        if (!hidden) put(&t, 7 * n, 0, 7 * n + 7, top, c);
+    }
+#undef POINT
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
+    glBindSampler(0, 0);
+    no_error("drawing");
+    check_blended(&t, 1, "after draws that are alike");
+}
+
+// ------------------------------------------------------- parts of a batch
+
+// Programs fill their buffers once and draw them in parts, each with another
+// texture. Now and then one of these things comes in between.
+enum { B_NOTHING, B_LINES, B_PLACES, B_TINTS, B_LIST, B_POINTER, B_OBJECT, B_CONSTANT, B_TEXELS, B_ALL, B_RESIZED, B_INSTANCES, B_WIDTH, B_EVENTS };
+static const char *const batch_events[] = {"nothing", "lines", "places", "tints", "list", "pointer", "object", "constant", "texels", "all", "resized", "instances", "width"};
+enum { B_SEPARATE, B_WOVEN, B_BEHIND, B_LAYOUTS };
+static const char *const batch_layouts[] = {"separate", "woven", "behind"};
+enum { SQUARES = 96, SHIFT = 5, LINES = 8, ALL_POINTS = 4 * SQUARES + 2 * LINES };
+
+static struct batch {
+    struct { float x, y; unsigned char tint[4]; } point[ALL_POINTS];
+    uint16_t list[6 * SQUARES];
+    int layout;
+    GLuint buffers[3];
+    unsigned seed;
+} batch;
+
+static int pick(int n) { return (batch.seed = batch.seed * 1103515245u + 12345) >> 16 & 0x7fff ? (int)((batch.seed >> 16 & 0x7fff) % n) : 0; }
+
+// Where the places and the tints start, and their stride.
+static size_t batch_at(int tint, int point) {
+    return batch.layout == B_WOVEN ? 12 * point + 8 * tint : (tint ? 4 : 8) * point + (tint && batch.layout == B_BEHIND ? 8 * ALL_POINTS : 0);
+}
+static void batch_aim(int shift) {
+    for (int j = 0; j < 2; j++) {
+        glBindBuffer(GL_ARRAY_BUFFER, batch.buffers[j && batch.layout == B_SEPARATE]);
+        glVertexAttribPointer(j, j ? 4 : 2, j ? GL_UNSIGNED_BYTE : GL_FLOAT, j, batch.layout == B_WOVEN ? 12 : 0, (void *)batch_at(j, shift));
+    }
+}
+static void batch_send(int first, int count, int parts) { // 1: places, 2: tints
+    static unsigned char bytes[12 * ALL_POINTS];
+    if (batch.layout == B_WOVEN) {
+        glBindBuffer(GL_ARRAY_BUFFER, batch.buffers[0]);
+        glBufferSubData(GL_ARRAY_BUFFER, 12 * first, 12 * count, &batch.point[first]);
+        return;
+    }
+    for (int j = 0; j < 2; j++) {
+        if (!(parts >> j & 1)) continue;
+        int size = j ? 4 : 8;
+        for (int i = 0; i < count; i++) memcpy(bytes + size * i, j ? (void *)batch.point[first + i].tint : (void *)&batch.point[first + i].x, size);
+        glBindBuffer(GL_ARRAY_BUFFER, batch.buffers[j && batch.layout == B_SEPARATE]);
+        glBufferSubData(GL_ARRAY_BUFFER, batch_at(j, first), size * count, bytes);
+    }
+}
+static void batch_fill(int first, int count, int parts) { // squares go to other places or get other tints
+    for (int i = first; i < first + count; i++) {
+        int x = pick(8), y = pick(8), tint[] = {51 * pick(6), 51 * pick(6), 51 * pick(6), 255};
+        for (int k = 0; k < 4; k++) {
+            if (parts & 1) batch.point[4 * i + k].x = (x + (k & 1)) / 4.f - 1, batch.point[4 * i + k].y = (y + (k >> 1)) / 4.f - 1;
+            for (int c = 0; c < 4 && parts & 2; c++) batch.point[4 * i + k].tint[c] = tint[c];
+        }
+    }
+}
+static void batch_order(int first, int count, int mixed) {
+    static const int corner[] = {0, 1, 2, 2, 1, 3};
+    uint32_t wide[6 * SQUARES];
+    for (int i = first; i < first + count; i++) {
+        int square = mixed ? pick(SQUARES - SHIFT) : i % (SQUARES - SHIFT);
+        for (int k = 0; k < 6; k++) batch.list[6 * i + k] = 4 * square + corner[k];
+    }
+    for (int i = 0; i < 6 * count; i++) wide[i] = batch.list[6 * first + i];
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 12 * first, 12 * count, &batch.list[6 * first]);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, sizeof batch.list + 24 * first, 24 * count, wide);
+}
+
+static void drawn_in_parts(int arg) {
+    static struct target t;
+    int event = arg % B_EVENTS, size = sizeof batch.point;
+    GLuint p = program("#version 300 es\nlayout(location = 0) in vec2 p;\nlayout(location = 1) in vec4 tint;\nout vec4 v;\n"
+                       "void main() { gl_Position = vec4(p, 0.0, 1.0); v = tint; }\n",
+                       "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nin vec4 v;\nout vec4 o;\nvoid main() { o = v * texture(t, vec2(0.5)); }\n");
+    GLuint tex[4], vao[2];
+    unsigned char texel[4][4];
+    if (!make(&t, RGBA8, 0)) return;
+    batch.layout = arg / B_EVENTS, batch.seed = arg + 1;
+    glGenTextures(4, tex);
+    for (int i = 0; i < 4; i++) {
+        for (int c = 0; c < 4; c++) texel[i][c] = c == 3 ? 255 : 85 * (1 + pick(3));
+        glBindTexture(GL_TEXTURE_2D, tex[i]);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1, 1);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, texel[i]);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    }
+    glGenBuffers(3, batch.buffers);
+    for (int i = 0; i < 2; i++) {
+        glBindBuffer(GL_ARRAY_BUFFER, batch.buffers[i]);
+        glBufferData(GL_ARRAY_BUFFER, size, NULL, GL_DYNAMIC_DRAW);
+    }
+    glGenVertexArrays(2, vao);
+    for (int i = 0; i < 2; i++) {
+        glBindVertexArray(vao[!i]);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, batch.buffers[2]);
+        batch_aim(i ? 0 : 4 * SHIFT);
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(1);
+    }
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, 3 * sizeof batch.list, NULL, event == B_LIST ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);
+    batch_order(0, SQUARES, 0);
+    batch_fill(0, SQUARES, 3);
+    for (int i = 0; i < 2 * LINES; i++) { // one across the whole picture each
+        batch.point[4 * SQUARES + i].x = i & 1 ? 1.5f : -1.5f;
+        batch.point[4 * SQUARES + i].y = (8 * (i / 2) + 3.5f) / 32 - 1;
+        for (int c = 0; c < 4; c++) batch.point[4 * SQUARES + i].tint[c] = c == 3 ? 255 : 51 * (1 + i / 2 % 5);
+    }
+    batch_send(0, ALL_POINTS, 3);
+    clear(&t, D, -1);
+    glUseProgram(p);
+    glBindVertexArray(vao[0]);
+    static const float constant[] = {.2f, .8f, .6f, 1};
+    int shift = 0, bare = 0;
+    for (int n = 0; n < 60; n++) {
+        int first = pick(SQUARES), count = 1 + pick(n & 4 ? 3 : 24), k = pick(4), wide = 0, twice = 0, some = pick(SQUARES - 8);
+        if (first + count > SQUARES) count = SQUARES - first;
+        glBindTexture(GL_TEXTURE_2D, tex[k]);
+        if (n % 3 == 2) switch (event) {
+            case B_LINES: {
+                int line = pick(LINES);
+                color c;
+                glDrawArrays(GL_LINES, 4 * SQUARES + 2 * line, 2);
+                for (int j = 0; j < 4; j++) c[j] = batch.point[4 * SQUARES + 2 * line].tint[j] / 255.f * texel[k][j] / 255.f;
+                put(&t, 0, 8 * line + 3, W, 8 * line + 4, c);
+                break;
+            }
+            case B_PLACES:
+            case B_TINTS:
+                batch_fill(some, 8, event == B_PLACES ? 1 : 2);
+                batch_send(4 * some, 32, event == B_PLACES ? 1 : 2);
+                break;
+            case B_LIST: batch_order(some, 8, 1); break;
+            case B_POINTER: batch_aim(4 * (shift = SHIFT - shift)); break;
+            case B_OBJECT: glBindVertexArray(vao[!!(shift = SHIFT - shift)]); break;
+            case B_CONSTANT:
+                (bare ? glEnableVertexAttribArray : glDisableVertexAttribArray)(1);
+                glVertexAttrib4fv(1, constant);
+                bare = !bare;
+                break;
+            case B_TEXELS:
+                for (int j = 0; j < 3; j++) texel[k][j] = 85 * (1 + pick(3));
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, texel[k]);
+                break;
+            case B_RESIZED:
+                glBindBuffer(GL_ARRAY_BUFFER, batch.buffers[0]);
+                glBufferData(GL_ARRAY_BUFFER, size += 1000, NULL, GL_DYNAMIC_DRAW); // fall through
+            case B_ALL:
+                batch_fill(0, SQUARES, 3);
+                batch_send(0, ALL_POINTS, 3);
+                break;
+            case B_INSTANCES: twice = 1; break;
+            case B_WIDTH: wide = 1; break;
+            }
+        const void *at = (void *)(wide ? sizeof batch.list + 24 * first : (size_t)12 * first);
+        if (twice) glDrawElementsInstanced(GL_TRIANGLES, 6 * count, GL_UNSIGNED_SHORT, at, 2);
+        else glDrawElements(GL_TRIANGLES, 6 * count, wide ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, at);
+        for (int i = first; i < first + count; i++) {
+            int v = batch.list[6 * i] + 4 * shift, x = lroundf((batch.point[v].x + 1) * 32), y = lroundf((batch.point[v].y + 1) * 32);
+            color c;
+            for (int j = 0; j < 4; j++) c[j] = (bare ? constant[j] : batch.point[v].tint[j] / 255.f) * texel[k][j] / 255.f;
+            put(&t, x, y, x + 8, y + 8, c);
+        }
+    }
+    no_error("drawing");
+    check(&t, "parts of a batch");
+}
+
 // ---------------------------------------------------------------------- main
 
 static void start(void) {
@@ -2424,6 +4747,8 @@ int main(int argc, char **argv) {
         add(frames, i, "frames-%s", f);
     }
     for (int i = 0; i < UPLOADS; i++) add(types, i, "types-%s", uploads[i].name);
+    add(blue_first, 0, "bgra-renderbuffer");
+    add(blue_first, 1, "bgra-texture");
     add(cube_blocks, 0, "cube-etc2");
     add(cube_blocks, 1, "cube-etc2-part");
     for (int i = 0; i < 4; i++) add(cube_level, i, "cube-level%d", i);
@@ -2469,6 +4794,29 @@ int main(int argc, char **argv) {
     add(both_ids, 2, "shader-bothids-strip");
     add(instance_id, 0, "shader-instanceid");
     add(instance_id, 1, "shader-instanceid-elements");
+    for (int i = 0; i < 6; i++)
+        add(indirect, i, "indirect-%s%s", i & I_REWRITTEN ? "rewritten" : i & I_DISPATCHED ? "dispatched" : "listed", i & 1 ? "-elements" : "");
+    for (int i = 0; i < STREAMS; i++) {
+        int size = stream_sizes[i / V_WAYS / V_KINDS / V_LAYOUTS], kind = i / V_WAYS % V_KINDS;
+        if ((kind == V_STRIP && size > 1) || (i % V_WAYS == V_CLIENTINDEX && (kind == V_ARRAYS || kind == V_STRIP))) continue;
+        add(streamed, i, "stream-%s-%s%s-%d", stream_ways[i % V_WAYS], stream_kinds[kind], stream_layouts[i / V_WAYS / V_KINDS % V_LAYOUTS], size);
+    }
+    for (int i = 0; i < 4; i++) add(patched, i, "stream-patched%s%s", i & 1 ? "-elements" : "", i & 2 ? "-map" : "");
+    for (int i = 0; i < 3; i++) add(lasting, i, "stream-lasting%s", i == 2 ? "-zeroed" : i ? "-zeros" : "");
+    for (int i = 0; i < R_FORMS * R_WAYS * R_SIZES; i++)
+        add(rows, i, "row-%s-%s-%d%s%s%s", i & R_FAN ? "fan" : "strip", row_ways[i / R_FORMS % R_WAYS], row_sizes[i / R_FORMS / R_WAYS],
+            i & R_FIRST ? "-first" : "", i & R_INSTANCES ? "-instances" : "", i & R_NUMBER ? "-number" : "");
+    for (int i = 0; i < C_KINDS * C_HOWS; i++) add(few_colors, i, "colors-%s%s", color_kinds[i % C_KINDS], color_hows[i / C_KINDS]);
+    static const int change_formats[] = {RGBA8, 1, 2, 4, 5, SRGB, 11};
+    for (int i = 0; i < 7 * G_WAYS; i++) add(changed_texture, change_formats[i / G_WAYS] * G_WAYS + i % G_WAYS, "change-%s-%s", formats[change_formats[i / G_WAYS]].name, change_ways[i % G_WAYS]);
+    for (int i = 0; i < T_FORMATS * T_WAYS; i++) add(atlas_changed, i, "atlas-%s-%s", atlas_formats[i / T_WAYS].name, atlas_ways[i % T_WAYS]);
+    for (int i = 0; i < BIND_WAYS; i++) add(bindings, i, "bindings-%s", binding_ways[i]);
+    for (int i = 0; i < INTEGER_TYPES * 2; i++) add(integer_vertices, i, "integers-%s-%s", integer_types[i / 2].name, i % 2 ? "indexed" : "plain");
+    for (int i = 0; i < I_SHAPES; i++) add(integer_shapes, i, "integers-%s", integer_shapes_names[i]);
+    for (int i = 0; i < INTEGER_INPUTS; i++) add(integer_input, i, "integers-%s", integer_inputs[i].name);
+    add(program_uniforms, 0, "program-uniforms");
+    add(fence_state, 0, "fence-poll");
+    add(fence_state, 1, "fence-wait");
     add(empty_main, 0, "shader-emptymain");
     add(empty_main, 1, "shader-onlydiscard");
     add(empty_main, 2, "shader-masked");
@@ -2477,8 +4825,36 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 3; i++) add(point_size, i, "shader-pointsize%d", i);
     for (int i = 0; i < 13; i++) add(compiles, i, "shader-form%d", i);
     for (int i = 0; i < 9; i++) add(derivatives, i, "shader-derivative%d", i);
+    for (int i = 0; i < 2 * Z_FORMS; i++) add(spilled, i, "spill-%s-%s", spill_forms[i / 2], i & 1 ? "vertex" : "pixel");
+    for (int i = 0; i < 4 * Y_HOWS * Y_KINDS; i++)
+        add(large_mesh, i, "largemesh-%s-%s%s%s", large_hows[i / 4 % Y_HOWS], large_kinds[i / 4 / Y_HOWS], i & 1 ? "-culled" : "",
+            i & 2 ? "-many" : "");
+    for (int i = 0; i < J_WAYS; i++) add(attached, i, "attach-%s", attach_ways[i]);
+    for (int i = 0; i < B_EVENTS * B_LAYOUTS; i++) add(drawn_in_parts, i, "part-%s-%s", batch_events[i % B_EVENTS], batch_layouts[i / B_EVENTS]);
+    for (int i = 0; i < K_SHAPES * K_PARTS; i++) add(skipped_part, i, "skip-%s-%s", skip_shapes[i / K_PARTS], skip_parts[i % K_PARTS]);
     for (int i = 0; i < 2 * WRITES; i++) add(stale, i, "stale-%s%s", writes[i % WRITES], i < WRITES ? "" : "-flush");
 
+    for (int i = 0; i < 8; i++)
+        add(visible, i, "samples-%s%s%s", i & 4 ? "window" : "fbo", i & 1 ? "-polled" : "", i & 2 ? "-large" : "");
+    for (int i = 0; i < 4; i++) add(sparse, i, "sparse%s%s", i & 1 ? "-instances" : "", i & 2 ? "-changed" : "");
+    for (int i = 0; i < KINDS; i++) add(uniforms, i, "uniforms-%s", kinds[i]);
+    add(facing, 0, "sides");
+    add(facing, 1, "sides-clockwise");
+    add(facing, 2, "sides-point");
+    for (int i = 1; i <= PAIRS; i++) {
+        add(together, i * 2, "together-varyings%d", i);
+        add(together, i * 2 + 1, "together-attributes%d", i);
+    }
+    for (int i = 0; i < MANY; i++) add(many, i, "many-%s", many_names[i]);
+    for (int i = FEWEST; i <= MOST; i++) {
+        add(many, i * MANY + M_BUFFERS, "attributes-%d", i);
+        add(many, i * MANY + M_ELEMENTS, "attributes-%d-elements", i);
+    }
+    for (int i = 0; i < VERTEX_TEXTURES; i++) add(vertex_texture, i, "vertextexture-%s", vertex_textures[i]);
+    for (int i = 0; i < PIXELS; i++) add(pixel_coord, i, "pixel-%s", pixels_of[i]);
+    for (int i = 0; i < 4 * CHANGES; i++)
+        if (i % 4 > 1 || i / 4 < X_BLOCK || i / 4 > X_BLOCKDATA)
+            add(alike, i, "alike-%s%s%s", changes[i / 4], i & 1 ? "-elements" : "", i & 2 ? "-block" : "");
     for (int i = 4; i <= 32; i += i < 16 ? 4 : 8) add(many_waits, i, "waits-%d", i);
     add(no_descriptors, 0, "hard-descriptors");
     add(no_descriptors, 1, "hard-descriptors-finish");

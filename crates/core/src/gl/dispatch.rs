@@ -1,5 +1,6 @@
 //! API-facing shader and program operations shared by EGL and GLX.
 mod arb;
+mod program;
 #[cfg(test)]
 mod teardown;
 use super::{compute, interface, objects::*};
@@ -266,7 +267,7 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         reuse: enabled("G31_GL_SAMPLE_REUSE"),
         direct_export: enabled("G31_GL_SAMPLE_EXPORT"),
     };
-    binding.probe_trig = binding.fragment_alu.const_fold && enabled("G31_GL_TRIG_FOLD");
+    binding.probe_trig = binding.fragment_alu.const_fold && opt_in("G31_GL_TRIG_FOLD");
     binding.staged_tint =
         std::env::var_os("G31_GL_TINT").as_deref() == Some(std::ffi::OsStr::new("staged"));
     if threaded {
@@ -274,6 +275,9 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
             return null_mut();
         };
         binding.batch_encoder = Some(encoder);
+    }
+    if enabled("G31_GL_LIBRARY") {
+        super::objects::library::open(&binding);
     }
     allocate(Arc::new(Session {
         client,
@@ -339,8 +343,19 @@ unsafe extern "C" fn bind(ctx: Handle) -> bool {
         true
     })
 }
+/// Run a command on the current context.
 #[inline(always)]
 pub(super) fn current<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>) -> T {
+    within(|c| {
+        c.repeat.forget();
+        call(c)
+    })
+}
+/// The same for draws and for commands that change nothing for them but their
+/// vertices, the buffers of those, uniforms and textures. The next draw can then
+/// take over everything else from the last one.
+#[inline(always)]
+pub(super) fn within<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>) -> T {
     let ptr = CURRENT_STATE.replace(null_mut());
     if ptr.is_null() {
         return T::default();
@@ -628,20 +643,20 @@ extern "C" fn use_program(p: u32) {
     current(|c| c.use_program(p))
 }
 extern "C" fn uniform1f(i: i32, x: f32) {
-    current(|c| c.uniform(i, &[x]))
+    within(|c| c.uniform(i, &[x]))
 }
 extern "C" fn uniform2f(i: i32, x: f32, y: f32) {
-    current(|c| c.uniform(i, &[x, y]))
+    within(|c| c.uniform(i, &[x, y]))
 }
 extern "C" fn uniform3f(i: i32, x: f32, y: f32, z: f32) {
-    current(|c| c.uniform(i, &[x, y, z]))
+    within(|c| c.uniform(i, &[x, y, z]))
 }
 extern "C" fn uniform4f(i: i32, x: f32, y: f32, z: f32, w: f32) {
-    current(|c| c.uniform(i, &[x, y, z, w]))
+    within(|c| c.uniform(i, &[x, y, z, w]))
 }
 
 unsafe extern "C" fn uniform_vector<const N: usize>(i: i32, count: i32, value: *const f32) {
-    current(|c| {
+    within(|c| {
         if c.legacy.in_begin() || c.current() == 0 {
             return Err(INVALID_OPERATION);
         }
@@ -686,7 +701,7 @@ unsafe extern "C" fn source(
                     std::slice::from_raw_parts(ptr.cast(), length as usize)
                 }
             };
-            if src.len().saturating_add(part.len()) > 128 * 1024 {
+            if src.len().saturating_add(part.len()) > 1024 * 1024 {
                 return Err(OUT_OF_MEMORY);
             }
             src.try_reserve(part.len()).map_err(|_| OUT_OF_MEMORY)?;
@@ -719,6 +734,7 @@ fn parameter(t: &Objects, name: u32, pname: u32, is_shader: bool) -> Result<i32>
     } else {
         let program = t.program(name)?;
         match pname {
+            _ if let Some(value) = program::parameter(program, pname) => value,
             0x8916..=0x8918 | 0x887f => program.geometry_parameter(pname)?,
             0x8e75..=0x8e79 => program
                 .patches()
@@ -862,7 +878,7 @@ unsafe extern "C" fn active<const UNIFORM: bool>(
                 .and_then(|program| interface::attributes(program).nth(index as usize))
         }
         .ok_or(INVALID_VALUE)?;
-        string_output(var.name, capacity, length, name)?;
+        string_output(&var.name, capacity, length, name)?;
         let count = if UNIFORM {
             if let Some(m) = link.member(var.index) {
                 m.array_size as i32
@@ -941,6 +957,9 @@ fn location(p: u32, name: *const c_char, uniform: bool) -> i32 {
         }
         if uniform {
             let prog = link.binary()?;
+            if let Some(var) = interface::find_uniform(prog, name) {
+                return Ok(Some(var));
+            }
             if let Some(base) = name.strip_suffix(b"]")
                 && let Some(bracket) = base.iter().rposition(|&b| b == b'[')
                 && let Ok(elem_str) = std::str::from_utf8(&base[bracket + 1..])
@@ -954,9 +973,7 @@ fn location(p: u32, name: *const c_char, uniform: bool) -> i32 {
                     .find(|(_, u)| u.name.as_bytes() == stem && elem < usize::from(u.array_len))
                     .map(|(idx, _)| (idx as i32) | ((elem as i32) << 16)));
             }
-            Ok(interface::uniforms(prog)
-                .find(|v| v.name.as_bytes() == name)
-                .map(|v| v.index as i32))
+            Ok(None)
         } else {
             link.attribute(name)
         }
@@ -970,27 +987,11 @@ unsafe extern "C" fn attrib_location(p: u32, name: *const c_char) -> i32 {
     location(p, name, false)
 }
 extern "C" fn uniform1i(location: i32, unit: i32) {
-    current(|c| c.integer_uniform(location, unit))
-}
-unsafe extern "C" fn uniform1iv(location: i32, count: i32, unit: *const i32) {
-    if count < 0 {
-        return record_error(INVALID_VALUE);
-    }
-    if count == 0 || location == -1 {
-        return;
-    }
-    if count != 1 {
-        return record_error(INVALID_OPERATION);
-    }
-    if unit.is_null() {
-        return record_error(INVALID_VALUE);
-    }
-    // SAFETY: positive count and non-null caller-owned pointer to one GLint.
-    uniform1i(location, unsafe { unit.read_unaligned() })
+    within(|c| c.set_integers(location, 1, true, &[unit as u32]))
 }
 unsafe extern "C" fn matrix4(location: i32, count: i32, transpose: u8, data: *const f32) {
-    current(|ctx| {
-        if count < 0 || (transpose != 0 && ctx.client == Client::Es) {
+    within(|ctx| {
+        if count < 0 {
             return Err(INVALID_VALUE);
         }
         if count == 0 || location == -1 {
@@ -1030,6 +1031,8 @@ const EXTENSIONS_LIST: &[&std::ffi::CStr] = &[
     c"GL_OES_rgb8_rgba8",
     c"GL_OES_depth24",
     c"GL_OES_texture_npot",
+    c"GL_EXT_texture_format_BGRA8888",
+    c"GL_EXT_read_format_bgra",
     c"GL_KHR_texture_compression_astc_ldr",
 ];
 
@@ -1239,6 +1242,14 @@ unsafe extern "C" fn get_integer(name: u32, out: *mut i32) {
         })? {
             return Ok(());
         }
+        if let Some(answer) = super::queries::answer(c, name)? {
+            for (i, v) in answer.integers().enumerate() {
+                let v = v.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+                // SAFETY: GL supplies the destination size for this name.
+                unsafe { out.add(i).write_unaligned(v) }
+            }
+            return Ok(());
+        }
         if name == 0x8005 {
             if c.legacy.in_begin() {
                 return Err(INVALID_OPERATION);
@@ -1274,9 +1285,17 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
     if !compute.is_null() {
         return compute;
     }
+    let uniform = uniform_lookup(name);
+    if !uniform.is_null() {
+        return uniform;
+    }
     let arb = arb::lookup(name);
     if !arb.is_null() {
         return arb;
+    }
+    let program = program::lookup(name);
+    if !program.is_null() {
+        return program;
     }
     let legacy = super::legacy::lookup(name);
     if !legacy.is_null() {
@@ -1298,6 +1317,10 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
     if !texture.is_null() {
         return texture;
     }
+    let query = super::queries::lookup(name);
+    if !query.is_null() {
+        return query;
+    }
     let raster = super::raster::lookup(name);
     if !raster.is_null() {
         return raster;
@@ -1314,7 +1337,7 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
         b"glUniform3fv"=>uniform_vector::<3>, b"glUniform4fv"=>uniform_vector::<4>,
         b"glGetString"=>get_string,
         b"glGetStringi"=>indexed_string,b"glGetIntegerv"=>get_integer,
-        b"glUniform1i"=>uniform1i,b"glUniform1iv"=>uniform1iv,
+        b"glUniform1i"=>uniform1i,
         b"glUniformMatrix4fv"=>matrix4,
         b"glPatchParameteri"=>patch_parameter,
         b"glGetError"=>get_error,b"glCreateShader"=>create_shader,b"glCreateProgram"=>create_program,

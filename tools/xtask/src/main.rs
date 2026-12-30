@@ -5,6 +5,7 @@ mod build;
 mod cts;
 mod package;
 mod preflight;
+mod profile;
 mod registry;
 mod replay;
 mod stats;
@@ -150,6 +151,10 @@ fn dispatch(args: &[String]) -> Result<()> {
         {
             build::build(Path::new("target/driver")).map(|_| ())
         }
+        [cmd] if cmd == "build-recorder" => {
+            build::build_recorder(Path::new("target/profile")).map(|_| ())
+        }
+        [cmd, folders @ ..] if cmd == "merge-profile" => profile::merge(folders),
         [cmd] if cmd == "verify" => verify(),
         _ => bail!(
             "expected verify, build --target aarch64-unknown-linux-gnu --release, package --manifest dist/graphics.json or reproduce"
@@ -158,6 +163,9 @@ fn dispatch(args: &[String]) -> Result<()> {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = profile::stand_in() {
+        return code;
+    }
     let args = env::args().skip(1).collect::<Vec<_>>();
     let report = match args.as_slice() {
         [cmd] if cmd == "cts-inventory" => Some(cts::inventory()),

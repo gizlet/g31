@@ -561,6 +561,12 @@ pub enum GraphicsOp {
     Interpolate,
     /// LD_VAR_SPECIAL.point produces the two point coordinates in r8..9.
     PointCoord,
+    /// LD_VAR_SPECIAL.frag_z or .frag_w: depth or 1/w of the pixel center.
+    /// Only encoded by `general::encode`.
+    FragCoordInto {
+        dst: u8,
+        w: bool,
+    },
     /// An indexed smooth vec4, including color or user clip distances.
     InterpolateClip(u8),
     /// Load a four-lane f32 varying from the primitive's provoking vertex.
@@ -717,6 +723,9 @@ pub enum GraphicsOp {
         pair: u8,
     },
     VaryingAddress(u8),
+    /// The same for the output whose number is in a register, for those from
+    /// 16 on. Only encoded by `general::encode`.
+    VaryingAddressOf(u8),
     StoreVarying,
     /// ST_CVT of one to four f32 components from r0 onwards. The
     /// paired LEA_ATTR_IMM returns its address and conversion in r4..6.
@@ -799,12 +808,21 @@ pub enum GraphicsOp {
         invert: bool,
         target: u16,
     },
+    /// Branch if `cond` is not zero in any of the four lanes that run together
+    /// (`+BRANCHC.i32.all`). Only encoded by `general::encode`.
+    BranchIfAll {
+        cond: u8,
+        target: u16,
+    },
     /// Unconditional branch (`+JUMP`) to `Label(target)`. Only encoded by `general::encode`.
     Jump {
         target: u16,
     },
     Blend,
 }
+
+/// Vectors that a fragment shader can name in its instructions.
+pub const MAX_VARYINGS: u8 = 32;
 
 impl GraphicsOp {
     fn message(self) -> u128 {
@@ -813,7 +831,8 @@ impl GraphicsOp {
             | Self::AttributeAt(_)
             | Self::AttributeInto { .. }
             | Self::AttributeIntoTyped { .. }
-            | Self::VaryingAddress(_) => 2,
+            | Self::VaryingAddress(_)
+            | Self::VaryingAddressOf(_) => 2,
             Self::TexelAddress => 2,
             Self::TexelLoad | Self::LoadUniform { .. } => 5,
             Self::LoadTile { .. } => 10,
@@ -821,6 +840,7 @@ impl GraphicsOp {
             | Self::InterpolateClip(_)
             | Self::InterpolateFlat(_)
             | Self::InterpolateInto { .. }
+            | Self::FragCoordInto { .. }
             | Self::PointCoord => 1,
             Self::Sample2D
             | Self::Sample2DAt(_)
@@ -915,6 +935,7 @@ impl GraphicsOp {
             | AttributeInto { .. }
             | AttributeIntoTyped { .. }
             | InterpolateInto { .. }
+            | FragCoordInto { .. }
             | Sample2DInto { .. }
             | Texc { .. }
             | LoadUniform { .. }
@@ -930,6 +951,8 @@ impl GraphicsOp {
             | BlendTargetDual(_)
             | Label(_)
             | BranchIfZero { .. }
+            | BranchIfAll { .. }
+            | VaryingAddressOf(_)
             | Jump { .. } => {
                 return Err(Error::InvalidJob);
             }
@@ -953,7 +976,7 @@ impl GraphicsOp {
             // Special varying zero, f32 vec2, center with clobber update.
             PointCoord => clause(34 << 25, FMA_NOP, 0x528a4, header | (8 << 18)),
             InterpolateFlat(slot) => {
-                if slot >= 6 {
+                if slot >= MAX_VARYINGS {
                     return Err(Error::InvalidTarget);
                 }
                 // LD_VAR_FLAT_IMM has no offset operand. Function NONE
@@ -966,7 +989,7 @@ impl GraphicsOp {
                 )
             }
             InterpolateClip(slot) => {
-                if slot >= 6 {
+                if slot >= MAX_VARYINGS {
                     return Err(Error::InvalidTarget);
                 }
                 clause(

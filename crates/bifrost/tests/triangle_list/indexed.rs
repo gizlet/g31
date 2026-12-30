@@ -320,6 +320,7 @@ fn indexed_and_nonindexed_draws_keep_the_same_polygon_list() {
 
 #[test]
 fn invalid_arenas_or_indices_never_partially_modify_a_template() {
+    const MAX: usize = g31_bifrost::triangle::native::MAX_TRIANGLES;
     for args in [
         (0, 3, 1),
         (2, 3, 1),
@@ -327,16 +328,16 @@ fn invalid_arenas_or_indices_never_partially_modify_a_template() {
         (3, 0, 1),
         (3, 2, 1),
         (3, 3, 0),
-        (3, 3, 32769),
-        (3, 98307, 1),
+        (3, 3, MAX + 1),
+        (3, 3 * MAX + 3, 1),
         (3, usize::MAX, 1),
-        (65535, 3, 4),
+        (65535, 3, 6 * MAX / 65536 + 1),
         (usize::MAX, 3, 1),
         (3, 3, usize::MAX),
     ] {
         assert!(Indexed::new(args.0, args.1, args.2).is_err());
     }
-    assert!(Indexed::new(3, 98304, 1).is_ok());
+    assert!(Indexed::new(3, 3 * MAX, 1).is_ok());
     let layout = Indexed::new(7, 6, 4).unwrap();
     let idx = [0, 1, 2, 3, 4, 6];
     let mut vertices = rows(7, false);

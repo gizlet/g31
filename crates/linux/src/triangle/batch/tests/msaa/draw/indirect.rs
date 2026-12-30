@@ -4,8 +4,6 @@ use super::*;
 use g31_bifrost::draw_indirect::{Addresses, Plan as Helper, SCRATCH_BYTES, STREAM_OFFSET, Span};
 use g31_bifrost::triangle::TILER_JOB;
 
-mod gles;
-
 #[test]
 fn indirect_entry_validates_the_actual_binding_and_reserves_restoration_capacity() {
     let d = crate::submit::faults::fixture();

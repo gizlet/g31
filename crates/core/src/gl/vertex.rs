@@ -12,19 +12,32 @@ mod capture;
 mod clears;
 mod feedback;
 mod geometry;
-mod gpu_draw;
 pub(super) mod handoff;
 mod indexed;
+mod indirect;
 pub(super) fn strict_audit() -> bool {
     indexed::strict_audit()
 }
+/// Whether this is not what a release build does.
+pub(super) fn audited() -> bool {
+    cfg!(any(test, debug_assertions)) || indexed::strict_audit()
+}
 mod multi;
+mod parts;
 mod polygon;
 pub(super) mod query;
+mod recent;
+mod running;
 mod storage;
 mod stream;
+mod uploads;
 mod vao;
-use super::{MAX_ATTRIBS, VERTEX_NUMBER, dispatch::current, objects::*};
+use super::{
+    Locations, MAX_ATTRIBS, MAX_INPUTS, VERTEX_NUMBER,
+    dispatch::{current, within},
+    objects::*,
+    untouched,
+};
 use crate::preload::two_tris_cover_unit_square;
 use g31_abi::Handle;
 use std::{
@@ -56,72 +69,23 @@ const LIMIT: usize = 64 << 20;
 pub(super) const MAX_TRIANGLES: usize = 65_536;
 
 fn command<T: Default>(f: impl FnOnce(&mut Binding) -> Result<T>) -> T {
-    current(|c| {
-        if c.legacy.in_begin() {
-            return Err(INVALID_OPERATION);
-        }
-        let result = f(c);
-        if matches!(result, Err(0x0507)) {
-            lose(c);
-        }
-        result
-    })
+    current(|c| checked(c, f))
 }
-const OVERLAY_MIN_BYTES: usize = 2048;
-const GPU_OVERLAY_MIN_BYTES: usize = 256;
-const OVERLAY_MAX_BYTES: usize = 4 << 20;
-const MAX_OVERLAYS: usize = 64;
-const MAX_OVERLAY_BYTES: usize = 8 << 20;
-
-type GpuOverlayHit = (
-    g31_linux::Buffer,
-    u64,
-    Option<(g31_linux::SharedBuf, usize)>,
-);
-
-enum OverlayData {
-    Cpu(g31_linux::SharedBuf),
-    Gpu {
-        bo: g31_linux::Buffer,
-        offset: u64,
-        len: usize,
-        cpu: Option<g31_linux::SharedBuf>,
-    },
+/// The same for draws, and for what gives them vertices.
+fn vertices<T: Default>(f: impl FnOnce(&mut Binding) -> Result<T>) -> T {
+    within(|c| checked(c, f))
 }
-
-impl OverlayData {
-    #[inline]
-    fn len(&self) -> usize {
-        match self {
-            Self::Cpu(sb) => sb.len(),
-            Self::Gpu { len, .. } => *len,
-        }
+#[inline]
+fn checked<T>(c: &mut Binding, f: impl FnOnce(&mut Binding) -> Result<T>) -> Result<T> {
+    if c.legacy.in_begin() {
+        return Err(INVALID_OPERATION);
     }
-
-    #[inline]
-    fn cpu_buf(&self) -> Option<&g31_linux::SharedBuf> {
-        match self {
-            Self::Cpu(sb) => Some(sb),
-            Self::Gpu { cpu, .. } => cpu.as_ref(),
-        }
+    let result = f(c);
+    if matches!(result, Err(0x0507)) {
+        lose(c);
     }
-
-    fn copy_subrange_into(&self, rel: usize, dst: &mut [u8]) {
-        match self {
-            Self::Cpu(sb) => dst.copy_from_slice(&sb.as_slice()[rel..rel + dst.len()]),
-            Self::Gpu {
-                bo, offset, cpu, ..
-            } => {
-                if let Some(sb) = cpu {
-                    dst.copy_from_slice(&sb.as_slice()[rel..rel + dst.len()]);
-                } else {
-                    let _ = bo.read(*offset + rel as u64, dst);
-                }
-            }
-        }
-    }
+    result
 }
-
 struct Bytes {
     texels: super::texture::TexelCache,
     mapping: Option<buffer::Mapping>,
@@ -135,64 +99,49 @@ struct Bytes {
     usage: u32,
     version: u64,
     data: Vec<u8>,
-    overlays: Vec<(usize, OverlayData)>,
-    overlay_bytes: usize,
-    direct_gpu_hits: std::sync::atomic::AtomicU32,
-    wc_gpu_readbacks: u32,
-    avoid_gpu_overlay: bool,
+    overlays: uploads::Overlays,
     gpu_cache: Option<(u64, u64, g31_linux::Buffer)>,
+    /// Bytes of this version that draws have copied into the upload ring.
+    copied: usize,
+    /// The smallest and the largest index of ranges that were drawn, for this
+    /// version of the data.
+    index_ranges: vao::IndexRanges,
     cached_staging: Vec<u8>,
     budget: Arc<AtomicUsize>,
 }
 impl Bytes {
+    /// An empty buffer. Both budgets are those of the share group.
+    fn new(name: u32, budget: Arc<AtomicUsize>, gpu_budget: Arc<AtomicUsize>) -> Self {
+        Self {
+            texels: Default::default(),
+            mapping: None,
+            writes: VecDeque::new(),
+            vector_spare: None,
+            gpu_budget,
+            name,
+            usage: 0x88e4,
+            version: 0,
+            data: Vec::new(),
+            overlays: Default::default(),
+            gpu_cache: None,
+            copied: 0,
+            index_ranges: Default::default(),
+            cached_staging: Vec::new(),
+            budget,
+        }
+    }
+    #[cfg(test)]
+    fn for_tests(usage: u32) -> Self {
+        let mut b = Self::new(1, Arc::default(), Arc::default());
+        b.usage = usage;
+        b
+    }
     #[inline]
     fn bump(&mut self) {
         self.version = self.version.wrapping_add(1);
         self.gpu_cache = None;
-    }
-    #[inline]
-    fn clear_overlays(&mut self) {
-        if !self.overlays.is_empty() {
-            self.overlays.clear();
-            self.overlay_bytes = 0;
-        }
-    }
-    #[inline]
-    fn flush_overlays(&mut self) {
-        if !self.overlays.is_empty() {
-            self.flush_overlays_slow();
-        }
-    }
-    #[inline]
-    fn record_direct_gpu_hit(&self) {
-        let cur = self.direct_gpu_hits.load(Ordering::Relaxed);
-        self.direct_gpu_hits
-            .store(cur.saturating_add(1), Ordering::Relaxed);
-    }
-    #[inline]
-    fn record_wc_gpu_readback(&mut self) {
-        self.wc_gpu_readbacks = self.wc_gpu_readbacks.saturating_add(1);
-        let direct = self.direct_gpu_hits.load(Ordering::Relaxed);
-        if self.wc_gpu_readbacks >= 16 && self.wc_gpu_readbacks > direct.saturating_mul(3) {
-            self.avoid_gpu_overlay = true;
-        }
-    }
-    #[cold]
-    fn flush_overlays_slow(&mut self) {
-        let mut wc_flushes = 0u32;
-        for (start, ov) in self.overlays.drain(..) {
-            if matches!(ov, OverlayData::Gpu { cpu: None, .. }) {
-                wc_flushes = wc_flushes.saturating_add(1);
-            }
-            let end = start + ov.len();
-            if end <= self.data.len() {
-                ov.copy_subrange_into(0, &mut self.data[start..end]);
-            }
-        }
-        self.overlay_bytes = 0;
-        for _ in 0..wc_flushes {
-            self.record_wc_gpu_readback();
-        }
+        self.copied = 0;
+        self.index_ranges.clear();
     }
     /// Lazily upload a static/read-only GL buffer into a persistent
     /// client-ordered GPU BO for zero-copy multi-BO `GeneralMesh::new_direct_multi`.
@@ -208,252 +157,43 @@ impl Bytes {
         {
             return Some(bo.clone());
         }
-        let bo = device
-            .allocate(self.data.len() as u32, g31_linux::MemoryKind::Data)
-            .ok()?;
-        let uploaded = if self.overlays.len() == 1
-            && self.overlays[0].0 == 0
-            && self.overlays[0].1.len() == self.data.len()
-            && let Some(sb) = self.overlays[0].1.cpu_buf()
-        {
-            bo.write(0, sb.as_slice()).is_ok()
-        } else {
-            self.flush_overlays();
-            bo.write(0, &self.data).is_ok()
-        };
-        if !uploaded {
-            return None;
-        }
-        bo.seal();
+        // The caller goes on to look at the data.
+        self.settle(0..self.data.len());
+        let bo = g31_linux::Buffer::with_bytes(device, &self.data)?;
         self.gpu_cache = Some((dev_id, self.version, bo.clone()));
         Some(bo)
     }
-    #[inline]
-    fn find_overlay(&self, lo: usize, hi: usize) -> Option<(g31_linux::SharedBuf, usize)> {
-        for (start, ov) in self.overlays.iter().rev() {
-            let end = *start + ov.len();
-            if lo >= *start && hi <= end {
-                return ov.cpu_buf().map(|sb| (sb.clone(), lo - *start));
-            }
-        }
-        None
-    }
-    #[inline]
-    fn find_gpu_overlay(&self, lo: usize, hi: usize) -> Option<GpuOverlayHit> {
-        for (start, ov) in self.overlays.iter().rev() {
-            let end = *start + ov.len();
-            if lo >= *start && hi <= end {
-                if let OverlayData::Gpu {
-                    bo, offset, cpu, ..
-                } = ov
-                {
-                    let rel = lo - *start;
-                    return Some((
-                        bo.clone(),
-                        *offset + rel as u64,
-                        cpu.as_ref().map(|sb| (sb.clone(), rel)),
-                    ));
-                }
-                return None;
-            }
-        }
-        None
-    }
-    #[inline]
-    fn find_gpu_overlay_ref(
-        &self,
-        lo: usize,
-        hi: usize,
-    ) -> Option<(&g31_linux::Buffer, u64, Option<&[u8]>)> {
-        for (start, ov) in self.overlays.iter().rev() {
-            let end = *start + ov.len();
-            if lo >= *start && hi <= end {
-                if let OverlayData::Gpu {
-                    bo, offset, cpu, ..
-                } = ov
-                {
-                    let rel = lo - *start;
-                    let len = hi - lo;
-                    return Some((
-                        bo,
-                        *offset + rel as u64,
-                        cpu.as_ref().map(|sb| &sb.as_slice()[rel..rel + len]),
-                    ));
-                }
-                return None;
-            }
-        }
-        None
-    }
-    /// Copy `[lo..hi]` out of a GPU-only overlay without flushing the whole
-    /// overlay into `self.data`, preserving zero-copy GPU overlays for sibling
-    /// draws in the same streaming VBO.
-    fn read_gpu_range(&mut self, lo: usize, hi: usize, dst: &mut Vec<u8>) -> bool {
-        let Some((bo, gpu_off, cpu)) = self.find_gpu_overlay(lo, hi) else {
-            return false;
+    /// Where the GPU finds the bytes `lo..hi`, which no overlay has.
+    ///
+    /// Many programs put a few vertices into a buffer and draw them right
+    /// away, again and again. A new buffer object for each version would take
+    /// much longer than the draw, so the draw gets a copy of its bytes in the
+    /// ring. If a version is drawn often, the copies add up to the price of a
+    /// buffer object, and then it gets one.
+    fn on_gpu(
+        &mut self,
+        device: &g31_linux::Device,
+        ring: &mut g31_linux::UploadRing,
+        range: std::ops::Range<usize>,
+    ) -> Option<(g31_linux::Buffer, u64)> {
+        /// As many bytes can be copied while a buffer object is made.
+        const NEW_BUFFER: usize = 512 << 10;
+        const STATIC_DRAW: u32 = 0x88e4;
+        let copied = self.copied.saturating_add(range.len());
+        // What a program loads once it is going to draw often.
+        let limit = match self.usage {
+            STATIC_DRAW if self.version <= 8 => NEW_BUFFER / 8,
+            _ => self.data.len() + NEW_BUFFER,
         };
-        let len = hi - lo;
-        dst.clear();
-        if dst.try_reserve(len).is_err() {
-            return false;
-        }
-        dst.resize(len, 0);
-        if let Some((sb, rel)) = cpu {
-            dst.copy_from_slice(&sb.as_slice()[rel..rel + len]);
-            true
-        } else {
-            self.record_wc_gpu_readback();
-            bo.read(gpu_off, dst).is_ok()
-        }
-    }
-    /// Return `Some((ov_idx, base_offset))` covering `[lo..hi]` without
-    /// flushing overlays when `[lo..hi]` lies completely inside a single
-    /// CPU-backed overlay or is completely disjoint from all overlays. Returns
-    /// `None` when `[lo..hi]` straddles an overlay boundary or lies in a
-    /// GPU-only overlay.
-    #[inline]
-    fn resolve_range(&self, lo: usize, hi: usize) -> Option<(Option<usize>, usize)> {
-        if self.overlays.is_empty() {
-            return Some((None, 0));
-        }
-        let mut overlaps = false;
-        for (idx, (start, ov)) in self.overlays.iter().enumerate().rev() {
-            let end = *start + ov.len();
-            if lo >= *start && hi <= end {
-                return ov.cpu_buf().map(|_| (Some(idx), *start));
-            }
-            if *start < hi && end > lo {
-                overlaps = true;
+        if self.gpu_cache.is_none() && copied <= limit {
+            self.settle(range.clone());
+            if let Some(found) = ring.alloc_write(device, &self.data[range.clone()]) {
+                self.copied = copied;
+                return Some(found);
             }
         }
-        if !overlaps { Some((None, 0)) } else { None }
-    }
-    #[inline]
-    fn slice_for(&self, ov_idx: Option<usize>) -> &[u8] {
-        match ov_idx {
-            Some(idx) => self.overlays[idx]
-                .1
-                .cpu_buf()
-                .map_or(&[], g31_linux::SharedBuf::as_slice),
-            None => self.data.as_slice(),
-        }
-    }
-    fn push_fresh_overlay(&mut self, from: usize, v: Vec<u8>) {
-        let n = v.len();
-        self.overlays
-            .push((from, OverlayData::Cpu(g31_linux::SharedBuf::from_vec(v))));
-        self.overlay_bytes += n;
-    }
-    fn push_fresh_gpu_overlay(
-        &mut self,
-        from: usize,
-        bo: g31_linux::Buffer,
-        offset: u64,
-        len: usize,
-        cpu: Option<g31_linux::SharedBuf>,
-    ) {
-        self.overlays.push((
-            from,
-            OverlayData::Gpu {
-                bo,
-                offset,
-                len,
-                cpu,
-            },
-        ));
-        self.overlay_bytes += len;
-    }
-    /// Write `n` bytes from `src` at `[from..from + n]` (caller verified bounds
-    /// and non-null `src`), maintaining disjoint overlays so large dynamic
-    /// uploads can be shared zero-copy into deferred `RawMesh` / `Direct` draws.
-    unsafe fn write_subdata(&mut self, from: usize, src: *const c_void, n: usize) {
-        // SAFETY: caller upholds `src` readability and `[from..from + n]` bounds.
-        unsafe { self.write_subdata_gpu(from, src, n, None) }
-    }
-    unsafe fn write_subdata_gpu(
-        &mut self,
-        from: usize,
-        src: *const c_void,
-        n: usize,
-        gpu: Option<(&g31_linux::Device, &mut g31_linux::UploadRing, bool)>,
-    ) {
-        let end = from + n;
-        if !self.overlays.is_empty() {
-            let mut i = 0;
-            while i < self.overlays.len() {
-                let ov_start = self.overlays[i].0;
-                let ov_len = self.overlays[i].1.len();
-                let ov_end = ov_start + ov_len;
-                if ov_end <= from || ov_start >= end {
-                    i += 1;
-                } else if ov_start >= from && ov_end <= end {
-                    // Fully covered by the new write; drop without copying.
-                    self.overlays.remove(i);
-                    self.overlay_bytes -= ov_len;
-                } else {
-                    // Partial overlap: materialize only the non-overwritten
-                    // prefix/suffix of the old overlay into `data`.
-                    let (st, ov) = self.overlays.remove(i);
-                    if from > st {
-                        ov.copy_subrange_into(0, &mut self.data[st..from]);
-                    }
-                    if end < ov_end {
-                        let off = end - st;
-                        ov.copy_subrange_into(off, &mut self.data[end..ov_end]);
-                    }
-                    self.overlay_bytes -= ov_len;
-                }
-            }
-        }
-        if (GPU_OVERLAY_MIN_BYTES..=OVERLAY_MAX_BYTES).contains(&n)
-            && let Some((device, ring, keep_cpu)) = gpu
-        {
-            // SAFETY: caller verified `src` has `n` readable bytes.
-            let src_slice = unsafe { std::slice::from_raw_parts(src.cast::<u8>(), n) };
-            if let Some((bo, gpu_off)) = ring.alloc_write(device, src_slice) {
-                let cpu = if keep_cpu && let Ok(mut v) = g31_linux::GeneralMesh::take_staged_buf(n)
-                {
-                    v.extend_from_slice(src_slice);
-                    Some(g31_linux::SharedBuf::from_vec(v))
-                } else {
-                    None
-                };
-                while !self.overlays.is_empty()
-                    && (self.overlays.len() >= MAX_OVERLAYS
-                        || self.overlay_bytes.saturating_add(n) > MAX_OVERLAY_BYTES)
-                {
-                    let (st, ov) = self.overlays.remove(0);
-                    let len = ov.len();
-                    ov.copy_subrange_into(0, &mut self.data[st..st + len]);
-                    self.overlay_bytes -= len;
-                }
-                self.push_fresh_gpu_overlay(from, bo, gpu_off, n, cpu);
-                return;
-            }
-        }
-        if (OVERLAY_MIN_BYTES..=OVERLAY_MAX_BYTES).contains(&n)
-            && let Ok(mut v) = g31_linux::GeneralMesh::take_staged_buf(n)
-        {
-            while !self.overlays.is_empty()
-                && (self.overlays.len() >= MAX_OVERLAYS
-                    || self.overlay_bytes.saturating_add(n) > MAX_OVERLAY_BYTES)
-            {
-                let (st, ov) = self.overlays.remove(0);
-                let len = ov.len();
-                ov.copy_subrange_into(0, &mut self.data[st..st + len]);
-                self.overlay_bytes -= len;
-            }
-            // SAFETY: caller verified `src` has `n` readable bytes and `v` has cap >= `n`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(src.cast::<u8>(), v.as_mut_ptr(), n);
-                v.set_len(n);
-            }
-            self.push_fresh_overlay(from, v);
-            return;
-        }
-        let dst = &mut self.data[from..end];
-        // SAFETY: both ranges have `n` bytes and no mapped pointers are exposed.
-        unsafe { std::ptr::copy_nonoverlapping(src.cast(), dst.as_mut_ptr(), n) }
+        let bo = self.static_gpu_buffer(device)?;
+        Some((bo, range.start as u64))
     }
     fn resize(&mut self, n: usize) -> Result<()> {
         let old = self.data.len();
@@ -464,7 +204,11 @@ impl Bytes {
                     live.checked_add(growing).filter(|v| *v <= LIMIT)
                 })
                 .map_err(|_| OUT_OF_MEMORY)?;
-            if self.data.try_reserve_exact(growing).is_err() {
+            let room = match old {
+                0 => untouched(n).map(|data| self.data = data).is_some(),
+                _ => self.data.try_reserve_exact(growing).is_ok(),
+            };
+            if !room {
                 self.budget.fetch_sub(growing, Ordering::AcqRel);
                 return Err(OUT_OF_MEMORY);
             }
@@ -477,9 +221,7 @@ impl Bytes {
             self.budget.fetch_sub(old - n, Ordering::AcqRel);
         }
         if n != old {
-            self.direct_gpu_hits.store(0, Ordering::Relaxed);
-            self.wc_gpu_readbacks = 0;
-            self.avoid_gpu_overlay = false;
+            self.forget_ring();
         }
         if n == 0 && !self.cached_staging.is_empty() {
             self.cached_staging = Vec::new();
@@ -563,13 +305,9 @@ impl Drop for StoreGuard<'_> {
         self.cell
             .is_static
             .store(self.guard.usage == 0x88e4, Ordering::Release);
-        self.cell.has_gpu_overlay.store(
-            self.guard
-                .overlays
-                .iter()
-                .any(|(_, ov)| matches!(ov, OverlayData::Gpu { .. })),
-            Ordering::Release,
-        );
+        self.cell
+            .has_gpu_overlay
+            .store(self.guard.overlays.any_in_ring(), Ordering::Release);
     }
 }
 impl super::objects::LockTarget for StoreCell {
@@ -577,7 +315,7 @@ impl super::objects::LockTarget for StoreCell {
     #[inline]
     fn acquire(&self) -> StoreGuard<'_> {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let had_overlays = !guard.overlays.is_empty();
+        let had_overlays = guard.has_overlays();
         if had_overlays {
             guard.flush_overlays();
         }
@@ -701,25 +439,7 @@ impl Names {
                     dirty: std::sync::atomic::AtomicBool::new(false),
                     is_static: std::sync::atomic::AtomicBool::new(true),
                     has_gpu_overlay: std::sync::atomic::AtomicBool::new(false),
-                    inner: Mutex::new(Bytes {
-                        texels: Default::default(),
-                        mapping: None,
-                        writes: VecDeque::new(),
-                        vector_spare: None,
-                        gpu_budget: self.gpu_budget.clone(),
-                        name: k,
-                        usage: 0x88e4,
-                        version: 0,
-                        data: Vec::new(),
-                        overlays: Vec::new(),
-                        overlay_bytes: 0,
-                        direct_gpu_hits: std::sync::atomic::AtomicU32::new(0),
-                        wc_gpu_readbacks: 0,
-                        avoid_gpu_overlay: false,
-                        gpu_cache: None,
-                        cached_staging: Vec::new(),
-                        budget: self.budget.clone(),
-                    }),
+                    inner: Mutex::new(Bytes::new(k, self.budget.clone(), self.gpu_budget.clone())),
                 })
             })
             .clone(),
@@ -743,6 +463,7 @@ pub(super) struct Inputs {
     recent_fbo_outputs: [u64; 32],
     recent_fbo_cursor: u8,
     client_unit: u32,
+    recent: recent::Recent,
     vaos: vao::Arrays,
     array: Option<Store>,
     copy_read: Option<Store>,
@@ -765,10 +486,6 @@ pub(super) struct Inputs {
     has_mesh: bool,
     pipeline_splits: u8,
     pipeline_split_fbo: u32,
-    // A GPU argument stream can only own a complete, isolated color pass.
-    gpu_draw: Option<Box<gpu_draw::Packet>>,
-    #[cfg(test)]
-    inspect_indirect: bool,
     barriers: Vec<usize>,
     /// Optional off-FBO `glCopyImageSubData` destination coalescing into `pending`.
     pub(super) copy_target: Option<(super::texture::Slot, i32)>,
@@ -781,6 +498,7 @@ pub(super) struct Inputs {
     /// Context-local pool of write-combined GPU slabs for zero-copy streaming
     /// VBO/EBO uploads (`GeneralMesh::new_direct`).
     upload_ring: g31_linux::UploadRing,
+    ring_users: uploads::Users,
     /// Per-lane shared-`FastCache` sibling pools used when multi-threaded apps
     /// spill offscreen passes across dynamically balanced worker lanes `[0, 2, 3]`.
     fbo_mt_pools: [Option<g31_linux::BatchPool>; 4],
@@ -806,11 +524,10 @@ struct Recording {
     pipeline_split_fbo: u32,
 }
 impl Inputs {
-    /// Exchange what is recorded. Indirect draws and barriers cannot wait, see
-    /// `can_defer_blit`.
+    /// Exchange what is recorded. Barriers cannot wait, see `can_defer_blit`.
     fn swap_recording(&mut self, r: &mut Recording) {
         use std::mem::swap;
-        debug_assert!(self.gpu_draw.is_none() && self.barriers.is_empty());
+        debug_assert!(self.barriers.is_empty());
         swap(&mut self.budget, &mut r.budget);
         swap(&mut self.clear, &mut r.clear);
         swap(&mut self.load_dirty, &mut r.load_dirty);
@@ -844,7 +561,19 @@ struct FullscreenGridEntry {
 }
 type FlatWords = Vec<[[u32; 1]; 3]>;
 type ExtraStreams = Vec<[[[f32; 4]; 3]; 3]>;
+/// One draw. A pass can have thousands, so that most of them are only this
+/// and share all state that has not changed since the draw before.
 struct Packet {
+    state: Recorded,
+    raster: Arc<super::raster::Captured>,
+    // Primitive restart does not reset the ID. Each new instance does.
+    per_instance: usize,
+    general_mesh: Option<indexed::GeneralCapture>,
+    rare: Option<Box<Rare>>,
+}
+/// What only some draws have. Packets hand out references to it, or to
+/// `Rare::NONE`.
+struct Rare {
     // Half-open bounds of an internal, opaque replacement. Ordinary draws
     // and all user-supplied shaders leave this unset.
     copy_rect: Option<[i32; 4]>,
@@ -852,15 +581,7 @@ struct Packet {
     // must never redirect packets recorded before a restart or deletion.
     occlusion: Option<query::Occlusion>,
     generated: Option<Box<geometry::Generated>>,
-    // Primitive restart does not reset the ID. Each new instance does.
-    per_instance: usize,
     edges: polygon::Edges,
-    // Materialize the full 8-slot blend table only on demand (MRT / expanded
-    // draws); single-RT draws read `blend0()` directly from `raster` without
-    // bloating every `Packet` by 352 bytes.
-    mrt_blends: std::sync::OnceLock<Box<[g31_linux::BlendMode; 8]>>,
-    state: Recorded,
-    raster: super::raster::State,
     uv: Option<Vec<[[f32; 2]; 3]>>,
     vertices: Vec<[[f32; 2]; 3]>,
     position_z: Option<Vec<[f32; 3]>>,
@@ -869,19 +590,68 @@ struct Packet {
     flat_integer: Option<FlatWords>,
     extra: Option<ExtraStreams>,
     indexed: Option<Box<indexed::Capture>>,
-    general_mesh: Option<indexed::GeneralCapture>,
+}
+impl Rare {
+    const NONE: Self = Self {
+        copy_rect: None,
+        occlusion: None,
+        generated: None,
+        edges: polygon::Edges::Uniform(7),
+        uv: None,
+        vertices: Vec::new(),
+        position_z: None,
+        position_w: None,
+        colors: None,
+        flat_integer: None,
+        extra: None,
+        indexed: None,
+    };
+    /// Of a mesh that is drawn now.
+    fn for_query(inputs: &Inputs) -> Option<Box<Self>> {
+        let occlusion = inputs.queries.occlusion()?;
+        Some(Box::new(Self {
+            occlusion: Some(occlusion),
+            ..Self::NONE
+        }))
+    }
+}
+impl std::ops::Deref for Packet {
+    type Target = Rare;
+    #[inline]
+    fn deref(&self) -> &Rare {
+        static NONE: Rare = Rare::NONE;
+        self.rare.as_deref().unwrap_or(&NONE)
+    }
+}
+impl std::ops::DerefMut for Packet {
+    fn deref_mut(&mut self) -> &mut Rare {
+        self.rare.get_or_insert_with(|| Box::new(Rare::NONE))
+    }
 }
 impl Packet {
+    fn with(
+        state: Recorded,
+        raster: Arc<super::raster::Captured>,
+        per_instance: usize,
+        rare: Rare,
+    ) -> Self {
+        Self {
+            state,
+            raster,
+            per_instance,
+            general_mesh: None,
+            rare: Some(Box::new(rare)),
+        }
+    }
     #[inline]
     pub(super) fn blend0(&self) -> g31_linux::BlendMode {
         self.raster.slot0_blend()
     }
     pub(super) fn blends(&self) -> &[g31_linux::BlendMode; 8] {
-        self.mrt_blends
-            .get_or_init(|| Box::new(self.raster.blends()))
+        self.raster.all_blends()
     }
     fn mesh(&self) -> bool {
-        self.extra.is_some() || self.indexed.is_some() || self.general_mesh.is_some()
+        self.general_mesh.is_some() || self.extra.is_some() || self.indexed.is_some()
     }
     fn primitives(&self) -> usize {
         if let Some(gm) = &self.general_mesh {
@@ -969,6 +739,7 @@ impl Inputs {
             {
                 forget(&mut attribute.buffer)
             }
+            array.forget_bindings(forget);
         }
     }
     #[cfg(test)]
@@ -1085,7 +856,7 @@ extern "C" fn is_buffer(k: u32) -> u8 {
     })
 }
 extern "C" fn bind_buffer(target: u32, name: u32) {
-    command(|c| {
+    vertices(|c| {
         if target == ELEMENT {
             vao::require(c)?
         }
@@ -1134,7 +905,7 @@ unsafe extern "C" fn delete(n: i32, keys: *const u32) {
             {
                 let mut b = lock_raw(&store);
                 if b.mapping.is_some() {
-                    let _ = b.unmap();
+                    let _ = b.unmap(None);
                 }
                 b.gpu_cache = None;
             }
@@ -1144,17 +915,20 @@ unsafe extern "C" fn delete(n: i32, keys: *const u32) {
     })
 }
 unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u32) {
-    command(|c| {
+    vertices(|c| {
         if !matches!(usage,0x88e0..=0x88e2|0x88e4..=0x88e6|0x88e8..=0x88ea) {
             return Err(INVALID_ENUM);
         }
         let n = usize::try_from(size).map_err(|_| INVALID_VALUE)?;
+        uploads::make_room(c);
         let store = c
             .inputs
             .target(target, c.client)?
             .clone()
             .ok_or(INVALID_OPERATION)?;
         let mut b = lock_raw(&store);
+        // Then its data are zeros.
+        let new = b.data.is_empty();
         b.resize(n)?;
         // BufferData replaces all bytes. The dispatching context still
         // retains any old output until glFinish or normal retirement.
@@ -1167,53 +941,24 @@ unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u
             // zero-extended any growth. Skip re-zeroing dynamic/stream buffers
             // to avoid multi-megabyte memset on per-frame orphaning (bytes are
             // strictly this buffer's own prior data).
-            if usage == 0x88e4 {
+            if usage == 0x88e4 && !new {
                 b.data.fill(0);
             }
         } else if n > 0 {
-            let mut written_gpu = false;
-            if !cfg!(any(test, debug_assertions))
-                && !indexed::strict_audit()
-                && !b.avoid_gpu_overlay
-                && usage != 0x88e4
-                && matches!(target, ARRAY | ELEMENT)
-                && (GPU_OVERLAY_MIN_BYTES..=OVERLAY_MAX_BYTES).contains(&n)
-                && let Some(device) = c.frames.device.as_ref()
-            {
-                // SAFETY: caller supplied a readable byte span of length `n`.
-                let src_slice = unsafe { std::slice::from_raw_parts(src.cast::<u8>(), n) };
-                if let Some((bo, gpu_off)) = c.inputs.upload_ring.alloc_write(device, src_slice) {
-                    let keep_cpu = (target == ARRAY && n <= 4096)
-                        || (!handoff::mt_app_heavy() && target == ELEMENT && n <= 131_072);
-                    let cpu =
-                        if keep_cpu && let Ok(mut v) = g31_linux::GeneralMesh::take_staged_buf(n) {
-                            v.extend_from_slice(src_slice);
-                            Some(g31_linux::SharedBuf::from_vec(v))
-                        } else {
-                            None
-                        };
-                    b.push_fresh_gpu_overlay(0, bo, gpu_off, n, cpu);
-                    written_gpu = true;
-                }
+            // SAFETY: the caller supplied `n` bytes. An earlier mapping lives
+            // on until they are copied, since `src` can be one.
+            let src: &[u8] = unsafe { std::slice::from_raw_parts(src.cast(), n) };
+            // Programs with raylib begin with many megabytes of zeros.
+            let zeros = |part: &[u8]| part.iter().fold(0, |all, byte| all | byte) == 0;
+            if new && src.chunks(4096).all(zeros) {
+                // The data are the same.
+            } else if usage == 0x88e4 {
+                b.data.copy_from_slice(src);
+            } else {
+                let gpu = uploads::place(c, &b, target, n);
+                b.write(0, src, gpu);
             }
-            if !written_gpu {
-                if usage != 0x88e4
-                    && (OVERLAY_MIN_BYTES..=OVERLAY_MAX_BYTES).contains(&n)
-                    && let Ok(mut v) = g31_linux::GeneralMesh::take_staged_buf(n)
-                {
-                    // SAFETY: the source is a caller-owned byte span. Retain the
-                    // previous mapping through this copy in case src aliases it.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(src.cast::<u8>(), v.as_mut_ptr(), n);
-                        v.set_len(n);
-                    }
-                    b.push_fresh_overlay(0, v);
-                } else {
-                    // SAFETY: the source is a caller-owned byte span. Retain the
-                    // previous mapping through this copy in case src aliases it.
-                    unsafe { std::ptr::copy_nonoverlapping(src.cast(), b.data.as_mut_ptr(), n) }
-                }
-            }
+            uploads::written(c, &store, &b);
         }
         b.mapping = None;
         b.bump();
@@ -1221,9 +966,10 @@ unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u
     });
 }
 unsafe extern "C" fn subdata(target: u32, offset: isize, size: isize, src: *const c_void) {
-    command(|c| {
+    vertices(|c| {
         let n = usize::try_from(size).map_err(|_| INVALID_VALUE)?;
         let from = usize::try_from(offset).map_err(|_| INVALID_VALUE)?;
+        uploads::make_room(c);
         let store = c
             .inputs
             .target(target, c.client)?
@@ -1242,24 +988,13 @@ unsafe extern "C" fn subdata(target: u32, offset: isize, size: isize, src: *cons
                 return Err(INVALID_VALUE);
             }
             b.sync_range(from..end)?;
-            let gpu = if !cfg!(any(test, debug_assertions))
-                && !indexed::strict_audit()
-                && !b.avoid_gpu_overlay
-                && b.usage != 0x88e4
-                && matches!(target, ARRAY | ELEMENT)
-            {
-                let keep_cpu = (target == ARRAY && n <= 4096)
-                    || (!handoff::mt_app_heavy() && target == ELEMENT && n <= 131_072);
-                c.frames
-                    .device
-                    .as_ref()
-                    .map(|dev| (dev, &mut c.inputs.upload_ring, keep_cpu))
-            } else {
-                None
-            };
-            // SAFETY: both ranges have n bytes and no mapped pointers are exposed.
-            unsafe { b.write_subdata_gpu(from, src, n, gpu) };
+            let gpu = uploads::place(c, &b, target, n);
+            // SAFETY: the caller supplied `n` bytes. They are not in the data
+            // of the buffer, since a mapping has memory of its own.
+            let src = unsafe { std::slice::from_raw_parts(src.cast(), n) };
+            b.write(from, src, gpu);
             b.bump();
+            uploads::written(c, &store, &b);
         }
         Ok(())
     });
@@ -1291,7 +1026,7 @@ extern "C" fn disabled(index: u32) {
     vao::enable(index, false)
 }
 fn admit_blit(c: &Binding, n: usize) -> Result<()> {
-    if c.inputs.submission_failed || pending_indirect(c) {
+    if c.inputs.submission_failed {
         return Err(INVALID_OPERATION);
     }
     if c.inputs.copy_target.is_none() {
@@ -1309,6 +1044,11 @@ pub(super) fn begin_copy_target(c: &mut Binding, slot: super::texture::Slot, lev
         c.inputs.aside = Some(aside);
     }
     c.inputs.copy_target = Some((slot, level));
+}
+/// Whether draws into the texture wait to be submitted.
+pub(super) fn is_copy_target(c: &Binding, slot: &super::texture::Slot) -> bool {
+    let target = c.inputs.copy_target.as_ref();
+    target.is_some_and(|(t, _)| Arc::ptr_eq(t, slot))
 }
 pub(super) fn flush_copy_target(c: &mut Binding, async_ok: bool) -> Result<()> {
     let Some((slot, level)) = c.inputs.copy_target.take() else {
@@ -1366,7 +1106,7 @@ fn admit_draw_slots(c: &mut Binding, n: usize) -> Result<u8> {
     }
     c.inputs.discard_zs = false;
     c.raster.ensure_blend_cache();
-    if c.inputs.submission_failed || pending_indirect(c) {
+    if c.inputs.submission_failed {
         return Err(INVALID_OPERATION);
     }
     let (selected, draw_slots) = c.frames.require_draw_slots()?;
@@ -1399,17 +1139,16 @@ fn append(
     flat_integer: Option<FlatWords>,
     extra: Option<ExtraStreams>,
 ) -> Result<()> {
+    let integers = state.program.integer_inputs();
     let expects_extra = state.program.four_attributes().is_some()
         || (state.program.is_general() && state.program.general_attributes().len() > 1);
     if extra.is_some() != expects_extra
         || extra.as_ref().is_some_and(|arrays| {
             arrays.len() != vertices.len()
-                || arrays
-                    .iter()
-                    .flatten()
-                    .flatten()
-                    .flatten()
-                    .any(|x| !x.is_finite())
+                || (0..3).filter(|i| !integers.contains(i + 1)).any(|i| {
+                    let mut numbers = arrays.iter().flat_map(|slots| slots[i].as_flattened());
+                    numbers.any(|x| !x.is_finite())
+                })
         })
     {
         return Err(INVALID_OPERATION);
@@ -1439,16 +1178,15 @@ fn append(
         return Ok(());
     }
     admit(c, vertices.len())?;
-    if vertices
+    let mut numbers = vertices
         .iter()
         .chain(uv.iter().flatten())
         .flatten()
         .flatten()
         .chain(position_z.iter().flatten().flatten())
         .chain(position_w.iter().flatten().flatten())
-        .chain(colors.iter().flatten().flatten().flatten())
-        .any(|v| !v.is_finite())
-    {
+        .chain(colors.iter().flatten().flatten().flatten());
+    if !integers.contains(0) && numbers.any(|v| !v.is_finite()) {
         return Err(INVALID_OPERATION);
     }
     let active = c.frames.draw_slots() & state.program.written_colors();
@@ -1457,14 +1195,10 @@ fn append(
         .for_primitive(c.client, class, state.program.writes_point_size())?
         .with_secondary(state.program.dual_source())
         .routed(active);
-    let packet = Packet {
-        copy_rect: None,
+    let count = vertices.len();
+    let rare = Rare {
         occlusion: c.inputs.queries.occlusion(),
-        generated: None,
-        per_instance: vertices.len(),
         edges,
-        mrt_blends: std::sync::OnceLock::new(),
-        state,
         vertices,
         uv,
         position_z,
@@ -1472,11 +1206,10 @@ fn append(
         colors,
         flat_integer,
         extra,
-        indexed: None,
-        general_mesh: None,
-        raster,
+        ..Rare::NONE
     };
-    enqueue(c, packet)
+    let raster = c.inputs.share_raster(raster);
+    enqueue(c, Packet::with(state, raster, count, rare))
 }
 
 fn enqueue(c: &mut Binding, packet: Packet) -> Result<()> {
@@ -1502,7 +1235,6 @@ pub(super) fn can_defer_blit(c: &Binding) -> bool {
         && c.inputs.flight.is_none()
         && !c.inputs.feedback_running()
         && c.inputs.queries.can_detach()
-        && c.inputs.gpu_draw.is_none()
         && !c.inputs.observed()
         && c.inputs.barriers.is_empty()
 }
@@ -1531,35 +1263,22 @@ pub(super) fn enqueue_resolve(
     admit_blit(c, 1)?;
     let area = [0, 0, w as i32, h as i32];
     let raster = super::raster::State::for_blit(area, true).routed(1);
-    let packet = Packet {
-        copy_rect: Some(area),
-        occlusion: None,
-        generated: None,
-        per_instance: 1,
-        edges: polygon::Edges::Uniform(7),
-        mrt_blends: std::sync::OnceLock::new(),
-        state: Recorded {
-            program,
-            locations: [0; 4],
-            all_locations: [0; 8],
-            values: super::objects::SmallValues::new(),
-            texture: Some(layer0),
-            second_texture: Some(Box::new(layer1)),
-            extra_textures: vec![layer2, layer3],
-            texel_extent: None,
-        },
-        raster,
-        uv: None,
-        vertices: vec![[[-1., -1.], [3., -1.], [-1., 3.]]],
-        position_z: None,
-        position_w: None,
-        colors: None,
-        flat_integer: None,
-        extra: None,
-        indexed: None,
-        general_mesh: None,
+    let source = super::objects::Source {
+        program,
+        locations: [0; 4],
+        all_locations: [0; MAX_INPUTS],
+        texture: Some(layer0),
+        second_texture: Some(Box::new(layer1)),
+        extra_textures: vec![layer2, layer3],
+        texel_extent: None,
     };
-    enqueue(c, packet)?;
+    let state = Recorded::new(source, super::objects::SmallValues::new());
+    let rare = Rare {
+        copy_rect: Some(area),
+        vertices: vec![[[-1., -1.], [3., -1.], [-1., 3.]]],
+        ..Rare::NONE
+    };
+    enqueue(c, Packet::with(state, raster.captured(), 1, rare))?;
     c.inputs.clear = Some(0);
     c.inputs.load_dirty = true;
     Ok(())
@@ -1579,16 +1298,16 @@ pub(super) fn enqueue_blit_quad(
         c.inputs.load_dirty = true;
     }
     let raster = super::raster::State::for_blit_single(area, full);
-    let state = Recorded {
+    let source = super::objects::Source {
         program,
         locations: [0, 1, 0, 0],
-        all_locations: [0, 1, 0, 0, 0, 0, 0, 0],
-        values: super::objects::SmallValues::new(),
+        all_locations: super::locations([0, 1]),
         texture: Some(sample),
         second_texture: None,
         extra_textures: Vec::new(),
         texel_extent: None,
     };
+    let state = Recorded::new(source, super::objects::SmallValues::new());
     let single_tri = !cfg!(any(test, debug_assertions))
         && (uv[0][0] + uv[3][0] - uv[1][0] - uv[2][0]).abs() <= 1e-6
         && (uv[0][1] + uv[3][1] - uv[1][1] - uv[2][1]).abs() <= 1e-6;
@@ -1617,31 +1336,21 @@ pub(super) fn enqueue_blit_quad(
         )
     };
     let [x, y, w, h] = area;
-    let packet = Packet {
+    let rare = Rare {
         copy_rect: Some([
             x,
             y,
             x.checked_add(w).ok_or(INVALID_VALUE)?,
             y.checked_add(h).ok_or(INVALID_VALUE)?,
         ]),
-        occlusion: None,
-        generated: None,
-        per_instance,
-        edges: polygon::Edges::Uniform(7),
-        mrt_blends: std::sync::OnceLock::new(),
-        state,
-        raster,
         uv: Some(uv_tris),
         vertices,
-        position_z: None,
-        position_w: None,
-        colors: None,
-        flat_integer: None,
-        extra: None,
-        indexed: None,
-        general_mesh: None,
+        ..Rare::NONE
     };
-    enqueue(c, packet)
+    enqueue(
+        c,
+        Packet::with(state, raster.captured(), per_instance, rare),
+    )
 }
 
 /// Promote leading inline clears (`at == 0`) whose scissor covers the full
@@ -1658,7 +1367,6 @@ pub(super) fn try_promote_leading_clear(
         || c.inputs.clears.is_empty()
         || c.inputs.observed()
         || !c.inputs.barriers.is_empty()
-        || c.inputs.gpu_draw.is_some()
     {
         return;
     }
@@ -1749,7 +1457,6 @@ pub(super) fn try_promote_fullscreen_clear(c: &mut Binding, colors: &super::fram
         || !c.inputs.clears.is_empty()
         || c.inputs.pending.is_empty()
         || c.inputs.observed()
-        || c.inputs.gpu_draw.is_some()
     {
         return;
     }
@@ -2046,7 +1753,7 @@ unsafe fn draw(
     base: i32,
     range: Option<IndexRange>,
 ) {
-    command(|c| {
+    vertices(|c| {
         // Compatibility display lists forbid the instanced commands,
         // even when the supplied instance count is one.
         if instances.is_some() && c.legacy.compiling() {
@@ -2093,6 +1800,13 @@ fn split_mesh_prefix(
     let i = &c.inputs;
     let queued = i.operation_count();
     let near_limit = queued.saturating_add(next) > g31_linux::MAX_MESH_PASS_TRIANGLES - 4;
+    // A single ordinary-only program would expand all earlier meshes, and a
+    // >4-attribute GeneralMesh cannot fall back to unpacked inline storage.
+    let incompatible = (queued > g31_linux::MAX_PACKED_PASS_TRIANGLES || i.has_wide_general)
+        && !g31_linux::is_packable_program(program);
+    if !near_limit && !incompatible && i.pending.len() < 124 {
+        return Ok(());
+    }
     let fbo_pixels = c
         .frames
         .draw_color_size()
@@ -2126,11 +1840,6 @@ fn split_mesh_prefix(
         && handoff::mt_app_heavy()
         && split_threshold.is_some_and(|t| i.pending.len() >= t)
         && queued >= 4_500;
-    // A single ordinary-only program would expand all earlier meshes, and a
-    // >4-attribute GeneralMesh cannot fall back to unpacked inline storage.
-    let has_wide_general = i.has_wide_general;
-    let incompatible = (queued > g31_linux::MAX_PACKED_PASS_TRIANGLES || has_wide_general)
-        && !g31_linux::is_packable_program(program);
     if !(near_limit || near_draws || incompatible || pipeline_split)
         || c.frames.draw_name() == 0
         || c.frames.draw_slots() != 1
@@ -2202,6 +1911,10 @@ impl Draw {
     /// # Safety
     /// Every client stream selected by this draw stays readable until return.
     unsafe fn record(self, c: &mut Binding, mode: u32) -> Result<()> {
+        // SAFETY: the caller has made the same promise.
+        if c.repeat.is_some() && unsafe { self.record_again(c, mode)? } {
+            return Ok(());
+        }
         let Self {
             first,
             count,
@@ -2210,9 +1923,6 @@ impl Draw {
             base,
             range_hint,
         } = self;
-        if pending_indirect(c) {
-            return Err(INVALID_OPERATION);
-        }
         if c.inputs.copy_target.is_some() {
             flush_copy_target(c, true)?;
         }
@@ -2284,9 +1994,11 @@ impl Draw {
             count
         };
         let maximum = primitives.checked_mul(instances).ok_or(OUT_OF_MEMORY)?;
-        if count > g31_linux::MAX_FEEDBACK_VERTICES
-            || maximum.saturating_mul(width) > g31_linux::MAX_FEEDBACK_VERTICES
-        {
+        if maximum > budget::limit() {
+            return Err(OUT_OF_MEMORY);
+        }
+        let large = count.max(maximum.saturating_mul(width)) > g31_linux::MAX_FEEDBACK_VERTICES;
+        if large && geometry.is_some() {
             return Err(OUT_OF_MEMORY);
         }
         let draw_slots = if !discard {
@@ -2308,7 +2020,7 @@ impl Draw {
         let general = state.program.is_general();
         let mesh_attrs: Option<u8> = if general {
             let n = state.program.general_attributes().len();
-            (1..=8).contains(&n).then_some(n as u8)
+            (1..=MAX_INPUTS).contains(&n).then_some(n as u8)
         } else if indexed::is_color3(&state.program) {
             Some(3)
         } else if c.mesh_lists
@@ -2376,20 +2088,23 @@ impl Draw {
             && geometry.is_none()
             && !c.inputs.feedback_running()
             && c.mesh_lists
-            && let Some((capture, _static_hit, next_usage)) = indexed::try_cached_general(
-                c,
-                &state,
-                attr_count,
-                index,
-                first as usize,
-                count,
-                instances,
-                mode,
-                restart_key,
-                base,
-                maximum,
-                range_hint,
-            )?
+            // SAFETY: the application keeps its arrays until the call returns.
+            && let Some((capture, _static_hit, next_usage)) = unsafe {
+                indexed::try_cached_general(
+                    c,
+                    &state,
+                    attr_count,
+                    index,
+                    first as usize,
+                    count,
+                    instances,
+                    mode,
+                    restart_key,
+                    base,
+                    maximum,
+                    range_hint,
+                )?
+            }
         {
             let actual_tris = capture.mesh.triangles();
             let pending_before = c.inputs.pending.len();
@@ -2408,7 +2123,21 @@ impl Draw {
             } else {
                 capture.enqueue_prechecked(c, state, draw_slots, next_usage)?;
             }
+            if (general || attr_count == 3)
+                && let Some(p) = c.inputs.pending.last()
+            {
+                let (source, raster) = (p.state.source.clone(), p.raster.clone());
+                c.remember(&source, &raster, attr_count);
+            }
             return Ok(());
+        }
+        // Only vertices that stay in their buffers can be more than that.
+        if large {
+            if instances != 1 || restart || state.program.reads_primitive_id() {
+                return Err(OUT_OF_MEMORY);
+            }
+            // SAFETY: every part reads some of what this draw does.
+            return unsafe { self.record_in_parts(c, mode, count) };
         }
         // A packed list charges one entry per assembled primitive, including
         // points and lines. Restart markers make maximum only an upper bound.
@@ -2571,6 +2300,8 @@ impl Draw {
         }
         let [position, texture, color, integer] = state.locations.map(usize::from);
         let has_position = state.program.active_attribute().is_some();
+        // The first attribute of a general program is not always a position.
+        let integers = state.program.integer_inputs();
         let mut flat_integer = None;
         let (vertices, position_z, position_w) = match state.program.position_components() {
             2 if flat && has_position => {
@@ -2584,7 +2315,13 @@ impl Draw {
                 flat_integer = Some(unsafe { arrays.gather_integer::<1>(integer, &order, true)? });
                 (zeros(n)?, None, None)
             }
-            1 | 2 if has_position => (unsafe { arrays.gather(position, &order)? }, None, None),
+            1 | 2 if has_position => {
+                let xy = |triangle: [[f32; 4]; 3]| triangle.map(|[x, y, ..]| [x, y]);
+                // SAFETY: the draw retains the source arrays until capture completes.
+                let xy =
+                    unsafe { arrays.gather_lanes(position, integers.contains(0), &order, xy)? };
+                (xy, None, None)
+            }
             1 | 2 => (zeros(n)?, None, None),
             width @ (3 | 4) if has_position => {
                 // Keep XY packed for the existing triangle encoding. Capture
@@ -2595,20 +2332,22 @@ impl Draw {
                 if let Some(w) = &mut w {
                     w.try_reserve_exact(n).map_err(|_| OUT_OF_MEMORY)?;
                 }
+                let split = |triangle: [[f32; 4]; 3]| {
+                    z.push(triangle.map(|[_, _, z, _]| z));
+                    if let Some(w) = &mut w {
+                        w.push(triangle.map(|[_, _, _, w]| w));
+                    }
+                    triangle.map(|[x, y, _, _]| [x, y])
+                };
+                let compat =
+                    state.program.active_attribute() == Some(g31_compiler::graphics::COMPAT_VERTEX);
+                // SAFETY: the draw retains the source arrays until capture completes.
                 let xy = unsafe {
-                    arrays.gather_with(
-                        position,
-                        state.program.active_attribute()
-                            == Some(g31_compiler::graphics::COMPAT_VERTEX),
-                        &order,
-                        |triangle| {
-                            z.push(triangle.map(|[_, _, z, _]| z));
-                            if let Some(w) = &mut w {
-                                w.push(triangle.map(|[_, _, _, w]| w));
-                            }
-                            triangle.map(|[x, y, _, _]| [x, y])
-                        },
-                    )?
+                    if compat {
+                        arrays.gather_with(position, true, &order, split)?
+                    } else {
+                        arrays.gather_lanes(position, integers.contains(0), &order, split)?
+                    }
                 };
                 (xy, Some(z), w)
             }
@@ -2663,7 +2402,7 @@ impl Draw {
                 let mut dst = data.iter_mut();
                 // SAFETY: the VAO is pinned through the draw.
                 unsafe {
-                    arrays.gather_with(loc, false, &order, |rows| {
+                    arrays.gather_lanes(loc, integers.contains(slot + 1), &order, |rows| {
                         dst.next().expect("identical vertex order")[slot] = rows;
                     })?
                 };
@@ -2692,6 +2431,125 @@ impl Draw {
             extra,
         )?;
         Self::complete(c, old, plan, &order, n / instances)
+    }
+
+    /// Record a draw that differs from the last one only in its vertices and
+    /// uniforms. False if it has to be recorded in the ordinary way.
+    ///
+    /// # Safety
+    /// The same as for `record`.
+    unsafe fn record_again(&self, c: &mut Binding, mode: u32) -> Result<bool> {
+        if !matches!(mode, TRIANGLES | 5 | 6) {
+            // Lines and points between the meshes change nothing for these.
+            return Ok(false);
+        }
+        let Some(mut last) = c.repeat.take() else {
+            return Ok(false);
+        };
+        // SAFETY: the caller has made the same promise.
+        let done = unsafe { self.record_like(c, mode, &mut last) };
+        if !matches!(done, Ok(false)) {
+            c.repeat.keep(last);
+        }
+        done
+    }
+
+    /// # Safety
+    /// The same as for `record`.
+    unsafe fn record_like(
+        &self,
+        c: &mut Binding,
+        mode: u32,
+        last: &mut repeat::Last,
+    ) -> Result<bool> {
+        let [first, count, instances] = [self.first, self.count, self.instances];
+        if first < 0
+            || count < 3
+            || instances < 1
+            || lost(c)
+            || c.inputs.copy_target.is_some()
+            || c.inputs.feedback.restarts() && self.index.is_some()
+        {
+            return Ok(false);
+        }
+        let [count, instances] = [count as usize, instances as usize];
+        let (count, primitives) = match mode {
+            TRIANGLES => (count / 3 * 3, count / 3),
+            5 | 6 => (count, count - 2),
+            _ => return Ok(false),
+        };
+        let triangles = primitives.saturating_mul(instances);
+        if count.max(triangles.saturating_mul(3)) > g31_linux::MAX_FEEDBACK_VERTICES {
+            return Ok(false);
+        }
+        vao::require(c)?;
+        let Some(state) = c.repeat(last)? else {
+            return Ok(false);
+        };
+        // SAFETY: the caller has made the same promise.
+        let found = unsafe {
+            indexed::cached_general(
+                c,
+                &state,
+                last.attributes,
+                self.index,
+                first as usize,
+                count,
+                instances,
+                mode,
+                None,
+                self.base,
+                triangles,
+                self.range_hint,
+            )?
+        };
+        let Some((capture, _, next)) = found else {
+            return Ok(false);
+        };
+        c.inputs.discard_zs = false;
+        let before = c.inputs.pending.len();
+        if before > 0 && c.client == Client::Es {
+            split_mesh_prefix(c, capture.mesh.triangles(), &state.program)?;
+        }
+        if c.inputs.pending.len() != before {
+            capture.enqueue(c, state, true)?;
+        } else {
+            capture.enqueue_captured(c, state, last.raster.clone(), next)?;
+        }
+        Ok(true)
+    }
+
+    /// Record a draw with more vertices than one capture can have. Strips go
+    /// on with the last vertices of the part before.
+    ///
+    /// # Safety
+    /// The same as for `record`.
+    unsafe fn record_in_parts(self, c: &mut Binding, mode: u32, count: usize) -> Result<()> {
+        let shared = match mode {
+            0 | 1 | TRIANGLES => 0,
+            3 => 1,
+            5 => 2,
+            _ => return Err(OUT_OF_MEMORY),
+        };
+        // Whole primitives, and an even number of them in a strip.
+        const LIST: usize = g31_linux::MAX_FEEDBACK_VERTICES;
+        const _: () = assert!(LIST.is_multiple_of(6));
+        let size = if shared == 0 { LIST } else { LIST / 3 };
+        let mut at = 0;
+        while at + shared < count {
+            let part = Self {
+                first: self.first + at as i32,
+                count: size.min(count - at) as i32,
+                index: self
+                    .index
+                    .map(|(offset, width)| (offset + at * width, width)),
+                ..self
+            };
+            // SAFETY: the caller keeps all streams readable.
+            unsafe { part.record(c, mode)? };
+            at += size - shared;
+        }
+        Ok(())
     }
 
     fn complete(
@@ -2851,9 +2709,6 @@ extern "C" fn blend_barrier() {
         if lost(c) {
             return Err(0x507);
         }
-        if pending_indirect(c) {
-            return Err(INVALID_OPERATION);
-        }
         if c.inputs.copy_target.is_some() {
             flush_copy_target(c, true)?;
         }
@@ -2869,7 +2724,7 @@ pub(super) extern "C" fn begin(color: u32) {
         if c.inputs.copy_target.is_some() {
             flush_copy_target(c, true)?;
         }
-        if c.inputs.submission_failed || pending_indirect(c) {
+        if c.inputs.submission_failed {
             return Err(INVALID_OPERATION);
         }
         if c.inputs.observed() {
@@ -2911,7 +2766,7 @@ pub(super) fn clear_bound(
     color: u32,
     state: super::raster::State,
 ) -> Result<()> {
-    if c.legacy.in_begin() || c.inputs.submission_failed || pending_indirect(c) {
+    if c.legacy.in_begin() || c.inputs.submission_failed {
         return Err(INVALID_OPERATION);
     }
     if c.inputs.copy_target.is_some() {
@@ -3032,7 +2887,6 @@ impl Inputs {
         self.submission_failed
             || self.flight.is_some()
             || self.load_dirty
-            || self.gpu_draw.is_some()
             || !self.pending.is_empty()
             || !self.clears.is_empty()
     }
@@ -3123,7 +2977,6 @@ impl Inputs {
             || self.pending.is_empty()
             || (!self.clears.is_empty() && !allow_clears)
             || !self.barriers.is_empty()
-            || self.gpu_draw.is_some()
             || ops > pass_limit
         {
             return None;
@@ -3162,6 +3015,21 @@ impl Inputs {
         self.has_occlusion
     }
 
+    /// The counters of all queries that draws of the pass belong to.
+    fn queries_in_pass(&self) -> Result<Vec<&g31_linux::Occlusion>> {
+        let mut all = Vec::new();
+        if self.has_occlusion {
+            let mut last: Option<&query::Occlusion> = None;
+            for query in self.pending.iter().filter_map(|p| p.occlusion.as_ref()) {
+                if !last.is_some_and(|last| last.ptr_eq(query)) {
+                    all.push(query.allocated()?);
+                }
+                last = Some(query);
+            }
+        }
+        Ok(all)
+    }
+
     #[track_caller]
     fn lose(&mut self) {
         give_up(&mut self.submission_failed);
@@ -3187,7 +3055,6 @@ impl Inputs {
         for lease in write {
             lease.complete();
         }
-        self.gpu_draw = None;
         self.submitted(true);
         Flush::Rejected(0)
     }
@@ -3213,14 +3080,6 @@ impl Inputs {
 /// Inactive images can be sampled or busy in another context. Do not
 /// convert or acquire them just because they are attached to the FBO.
 pub(super) fn written_slots(c: &Binding) -> u8 {
-    if let Some(packet) = &c.inputs.gpu_draw {
-        // A preceding full clear still writes the single attachment.
-        return if c.inputs.clear.is_some() {
-            1
-        } else {
-            packet.written_slots()
-        };
-    }
     if c.inputs.clear.is_some() {
         return c.frames.all_slots();
     }
@@ -3230,9 +3089,6 @@ pub(super) fn written_slots(c: &Binding) -> u8 {
         .fold(c.inputs.pending_written_slots, |bits, (_, s, _, _)| {
             bits | s.written()
         })
-}
-pub(super) fn pending_indirect(c: &Binding) -> bool {
-    c.inputs.gpu_draw.is_some()
 }
 pub(super) fn has_work(c: &Binding) -> bool {
     c.inputs.has_work()
@@ -3442,8 +3298,7 @@ unsafe fn surface(
 }
 enum Flush {
     Rejected(i32),
-    Streaming(gpu_draw::Running),
-    Indirect(Box<gpu_draw::Submission>),
+    Streaming(running::Running),
     Active {
         fence: g31_linux::Fence,
         write: Vec<g31_linux::ImageWrite>,
@@ -3460,14 +3315,6 @@ impl Flush {
             Self::Rejected(code) => code,
             Self::Streaming(stream) => {
                 if stream.wait(std::time::Duration::from_secs(5)).is_err() {
-                    lost();
-                    -1
-                } else {
-                    0
-                }
-            }
-            Self::Indirect(draw) => {
-                if draw.execute().is_err() {
                     lost();
                     -1
                 } else {
@@ -3526,7 +3373,9 @@ pub(super) fn flush_target_mode(
     {
         return g31_abi::INVALID_LAYOUT;
     }
-    if !wait {
+    // Others come apart into many jobs, so that asking for a query is no
+    // reason to put them off.
+    if !wait && current(|c| Ok(audited() || c.inputs.draws_whole())) {
         return stream::launch(device, colors, depth, flip_y);
     }
     let job = match current(|c| Ok(Some(submit_bound(c, device, colors, depth, flip_y, false)))) {
@@ -4027,6 +3876,42 @@ impl ChainedWrite {
         Ok(())
     }
 }
+/// What a pass has to wait for because of the ones before it.
+struct Earlier<'a> {
+    chained: Option<&'a ChainedWrite>,
+    ready: Vec<&'a g31_linux::Fence>,
+    pending: bool,
+}
+impl<'a> Earlier<'a> {
+    fn new(chained: Option<&'a ChainedWrite>) -> Self {
+        let waits = chained.map_or(&[][..], |c| &c.fs_waits);
+        let ready: Vec<_> = waits.iter().filter_map(WaitSource::as_ready).collect();
+        Self {
+            pending: ready.len() != waits.len(),
+            ready,
+            chained,
+        }
+    }
+    fn deferred(&self) -> Option<&'a ChainedWrite> {
+        self.chained
+            .filter(|c| c.has_deferred_reads() || c.has_deferred_war())
+    }
+    fn unresolved(&self) -> bool {
+        self.pending || self.deferred().is_some()
+    }
+    /// Fences of passes that were on their way to the kernel before.
+    fn resolve(&self) -> std::io::Result<Vec<g31_linux::Fence>> {
+        let mut out = Vec::new();
+        if let Some(chained) = self.chained {
+            for w in chained.fs_waits.iter().filter(|w| w.as_ready().is_none()) {
+                out.push(w.resolve()?);
+            }
+            chained.resolve_deferred_war()?;
+            chained.resolve_deferred_reads()?;
+        }
+        Ok(out)
+    }
+}
 impl Drop for ChainedWrite {
     fn drop(&mut self) {
         self.merge_deferred_war();
@@ -4117,6 +4002,32 @@ fn submit_bound_with(
     deferred: bool,
     chained: &mut Option<ChainedWrite>,
 ) -> Result<Flush> {
+    if !deferred && c.inputs.is_oversized() {
+        return parts::submit(c, device, colors, depth, leave_out_zs, flip_y, chained);
+    }
+    submit_part(
+        c,
+        device,
+        colors,
+        depth,
+        leave_out_zs,
+        flip_y,
+        deferred,
+        chained,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_part(
+    c: &mut Binding,
+    device: &g31_linux::Device,
+    colors: &super::framebuffer::Colors,
+    depth: Option<&super::framebuffer::Plane>,
+    leave_out_zs: Option<bool>,
+    flip_y: bool,
+    deferred: bool,
+    chained: &mut Option<ChainedWrite>,
+) -> Result<Flush> {
     let attempt = |c: &mut Binding, chained: &mut Option<ChainedWrite>| {
         try_submit_bound(
             c,
@@ -4182,12 +4093,6 @@ fn try_submit_bound(
         .rposition(Option::is_some)
         .ok_or(INVALID_OPERATION)?
         + 1;
-    if pending_indirect(c) {
-        drain_server_waits(c)?;
-        // The Linux group, including its Keep snapshots, owns the write
-        // lease. Acquiring a second one below would conflict with itself.
-        return gpu_draw::take(c, device, colors, flip_y);
-    }
     // The indexed pass keeps an implicit destination alpha of one for X
     // formats even when no other draw buffer is selected. In release mode,
     // fixed-function blends never read destination alpha and scanout ignores X.
@@ -4236,7 +4141,10 @@ fn try_submit_bound(
             )
         }),
     );
-    if (needs_bands || c.force_tile_rows) && (deferred || multi || dst.samples == 4) {
+    // Other passes are drawn at once, however long that takes.
+    let has_bands = !(deferred || multi || dst.samples == 4);
+    let needs_bands = needs_bands && has_bands;
+    if c.force_tile_rows && !has_bands {
         return Err(INVALID_OPERATION);
     }
     let attached = if flip_y {
@@ -4466,8 +4374,14 @@ fn try_submit_bound(
         has_stencil: has_stencil && !elide_zs,
         operations: i.operation_count(),
     };
+    /// What the commands of the pass became.
     enum Direct<'a> {
+        /// Whole draws, with one target and one sample.
+        Draws(Vec<g31_linux::ListDraw<'a>>),
+        /// Whole draws and clears, with several targets or samples.
+        Ops(Vec<g31_linux::PassOp<'a>>),
         Lists(g31_linux::PreparedLists<'a>),
+        /// Single primitives.
         Ordered(stream::Commands<'a>),
     }
     // Ultra-fast baked single-draw IndexedMesh path: bypasses PreparedLists,
@@ -4574,6 +4488,7 @@ fn try_submit_bound(
         }
     }
     let keep_color = i.clear.is_none();
+    let color_rgba = i.clear.map_or([0; 4], clear_rgba);
     let can_preload = !cfg!(any(test, debug_assertions)) && !indexed::strict_audit();
     let restore_zs = can_preload && ds.is_some() && !effective_reset_zs && prior_materialized;
     let depth_only_restore = restore_zs
@@ -4596,27 +4511,68 @@ fn try_submit_bound(
         && i.clears.is_empty()
         && !c.trace_lists
         && !indexed::strict_audit();
+    let load = i
+        .clear
+        .map_or(ColorLoad::Keep, |v| ColorLoad::Clear(clear_rgba(v)));
+    let restore = ds.is_some() && !effective_reset_zs && prior_materialized;
+    let targets = colors.each_ref().map(|p| {
+        p.as_ref().map(|plane| MrtColor {
+            opaque: plane.opaque(),
+            rg16f: plane.rg16f(),
+            target: stream::color(plane),
+            offset: u64::from(plane.offset),
+            load,
+        })
+    });
+    let targets = g31_linux::DrawTargets {
+        colors: &targets[..count],
+        depth: ds,
+        restore,
+        samples: dst.samples,
+    };
+    // Whether the pass can go to the GPU as a whole, without any other job.
+    let whole = !deferred
+        && can_preload
+        && !c.trace_lists
+        && !needs_bands
+        && !c.force_tile_rows
+        && i.barriers.is_empty();
+    let one = !multi && dst.samples == 0;
+    let rasters = if deferred {
+        stream::Rasters::default()
+    } else {
+        stream::Rasters::new(&layout, &i.pending, dst.size[1], dst.samples)?
+    };
     let commands = if deferred {
         None
     } else {
-        let lists = if (c.mesh_lists || c.packed_arrays)
+        let list = stream::ImageList::Slice(&images);
+        let ops = if whole && !one {
+            let ops = layout.ops(dst, &i.pending, &i.clears, list, &rasters)?;
+            ops.filter(|ops| device.accepts_ops(&targets, ops))
+        } else {
+            None
+        };
+        let listed = (c.mesh_lists || c.packed_arrays)
             && c.packed_triangles
             && !multi
             && (dst.samples == 0 || layered_clear)
             && (!dst.bgra() || can_preload)
             && !needs_bands
             && !c.force_tile_rows
-            && !i.pending.is_empty()
             && i.pending.len() + preload_extra <= g31_linux::MAX_PACKED_DRAWS
             && (ds.is_none() || effective_reset_zs || !prior_materialized || restore_zs)
-            && (!keep_color || can_preload)
-            && i.prepare_arrays(
+            && (!keep_color || can_preload);
+        let lists = || {
+            i.prepare_arrays(
                 layout.operations,
                 c.mesh_lists,
                 c.trace_lists,
                 c.packed_arrays,
-            ) {
-            let color_rgba = i.clear.map_or([0; 4], clear_rgba);
+            )
+        };
+        let mut found = ops.map(Direct::Ops);
+        if found.is_none() && listed && (whole && one || lists()) {
             let mut preload_ok = true;
             if keep_color {
                 match stream::color(dst).load_view(device, dst.offset) {
@@ -4639,20 +4595,17 @@ fn try_submit_bound(
                     && (ds.is_none() || depth_only_restore || full_zs_restore)
                     && i.clears.is_empty()
                 {
-                    stream::pass_tile_bounds(dst.size, &layout, &i.pending, None)
+                    stream::pass_tile_bounds(dst.size, &i.pending, &rasters)
                 } else {
                     None
                 };
-                tile_bounds_opt = tile_clip.map(|(_, tb)| tb);
-                layout.lists_with_preload(
+                let bounds = tile_clip.map(|(_, tb)| tb);
+                let draws = layout.list_draws(
                     dst.size,
-                    dst.stride,
-                    dst.samples,
-                    color_rgba,
                     &i.pending,
                     &prepared_clears,
-                    &images,
-                    None,
+                    list,
+                    &rasters,
                     stream::Preload {
                         color_geometry: None,
                         color: preload_color.as_ref(),
@@ -4660,30 +4613,34 @@ fn try_submit_bound(
                         depth_only: preload_depth.as_ref(),
                         depth_full: full_zs_restore,
                     },
-                )?
-            } else {
-                None
+                )?;
+                if let Some(draws) = draws {
+                    if whole && one && device.accepts_draws(ds, &draws) {
+                        tile_bounds_opt = bounds;
+                        found = Some(Direct::Draws(draws));
+                    } else if lists()
+                        && let Some(batch) =
+                            layout.lists_of(dst.size, dst.stride, color_rgba, &draws)?
+                    {
+                        tile_bounds_opt = bounds;
+                        found = Some(Direct::Lists(batch));
+                    }
+                }
             }
-        } else {
-            None
-        };
-        Some(match lists {
-            Some(batch) => Direct::Lists(batch),
-            None => {
-                Direct::Ordered(layout.commands(dst, &i.pending, &i.clears, &images, &expanded)?)
-            }
+        }
+        Some(match found {
+            Some(found) => found,
+            None => Direct::Ordered(layout.commands(dst, &i.pending, &i.clears, list, &expanded)?),
         })
     };
-    let load = i
-        .clear
-        .map_or(ColorLoad::Keep, |v| ColorLoad::Clear(clear_rgba(v)));
     // Acquire only after preparing the sampled inputs. A busy alias
     // fails without waiting under the context lock or changing storage.
     // Reuse stolen output target leases and chain JS0 on producer/prior fences
     // across Direct::Lists, single-RT Ordered, and MRT Ordered passes.
     // Only the packed layered submission accepts chained fences for a
     // four-sample target. The streamed fallback finishes them first.
-    let layered_lists = layered_clear && matches!(&commands, Some(Direct::Lists(_)));
+    let layered_lists = matches!(&commands, Some(Direct::Ops(_)))
+        || layered_clear && matches!(&commands, Some(Direct::Lists(_)));
     let use_chained = chained.is_some()
         && !deferred
         && (dst.samples == 0 || layered_lists)
@@ -4714,7 +4671,6 @@ fn try_submit_bound(
             Err(_) => return Ok(Flush::Rejected(g31_abi::INVALID_LAYOUT)),
         }
     };
-    let restore = ds.is_some() && !effective_reset_zs && prior_materialized;
     // Use a local view. Context ownership serializes successive passes,
     // and submissions through other views of the same file stay independent.
     let threaded = c
@@ -4751,6 +4707,32 @@ fn try_submit_bound(
         .filter(|_| !i.observed())
         .map(|pool| device.with_batch_pool(pool));
     let packed_device = pooled.as_ref().unwrap_or(device);
+    let list_ds = if restore_zs {
+        ds.map(|d| g31_linux::DepthStencil {
+            format: g31_linux::DepthFormat::D24S8,
+            clear_depth: 1.0,
+            clear_stencil: 0,
+            ..d
+        })
+    } else {
+        ds
+    };
+    let opts = g31_linux::ListSubmitOpts {
+        store_zs: !depth_only_restore && !i.discard_zs,
+        allow_crc: !keep_color && !full_zs_restore && i.clears.is_empty(),
+        tile_bounds: tile_bounds_opt,
+    };
+    let earlier = Earlier::new(chained.as_ref());
+    let resolve = || earlier.resolve();
+    let queries = i.queries_in_pass()?;
+    let waits = g31_linux::PassWaits {
+        inputs: &server_refs,
+        fragment: &earlier.ready,
+        deferred: earlier.unresolved().then_some(&resolve as _),
+        writes: chained.as_ref().map_or(&[], ChainedWrite::owned_writes),
+        reads: earlier.deferred().map(|prev| &prev.deferred_owned),
+        queries: &queries,
+    };
     let submitted = match commands {
         Direct::Lists(batch) if layered_clear => {
             // Resolve every chained producer and WAR reader, including one
@@ -4796,132 +4778,48 @@ fn try_submit_bound(
                 owned_writes,
             )
         }
+        Direct::Draws(draws) => {
+            let target = g31_linux::DrawTarget {
+                color: target,
+                offset: u64::from(dst.offset),
+                clear: color_rgba,
+                depth: list_ds,
+                opts,
+            };
+            handoff::submit_list(packed_device, &layout, &target, &draws, waits)
+        }
+        Direct::Ops(ops) => packed_device.submit_ops(&targets, &ops, waits),
         Direct::Lists(mut batch) => {
             if c.trace_lists {
                 batch.trace_timestamps();
             }
-            let mut ready_waits: Vec<&g31_linux::Fence> = Vec::new();
-            let mut has_pending = false;
-            if let Some(prev) = chained.as_ref() {
-                for w in &prev.fs_waits {
-                    if let Some(f) = w.as_ready() {
-                        ready_waits.push(f);
-                    } else {
-                        has_pending = true;
-                    }
-                }
-            }
-            let has_deferred = chained
-                .as_ref()
-                .is_some_and(|ch| ch.has_deferred_reads() || ch.has_deferred_war());
-            let resolve_waits = || -> std::io::Result<Vec<g31_linux::Fence>> {
-                let mut out = Vec::new();
-                if let Some(prev) = chained.as_ref() {
-                    for w in &prev.fs_waits {
-                        if w.as_ready().is_none() {
-                            out.push(w.resolve()?);
-                        }
-                    }
-                    prev.resolve_deferred_war()?;
-                    prev.resolve_deferred_reads()?;
-                }
-                Ok(out)
-            };
-            let wait_fn: Option<&dyn Fn() -> std::io::Result<Vec<g31_linux::Fence>>> =
-                (has_pending || has_deferred).then_some(&resolve_waits as _);
-            let deferred_owned = chained
-                .as_ref()
-                .filter(|_| has_deferred)
-                .map(|prev| &prev.deferred_owned);
-            let list_ds = if restore_zs {
-                ds.map(|d| g31_linux::DepthStencil {
-                    format: g31_linux::DepthFormat::D24S8,
-                    clear_depth: 1.0,
-                    clear_stencil: 0,
-                    ..d
-                })
-            } else {
-                ds
-            };
             packed_device.submit_lists_deferred_waits_opts(
                 batch,
                 target,
                 u64::from(dst.offset),
                 list_ds,
-                &server_refs,
-                &ready_waits,
-                wait_fn,
-                chained.as_ref().map_or(&[], ChainedWrite::owned_writes),
-                deferred_owned,
-                g31_linux::ListSubmitOpts {
-                    store_zs: !depth_only_restore && !i.discard_zs,
-                    allow_crc: !keep_color && !full_zs_restore && i.clears.is_empty(),
-                    tile_bounds: tile_bounds_opt,
-                },
+                waits.inputs,
+                waits.fragment,
+                waits.deferred,
+                waits.writes,
+                waits.reads,
+                opts,
             )
         }
         Direct::Ordered(stream::Commands { ops, mrt }) => {
             if multi {
-                let mut ready_waits: Vec<&g31_linux::Fence> = Vec::new();
-                let mut has_pending = false;
-                if use_chained && let Some(prev) = chained.as_ref() {
-                    for w in &prev.fs_waits {
-                        if let Some(f) = w.as_ready() {
-                            ready_waits.push(f);
-                        } else {
-                            has_pending = true;
-                        }
-                    }
-                }
-                let has_deferred = use_chained
-                    && chained
-                        .as_ref()
-                        .is_some_and(|ch| ch.has_deferred_reads() || ch.has_deferred_war());
-                let resolve_waits = || -> std::io::Result<Vec<g31_linux::Fence>> {
-                    let mut out = Vec::new();
-                    if let Some(prev) = chained.as_ref() {
-                        for w in &prev.fs_waits {
-                            if w.as_ready().is_none() {
-                                out.push(w.resolve()?);
-                            }
-                        }
-                        prev.resolve_deferred_war()?;
-                        prev.resolve_deferred_reads()?;
-                    }
-                    Ok(out)
-                };
-                let wait_fn: Option<&dyn Fn() -> std::io::Result<Vec<g31_linux::Fence>>> =
-                    (has_pending || has_deferred).then_some(&resolve_waits as _);
-                let deferred_owned = chained
-                    .as_ref()
-                    .filter(|_| has_deferred)
-                    .map(|prev| &prev.deferred_owned);
-                let owned_writes = if use_chained {
-                    chained.as_ref().map_or(&[][..], ChainedWrite::owned_writes)
-                } else {
-                    &[]
-                };
-                let targets = colors.each_ref().map(|p| {
-                    p.as_ref().map(|plane| MrtColor {
-                        opaque: plane.opaque(),
-                        rg16f: plane.rg16f(),
-                        target: stream::color(plane),
-                        offset: u64::from(plane.offset),
-                        load,
-                    })
-                });
                 packed_device.render_pass_streamed_mrt_ordered_chained_deferred(
-                    &targets[..count],
+                    targets.colors,
                     &mrt,
                     ds,
                     restore,
                     dst.samples,
-                    &server_refs,
+                    waits.inputs,
                     &i.barriers,
-                    &ready_waits,
-                    wait_fn,
-                    owned_writes,
-                    deferred_owned,
+                    waits.fragment,
+                    waits.deferred,
+                    waits.writes,
+                    waits.reads,
                 )
             } else {
                 let mut resolved_waits: Vec<g31_linux::Fence> = Vec::new();
@@ -4981,9 +4879,7 @@ fn try_submit_bound(
                         Ok(None)
                     };
                     let candidate = match tiled {
-                        Ok(None) if needs_bands || c.force_tile_rows => {
-                            return Err(INVALID_OPERATION);
-                        }
+                        Ok(None) if c.force_tile_rows => return Err(INVALID_OPERATION),
                         Ok(None)
                             if !use_chained
                                 && c.packed_triangles
@@ -5036,7 +4932,9 @@ fn try_submit_bound(
         Ok(fence) => fence,
         Err(e) => return Ok(i.leave_out(device, &e, write, chained.take())),
     };
-    if !cfg!(any(test, debug_assertions)) && flip_y && !deferred && !i.pending.is_empty() {
+    // Who asks for a query expects that no recorded draw has it anymore.
+    let free = !i.observed() && !i.pending.is_empty();
+    if !cfg!(any(test, debug_assertions)) && flip_y && !deferred && free {
         let old = std::mem::take(&mut i.pending);
         handoff::offload_drop(old);
     }
@@ -5101,8 +4999,8 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glEnableVertexAttribArray" => enabled as _,
         b"glDisableVertexAttribArray" => disabled as _,
         b"glDrawArrays" => arrays as _,
-        b"glDrawArraysIndirect" => gpu_draw::arrays as _,
-        b"glDrawElementsIndirect" => gpu_draw::elements as _,
+        b"glDrawArraysIndirect" => indirect::arrays as _,
+        b"glDrawElementsIndirect" => indirect::elements as _,
         b"glDrawElements" => elements as _,
         b"glDrawElementsBaseVertex"
         | b"glDrawElementsBaseVertexEXT"
@@ -5358,171 +5256,6 @@ mod tests {
     }
 
     #[test]
-    fn subdata_overlays_preserve_coherence_across_overlaps_eviction_and_flush() {
-        let cell = Arc::new(StoreCell {
-            name: 1,
-            deleted: std::sync::atomic::AtomicBool::new(false),
-            version: std::sync::atomic::AtomicU64::new(0),
-            dirty: std::sync::atomic::AtomicBool::new(false),
-            is_static: std::sync::atomic::AtomicBool::new(false),
-            has_gpu_overlay: std::sync::atomic::AtomicBool::new(false),
-            inner: Mutex::new(Bytes {
-                texels: Default::default(),
-                mapping: None,
-                writes: VecDeque::new(),
-                vector_spare: None,
-                gpu_budget: Arc::default(),
-                name: 1,
-                usage: 0x88e8,
-                version: 0,
-                data: Vec::new(),
-                overlays: Vec::new(),
-                overlay_bytes: 0,
-                direct_gpu_hits: std::sync::atomic::AtomicU32::new(0),
-                wc_gpu_readbacks: 0,
-                avoid_gpu_overlay: false,
-                gpu_cache: None,
-                cached_staging: Vec::new(),
-                budget: Arc::default(),
-            }),
-        });
-        let total = 100_000usize;
-        let mut expected = vec![0u8; total];
-        lock_raw(&cell).resize(total).unwrap();
-
-        // 1. Disjoint large overlays stay zero-copy without touching `data`.
-        let a = vec![0x11u8; 4096];
-        let b = vec![0x22u8; 4096];
-        unsafe {
-            let mut g = lock_raw(&cell);
-            g.write_subdata(1024, a.as_ptr().cast(), a.len());
-            g.write_subdata(10_000, b.as_ptr().cast(), b.len());
-            assert_eq!(g.overlays.len(), 2);
-            let (sb, rel) = g.find_overlay(1500, 3000).unwrap();
-            assert_eq!(rel, 476);
-            assert!(sb.as_slice()[rel..rel + 1500].iter().all(|&x| x == 0x11));
-        }
-        expected[1024..1024 + 4096].fill(0x11);
-        expected[10_000..10_000 + 4096].fill(0x22);
-
-        // 2. Partial overlap preserves untouched edges of the old overlay.
-        let c = vec![0x33u8; 3000];
-        unsafe {
-            let mut g = lock_raw(&cell);
-            g.write_subdata(3000, c.as_ptr().cast(), c.len());
-            assert_eq!(g.overlays.len(), 2); // `b` + `c` (`a` was flushed before partial overwrite)
-            assert!(g.find_overlay(3000, 6000).is_some());
-            assert!(g.find_overlay(1024, 3000).is_none());
-        }
-        expected[3000..6000].fill(0x33);
-
-        // 3. Small sub-write (< OVERLAY_MIN_BYTES) overlapping `b` flushes `b`
-        //    and leaves disjoint `c` intact.
-        let small = [0x44u8; 128];
-        unsafe {
-            let mut g = lock_raw(&cell);
-            g.write_subdata(10_500, small.as_ptr().cast(), small.len());
-            assert_eq!(g.overlays.len(), 1);
-            assert!(g.find_overlay(3000, 6000).is_some());
-        }
-        expected[10_500..10_628].fill(0x44);
-
-        // 4. Full overwrite drops an existing overlay without copying.
-        let d = vec![0x55u8; 4096];
-        unsafe {
-            let mut g = lock_raw(&cell);
-            g.write_subdata(2500, d.as_ptr().cast(), d.len());
-            assert_eq!(g.overlays.len(), 1);
-        }
-        expected[2500..2500 + 4096].fill(0x55);
-
-        // 5. Eviction beyond MAX_OVERLAYS materializes oldest overlays safely.
-        for i in 0..20usize {
-            let off = 20_000 + i * 3000;
-            let fill = (0x60 + i) as u8;
-            let chunk = vec![fill; 2500];
-            unsafe {
-                lock_raw(&cell).write_subdata(off, chunk.as_ptr().cast(), chunk.len());
-            }
-            expected[off..off + 2500].fill(fill);
-        }
-        assert!(lock_raw(&cell).overlays.len() <= MAX_OVERLAYS);
-
-        // 6. Standard `lock(&cell)` auto-flushes every pending overlay identically.
-        let flushed = lock(&cell);
-        assert!(flushed.overlays.is_empty());
-        assert_eq!(flushed.overlay_bytes, 0);
-        assert_eq!(flushed.data, expected);
-    }
-
-    #[test]
-    fn ratio_gated_avoid_gpu_overlay_preserves_direct_ring_and_avoids_wc_churn() {
-        let mut ring = Bytes {
-            texels: Default::default(),
-            mapping: None,
-            writes: VecDeque::new(),
-            vector_spare: None,
-            gpu_budget: Arc::default(),
-            name: 1,
-            usage: 0x88e0,
-            version: 0,
-            data: Vec::new(),
-            overlays: Vec::new(),
-            overlay_bytes: 0,
-            direct_gpu_hits: std::sync::atomic::AtomicU32::new(0),
-            wc_gpu_readbacks: 0,
-            avoid_gpu_overlay: false,
-            gpu_cache: None,
-            cached_staging: Vec::new(),
-            budget: Arc::default(),
-        };
-        // A streaming ring with dominant direct GPU draws tolerates occasional
-        // fallback readbacks without disabling zero-copy GPU overlays.
-        for _ in 0..40 {
-            ring.record_direct_gpu_hit();
-        }
-        for _ in 0..20 {
-            ring.record_wc_gpu_readback();
-        }
-        assert!(!ring.avoid_gpu_overlay);
-
-        // A buffer that mostly falls back to uncached WC readbacks (e.g. 2
-        // direct draws vs 30 fallback draws) switches off GPU overlays.
-        ring.resize(4096).unwrap();
-        assert_eq!(ring.direct_gpu_hits.load(Ordering::Relaxed), 0);
-        assert_eq!(ring.wc_gpu_readbacks, 0);
-        assert!(!ring.avoid_gpu_overlay);
-        ring.record_direct_gpu_hit();
-        ring.record_direct_gpu_hit();
-        for _ in 0..15 {
-            ring.record_wc_gpu_readback();
-            assert!(!ring.avoid_gpu_overlay);
-        }
-        ring.record_wc_gpu_readback();
-        assert!(ring.avoid_gpu_overlay);
-
-        // Resizing to a different byte size resets the heuristic.
-        ring.resize(8192).unwrap();
-        assert!(!ring.avoid_gpu_overlay);
-
-        // Recording a direct GPU hit through `StoreGuard` must not mark the
-        // guard mutated (preserving zero-overhead Drop on read-only draws).
-        let cell = Arc::new(StoreCell {
-            name: 2,
-            deleted: std::sync::atomic::AtomicBool::new(false),
-            version: std::sync::atomic::AtomicU64::new(0),
-            dirty: std::sync::atomic::AtomicBool::new(false),
-            is_static: std::sync::atomic::AtomicBool::new(false),
-            has_gpu_overlay: std::sync::atomic::AtomicBool::new(true),
-            inner: Mutex::new(ring),
-        });
-        let guard = lock_raw(&cell);
-        guard.record_direct_gpu_hit();
-        assert!(!guard.mutated);
-        assert_eq!(guard.direct_gpu_hits.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
     fn bind_buffer_fast_path_respects_shared_delete_and_rebind() {
         unsafe {
             let api = &*table();
@@ -5556,6 +5289,42 @@ mod tests {
             assert!((api.unbind)(a));
             (api.destroy)(b);
             (api.destroy)(a);
+        }
+    }
+
+    #[test]
+    fn zeros_replace_what_a_buffer_had_unless_it_is_new() {
+        const SIZE: usize = 200_000;
+        unsafe {
+            let api = &*table();
+            let ctx = (api.create)(0x30a0, null_mut());
+            assert!((api.bind)(ctx));
+            let has = |bytes: &[u8]| {
+                current(|c| {
+                    let b = lock(c.inputs.array.as_ref().unwrap());
+                    Ok(b.data == bytes)
+                })
+            };
+            let zeros = vec![0u8; SIZE];
+            let ones = vec![1u8; SIZE];
+            for usage in [0x88e4, 0x88e8] {
+                let mut id = 0u32;
+                generate(1, &mut id);
+                bind_buffer(ARRAY, id);
+                for bytes in [&zeros, &ones, &zeros] {
+                    data(ARRAY, SIZE as isize, bytes.as_ptr().cast(), usage);
+                    assert!(has(bytes));
+                }
+                // A single byte at the end counts as well.
+                let mut last = zeros[..5000].to_vec();
+                last[4999] = 7;
+                data(ARRAY, 0, null(), usage);
+                data(ARRAY, 5000, last.as_ptr().cast(), usage);
+                assert!(has(&last));
+                delete(1, &id);
+            }
+            assert!((api.unbind)(ctx));
+            (api.destroy)(ctx);
         }
     }
 

@@ -44,8 +44,11 @@ pub(super) struct PipelineLayout {
     pub robust: bool,
     pub device: vk::Device,
     pub sets: Vec<Layout>,
+    /// The end of the range for compute shaders, and its words.
     pub push: usize,
     pub push_words: u64,
+    /// The words that the stages of a graphics pipeline can read.
+    pub graphics_push: u64,
 }
 impl PipelineLayout {
     // The compute profile admits a single contiguous range. Comparing
@@ -531,6 +534,14 @@ impl Invocation {
     }
 }
 
+/// The words of a range of push constants, one bit for each.
+pub(super) fn push_words_of(offset: u32, size: u32) -> Option<u64> {
+    let end = offset.checked_add(size)?;
+    let whole = offset.is_multiple_of(4) && size.is_multiple_of(4);
+    (whole && size != 0 && end as usize <= MAX_PUSH)
+        .then(|| ((1u64 << (size / 4)) - 1) << (offset / 4))
+}
+
 unsafe extern "system" fn layout(
     device: vk::Device,
     info: *const vk::PipelineLayoutCreateInfo<'_>,
@@ -539,10 +550,7 @@ unsafe extern "system" fn layout(
 ) -> vk::Result {
     status(|| unsafe {
         let info = info.as_ref().ok_or(INVALID)?;
-        if !info.flags.is_empty()
-            || info.set_layout_count as usize > MAX_SETS
-            || info.push_constant_range_count > 1
-        {
+        if !info.flags.is_empty() || info.set_layout_count as usize > MAX_SETS {
             return Err(UNSUPPORTED);
         }
         let mut sets = Vec::new();
@@ -556,25 +564,24 @@ unsafe extern "system" fn layout(
             sets.push(**layout);
         }
         binding::validate_layouts(&sets)?;
-        let (push, push_words) = if let Some(range) =
-            items(info.p_push_constant_ranges, info.push_constant_range_count)?.first()
-        {
-            if range.stage_flags != vk::ShaderStageFlags::COMPUTE
-                || !range.offset.is_multiple_of(4)
-                || range
-                    .offset
-                    .checked_add(range.size)
-                    .is_none_or(|end| end as usize > MAX_PUSH)
-                || !range.size.is_multiple_of(4)
-                || !(4..=MAX_PUSH).contains(&(range.size as usize))
-            {
-                return Err(UNSUPPORTED);
+        let (mut push, mut push_words, mut graphics_push) = (0, 0, 0);
+        for range in items(info.p_push_constant_ranges, info.push_constant_range_count)? {
+            let words = push_words_of(range.offset, range.size).ok_or(UNSUPPORTED)?;
+            if range.stage_flags.contains(vk::ShaderStageFlags::COMPUTE) {
+                // No two ranges may name the same stage.
+                if push != 0 {
+                    return Err(INVALID);
+                }
+                push = (range.offset + range.size) as usize;
+                push_words = words;
             }
-            let words = ((1u64 << (range.size / 4)) - 1) << (range.offset / 4);
-            ((range.offset + range.size) as usize, words)
-        } else {
-            (0, 0)
-        };
+            if range
+                .stage_flags
+                .intersects(vk::ShaderStageFlags::ALL_GRAPHICS)
+            {
+                graphics_push |= words;
+            }
+        }
         create(
             out,
             alloc,
@@ -584,6 +591,7 @@ unsafe extern "system" fn layout(
                 sets,
                 push,
                 push_words,
+                graphics_push,
             }),
         )
     })

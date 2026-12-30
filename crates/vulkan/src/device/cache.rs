@@ -10,7 +10,6 @@ use std::{collections::VecDeque, ffi::CString, sync::OnceLock};
 const LIMIT: usize = 8 << 20;
 const CAPACITY: usize = 128;
 
-mod disk;
 mod implicit;
 mod vk_fast;
 pub(super) use implicit::Programs;

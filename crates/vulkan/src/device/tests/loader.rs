@@ -387,7 +387,7 @@ fn run_loader(test: &str, part: Part) {
         assert_eq!(props.limits.max_compute_work_group_invocations, 64);
         assert_eq!(props.limits.max_compute_shared_memory_size, 256);
         assert_eq!(props.limits.max_draw_indexed_index_value, 0x00ff_ffff);
-        assert_eq!(props.limits.max_draw_indirect_count, 64);
+        assert_eq!(props.limits.max_draw_indirect_count, 65535);
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(0)
             .queue_priorities(&[1.0])];

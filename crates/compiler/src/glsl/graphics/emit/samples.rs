@@ -134,7 +134,7 @@ fn extract_linear_channel(
 /// Recognize affine `uv_lane * scale + offset` (either `Fma` or `FAdd(FMul, off)`).
 fn match_affine_uv(nodes: &[Expr], id: usize) -> Option<(u8, Expr, Expr)> {
     let as_uv = |n: usize| match nodes[n] {
-        Expr::Input(Type::F32, slot @ UV..=87) if slot - UV < 2 => Some(slot - UV),
+        Expr::Input(Type::F32, slot @ UV..=87) if slot - UV < 2 => Some((slot - UV) as u8),
         _ => None,
     };
     let is_const_or_uniform = |e: Expr| {
@@ -287,7 +287,7 @@ impl Emitter<'_> {
             if let Expr::Input(Type::F32, slot @ UV..=87) = *node
                 && slot - UV < 2
             {
-                binding[i] = Some(slot - UV); // vUv preloaded into r0:r1
+                binding[i] = Some((slot - UV) as u8); // vUv preloaded into r0:r1
             }
         }
 
@@ -492,7 +492,7 @@ impl Emitter<'_> {
                 ready[i] = node.sources().map(|dep| ready[dep]).max().unwrap_or(0);
             }
             if let Expr::Input(Type::F32, slot @ UV..=87) = *node {
-                binding[i] = Some(if keep_uv { 14 } else { 8 } + (slot - UV));
+                binding[i] = Some(if keep_uv { 14 } else { 8 } + (slot - UV) as u8);
             }
         }
         for &i in &root.idx[..4] {
@@ -531,7 +531,7 @@ impl Emitter<'_> {
                 // r0..3 and r10..11 can be used as scratch. Never overwrite
                 // the other coordinate, even for swizzles of the input.
                 for (lane, &id) in tex.uv.iter().enumerate() {
-                    if p == 0 && s.nodes[id] == Expr::Input(Type::F32, UV + lane as u8) {
+                    if p == 0 && s.nodes[id] == Expr::Input(Type::F32, UV + lane as u16) {
                         continue;
                     }
                     self.scalar_bound(id, 8 + lane as u8, available | 0x0c0f, &binding)?;

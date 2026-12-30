@@ -8,7 +8,7 @@ fn extension() -> &'static g31_abi::FrameHandoff {
 }
 
 fn attach() -> impl FnOnce(bool) + Send + 'static {
-    let (token, notify) = gpu_draw::Running::mock();
+    let (token, notify) = running::Running::mock();
     current(|c| {
         assert!(!pending(c));
         c.inputs.detached.push(Pass {
@@ -110,6 +110,80 @@ fn only_an_existing_fbo_can_start_during_an_unfinished_pass() {
 }
 
 #[test]
+fn nobody_waits_for_a_pass_to_change_what_is_attached() {
+    let (_ctx, error) = capture::open([0, 1, 3]);
+    let name = existing();
+    let gl = super::super::super::dispatch::table();
+    // SAFETY: the core owns the commands of these names, and their arguments
+    // are numbers or point to one name.
+    unsafe {
+        let proc = |name: &std::ffi::CStr| ((*gl).get_proc)(name.as_ptr());
+        let create = [c"glGenTextures", c"glGenRenderbuffers"]
+            .map(|name| std::mem::transmute::<_, unsafe extern "C" fn(i32, *mut u32)>(proc(name)));
+        let delete = [c"glDeleteFramebuffers", c"glDeleteRenderbuffers"].map(|name| {
+            std::mem::transmute::<_, unsafe extern "C" fn(i32, *const u32)>(proc(name))
+        });
+        let bind = [c"glBindTexture", c"glBindRenderbuffer"]
+            .map(|name| std::mem::transmute::<_, extern "C" fn(u32, u32)>(proc(name)));
+        let storage: extern "C" fn(u32, u32, i32, i32) =
+            std::mem::transmute(proc(c"glRenderbufferStorage"));
+        let attach_texture: extern "C" fn(u32, u32, u32, u32, i32) =
+            std::mem::transmute(proc(c"glFramebufferTexture2D"));
+        let attach_buffer: extern "C" fn(u32, u32, u32, u32) =
+            std::mem::transmute(proc(c"glFramebufferRenderbuffer"));
+
+        let mut made = [0; 2];
+        for (make, name) in create.iter().zip(&mut made) {
+            make(1, name);
+        }
+        let [texture, buffer] = made;
+        bind[0](0x0de1, texture);
+        bind[1](0x8d41, buffer);
+        (extension().base.base.base.bind)(FBO, name);
+        // This pass ends only when the test says so.
+        let done = attach();
+        storage(0x8d41, 0x88f0, 16, 16);
+        for id in [texture, 0, texture] {
+            attach_texture(FBO, 0x8ce0, 0x0de1, id, 0);
+        }
+        attach_buffer(FBO, 0x821a, 0x8d41, buffer);
+        delete[1](1, &buffer);
+        delete[0](1, &name);
+        assert_eq!(error(), 0);
+        assert!(!(extension().base.base.base.bound)(false));
+        assert!(super::super::pending());
+        done(true);
+    }
+    assert_eq!(crate::gl::vertex::storage::finish(), 0);
+    assert_eq!(error(), 0);
+}
+
+#[test]
+fn the_window_loses_its_depth_when_it_is_shown() {
+    let (_ctx, error) = capture::open([0, 1, 3]);
+    let ext = extension();
+    let discards = || current(|c| Ok(c.inputs.discard_zs));
+    let end = || assert_eq!((ext.try_bind)(g31_abi::FRAME_END, 0), FRAME_DECLINED);
+    // SAFETY: the vertex array uses only default generic attributes.
+    let draw = || unsafe { arrays(TRIANGLES, 0, 6) };
+    let name = existing();
+    (ext.base.base.base.bind)(FBO, name);
+    end();
+    assert!(!discards(), "a texture keeps its depth");
+    (ext.base.base.base.bind)(FBO, 0);
+    begin(0xff0033aa);
+    end();
+    assert!(!discards(), "nothing has been drawn");
+    draw();
+    assert!(!discards());
+    end();
+    assert!(discards());
+    draw();
+    assert!(!discards(), "something draws again");
+    assert_eq!(error(), 0);
+}
+
+#[test]
 fn detached_completion_never_claims_a_default_surface_or_discards_new_packets() {
     let (_ctx, error) = capture::open([0, 1, 3]);
     let name = existing();
@@ -199,7 +273,7 @@ const B: Outputs = Outputs {
 };
 
 fn in_flight(outputs: Option<Outputs>) -> (Pass, impl FnOnce(bool)) {
-    let (token, done) = gpu_draw::Running::mock();
+    let (token, done) = running::Running::mock();
     (
         Pass {
             token,
@@ -914,13 +988,13 @@ fn fast_streak_activates_after_sustained_hits_and_resets_immediately() {
 }
 
 #[test]
-fn parse_proc_stat_ticks_handles_spaces_and_parens_in_comm() {
-    let normal = "1234 (EmuThread) R 1 2 3 0 -1 4194304 100 0 2 0 42 15 0 0 20 0 4 0 1000";
-    assert_eq!(parse_proc_stat_ticks(normal), Some(57));
-    let nested = "5678 (PoolW (IO) 4) S 1 2 3 0 -1 4194304 10 0 0 0 120 30 0 0 20 0 4 0 1000";
-    assert_eq!(parse_proc_stat_ticks(nested), Some(150));
-    assert_eq!(parse_proc_stat_ticks("malformed no paren"), None);
-    assert_eq!(parse_proc_stat_ticks("12 (short) R 1 2 3"), None);
+fn a_busy_application_stays_busy_until_it_does_much_less() {
+    const SECOND: u64 = 1_000_000_000;
+    assert!(!is_heavy(false, SECOND / 100 * 34, SECOND));
+    assert!(is_heavy(false, SECOND / 100 * 35, SECOND));
+    assert!(is_heavy(true, SECOND / 100 * 18, SECOND));
+    assert!(!is_heavy(true, SECOND / 100 * 17, SECOND));
+    assert!(!is_heavy(true, 0, SECOND));
 }
 
 #[test]

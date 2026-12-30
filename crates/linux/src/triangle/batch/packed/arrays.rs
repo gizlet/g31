@@ -4,13 +4,63 @@
 use super::*;
 use crate::SampledImage;
 
+/// The raster state of a draw. Draws with the same one can refer to it, and
+/// the encoder then does not look at it again.
+#[derive(Clone, Debug)]
+pub enum DrawState<'a> {
+    Shared(&'a RasterState),
+    Own(Box<RasterState>),
+}
+
+impl std::ops::Deref for DrawState<'_> {
+    type Target = RasterState;
+    #[inline]
+    fn deref(&self) -> &RasterState {
+        match self {
+            Self::Shared(state) => state,
+            Self::Own(state) => state,
+        }
+    }
+}
+
+impl std::ops::DerefMut for DrawState<'_> {
+    fn deref_mut(&mut self) -> &mut RasterState {
+        if let Self::Shared(state) = self {
+            *self = Self::Own(Box::new(**state));
+        }
+        match self {
+            Self::Own(state) => state,
+            Self::Shared(_) => unreachable!(),
+        }
+    }
+}
+
+impl Default for DrawState<'_> {
+    fn default() -> Self {
+        RasterState::default().into()
+    }
+}
+
+impl From<RasterState> for DrawState<'_> {
+    fn from(state: RasterState) -> Self {
+        Self::Own(Box::new(state))
+    }
+}
+
+impl<'a> From<&'a RasterState> for DrawState<'a> {
+    fn from(state: &'a RasterState) -> Self {
+        Self::Shared(state)
+    }
+}
+
 /// One original draw after index assembly and divisor resolution. Attribute
 /// slices follow primitive order. The common state contains no vertex data.
+#[derive(Clone)]
 pub struct TriangleArrays<'a> {
     pub program: &'a Program,
     pub uniforms: &'a [f32],
     pub texture: Option<&'a SampledImage>,
-    pub state: RasterState,
+    pub state: DrawState<'a>,
     pub per_instance: usize,
     pub points: &'a [[[f32; 2]; 3]],
     pub z: Option<&'a [[f32; 3]]>,
@@ -51,7 +101,7 @@ impl<'a> TriangleArrays<'a> {
                 position_z: self.z.map(|rows| rows[at]),
                 uv: self.uv.map(|rows| rows[at]),
                 colors: self.colors.map(|rows| rows[at]),
-                ..self.state
+                ..*self.state
             },
             texture: self.texture,
             extra: self.extra.map(|e| &e[at]),
@@ -112,7 +162,8 @@ impl<'a> Group<'_, 'a> {
             if t.size != size
                 || t.stride != stride
                 || item.draw.uniforms.len() != item.draw.program.uniform_words()
-                || t.points.iter().flatten().any(|x| !x.is_finite())
+                || !inputs.integers().contains(0)
+                    && t.points.iter().flatten().any(|x| !x.is_finite())
             {
                 return Err(invalid("invalid packed vertex or draw bindings"));
             }
@@ -192,7 +243,10 @@ impl<'a> Group<'_, 'a> {
         };
         let fast_stage = !super::super::strict_audit();
         let position = |j: usize| [points[j][0], points[j][1], z.map_or(0., |v| v[j]), 1.];
-        if let Inputs::General { attrs, .. } = inputs {
+        if let Inputs::General {
+            attrs, integers, ..
+        } = inputs
+        {
             let mut rows = [[[0.0f32; 4]; 3]; 4];
             for (j, slot) in rows[0].iter_mut().enumerate().take(vpp) {
                 *slot = position(j);
@@ -203,9 +257,15 @@ impl<'a> Group<'_, 'a> {
             }
             if fast_stage {
                 if matches!(self, Self::Rows(_))
-                    && rows[..usize::from(attrs)]
-                        .iter()
-                        .any(|r| r.iter().take(vpp).flatten().any(|v| !v.is_finite()))
+                    && (0..usize::from(attrs))
+                        .filter(|&slot| !integers.contains(slot))
+                        .any(|slot| {
+                            rows[slot]
+                                .iter()
+                                .take(vpp)
+                                .flatten()
+                                .any(|v| !v.is_finite())
+                        })
                 {
                     return Err(invalid("nonfinite general triangle vertex"));
                 }

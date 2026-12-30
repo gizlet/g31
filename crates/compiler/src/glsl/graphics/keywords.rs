@@ -10,7 +10,7 @@ impl Language {
         if matches!(self, Self::Desktop(110 | 120) | Self::Es(100)) && p.current().text == "uint" {
             return Ok(p.take()?.text);
         }
-        let name = p.name()?;
+        let name = p.reserved_name()?;
         if self.type_keyword(name) {
             return Err(error(line, "reserved type name"));
         }

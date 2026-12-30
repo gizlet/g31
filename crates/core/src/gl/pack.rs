@@ -281,17 +281,17 @@ mod tests {
                     format: 0x80e1,
                     ..req
                 };
-                let result = pixel::read(api, bgra, es, SOURCE, rows);
-                if es {
-                    assert_eq!(result, Err(INVALID_ENUM));
-                    assert_eq!(dst, [0xac; 16]);
-                } else {
-                    result.unwrap();
-                    assert_eq!(
-                        dst,
-                        [3, 1, 1, 255, 6, 1, 4, 255, 3, 2, 1, 255, 6, 2, 4, 255]
-                    );
-                }
+                pixel::read(api, bgra, es, SOURCE, rows).unwrap();
+                let turned = [3, 1, 1, 255, 6, 1, 4, 255, 3, 2, 1, 255, 6, 2, 4, 255];
+                assert_eq!(dst, turned);
+                // Only desktop profiles have the order without alpha.
+                let bgr = Request {
+                    format: 0x80e0,
+                    ..req
+                };
+                let result = pixel::read(api, bgr, es, SOURCE, rows);
+                assert_eq!(result.err(), es.then_some(INVALID_ENUM));
+                assert_eq!(dst == turned, es);
                 assert!((api.unbind)(ctx));
                 (api.destroy)(ctx);
             }

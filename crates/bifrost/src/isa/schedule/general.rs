@@ -65,14 +65,24 @@ enum AluKind {
     Fma,
     FNma,
     FMul,
-    FmaV2F16 { swz2: u8 },
-    FMulV2F16 { swz0: u8 },
+    FmaV2F16 {
+        swz2: u8,
+    },
+    FMulV2F16 {
+        swz0: u8,
+    },
     IMul,
     Bitwise(Bitwise),
     BitwiseEquiv,
-    ShiftBitwise { right: bool, op: ShiftBitOp },
+    ShiftBitwise {
+        right: bool,
+        op: ShiftBitOp,
+    },
     FAbs,
+    /// With 1.0 as the third source.
     FCompare(FloatCmp),
+    /// Two floats. This gives 1.0 or 0.0 by itself.
+    FloatCompare(FloatCmp),
     FSelect,
     FCondSelect(FloatCmp),
     ClampIndex,
@@ -91,9 +101,14 @@ enum AluKind {
     ReciprocalSqrt,
     SinTable,
     CosTable,
-    IntegerToFloat { signed: bool },
+    IntegerToFloat {
+        signed: bool,
+    },
     U8ToF32,
-    FloatToInt { signed: bool, round: u8 },
+    FloatToInt {
+        signed: bool,
+        round: u8,
+    },
     FloatToIntNearest,
     FExp,
     FrexpeLog,
@@ -123,9 +138,8 @@ impl AluKind {
             | USelectLt
             | FAddLScale
             | LaneId => Pipe::FmaOnly,
-            FAdd | FSub | FAddV2F16 | FAbs | Move | Floor | RoundEven | FrexpeLog | IAdd => {
-                Pipe::Either
-            }
+            FAdd | FSub | FAddV2F16 | FAbs | FloatCompare(_) | Move | Floor | RoundEven
+            | FrexpeLog | IAdd => Pipe::Either,
             FMin
             | FMax
             | ISub
@@ -184,6 +198,7 @@ impl AluKind {
                 | BitwiseEquiv
                 | ShiftBitwise { .. }
                 | FCompare(_)
+                | FloatCompare(_)
                 | FSelect
                 | FCondSelect(_)
                 | ClampIndex
@@ -213,6 +228,7 @@ impl AluKind {
                 | ShiftBitwise { .. }
                 | FAbs
                 | FCompare(_)
+                | FloatCompare(_)
                 | FSelect
                 | FCondSelect(_)
                 | ClampIndex
@@ -271,6 +287,8 @@ enum MsgKind {
         reg_fmt: u8,
     },
     VaryingAddress(u8),
+    /// Its number is in this register.
+    VaryingAddressOf(u8),
     StoreVarying(u8),
     StoreIdvsPosition,
     Interpolate,
@@ -282,6 +300,10 @@ enum MsgKind {
         flat: bool,
     },
     PointCoord,
+    FragCoordInto {
+        dst: u8,
+        w: bool,
+    },
     Sample2D(u8),
     Sample2DInto {
         unit: u8,
@@ -335,7 +357,7 @@ enum MsgKind {
     BlendF16(u8),
     BranchZ {
         cond: u8,
-        invert: bool,
+        test: Test,
         target: u16,
     },
     Jump {
@@ -343,16 +365,29 @@ enum MsgKind {
     },
 }
 
+/// When a branch is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Test {
+    Zero,
+    NotZero,
+    /// Not zero in any lane of the quad.
+    AllNotZero,
+}
+
 impl MsgKind {
     fn message_type(self) -> u64 {
         use MsgKind::*;
         match self {
-            Attribute(_) | AttributeInto { .. } | VaryingAddress(_) => 2,
+            Attribute(_) | AttributeInto { .. } | VaryingAddress(_) | VaryingAddressOf(_) => 2,
             Interpolate
             | InterpolateClip(_)
             | InterpolateFlat(_)
             | InterpolateInto { .. }
+            | FragCoordInto { w: true, .. }
             | PointCoord => 1,
+            // The depth comes from another unit than the varyings, although
+            // the instruction is the same. The wrong one never answers.
+            FragCoordInto { w: false, .. } => 12,
             Sample2D(_) | Sample2DInto { .. } | Sample2DF16 { .. } | Texc { .. } | SampleDepth => 3,
             ThreadLocal { store: false, .. } | LoadUniform { .. } => 5,
             ThreadLocal { store: true, .. } => 6,
@@ -376,7 +411,8 @@ impl MsgKind {
             | LoadUniform { dst_base, .. }
             | LoadTile { dst_base, .. } => u64::from(dst_base),
             ThreadLocal { reg, .. } => u64::from(reg),
-            VaryingAddress(_) | SampleDepth => 4,
+            FragCoordInto { dst, .. } => u64::from(dst),
+            VaryingAddress(_) | VaryingAddressOf(_) | SampleDepth => 4,
             Sample2D(_)
             | StoreVarying(_)
             | StoreIdvsPosition
@@ -415,6 +451,7 @@ impl MsgKind {
                 store: true, reg, ..
             } => 1u64 << reg,
             LoadUniform { addr_lo, .. } => 1u64 << addr_lo,
+            VaryingAddressOf(r) => 1u64 << r,
             LoadTile { pixel, cov, .. } => (1u64 << pixel) | (1u64 << cov),
             StoreVarying(n) => ((1u64 << n) - 1) | (1u64 << 4) | (1u64 << 5) | (1u64 << 6),
             StoreIdvsPosition => 0x000f | (1u64 << 4) | (1u64 << 58) | (1u64 << 59),
@@ -452,7 +489,8 @@ impl MsgKind {
                 }
             }
             PointCoord => 0x0300,
-            VaryingAddress(_) => 0x0070,
+            FragCoordInto { dst, .. } => 1u64 << dst,
+            VaryingAddress(_) | VaryingAddressOf(_) => 0x0070,
             Sample2D(_) => 0x000f,
             Sample2DF16 { dst_pair, .. } => 3u64 << dst_pair,
             SampleDepth => 0x00f0,
@@ -504,6 +542,22 @@ impl MsgKind {
                 | MsgKind::BranchZ { .. }
                 | MsgKind::Jump { .. }
                 | MsgKind::Texc { sr_count: 1.., .. }
+        )
+    }
+
+    /// Whether the varying unit answers. It keeps the position within the
+    /// triangle for each quad. A second load that comes before the first one
+    /// has ended can disturb it: a few pixels in a thousand then get the value
+    /// of a neighbor.
+    fn interpolates(self) -> bool {
+        matches!(
+            self,
+            MsgKind::Interpolate
+                | MsgKind::InterpolateClip(_)
+                | MsgKind::InterpolateFlat(_)
+                | MsgKind::InterpolateInto { .. }
+                | MsgKind::PointCoord
+                | MsgKind::FragCoordInto { .. }
         )
     }
 
@@ -729,22 +783,32 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
             reg_fmt: if signed { 2 } else { 3 },
         }),
         VaryingAddress(i) if i < 16 => Lowered::Msg(MsgKind::VaryingAddress(i)),
+        VaryingAddressOf(r) if is_work_reg(r) => Lowered::Msg(MsgKind::VaryingAddressOf(r)),
         StoreVarying => Lowered::Msg(MsgKind::StoreVarying(4)),
         StoreVaryingN(n) if (1..=4).contains(&n) => Lowered::Msg(MsgKind::StoreVarying(n)),
         StoreIdvsPosition => Lowered::Msg(MsgKind::StoreIdvsPosition),
         Interpolate => Lowered::Msg(MsgKind::Interpolate),
-        InterpolateClip(s) if s < 6 => Lowered::Msg(MsgKind::InterpolateClip(s)),
-        InterpolateFlat(s) if s < 6 => Lowered::Msg(MsgKind::InterpolateFlat(s)),
+        InterpolateClip(s) if s < super::super::MAX_VARYINGS => {
+            Lowered::Msg(MsgKind::InterpolateClip(s))
+        }
+        InterpolateFlat(s) if s < super::super::MAX_VARYINGS => {
+            Lowered::Msg(MsgKind::InterpolateFlat(s))
+        }
         InterpolateInto {
             slot,
             dst_base,
             flat,
-        } if slot < 6 && dst_base <= 56 => Lowered::Msg(MsgKind::InterpolateInto {
-            slot,
-            dst_base,
-            flat,
-        }),
+        } if slot < super::super::MAX_VARYINGS && dst_base <= 56 => {
+            Lowered::Msg(MsgKind::InterpolateInto {
+                slot,
+                dst_base,
+                flat,
+            })
+        }
         PointCoord => Lowered::Msg(MsgKind::PointCoord),
+        FragCoordInto { dst, w } if is_work_reg(dst) => {
+            Lowered::Msg(MsgKind::FragCoordInto { dst, w })
+        }
         Sample2D => Lowered::Msg(MsgKind::Sample2D(0)),
         Sample2DAt(i) if i < 8 => Lowered::Msg(MsgKind::Sample2D(i)),
         Sample2DInto {
@@ -919,7 +983,12 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
             target,
         } if is_work_reg(cond) => Lowered::Msg(MsgKind::BranchZ {
             cond,
-            invert,
+            test: if invert { Test::NotZero } else { Test::Zero },
+            target,
+        }),
+        BranchIfAll { cond, target } if is_work_reg(cond) => Lowered::Msg(MsgKind::BranchZ {
+            cond,
+            test: Test::AllNotZero,
             target,
         }),
         Jump { target } => Lowered::Msg(MsgKind::Jump { target }),
@@ -1210,6 +1279,14 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
                 ops[j].srcs = [a, b, yes, no];
                 ops[j].nsrcs = 4;
             }
+        }
+    }
+
+    // The rest can do without the constant 1.0 if it compares floats.
+    for inst in ops.iter_mut() {
+        if let AluKind::FCompare(cmp @ (FloatCmp::Eq | FloatCmp::Gt | FloatCmp::Ge)) = inst.kind {
+            inst.kind = AluKind::FloatCompare(cmp);
+            inst.nsrcs = 2;
         }
     }
 
@@ -2092,7 +2169,8 @@ fn pack_tuple_bits(
                 MsgKind::Attribute(_)
                 | MsgKind::AttributeInto { .. }
                 | MsgKind::VaryingAddress(_) => &srcs[..2],
-                MsgKind::StoreVarying(_)
+                MsgKind::VaryingAddressOf(_)
+                | MsgKind::StoreVarying(_)
                 | MsgKind::StoreIdvsPosition
                 | MsgKind::Texc { .. }
                 | MsgKind::EmitDepth(_) => &srcs[..3],
@@ -2113,6 +2191,7 @@ fn pack_tuple_bits(
                 | MsgKind::InterpolateClip(_)
                 | MsgKind::InterpolateFlat(_)
                 | MsgKind::InterpolateInto { .. }
+                | MsgKind::FragCoordInto { .. }
                 | MsgKind::PointCoord => &srcs[..0],
             },
         };
@@ -2311,6 +2390,8 @@ fn pack_tuple_bits(
                 AluKind::FCompare(cmp) => {
                     0x2e0000 | ((cmp as u32) << 12) | s0 | (s1 << 3) | (s2 << 6) | (3 << 9)
                 }
+                // FCMP.f32 with 1.0 for true.
+                AluKind::FloatCompare(cmp) => 0x250000 | ((cmp as u32) << 13) | s0 | (s1 << 3),
                 AluKind::FSelect => 0x2e1000 | s0 | (3 << 3) | (s1 << 6) | (s2 << 9),
                 AluKind::FCondSelect(cmp) => {
                     0x2e0000 | ((cmp as u32) << 12) | s0 | (s1 << 3) | (s2 << 6) | (s3 << 9)
@@ -2345,6 +2426,7 @@ fn pack_tuple_bits(
                 AluKind::FAddV2F16 => 0xa0000 | (2 << 9) | (2 << 11) | s0 | (s1 << 3),
                 AluKind::FAbs => cbits | 0x10000 | s0 | (s0 << 3) | (1 << 6) | (1 << 15),
                 AluKind::Move => 0x3d968 | s0,
+                AluKind::FloatCompare(cmp) => 0x34000 | ((cmp as u32) << 6) | s0 | (s1 << 3),
                 AluKind::FMax => cbits | (abs0 << 15) | (abs1 << 6) | s0 | (s1 << 3),
                 AluKind::FMin => cbits | (abs0 << 15) | (abs1 << 6) | 0x10000 | s0 | (s1 << 3),
                 AluKind::IAdd => 0xbc600 | s0 | (s1 << 3),
@@ -2388,6 +2470,10 @@ fn pack_tuple_bits(
                 let s1 = sel_of(srcs[1]);
                 0xc0800 | s0 | (s1 << 3) | (u32::from(idx) << 6)
             }
+            MsgKind::VaryingAddressOf(_) => {
+                let [s0, s1, s2] = [0, 1, 2].map(|i| sel_of(srcs[i]));
+                0xc0c00 | s0 | (s1 << 3) | (s2 << 6)
+            }
             MsgKind::StoreVarying(n) => {
                 let s0 = sel_of(srcs[0]);
                 let s1 = sel_of(srcs[1]);
@@ -2407,6 +2493,7 @@ fn pack_tuple_bits(
                 (if flat { 0x53b03 } else { 0x50304 }) | (u32::from(slot) << 3)
             }
             MsgKind::PointCoord => 0x528a4,
+            MsgKind::FragCoordInto { w, .. } => 0x528a4 | (if w { 2 } else { 3 }) << 3,
             MsgKind::Sample2D(idx) => {
                 let s0 = sel_of(srcs[0]);
                 let s1 = sel_of(srcs[1]);
@@ -2494,9 +2581,14 @@ fn pack_tuple_bits(
                 let s0 = sel_of(srcs[0]); // r60 coverage
                 0xca960 | s0
             }
-            MsgKind::BranchZ { invert, .. } => {
+            MsgKind::BranchZ { test, .. } => {
                 let s0 = sel_of(srcs[0]);
-                (if invert { 0x6f800 } else { 0x6f808 }) | s0 | (5 << 6)
+                let operation = match test {
+                    Test::Zero => 0x6f808,
+                    Test::NotZero => 0x6f800,
+                    Test::AllNotZero => 0x6f638,
+                };
+                operation | s0 | (5 << 6)
             }
             MsgKind::Jump { .. } => 0x6fe34 | (5 << 6),
         },
@@ -2835,10 +2927,17 @@ fn hoist_private_loads(clauses: &mut [Clause]) {
         else {
             continue;
         };
+        if !clauses[i].labels.is_empty() {
+            continue;
+        }
         let mut start = i;
         while start > i.saturating_sub(4) {
             let prev = &clauses[start - 1];
-            if prev.msg.is_some() || (prev.sync_reads | prev.sync_writes) & (1 << reg) != 0 {
+            // Another path can come in at a label.
+            if !prev.labels.is_empty()
+                || prev.msg.is_some()
+                || (prev.sync_reads | prev.sync_writes) & (1 << reg) != 0
+            {
                 break;
             }
             start -= 1;
@@ -3052,6 +3151,14 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
             ],
             FauUse::None,
         ),
+        MsgKind::VaryingAddressOf(r) => (
+            [
+                ResolvedSrc::Reg(61),
+                ResolvedSrc::Reg(62),
+                ResolvedSrc::Reg(r),
+            ],
+            FauUse::None,
+        ),
         MsgKind::StoreVarying(_) => (
             [
                 ResolvedSrc::Reg(4),
@@ -3072,6 +3179,7 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
         | MsgKind::InterpolateClip(_)
         | MsgKind::InterpolateFlat(_)
         | MsgKind::InterpolateInto { .. }
+        | MsgKind::FragCoordInto { .. }
         | MsgKind::PointCoord => ([ResolvedSrc::Reg(0); 3], FauUse::Special(0)),
         MsgKind::Sample2D(_) | MsgKind::SampleDepth => (
             [
@@ -3205,6 +3313,85 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
         phys_wr: [None, wr],
         alu_ids: [None, None],
     })
+}
+
+/// The last tuple of a clause with a branch in its free ADD slot, and the
+/// constants of the clause. The distance is the upper half of a constant whose
+/// lower half can serve the instruction in the FMA slot. The branch can read
+/// what that one computes.
+fn branch_beside(
+    clause: &Clause,
+    ops: &[AluInst],
+    msg: MsgKind,
+    is_dead_beyond: &impl Fn(usize, Option<usize>) -> bool,
+) -> Option<(ScheduledTuple, ConstPool)> {
+    let n = clause.tuples.len();
+    let mut tuple = *clause.tuples.last()?;
+    let id = tuple.alu_ids[0].filter(|_| tuple.add.is_none())?;
+    let start = usize::from(ec0_packed(n));
+    let mut consts = clause.consts.clone();
+    let aligned = |k: usize| k >= start && (k - start).is_multiple_of(2);
+    let slot = match tuple.fau {
+        FauUse::None => {
+            let used = consts.slots.len().saturating_sub(start);
+            start + used.next_multiple_of(2)
+        }
+        FauUse::ConstSlot(k) => {
+            let (low, high) = consts.slots[k];
+            let shared = clause.tuples[..n - 1].iter().any(|t| t.fau == tuple.fau);
+            if high.is_some() || k + 1 != consts.slots.len() || (shared && !aligned(k)) {
+                return None;
+            }
+            let to = if aligned(k) { k } else { k + 1 };
+            consts.slots.truncate(k);
+            consts.slots.resize(to, (0, Some(0)));
+            consts.slots.push((low, None));
+            tuple.fau = FauUse::ConstSlot(to);
+            to
+        }
+        _ => return None,
+    };
+    if slot >= max_const_slots(n) || slot + 1 >= 6 {
+        return None;
+    }
+    consts
+        .slots
+        .resize(slot.max(consts.slots.len()), (0, Some(0)));
+    match consts.slots.get_mut(slot) {
+        Some((_, high)) => *high = Some(0),
+        None => consts.slots.push((0, Some(0))),
+    }
+
+    let before = (n >= 2).then(|| &clause.tuples[n - 2]);
+    let logical = before.map_or([None; 2], |t| t.logical_wr);
+    let branch = build_msg_tuple(msg, logical)?;
+    let Some(SlotOp::Msg(_, mut srcs)) = branch.add else {
+        return None;
+    };
+    if let MsgKind::BranchZ { cond, .. } = msg
+        && ops[id].dst == cond
+    {
+        // The result of the same tuple.
+        srcs[0] = ResolvedSrc::Sel(3);
+        if is_dead_beyond(id, None) {
+            tuple.phys_wr[0] = None;
+        }
+    }
+    tuple.add = Some(SlotOp::Msg(msg, srcs));
+    tuple.fau = FauUse::ConstSlot(slot);
+    let byte = |fau: FauUse| match fau {
+        FauUse::None | FauUse::Zero => 0,
+        FauUse::Uniform(p) => 0x80 + p,
+        FauUse::ConstSlot(k) => CONST_FAU_BASE[k],
+        FauUse::Special(v) => v,
+    };
+    let written = before.map_or(tuple.phys_wr, |t| t.phys_wr);
+    pack_tuple_bits(&tuple, written, n == 1, byte(tuple.fau))?;
+    if n > 1 {
+        let first = &clause.tuples[0];
+        pack_tuple_bits(first, tuple.phys_wr, true, byte(first.fau))?;
+    }
+    Some((tuple, consts))
 }
 
 fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error> {
@@ -3835,6 +4022,14 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                     }
                 }
             }
+            if is_branch && let Some(tuple) = branch_beside(&cur, ops, msg, &is_dead_beyond) {
+                let (tuple, consts) = tuple;
+                *cur.tuples.last_mut().unwrap() = tuple;
+                cur.consts = consts;
+                cur.msg = Some(msg);
+                cur.sync_reads |= msg.read_mask();
+                attached = true;
+            }
             // Clause 0 ATEST propagates wait(6) through RSD Renderer Properties (`wait_6`).
             let can_attach = !attached
                 && (!msg.standalone() || (is_branch && !cur.tuples.is_empty()))
@@ -4069,7 +4264,17 @@ fn break_anti_deps_in_block(b: &mut Block, pending_async_w: u64) {
     };
     compute_la(&b.alu, b.live_out, &mut live_after);
 
+    // The last instruction before `i` that reads or writes each register.
+    let mut touched = [None; 64];
     for i in 0..m {
+        if i != 0 {
+            let before = &b.alu[i - 1];
+            let mut mask = before.reg_mask() | 1u64 << before.dst;
+            while mask != 0 {
+                touched[mask.trailing_zeros() as usize] = Some(i - 1);
+                mask &= mask - 1;
+            }
+        }
         let d = b.alu[i].dst;
         let d_bit = 1u64 << d;
         // Find the next redefinition of `d` in this block.
@@ -4079,9 +4284,7 @@ fn break_anti_deps_in_block(b: &mut Block, pending_async_w: u64) {
         }
         // Only rename if there is a WAR/WAW barrier before `i`, or `d` collides with
         // `tail_async_w` (which prevents `i`'s consumer from co-issuing with `tail`).
-        let cur_barrier = (0..i)
-            .rev()
-            .find(|&p| b.alu[p].dst == d || (b.alu[p].reg_mask() & d_bit) != 0);
+        let cur_barrier = touched[usize::from(d)];
         let hits_tail_w = (tail_async_w & d_bit) != 0;
         if cur_barrier.is_none() && !hits_tail_w {
             continue;
@@ -4116,10 +4319,7 @@ fn break_anti_deps_in_block(b: &mut Block, pending_async_w: u64) {
         while cands != 0 {
             let r = cands.trailing_zeros() as u8;
             cands &= cands - 1;
-            let r_bit = 1u64 << r;
-            let cand_barrier = (0..i)
-                .rev()
-                .find(|&p| b.alu[p].dst == r || (b.alu[p].reg_mask() & r_bit) != 0);
+            let cand_barrier = touched[usize::from(r)];
             let improves = if hits_tail_w {
                 cand_barrier <= cur_barrier
             } else {
@@ -4650,11 +4850,9 @@ pub fn encode(
         });
     }
 
-    // Store-before-fill is a straight-line property here. Do not accept a
-    // conditional definition without dominance and per-path slot tracking.
-    if !initialized.is_empty() && (!is_fragment || has_cfg) {
-        return Err(Error::InvalidScratch);
-    }
+    // Every fill has a store in front of it. Whether all paths take one is up to
+    // the register allocation: after a jump over a block, a fill of what the
+    // block has computed may find anything.
     let tls_per_thread = initialized.len() as u32 * 4;
 
     // 1b. Promote an entry smooth `Interpolate` (varying 0 -> r8..r11) or
@@ -4682,7 +4880,11 @@ pub fn encode(
     if let Some(var_base) = entry_var_base {
         let mut used = 0u8;
         let mut written = 0u8;
+        // A register that one path writes can hold the varying in another one,
+        // so that only writes in front of all branches count.
+        let mut straight = true;
         'scan: for b in &blocks[1..] {
+            straight &= b.labels.is_empty();
             for inst in &b.alu {
                 for &s in inst.srcs() {
                     if let Src::Reg(r) = s
@@ -4695,7 +4897,7 @@ pub fn encode(
                         }
                     }
                 }
-                if inst.dst >= var_base && inst.dst < var_base + 4 {
+                if straight && inst.dst >= var_base && inst.dst < var_base + 4 {
                     written |= 1u8 << (inst.dst - var_base);
                 }
             }
@@ -4709,13 +4911,14 @@ pub fn encode(
                 }
                 let wmask = tail.async_write_mask() | tail.reg_write().map_or(0, |r| 1u64 << r);
                 for k in 0..4u8 {
-                    if (wmask & (1u64 << (var_base + k))) != 0 {
+                    if straight && (wmask & (1u64 << (var_base + k))) != 0 {
                         written |= 1u8 << k;
                     }
                 }
-                if matches!(tail, MsgKind::Blend(_) | MsgKind::BlendF16(_)) {
+                if straight && matches!(tail, MsgKind::Blend(_) | MsgKind::BlendF16(_)) {
                     break 'scan;
                 }
+                straight &= !matches!(tail, MsgKind::BranchZ { .. } | MsgKind::Jump { .. });
             }
         }
         let comps = if used != 0 {
@@ -4921,6 +5124,7 @@ pub fn encode(
     let mut pending_w = [0u64; 6];
     let mut pending_r = [0u64; 6];
     let mut pending_tl = [None; 6];
+    let mut last_varying = None;
     let mut next_slot = 0usize;
 
     for (ci, c) in clauses.iter().enumerate() {
@@ -4942,7 +5146,10 @@ pub fn encode(
             } else {
                 pending_r[s] & writes != 0
             };
-            if (pending_w[s] & (reads | writes)) != 0 || hazard {
+            let varying = last_varying == Some(s)
+                && pending_w[s] != 0
+                && c.msg.is_some_and(MsgKind::interpolates);
+            if (pending_w[s] & (reads | writes)) != 0 || hazard || varying {
                 wmask |= 1 << s;
                 pending_w[s] = 0;
                 pending_r[s] = 0;
@@ -5013,6 +5220,11 @@ pub fn encode(
                         pending_tl[slot] = Some(offset);
                     }
                     pending_r[slot] = msg.async_read_mask();
+                    if msg.interpolates() {
+                        last_varying = Some(slot);
+                    } else if last_varying == Some(slot) {
+                        last_varying = None;
+                    }
                 }
             }
         }
@@ -5030,6 +5242,7 @@ pub fn encode(
                     dmask |= 1 << s;
                     pending_w[s] = 0;
                     pending_r[s] = 0;
+                    pending_tl[s] = None;
                 }
             }
             drain_after[ci] = dmask;
@@ -5148,7 +5361,9 @@ pub fn encode(
             let bytes = (clause_byte_off[target_ci] as i32) - (clause_byte_off[ci] as i32);
             let raw = (bytes as u32) & !0xF000_0000;
             // Format 12 constant pair with M1 = 4 (`A1 = 4`, `B1 = 0`): E0.hi is PC-relative.
-            const_words[bs] = (u64::from(raw) << 32) | (4u64 << 60);
+            // E0.lo is a constant like any other.
+            const_words[bs] =
+                (u64::from(raw) << 32) | (4u64 << 60) | u64::from(c.consts.slots[bs].0);
             const_words[bs + 1] = 0;
             const_count = const_count.max(bs + 1);
             Some(bs)
@@ -5161,7 +5376,7 @@ pub fn encode(
             let fau_byte = if i + 1 == n
                 && let Some(bs) = branch_slot
             {
-                CONST_FAU_BASE[bs]
+                CONST_FAU_BASE[bs] | ((const_words[bs] & 0xf) as u8)
             } else {
                 match c.tuples[i].fau {
                     FauUse::None | FauUse::Zero => 0,
@@ -5252,6 +5467,47 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_shares_the_tuple_of_its_comparison() {
+        use GraphicsOp::*;
+        let block = [
+            BranchIfZero {
+                cond: 1,
+                invert: false,
+                target: 0,
+            },
+            Move { dst: 0, src: 2 },
+            Label(0),
+            AlphaTest,
+            Blend,
+        ];
+        let compare = |op| ArithmeticLiteral {
+            dst: 1,
+            op,
+            src: 60,
+            bits: 0x3e99_999a,
+        };
+        let encoded = |first: &[GraphicsOp]| {
+            let ops: Vec<_> = first.iter().chain(&block).copied().collect();
+            let mut code = Vec::new();
+            let found = encode(&ops, true, &mut code).unwrap().unwrap();
+            (found.tuples, found.clauses, code)
+        };
+        let alone = encoded(&[]);
+        let float = encoded(&[compare(Alu::FCompare(FloatCmp::Gt, 0, 60))]);
+        assert_eq!((float.0, float.1), (alone.0, alone.1));
+        // One 64-bit constant has the number to compare with, without its last
+        // four bits, and the distance.
+        let word =
+            |code: &[u8], at: usize| u128::from_le_bytes(code[at..][..16].try_into().unwrap());
+        let constant = word(&float.2, 16) >> 8 & ((1 << 60) - 1);
+        assert_eq!(constant as u32 & 0x0fff_ffff, 0x3e99_999a >> 4);
+        assert_eq!(constant >> 56, 4, "relative to the clause");
+        // An integer comparison needs a constant for 1.0 in its place.
+        let whole = encoded(&[compare(Alu::FCompare(FloatCmp::SGt, 0, 60))]);
+        assert_eq!(whole.0, alone.0 + 1);
+    }
+
+    #[test]
     fn scalar_spills_match_v7_private_memory_clauses() {
         use GraphicsOp::*;
         let scratch = |reg, store| ThreadLocal {
@@ -5328,6 +5584,48 @@ mod tests {
     }
 
     #[test]
+    fn each_varying_waits_for_the_one_before() {
+        use GraphicsOp::*;
+        let load = |slot: u8| InterpolateInto {
+            slot,
+            dst_base: 44 + 4 * slot,
+            flat: slot == 3,
+        };
+        let sample = |dst_base, u| Sample2DInto {
+            unit: 0,
+            dst_base,
+            uv: [u, u + 1],
+            skip: false,
+        };
+        let ops = [
+            load(1),
+            load(2),
+            load(3),
+            sample(4, 48),
+            sample(0, 52),
+            AlphaTest,
+            Blend,
+        ];
+        let mut code = Vec::new();
+        encode(&ops, true, &mut code).unwrap().unwrap();
+        let header = |i: usize| {
+            let bytes = &code[16 * i..16 * i + 16];
+            u128::from_le_bytes(bytes.try_into().unwrap()) >> 83
+        };
+        let slot = |i| (header(i) >> 32) & 7;
+        let kind = |i| (header(i) >> 35) & 31;
+        // A clause has the slots that the next one waits for.
+        let wait = |i| (header(i) >> 24) & 63;
+        assert_eq!([0, 1, 2, 3, 4].map(kind), [1, 1, 1, 3, 3]);
+        assert_eq!(wait(0), 1 << slot(0));
+        assert_eq!(wait(1), 1 << slot(1));
+        // The lookups take what is there by now, and do not wait.
+        assert_eq!([wait(2), wait(3)], [0, 0]);
+        assert_ne!(slot(3), slot(2));
+        assert_ne!(wait(4) & 1 << slot(4), 0);
+    }
+
+    #[test]
     fn early_fill_preserves_all_register_and_message_order() {
         let mut load = Clause::new();
         load.msg = Some(MsgKind::ThreadLocal {
@@ -5362,7 +5660,130 @@ mod tests {
     }
 
     #[test]
-    fn reject_cross_path_uninitialized_and_invalid_tls_accesses() {
+    fn a_fill_stays_behind_a_label() {
+        let clause = |label: Option<u16>, writes: u64, load: bool| {
+            let mut c = Clause::new();
+            c.labels.extend(label);
+            c.sync_writes = writes;
+            c.msg = load.then_some(MsgKind::ThreadLocal {
+                reg: 7,
+                offset: 0,
+                store: false,
+            });
+            c
+        };
+        let place = |mut clauses: [Clause; 3]| {
+            hoist_private_loads(&mut clauses);
+            clauses.iter().position(|c| c.msg.is_some())
+        };
+        let other = |label| clause(label, 1 << 8, false);
+        // Another path comes in at the label, and would miss the fill.
+        assert_eq!(
+            place([other(None), other(None), clause(None, 0, true)]),
+            Some(0)
+        );
+        assert_eq!(
+            place([other(None), other(Some(1)), clause(None, 0, true)]),
+            Some(2)
+        );
+        assert_eq!(
+            place([other(None), other(None), clause(Some(1), 0, true)]),
+            Some(2)
+        );
+
+        // Both stages can have branches and private memory together.
+        use GraphicsOp::*;
+        let private = |reg, store| ThreadLocal {
+            reg,
+            offset: 4,
+            store,
+        };
+        let double = |dst: u8, src: u8| Arithmetic {
+            dst,
+            op: Alu::FAdd(src, src),
+        };
+        let mut ops = vec![
+            Literal { dst: 5, bits: 0 },
+            private(5, true),
+            BranchIfZero {
+                cond: 5,
+                invert: false,
+                target: 1,
+            },
+            double(5, 5),
+            Label(1),
+            private(6, false),
+            double(0, 6),
+            double(1, 6),
+            double(2, 6),
+            double(3, 6),
+        ];
+        for (fragment, end) in [
+            (true, vec![AlphaTest, Blend]),
+            (false, vec![VaryingAddress(0), StoreVarying]),
+        ] {
+            let count = ops.len();
+            ops.extend(end);
+            let encoded = encode(&ops, fragment, &mut Vec::new()).unwrap().unwrap();
+            assert_eq!(encoded.tls_per_thread, 8);
+            ops.truncate(count);
+        }
+    }
+
+    #[test]
+    fn the_depth_of_a_pixel_comes_from_the_depth_unit() {
+        let kind = |w| MsgKind::FragCoordInto { dst: 2, w }.message_type();
+        assert_eq!(kind(true), MsgKind::PointCoord.message_type());
+        assert_eq!(kind(false), MsgKind::EmitDepth(0).message_type());
+    }
+
+    #[test]
+    fn components_that_any_path_reads_are_loaded_early() {
+        use GraphicsOp::*;
+        let load = InterpolateInto {
+            slot: 0,
+            dst_base: 0,
+            flat: false,
+        };
+        let sample = |uv: [u8; 2]| Sample2DInto {
+            unit: 0,
+            dst_base: 0,
+            uv,
+            skip: false,
+        };
+        let color = |ops: &mut Vec<GraphicsOp>| {
+            ops.extend((0..4).map(|dst| Literal { dst, bits: 0 }));
+        };
+        let end = [AlphaTest, BlendTarget(0)];
+        let components = |ops: &[GraphicsOp]| {
+            let code = encode(ops, true, &mut Vec::new());
+            code.unwrap().unwrap().ld_var_preload
+        };
+        // One path fills the registers, and the other one reads them.
+        let mut ops = vec![
+            load,
+            Arithmetic {
+                dst: 58,
+                op: Alu::FAdd(0, 1),
+            },
+            BranchIfZero {
+                cond: 58,
+                invert: false,
+                target: 1,
+            },
+        ];
+        color(&mut ops);
+        ops.extend([Jump { target: 0 }, Label(1), sample([2, 3]), Label(0)]);
+        ops.extend(end);
+        assert_eq!(components(&ops), Some(4));
+        // Without a branch the values are gone.
+        let mut ops = vec![load, sample([0, 1]), sample([2, 3])];
+        ops.extend(end);
+        assert_eq!(components(&ops), Some(2));
+    }
+
+    #[test]
+    fn reject_uninitialized_and_invalid_tls_accesses() {
         use GraphicsOp::*;
         let store = ThreadLocal {
             reg: 5,
@@ -5377,7 +5798,6 @@ mod tests {
         let mut code = Vec::new();
         for ops in [
             vec![load, store],
-            vec![store, Label(2), load],
             vec![
                 store,
                 ThreadLocal {
@@ -5392,10 +5812,6 @@ mod tests {
                 Err(Error::InvalidScratch)
             ));
         }
-        assert!(matches!(
-            encode(&[store, load], false, &mut code),
-            Err(Error::InvalidScratch)
-        ));
         assert!(
             lower_op(ThreadLocal {
                 reg: 60,

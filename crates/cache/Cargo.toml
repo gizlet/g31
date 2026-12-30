@@ -1,0 +1,9 @@
+[package]
+name = "g31-cache"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+libc.workspace = true
+sha2 = "0.10"

@@ -3,6 +3,7 @@
 //! unique CPU store, but never an in-flight or externally owned generation.
 mod blocks;
 mod buffer;
+mod convert;
 pub(super) mod image;
 pub(super) use buffer::{TexelCache, capture_texels, texel_extent};
 pub(super) mod copy;
@@ -15,7 +16,10 @@ mod sampler;
 mod srgb;
 pub(super) mod texels;
 use super::framebuffer::{Plane, synchronize};
-use super::{dispatch::current, objects::*};
+use super::{
+    dispatch::{current, within},
+    objects::*,
+};
 use crate::interop::{self, Image};
 use g31_linux::{Device, Filter, SampledImage, Sampler, SamplerParams, Wrap};
 use parameter::Params;
@@ -38,6 +42,8 @@ const TEXTURE_CUBE_MAP_NEGATIVE_Z: u32 = 0x851a;
 const TEXTURE_2D_ARRAY: u32 = 0x8c1a;
 const TEXTURE_3D: u32 = 0x806f;
 const MAX_3D: i32 = 2048;
+/// Of an array.
+pub(super) const MAX_LAYERS: i32 = 15;
 pub(super) const UNIT0: u32 = 0x84c0;
 pub(super) const UNITS: usize = 32;
 const RGBA: u32 = 0x1908;
@@ -75,6 +81,18 @@ const LUMINANCE: u32 = 0x1909;
 const LUMINANCE_ALPHA: u32 = 0x190a;
 pub(super) const RGB: u32 = 0x1907;
 const BGRA: u32 = 0x80e1;
+const BGRA8: u32 = 0x93a1;
+
+/// The format that stands for the one that an application asks for. Textures
+/// and renderbuffers keep red first. The order of `GL_EXT_texture_format_BGRA8888`
+/// matters only for pixels on their way in and out.
+pub(super) fn kept_as(client: Client, internal: u32) -> u32 {
+    match internal {
+        BGRA if client == Client::Es => RGBA,
+        BGRA8 if client == Client::Es => RGBA8,
+        _ => internal,
+    }
+}
 const RED: u32 = 0x1903;
 const RG: u32 = 0x8227;
 const U8: u32 = 0x1401;
@@ -139,17 +157,28 @@ impl Pixels {
             drain_retired();
             reserve().map_err(|_| OUT_OF_MEMORY)?;
         }
-        let mut bytes = Vec::new();
-        if bytes.try_reserve_exact(len).is_err() {
+        let Some(bytes) = super::untouched(len) else {
             budget.fetch_sub(len, Ordering::AcqRel);
             return Err(OUT_OF_MEMORY);
-        }
-        bytes.resize(len, 0);
+        };
         Ok(Self {
             budget: budget.clone(),
             bytes,
             written: true,
         })
+    }
+    /// What a level without alpha has before something is written to it.
+    fn make_opaque(&mut self, internal: u32) {
+        if native_bpp(internal).is_none()
+            && word_type(internal).is_none()
+            && !is_depth_format(internal)
+            && components(internal) < 4
+            && !matches!(internal, ALPHA | LUMINANCE_ALPHA)
+        {
+            for pixel in self.bytes.as_chunks_mut::<4>().0 {
+                pixel[3] = 255;
+            }
+        }
     }
 }
 impl Drop for Pixels {
@@ -233,6 +262,11 @@ impl Level {
                     R8 | RG8 | RGB | RGB8 | RGB565 | SRGB8_ALPHA8 | RG16F | RGBA16F
                 )
                 || matches!(self.source, Source::External(_)))
+    }
+    /// Whether the driver can draw into it. That includes formats which no
+    /// framebuffer takes.
+    fn drawable(&self) -> bool {
+        self.renderable() || legacy_color(self.internal)
     }
 }
 // Storage determines the signedness of host uploads and readbacks.
@@ -335,6 +369,18 @@ pub(super) fn canonical_depth_format(internal: u32) -> u32 {
 fn legacy_color(format: u32) -> bool {
     matches!(format, ALPHA | LUMINANCE | LUMINANCE_ALPHA)
 }
+/// Where a level stored as `internal` takes its channels from when colors are
+/// copied into it. The old formats of ES are kept as shaders see them.
+pub(super) fn copied_channels(internal: u32) -> [u8; 4] {
+    const ZERO: u8 = 4;
+    const ONE: u8 = 5;
+    match internal {
+        ALPHA => [ZERO, ZERO, ZERO, 3],
+        LUMINANCE => [0, 0, 0, ONE],
+        LUMINANCE_ALPHA => [0, 0, 0, 3],
+        _ => [0, 1, 2, 3],
+    }
+}
 fn components(format: u32) -> u32 {
     match format {
         ALPHA | LUMINANCE | RED | R8 | R8_SNORM | R16F | R32F | R32I | R32UI => 1,
@@ -347,16 +393,7 @@ fn components(format: u32) -> u32 {
 fn blank(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Pixels> {
     let mut pixels = Pixels::level(budget, size, internal)?;
     pixels.written = false;
-    if native_bpp(internal).is_none()
-        && word_type(internal).is_none()
-        && !is_depth_format(internal)
-        && components(internal) < 4
-        && !matches!(internal, ALPHA | LUMINANCE_ALPHA)
-    {
-        for pixel in pixels.bytes.as_chunks_mut::<4>().0 {
-            pixel[3] = 255;
-        }
-    }
+    pixels.make_opaque(internal);
     Ok(pixels)
 }
 #[derive(Clone)]
@@ -370,6 +407,13 @@ pub(super) struct SampleInner {
     sampler: Sampler,
     params: SamplerParams,
     cached_host: Option<std::sync::OnceLock<(u64, blocks::gpu::View<SampledImage>)>>,
+}
+impl Sample {
+    /// The same for samples that nothing has changed in between.
+    #[inline]
+    pub(super) fn address(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
 }
 impl std::ops::Deref for Sample {
     type Target = SampleInner;
@@ -403,32 +447,35 @@ pub(super) enum Others {
 /// Hold a shared source through submission and the terminal fragment wait.
 /// A descriptor cache entry itself must not keep a permanent read lease.
 pub(super) struct Prepared {
+    /// Released before the image, whose memory can then be used again.
+    _read: Option<g31_linux::ImageRead>,
     pub(super) image: SampledImage,
-    _read: [Option<g31_linux::ImageRead>; 8],
-    _charge: [Option<Arc<blocks::gpu::Charge>>; 8],
+    _charge: Option<Arc<blocks::gpu::Charge>>,
+    /// What keeps the other images of the draw.
+    _others: Vec<Prepared>,
 }
 impl Prepared {
     pub(super) fn clone_host(&self) -> Option<Self> {
-        if self._read.iter().any(Option::is_some) {
+        if self._read.is_some() || !self._others.is_empty() {
             return None;
         }
         Some(Self {
             image: self.image.clone(),
-            _read: std::array::from_fn(|_| None),
+            _read: None,
             _charge: self._charge.clone(),
+            _others: Vec::new(),
         })
     }
-
-    /// Share the prepared GPU descriptor with a second draw in the same pass.
-    /// The original `Prepared` entry retains all `ImageRead` pins for the pass.
-    pub(super) fn clone_in_pass(&self) -> Self {
-        Self {
-            image: self.image.clone(),
-            _read: std::array::from_fn(|_| None),
-            _charge: self._charge.clone(),
-        }
-    }
 }
+/// Colors that host levels keep as RGBA8.
+fn tileable(internal: u32) -> bool {
+    legacy_color(internal)
+        || matches!(
+            internal,
+            RGBA | RGBA8 | RGBA4 | RGB5_A1 | R8 | RG8 | RGB | RGB8 | RGB565 | SRGB8 | SRGB8_ALPHA8
+        )
+}
+
 impl SampleInner {
     // A materialized external image can also look like an owned level.
     // Compare each Arc with the original texture while still holding its
@@ -440,10 +487,8 @@ impl SampleInner {
         mips.first == 0
             && mips.levels.len() == levels_for(self.level.size)
             && mips.levels.iter().enumerate().all(|(i, l)| {
-                matches!(
-                    l.internal,
-                    RGBA | RGBA8 | R8 | RG8 | RGB | RGB8 | SRGB8 | SRGB8_ALPHA8
-                ) && l.srgb() == self.level.srgb()
+                tileable(l.internal)
+                    && l.srgb() == self.level.srgb()
                     && matches!(l.source, Source::Owned(_))
                     && texture
                         .at(i)
@@ -452,7 +497,8 @@ impl SampleInner {
     }
 
     fn owned_utiled(&self, texture: &Texture) -> bool {
-        if texture.sub_updates >= 2 {
+        // Small forms of a texture have no room for the color of a border.
+        if texture.sub_updates >= 2 || self.sampler.wrap.contains(&g31_linux::Wrap::Border) {
             return false;
         }
         if self.owned_pyramid(texture) {
@@ -461,10 +507,7 @@ impl SampleInner {
         self.chain.is_none()
             && self.level.size[0] >= 32
             && self.level.size[1] >= 32
-            && matches!(
-                self.level.internal,
-                RGBA | RGBA8 | R8 | RG8 | RGB | RGB8 | SRGB8 | SRGB8_ALPHA8
-            )
+            && tileable(self.level.internal)
             && matches!(self.level.source, Source::Owned(_))
             && texture
                 .at(0)
@@ -475,6 +518,15 @@ impl Sample {
     #[inline]
     fn from_inner(inner: SampleInner) -> Self {
         Self(Arc::new(inner))
+    }
+    /// The same level with its channels in another order.
+    pub(super) fn swizzled(self, swizzle: [u8; 4]) -> Self {
+        if self.params.swizzle == swizzle {
+            return self;
+        }
+        let mut inner = plain_sample(self.level.clone(), false);
+        inner.params.swizzle = swizzle;
+        Self::from_inner(inner)
     }
     #[inline]
     pub(super) fn same_single_key(&self, other: &Self) -> bool {
@@ -496,6 +548,12 @@ impl Sample {
     }
     pub(super) fn same_host_key(&self, other: &Self) -> bool {
         self.same_single_key(other) && self.host_snapshot()
+    }
+    /// Width, height, and depth or layers.
+    pub(super) fn size(&self) -> [u32; 3] {
+        let [width, height] = self.level.size;
+        let layers = self.array.as_ref().map_or(1, |a| a.layers.len());
+        [width, height, layers as u32]
     }
     /// The plane of a depth texture that passes have rendered to.
     #[inline]
@@ -520,10 +578,8 @@ impl Sample {
             let Source::Owned(p) = &l.source else {
                 return Err(invalid.into());
             };
-            if !matches!(
-                l.internal,
-                RGBA | RGBA8 | R8 | RG8 | RGB | RGB8 | SRGB8 | SRGB8_ALPHA8
-            ) || l.srgb() != srgb
+            if !tileable(l.internal)
+                || l.srgb() != srgb
                 || l.size != mip_extent(self.level.size, i)
                 || !Arc::ptr_eq(&p.budget, &base.budget)
             {
@@ -531,7 +587,12 @@ impl Sample {
             }
             sources[i] = &p.bytes;
         }
-        let bytes = g31_linux::utiled_texture_bytes(self.level.size, levels.len())?;
+        let packing = if srgb {
+            g31_linux::Packing::RGBA8
+        } else {
+            g31_linux::Packing::smallest(&sources[..levels.len()])
+        };
+        let bytes = g31_linux::utiled_texture_bytes(self.level.size, levels.len(), packing)?;
         let charge = match g31_linux::TextureCharge::reserve(
             &base.budget,
             MAX_STORAGE,
@@ -550,9 +611,10 @@ impl Sample {
             }
             Err(e) => return Err(e),
         };
-        let image = device.upload_utiled_rgba8_srgb(
+        let image = device.upload_utiled(
             self.level.size,
             &sources[..levels.len()],
+            packing,
             self.sampler,
             self.params,
             srgb,
@@ -572,6 +634,11 @@ impl Sample {
                     .iter()
                     .all(|level| level.source.buffer().is_none())
             })
+    }
+
+    fn uses(&self, level: &Arc<Level>) -> bool {
+        let chain = self.chain.iter().flat_map(|mips| &mips.levels);
+        chain.chain([&self.level]).any(|l| Arc::ptr_eq(l, level))
     }
 
     pub(super) fn gpu_reservation(&self) -> Option<u64> {
@@ -621,8 +688,9 @@ impl Sample {
         let view = self.descriptor(device)?;
         Ok(Prepared {
             image: view.image,
-            _read: [pin, None, None, None, None, None, None, None],
-            _charge: [view.charge, None, None, None, None, None, None, None],
+            _read: pin,
+            _charge: view.charge,
+            _others: Vec::new(),
         })
     }
 
@@ -646,8 +714,6 @@ impl Sample {
         }
         if preps.len() == 1 {
             first.image = device.sample_pair(&first.image, &preps[0].image)?;
-            first._read[1] = preps[0]._read[0].take();
-            first._charge[1] = preps[0]._charge[0].take();
         } else {
             let mut refs: Vec<&SampledImage> = Vec::with_capacity(1 + preps.len());
             refs.push(&first.image);
@@ -655,13 +721,8 @@ impl Sample {
                 refs.push(&p.image);
             }
             first.image = device.sample_multi(&refs)?;
-            for (i, p) in preps.iter_mut().enumerate() {
-                if i + 1 < 8 {
-                    first._read[i + 1] = p._read[0].take();
-                    first._charge[i + 1] = p._charge[0].take();
-                }
-            }
         }
+        first._others = preps;
         Ok(first)
     }
 
@@ -1044,6 +1105,19 @@ impl<T: Clone, P> Cache<T, P> {
         Ok(view)
     }
 }
+impl Cache {
+    fn images(&self) -> Vec<&SampledImage> {
+        let views = self.views.iter().flatten();
+        views.map(|(_, _, view)| &view.image).collect()
+    }
+    /// Write a part of the level again, whose texels are all in `texels`. False
+    /// if draws need another image for that.
+    fn change(&mut self, texels: &[u8], at: [u32; 2], size: [u32; 2]) -> bool {
+        self.load_plane = None;
+        let images = self.images();
+        SampledImage::change_utiled(&images, texels, at, size).is_ok_and(|done| done)
+    }
+}
 #[derive(Default)]
 pub(super) struct Texture {
     name: u32,
@@ -1070,6 +1144,8 @@ pub(super) struct Texture {
     array_layers: Option<Arc<ArrayLayers>>,
     immutable: bool,
     sub_updates: u32,
+    /// When a change of the texture had to wait for the GPU.
+    waited: Option<std::time::Instant>,
     cached_sample: Option<(sampler::Sampling, [u8; 4], usize, usize, bool, Sample)>,
 }
 /// The images of a cube map in the order of their targets. Each is a 2D texture
@@ -1623,11 +1699,12 @@ pub(super) fn copy_src_rgba8(slot: &Slot, level: i32) -> Option<([u32; 2], Optio
     Some((size, sample))
 }
 /// Single-lock inspection for the RGBA8 `glCopyTexSubImage2D` destination:
-/// validates format and returns `(size, is_local_target, has_gpu_storage)`.
-pub(super) fn copy_dst_rgba8(slot: &Slot, level: i32) -> Option<([u32; 2], bool, bool)> {
+/// validates the format and returns `(size, is_local_target, has_gpu_storage,
+/// format)`. The old formats of ES are stored as RGBA8 as well.
+pub(super) fn copy_dst_rgba8(slot: &Slot, level: i32) -> Option<([u32; 2], bool, bool, u32)> {
     let tex = lock(slot);
     let image = tex.at(level as usize)?;
-    if !matches!(image.internal, RGBA | RGBA8) {
+    if !matches!(image.internal, RGBA | RGBA8) && !legacy_color(image.internal) {
         return None;
     }
     let local = matches!(image.source, Source::Owned(_) | Source::Rendered(_));
@@ -1637,7 +1714,7 @@ pub(super) fn copy_dst_rgba8(slot: &Slot, level: i32) -> Option<([u32; 2], bool,
             .iter()
             .chain(tex.higher.iter().flatten())
             .any(|v| v.source.buffer().is_some());
-    Some((image.size, local, has_gpu))
+    Some((image.size, local, has_gpu, image.internal))
 }
 pub(super) fn dimensions(slot: &Slot, level: i32) -> Option<[u32; 2]> {
     let tex = lock(slot);
@@ -1752,7 +1829,7 @@ pub(super) fn blit_sample(
         Source::Owned(_) => true,
         Source::External(_) | Source::Blocks(_) => false,
     };
-    if !local || !image.renderable() {
+    if !local || !image.drawable() {
         return None;
     }
     let mut inner = plain_sample(image, linear);
@@ -1778,7 +1855,7 @@ fn integer_and_srgb_levels_never_move_to_a_compressed_plane() {
 }
 
 fn image_plane(old: &Level, device: &Device, has_mips: bool) -> Result<Plane> {
-    if !old.renderable() || old.size.contains(&0) {
+    if !old.drawable() || old.size.contains(&0) {
         return Err(INVALID_OPERATION);
     }
     match &old.source {
@@ -1928,7 +2005,7 @@ pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<
     if let Source::Rendered(plane) = &old_ref.source
         && plane.format != super::framebuffer::RGBA4_FOURCC
     {
-        if !old_ref.renderable() || old_ref.size.contains(&0) {
+        if !old_ref.drawable() || old_ref.size.contains(&0) {
             return Err(INVALID_OPERATION);
         }
         let plane = if plane.buffer.file_id() == device.id() {
@@ -2419,77 +2496,6 @@ impl Rows {
             }
             return;
         }
-        if let Some(p16) = self.packed16 {
-            let mask_rgb = channels < 3;
-            let keep = channels as usize;
-            for y in 0..size[1] as usize {
-                let from = self.start + y * self.pitch;
-                let offset = 4 * ((at[1] as usize + y) * dst_width as usize + at[0] as usize);
-                let output = &mut dst[offset..offset + 4 * w];
-                // SAFETY: checked end arithmetic, caller guarantees active rows.
-                let row = unsafe {
-                    std::slice::from_raw_parts(base.cast::<u8>().add(from), self.row_bytes)
-                };
-                let pairs = row
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .zip(output.as_chunks_mut::<4>().0);
-                match p16 {
-                    UNSIGNED_SHORT_5_6_5 => {
-                        for (&p, rgba) in pairs {
-                            let v = u16::from_le_bytes(p);
-                            let r = ((v >> 11) & 0x1f) as u8;
-                            let g = ((v >> 5) & 0x3f) as u8;
-                            let b = (v & 0x1f) as u8;
-                            *rgba = [
-                                (r << 3) | (r >> 2),
-                                (g << 2) | (g >> 4),
-                                (b << 3) | (b >> 2),
-                                255,
-                            ];
-                            if mask_rgb {
-                                rgba[keep..3].fill(0);
-                            }
-                        }
-                    }
-                    UNSIGNED_SHORT_4_4_4_4 => {
-                        for (&p, rgba) in pairs {
-                            let v = u16::from_le_bytes(p);
-                            let r = ((v >> 12) & 0xf) as u8;
-                            let g = ((v >> 8) & 0xf) as u8;
-                            let b = ((v >> 4) & 0xf) as u8;
-                            let a = (v & 0xf) as u8;
-                            *rgba = [r * 17, g * 17, b * 17, a * 17];
-                            if channels < 4 {
-                                rgba[keep..3].fill(0);
-                                rgba[3] = 255;
-                            }
-                        }
-                    }
-                    _ => {
-                        for (&p, rgba) in pairs {
-                            let v = u16::from_le_bytes(p);
-                            let r = ((v >> 11) & 0x1f) as u8;
-                            let g = ((v >> 6) & 0x1f) as u8;
-                            let b = ((v >> 1) & 0x1f) as u8;
-                            let a = if (v & 1) != 0 { 255 } else { 0 };
-                            *rgba = [
-                                (r << 3) | (r >> 2),
-                                (g << 3) | (g >> 2),
-                                (b << 3) | (b >> 2),
-                                a,
-                            ];
-                            if channels < 4 {
-                                rgba[keep..3].fill(0);
-                                rgba[3] = 255;
-                            }
-                        }
-                    }
-                }
-            }
-            return;
-        }
         for y in 0..size[1] as usize {
             let from = self.start + y * self.pitch;
             let offset = 4 * ((at[1] as usize + y) * dst_width as usize + at[0] as usize);
@@ -2497,30 +2503,9 @@ impl Rows {
             // SAFETY: checked end arithmetic, caller guarantees active rows.
             let row =
                 unsafe { std::slice::from_raw_parts(base.cast::<u8>().add(from), self.row_bytes) };
-            if self.format == RED_INTEGER || (self.format == RGBA && channels == 4) {
-                output.copy_from_slice(row);
-                continue;
-            }
-            for (p, rgba) in row
-                .chunks_exact(self.row_bytes / w)
-                .zip(output.as_chunks_mut::<4>().0)
-            {
-                *rgba = match self.format {
-                    RGB => [p[0], p[1], p[2], 255],
-                    RGBA => [p[0], p[1], p[2], p[3]],
-                    BGRA => [p[2], p[1], p[0], p[3]],
-                    RED => [p[0], 0, 0, 255],
-                    ALPHA => [0, 0, 0, p[0]],
-                    LUMINANCE => [p[0], p[0], p[0], 255],
-                    LUMINANCE_ALPHA => [p[0], p[0], p[0], p[1]],
-                    _ => [p[0], p[1], 0, 255],
-                };
-                // Legacy ES samples already have their specified RGBA
-                // swizzle. Channel count alone would confuse LA with RG.
-                if channels < 4 && !legacy_color(self.format) {
-                    rgba[channels as usize..3].fill(0);
-                    rgba[3] = 255;
-                }
+            match self.packed16 {
+                Some(ty) => convert::packed(ty, channels, row, output),
+                None => convert::bytes(self.format, channels, row, output),
             }
         }
     }
@@ -2594,6 +2579,7 @@ fn retire_sender() -> Option<&'static std::sync::mpsc::SyncSender<RetiredTex>> {
         let _ = std::thread::Builder::new()
             .name("g31-tex-retire".into())
             .spawn(move || {
+                let _own = g31_linux::threads::DriverThread::new();
                 while let Ok(item) = rx.recv() {
                     match item {
                         RetiredTex::Sample(s) => drop(s),
@@ -2680,6 +2666,25 @@ impl Units {
     fn unit(&self, i: usize) -> &Slot {
         self.textures[i].as_ref().unwrap_or(&self.default_texture)
     }
+    /// The texture that a sampler of this kind reads, and a number that counts
+    /// up whenever something changes in it. None if several counts would be
+    /// needed.
+    pub(super) fn changes(
+        &self,
+        unit: i32,
+        kind: g31_compiler::graphics::SamplerKind,
+    ) -> Option<(usize, u64)> {
+        use g31_compiler::graphics::SamplerKind;
+        let i = usize::try_from(unit).ok().filter(|&i| i < UNITS)?;
+        let slot = match kind {
+            SamplerKind::Tex2D | SamplerKind::Tex2DShadow => self.unit(i),
+            SamplerKind::Tex2DArray => self.array_unit(i),
+            SamplerKind::Tex3D => self.volume_unit(i),
+            _ => return None,
+        };
+        let slot = Arc::as_ptr(slot) as usize;
+        Some((slot, combined_mut_epoch(slot)))
+    }
     fn cube_unit(&self, i: usize) -> &Slot {
         self.cubes[i].as_ref().unwrap_or(&self.default_cube)
     }
@@ -2762,6 +2767,17 @@ impl Units {
             return false;
         }
         (0..n).any(|i| t.at(first + i).is_some_and(|v| v.source.buffer().is_some()))
+    }
+    /// Drop what later draws would use again of a texture that changes.
+    fn forget_samples(&mut self, slot: &Slot) {
+        for entry in &mut self.sample_mru.get_mut().entries {
+            if entry
+                .as_ref()
+                .is_some_and(|e| e.slot_ptr == Arc::as_ptr(slot) as usize)
+            {
+                *entry = None;
+            }
+        }
     }
     pub(super) fn selected(&self, index: i32) -> Result<Option<Sample>> {
         if !(0..UNITS as i32).contains(&index) {
@@ -3066,8 +3082,31 @@ unsafe extern "C" fn generate(n: i32, out: *mut u32) {
         Ok(())
     })
 }
+/// Whether a texture among `names` takes part in what has been recorded as a
+/// target. As a source it lives on until its last draw has ended.
+fn any_target(c: &Binding, names: &[u32]) -> bool {
+    let objects = lock(&c.objects);
+    names.iter().any(|name| {
+        let Some(Some(tex)) = objects.textures.names.get(name) else {
+            return false;
+        };
+        let faces = lock(tex).faces.clone();
+        std::iter::once(tex)
+            .chain(faces.iter().flat_map(|f| f.iter()))
+            .any(|slot| c.frames.has_attached(slot) || super::vertex::is_copy_target(c, slot))
+    })
+}
 unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
-    if !synchronize() {
+    let targets = current(|c| {
+        if n <= 0 || ptr.is_null() {
+            return Ok(false);
+        }
+        // SAFETY: the caller supplies `n` readable names.
+        Ok(any_target(c, unsafe {
+            std::slice::from_raw_parts(ptr, n as usize)
+        }))
+    });
+    if targets && !synchronize() {
         return;
     }
     current(|c| {
@@ -3147,7 +3186,13 @@ extern "C" fn is_texture(id: u32) -> u8 {
     })
 }
 extern "C" fn bind(target: u32, id: u32) {
-    current(|c| {
+    within(|c| {
+        if target == TARGET && !c.compatibility {
+            // The next draw finds out by itself which one it has.
+            c.repeat.change_texture();
+        } else {
+            c.repeat.forget();
+        }
         if !matches!(
             target,
             TARGET | buffer::TARGET | TEXTURE_CUBE_MAP | TEXTURE_2D_ARRAY | TEXTURE_3D
@@ -3382,6 +3427,7 @@ pub(super) use upload::Upload;
 use upload::{image, image_3d, sub, sub_3d};
 extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
     current(|c| {
+        let format = kept_as(c.client, format);
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
@@ -3684,7 +3730,7 @@ fn gpu_mip_tex_format(
             g31_linux::TargetFormat::Rgb565,
             false,
         )),
-        RGB | RGB8 | RGBA | RGBA8 => Some((
+        RGB | RGB8 | RGBA | RGBA8 | ALPHA | LUMINANCE | LUMINANCE_ALPHA => Some((
             g31_linux::TextureFormat::Rgba8,
             g31_linux::TargetFormat::Rgba8,
             false,
@@ -3783,7 +3829,7 @@ fn generate_mips_gpu(
         R8 => Some(g31_linux::MipFormat::R8),
         RG8 => Some(g31_linux::MipFormat::Rg8),
         RGB565 => Some(g31_linux::MipFormat::Rgb565),
-        RGBA | RGBA8 => Some(g31_linux::MipFormat::Rgba8),
+        RGBA | RGBA8 | ALPHA | LUMINANCE | LUMINANCE_ALPHA => Some(g31_linux::MipFormat::Rgba8),
         SRGB8_ALPHA8 => Some(g31_linux::MipFormat::Srgb8Alpha8),
         _ => None,
     };
@@ -3891,7 +3937,7 @@ fn generate_mips_gpu(
             program: shader,
             uniforms: &[],
             texture: Some(sampled),
-            state: g31_linux::RasterState::default(),
+            state: g31_linux::RasterState::default().into(),
             per_instance: 1,
             points: &FULL_TRI,
             z: None,
@@ -4119,23 +4165,9 @@ fn shrink(source: &Level) -> Result<Arc<Level>> {
                 }
             }
         } else {
-            for y in 0..nh {
-                let r0 = y * 2 * row_stride;
-                let r1 = r0 + row_stride;
-                for x in 0..nw {
-                    let i00 = r0 + x * 8;
-                    let i01 = i00 + 4;
-                    let i10 = r1 + x * 8;
-                    let i11 = i10 + 4;
-                    let o = (y * nw + x) * 4;
-                    for c in 0..4 {
-                        let sum = u32::from(src[i00 + c])
-                            + u32::from(src[i01 + c])
-                            + u32::from(src[i10 + c])
-                            + u32::from(src[i11 + c]);
-                        out[o + c] = ((sum + 2) >> 2) as u8;
-                    }
-                }
+            for (out, rows) in out.chunks_exact_mut(4 * nw).zip(src.chunks_exact(8 * w)) {
+                let (above, below) = rows.split_at(row_stride);
+                convert::halve(above, below, out);
             }
         }
         return Ok(Arc::new(Level::new(

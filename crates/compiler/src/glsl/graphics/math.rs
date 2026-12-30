@@ -56,270 +56,32 @@ pub(super) fn builtin(name: &str) -> bool {
 }
 
 impl Reader<'_> {
-    pub(super) fn assign_local(&mut self, locals: Option<&[bool; MAX_NAMES]>) -> Result<bool> {
+    pub(super) fn assign_local(&mut self, locals: &[bool; MAX_NAMES]) -> Result<bool> {
         let token = self.p.current();
-        let Some(index) = self
-            .names
-            .iter()
-            .rposition(|(name, _)| *name == token.text)
-            .filter(|&index| {
-                locals.map_or_else(|| self.general_locals[index], |flags| flags[index])
-            })
+        let names = self.names.iter();
+        let Some(index) = names
+            .rev()
+            .position(|(name, _)| *name == token.text)
+            .map(|behind| self.names.len() - 1 - behind)
+            .filter(|&index| locals[index])
         else {
             return Ok(false);
         };
         let lhs = self.names[index].1;
-        let saved = self.p.at;
         self.p.take()?;
-
-        // Struct field assignment (`res.v = ...; res.v.x = ...;`) in general profile.
-        if self.profile == Profile::General
-            && let Some(sid) = lhs.struct_id
-        {
-            if self.p.eat(".") {
-                let field_tok = self.p.take()?;
-                let field = self.structs[usize::from(sid)]
-                    .fields
-                    .iter()
-                    .find(|f| f.name == field_tok.text)
-                    .cloned()
-                    .ok_or(error(field_tok.line, "unknown struct field"))?;
-                let mut swizzle_lanes = [0usize; 4];
-                let mut swizzle_len = 0usize;
-                if self.p.eat(".") {
-                    let sw = self.p.take()?;
-                    let alphabet = ["xyzw", "rgba", "stpq"]
-                        .into_iter()
-                        .find(|set| sw.text.chars().all(|c| set.contains(c)))
-                        .ok_or(error(sw.line, "invalid assignment swizzle"))?;
-                    if sw.text.is_empty()
-                        || sw.text.len() > 4
-                        || field.width == 1
-                        || field.columns != 1
-                    {
-                        return Err(error(sw.line, "invalid assignment swizzle size"));
-                    }
-                    for c in sw.text.chars() {
-                        let lane = alphabet.find(c).unwrap();
-                        if lane >= field.width || swizzle_lanes[..swizzle_len].contains(&lane) {
-                            return Err(error(
-                                sw.line,
-                                "duplicate or out-of-range assignment swizzle",
-                            ));
-                        }
-                        swizzle_lanes[swizzle_len] = lane;
-                        swizzle_len += 1;
-                    }
-                }
-                let op = self.p.take()?;
-                if !matches!(op.text, "=" | "+=" | "-=" | "*=" | "/=") {
-                    self.p.at = saved;
-                    return Ok(false);
-                }
-                let rhs = self.expr(0, 0)?;
-                let mut cur_field = Value::floats(field.width, field.columns);
-                cur_field.class = field.class;
-                cur_field.idx[..field.width]
-                    .copy_from_slice(&lhs.idx[field.offset..field.offset + field.width]);
-                let updated = self.apply_assign_op(
-                    cur_field,
-                    &swizzle_lanes[..swizzle_len],
-                    op.text,
-                    rhs,
-                    op.line,
-                )?;
-                let mut next = lhs;
-                next.idx[field.offset..field.offset + field.width]
-                    .copy_from_slice(&updated.idx[..field.width]);
-                let committed = self.predicate_value(lhs, next, op.line)?;
-                self.names[index].1 = committed;
-                return Ok(true);
-            }
-            if !self.p.eat("=") {
-                self.p.at = saved;
-                return Ok(false);
-            }
-            let rhs = self.expr(0, 0)?;
-            if rhs.struct_id != Some(sid) {
-                return Err(error(token.line, "struct assignment type mismatch"));
-            }
-            let committed = self.predicate_value(lhs, rhs, token.line)?;
-            self.names[index].1 = committed;
-            return Ok(true);
-        }
-
-        // Matrix column subscript assignment (`m[0] = ...; m[0] += ...; m[0].xyz = ...;`).
-        if self.profile == Profile::General
-            && lhs.struct_id.is_none()
-            && lhs.columns > 1
-            && self.p.eat("[")
-        {
-            let idx_val = self.expr(0, 0)?;
-            self.p.expect("]")?;
-            if idx_val.len != 1 || idx_val.columns != 1 || idx_val.class == Class::Float {
-                return Err(error(
-                    token.line,
-                    "matrix column index must be scalar integer",
-                ));
-            }
-            let rows = lhs.len / lhs.columns;
-            let mut swizzle_lanes = [0usize; 4];
-            let mut swizzle_len = 0usize;
-            if self.p.eat(".") {
-                let sw = self.p.take()?;
-                let alphabet = ["xyzw", "rgba", "stpq"]
-                    .into_iter()
-                    .find(|set| sw.text.chars().all(|c| set.contains(c)))
-                    .ok_or(error(sw.line, "invalid assignment swizzle"))?;
-                if sw.text.is_empty() || sw.text.len() > 4 {
-                    return Err(error(sw.line, "invalid assignment swizzle size"));
-                }
-                for c in sw.text.chars() {
-                    let lane = alphabet.find(c).unwrap();
-                    if lane >= rows || swizzle_lanes[..swizzle_len].contains(&lane) {
-                        return Err(error(
-                            sw.line,
-                            "duplicate or out-of-range assignment swizzle",
-                        ));
-                    }
-                    swizzle_lanes[swizzle_len] = lane;
-                    swizzle_len += 1;
-                }
-            }
-            let op = self.p.take()?;
-            if !matches!(op.text, "=" | "+=" | "-=" | "*=" | "/=") {
-                self.p.at = saved;
-                return Ok(false);
-            }
-            let rhs = self.expr(0, 0)?;
-            let mut updated_mat = lhs;
-            if let Expr::Literal(_, k) = self.p.nodes[idx_val.idx[0]] {
-                let ci = k as usize;
-                if ci >= lhs.columns {
-                    return Err(error(token.line, "matrix column out of range"));
-                }
-                let mut cur_col = Value::floats(rows, 1);
-                cur_col.class = lhs.class;
-                cur_col.idx[..rows].copy_from_slice(&lhs.idx[ci * rows..(ci + 1) * rows]);
-                let next_col = self.apply_assign_op(
-                    cur_col,
-                    &swizzle_lanes[..swizzle_len],
-                    op.text,
-                    rhs,
-                    op.line,
-                )?;
-                let committed = self.predicate_value(cur_col, next_col, op.line)?;
-                updated_mat.idx[ci * rows..(ci + 1) * rows].copy_from_slice(&committed.idx[..rows]);
-            } else {
-                for ci in 0..lhs.columns {
-                    let k_lit = self.p.push(Expr::Literal(Type::U32, ci as u32), op.line)?;
-                    let eq = self.p.push(
-                        Expr::FCompare(g31_bifrost::isa::FloatCmp::IEq, idx_val.idx[0], k_lit),
-                        op.line,
-                    )?;
-                    let write_pred = self.and_pred(self.cf.active, Some(eq), op.line)?;
-                    let mut cur_col = Value::floats(rows, 1);
-                    cur_col.class = lhs.class;
-                    cur_col.idx[..rows].copy_from_slice(&lhs.idx[ci * rows..(ci + 1) * rows]);
-                    let next_col = self.apply_assign_op(
-                        cur_col,
-                        &swizzle_lanes[..swizzle_len],
-                        op.text,
-                        rhs,
-                        op.line,
-                    )?;
-                    let prev_act = self.cf.active;
-                    self.cf.active = write_pred;
-                    let committed = self.predicate_value(cur_col, next_col, op.line)?;
-                    self.cf.active = prev_act;
-                    updated_mat.idx[ci * rows..(ci + 1) * rows]
-                        .copy_from_slice(&committed.idx[..rows]);
-                }
-            }
-            self.names[index].1 = updated_mat;
-            return Ok(true);
-        }
-
-        let mut swizzle_lanes = [0usize; 4];
-        let mut swizzle_len = 0usize;
-        if self.profile == Profile::General && self.p.eat(".") {
-            let sw = self.p.take()?;
-            let alphabet = ["xyzw", "rgba", "stpq"]
-                .into_iter()
-                .find(|set| sw.text.chars().all(|c| set.contains(c)));
-            let Some(alphabet) = alphabet else {
-                self.p.at = saved;
-                return Err(error(sw.line, "invalid assignment swizzle"));
-            };
-            if sw.text.is_empty() || sw.text.len() > 4 || lhs.len == 1 || lhs.columns != 1 {
-                self.p.at = saved;
-                return Err(error(sw.line, "invalid assignment swizzle size"));
-            }
-            for c in sw.text.chars() {
-                let lane = alphabet.find(c).unwrap();
-                if lane >= lhs.len || swizzle_lanes[..swizzle_len].contains(&lane) {
-                    self.p.at = saved;
-                    return Err(error(
-                        sw.line,
-                        "duplicate or out-of-range assignment swizzle",
-                    ));
-                }
-                swizzle_lanes[swizzle_len] = lane;
-                swizzle_len += 1;
-            }
-        }
-        let op = self.p.current();
-        if self.profile == Profile::General && swizzle_len == 0 && matches!(op.text, "++" | "--") {
-            self.p.take()?;
-            let next = self.step_local(lhs, op.text == "++", op.line)?;
-            let committed = self.predicate_value(lhs, next, op.line)?;
-            self.names[index].1 = committed;
-            return Ok(true);
-        }
         let op = self.p.take()?;
-        let is_assign = matches!(
+        if !matches!(
             op.text,
             "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
-        );
-        if !is_assign {
-            if self.profile == Profile::General {
-                self.p.at = saved;
-                return Ok(false);
-            }
+        ) {
             return Err(error(
                 op.line,
                 "expected a scalar or vector local assignment",
             ));
         }
         let rhs = self.expr(0, 0)?;
-        let next =
-            self.apply_assign_op(lhs, &swizzle_lanes[..swizzle_len], op.text, rhs, op.line)?;
-        let committed = if self.profile == Profile::General {
-            self.predicate_value(lhs, next, op.line)?
-        } else {
-            next
-        };
-        self.names[index].1 = committed;
+        self.names[index].1 = self.apply_assign_op(lhs, &[], op.text, rhs, op.line)?;
         Ok(true)
-    }
-
-    pub(super) fn step_local(&mut self, lhs: Value, inc: bool, line: usize) -> Result<Value> {
-        if lhs.len != 1 || lhs.columns != 1 {
-            return Err(error(line, "++/-- requires a scalar local"));
-        }
-        if lhs.class != Class::Float {
-            let mut one = Value::single(self.p.push(Expr::Literal(Type::U32, 1), line)?);
-            one.class = lhs.class;
-            self.integer_binary(if inc { "+" } else { "-" }, lhs, one, line)
-        } else {
-            let one = self.literal(1.0, line)?;
-            let node = if inc {
-                self.p.push(Expr::FAdd(lhs.idx[0], one), line)?
-            } else {
-                self.p.push(Expr::FSub(lhs.idx[0], one), line)?
-            };
-            Ok(Value::single(node))
-        }
     }
 
     pub(super) fn apply_assign_op(
@@ -403,6 +165,38 @@ impl Reader<'_> {
         Ok(next)
     }
 
+    /// The result of a function of constants.
+    fn known_result(&self, name: &str, x: &Value) -> Option<Vec<f32>> {
+        let mut numbers = Vec::with_capacity(4);
+        for &lane in &x.idx[..x.len] {
+            let Expr::Literal(Type::F32, bits) = self.p.nodes[lane] else {
+                return None;
+            };
+            numbers.push(f32::from_bits(bits));
+        }
+        let size = || numbers.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let of = |f: fn(f32) -> f32| numbers.iter().map(|&v| f(v)).collect();
+        let known: Vec<f32> = match name {
+            "length" => vec![size()],
+            "normalize" => {
+                let size = size();
+                numbers.iter().map(|v| v / size).collect()
+            }
+            "sin" => of(f32::sin),
+            "cos" => of(f32::cos),
+            "exp" => of(f32::exp),
+            "exp2" => of(f32::exp2),
+            "log" => of(f32::ln),
+            "log2" => of(f32::log2),
+            "sqrt" => of(f32::sqrt),
+            "inversesqrt" => of(|v| v.sqrt().recip()),
+            "atan" => of(f32::atan),
+            _ => return None,
+        };
+        // The GPU decides about everything that is not a number.
+        known.iter().all(|v| v.is_finite()).then_some(known)
+    }
+
     fn divide(&mut self, x: usize, y: usize, line: usize) -> Result<usize> {
         let reciprocal = self.p.push(Expr::Reciprocal(y), line)?;
         self.p.push(Expr::FMul(x, reciprocal), line)
@@ -417,7 +211,7 @@ impl Reader<'_> {
         self.p.push(Expr::FMin(x, hi), line)
     }
 
-    fn dot(&mut self, mut x: Value, mut y: Value, line: usize) -> Result<usize> {
+    pub(super) fn dot(&mut self, mut x: Value, mut y: Value, line: usize) -> Result<usize> {
         // Factor a shared `rsqrt` scale out of `dot(normalize(a), b)` into
         // `dot(a, b) * rsqrt(dot(a, a))`, saving `len - 1` multiplies and
         // allowing `dot(a, b)` to overlap `rsqrt` latency.
@@ -597,7 +391,7 @@ impl Reader<'_> {
 
     /// Four-quadrant `atan(y, x)` using octant fold + degree-9 minimax polynomial
     /// (max abs error `< 1.2e-5` across all quadrants).
-    fn atan2_scalar(&mut self, y: usize, x: usize, line: usize) -> Result<usize> {
+    pub(super) fn atan2_scalar(&mut self, y: usize, x: usize, line: usize) -> Result<usize> {
         use g31_bifrost::isa::FloatCmp;
         if let (Expr::Literal(Type::F32, yb), Expr::Literal(Type::F32, xb)) =
             (self.p.nodes[y], self.p.nodes[x])
@@ -681,8 +475,17 @@ impl Reader<'_> {
         self.p.push(Expr::FSub(hi, lo), line)
     }
 
-    fn unary(&mut self, name: &str, x: Value, line: usize) -> Result<Value> {
+    pub(super) fn unary(&mut self, name: &str, x: Value, line: usize) -> Result<Value> {
         let mut result = x;
+        if self.profile == Profile::General
+            && let Some(known) = self.known_result(name, &x)
+        {
+            for (lane, value) in result.idx.iter_mut().zip(&known) {
+                *lane = self.literal(*value, line)?;
+            }
+            result.len = known.len();
+            return Ok(result);
+        }
         if matches!(name, "length" | "normalize") {
             if x.len == 1 {
                 // The scalar length is abs(x). Avoid squaring finite
@@ -937,6 +740,22 @@ impl Reader<'_> {
         )
     }
 
+    /// Whether desktop GLSL turns integers among the arguments into
+    /// floating-point numbers. Some functions have a version for integers, but
+    /// that takes nothing else.
+    pub(super) fn converts(&self, name: &str, args: &[Value]) -> bool {
+        let integers = args.iter().filter(|a| a.class.is_integer()).count();
+        let takes = match name {
+            "abs" | "sign" | "min" | "max" | "clamp" => integers == args.len(),
+            _ => false,
+        };
+        matches!(self.language, Language::Desktop(120..))
+            && self.profile == Profile::General
+            && integers > 0
+            && !takes
+            && args.iter().all(|a| a.class != Class::Bool)
+    }
+
     pub(super) fn math_call(&mut self, name: &str, depth: usize, line: usize) -> Result<Value> {
         if self.declares(name) {
             return Err(error(line, "called a variable as a function"));
@@ -1090,19 +909,20 @@ impl Reader<'_> {
                     out.idx[1] = self.p.push(Expr::FMul(hi_f, inv), line)?;
                     Ok(out)
                 }
+                _ if arg.class != Class::Bool => Err(error(line, "expected a boolean vector")),
                 "any" => {
                     let mut acc = arg.idx[0];
                     for &lane in &arg.idx[1..arg.len] {
                         acc = self.p.push(Expr::FMax(acc, lane), line)?;
                     }
-                    Ok(Value::single(acc))
+                    Ok(Value::boolean(acc))
                 }
                 "all" => {
                     let mut acc = arg.idx[0];
                     for &lane in &arg.idx[1..arg.len] {
                         acc = self.p.push(Expr::FMul(acc, lane), line)?;
                     }
-                    Ok(Value::single(acc))
+                    Ok(Value::boolean(acc))
                 }
                 "not" => {
                     let one = self.literal(1.0, line)?;
@@ -1140,6 +960,7 @@ impl Reader<'_> {
                 _ => "!=",
             };
             let mut out = Value::floats(a.len, 1);
+            out.class = Class::Bool;
             for i in 0..a.len {
                 let mut sa = Value::single(a.idx[i]);
                 sa.class = a.class;
@@ -1149,6 +970,20 @@ impl Reader<'_> {
             }
             return Ok(out);
         }
+
+        let mut converted = [Value::floats(0, 1); 3];
+        let args = if self.converts(name, args) {
+            for (out, &arg) in converted.iter_mut().zip(args) {
+                *out = if arg.class.is_integer() {
+                    self.cast_float(arg, line)?
+                } else {
+                    arg
+                };
+            }
+            &converted[..args.len()]
+        } else {
+            args
+        };
 
         // `atan` accepts 1 or 2 arguments.
         if name == "atan" {
@@ -1180,9 +1015,22 @@ impl Reader<'_> {
         let b = args.get(1).copied().unwrap_or(Value::floats(0, 1));
         let c = args.get(2).copied().unwrap_or(Value::floats(0, 1));
 
+        // Every component of the result is that of one of the operands.
+        if name == "mix" && c.class == Class::Bool {
+            if a.ty() != b.ty() || c.len != a.len {
+                return Err(error(line, "incompatible builtin argument widths"));
+            }
+            let mut out = a;
+            for i in 0..a.len {
+                let (cond, yes, no) = (c.idx[i], b.idx[i], a.idx[i]);
+                out.idx[i] = self.p.push(Expr::FSelect { cond, yes, no }, line)?;
+            }
+            return Ok(out);
+        }
+
         // Integer overloads for abs, sign, min, max, clamp in Profile::General.
         if a.class != Class::Float {
-            if self.profile != Profile::General {
+            if self.profile != Profile::General || !a.class.is_integer() {
                 return Err(error(line, "expected floating-point scalar or vector"));
             }
             let class = a.class;

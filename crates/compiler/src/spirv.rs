@@ -465,14 +465,14 @@ impl<'a> Parser<'a> {
                             return None;
                         };
                         let slot = self.uniform_slot(word)?;
-                        let node = self.push(Expr::Input(ty, slot))?;
+                        let node = self.push(Expr::Input(ty, slot.into()))?;
                         Value { ty: t, node }
                     }
                     PushField(field, offset) if field == *ty => {
                         let Scalar(t) = id(&self.ids, field)? else {
                             return None;
                         };
-                        let node = self.push(Expr::Input(t, offset))?;
+                        let node = self.push(Expr::Input(t, offset.into()))?;
                         Value { ty: field, node }
                     }
                     GlobalXPointer(field) if field == *ty => {

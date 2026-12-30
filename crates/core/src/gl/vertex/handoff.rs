@@ -635,27 +635,106 @@ impl Drop for SubmittedHookGuard {
     }
 }
 
-#[allow(clippy::large_enum_variant)]
-enum PreparedReads {
-    Empty,
-    One(Option<super::super::texture::Prepared>),
-    Many(Vec<Option<super::super::texture::Prepared>>),
-    Unique {
-        items: Vec<super::super::texture::Prepared>,
-        map: Vec<Option<usize>>,
-    },
+/// The images that the draws of a pass sample, each of them once.
+#[derive(Default)]
+struct PreparedReads {
+    items: Vec<super::super::texture::Prepared>,
+    /// The number of the images of each draw.
+    of: Vec<Option<usize>>,
 }
 
 impl PreparedReads {
+    fn new(
+        device: &Device,
+        pending: &[Packet],
+        owned_writes: &[g31_linux::ImageWrite],
+        skip_ids: &[u64],
+    ) -> io::Result<Self> {
+        let mut all = Self::default();
+        if all.of.try_reserve_exact(pending.len()).is_err() {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        // Draws with a single image find earlier ones in here.
+        const RECENT: usize = 32;
+        let mut recent: [Option<(&super::super::texture::Sample, usize)>; RECENT] = [None; RECENT];
+        let mut last: Option<&Arc<Source>> = None;
+        for packet in pending {
+            let source = &packet.state.source;
+            if last.is_some_and(|last| Arc::ptr_eq(last, source)) {
+                all.of.push(all.of[all.of.len() - 1]);
+                continue;
+            }
+            last = Some(source);
+            let Some(first) = &source.texture else {
+                all.of.push(None);
+                continue;
+            };
+            let single = source.second_texture.is_none() && source.extra_textures.is_empty();
+            let slot = first.single_cache_slot() % RECENT;
+            if single
+                && let Some((sample, i)) = recent[slot]
+                && first.same_single_key(sample)
+            {
+                all.of.push(Some(i));
+                continue;
+            }
+            all.items.push(first.prepare_draw_all(
+                device,
+                source.second_texture.as_deref(),
+                &source.extra_textures,
+                owned_writes,
+                skip_ids,
+                Others::Join,
+            )?);
+            let i = all.items.len() - 1;
+            if single {
+                recent[slot] = Some((first, i));
+            }
+            all.of.push(Some(i));
+        }
+        Ok(all)
+    }
     #[inline]
     fn as_list(&self) -> stream::ImageList<'_> {
-        match self {
-            Self::Empty => stream::ImageList::Slice(&[]),
-            Self::One(item) => stream::ImageList::Slice(std::slice::from_ref(item)),
-            Self::Many(v) => stream::ImageList::Slice(v.as_slice()),
-            Self::Unique { items, map } => {
-                stream::ImageList::Unique(items.as_slice(), map.as_slice())
+        stream::ImageList::Unique(&self.items, &self.of)
+    }
+}
+
+/// Storage of all images that the draws of a pass sample.
+#[derive(Default)]
+struct Sampled {
+    ids: Vec<u64>,
+    /// Finds most of them if there are more than a few.
+    seen: Option<Box<[u64; 256]>>,
+}
+
+impl Sampled {
+    fn add(&mut self, source: &Source) {
+        let first = source.texture.iter();
+        let second = source.second_texture.as_deref();
+        for sample in first.chain(second).chain(&source.extra_textures) {
+            if let Some(id) = sample.gpu_reservation() {
+                self.add_id(id);
             }
+        }
+    }
+    fn add_id(&mut self, id: u64) {
+        let slot = |id: u64| (id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize;
+        if let Some(seen) = &mut self.seen
+            && std::mem::replace(&mut seen[slot(id)], id) == id
+        {
+            return;
+        }
+        if self.ids.contains(&id) {
+            return;
+        }
+        self.ids.push(id);
+        if self.ids.len() == 8 {
+            let mut seen = Box::new([0; 256]);
+            for &id in &self.ids {
+                seen[slot(id)] = id;
+            }
+            self.seen = Some(seen);
         }
     }
 }
@@ -675,7 +754,7 @@ struct FboWork {
     clear_depth: f32,
     clear_stencil: u8,
     layout: stream::Layout,
-    rasters: Vec<g31_linux::RasterState>,
+    rasters: stream::Rasters,
     pending: Vec<Packet>,
     clears: Vec<stream::Clear>,
     write_slot: WriteSlot,
@@ -687,7 +766,7 @@ struct FboWork {
     fs_waits: SmallWaits,
     server_waits: Vec<g31_linux::Fence>,
     worker_slot: Arc<WorkerSlot>,
-    done: gpu_draw::Completion,
+    done: running::Completion,
     lane: usize,
     pending_cost: usize,
     ioctl_seq: u64,
@@ -716,7 +795,7 @@ struct MrtWork {
     fs_waits: SmallWaits,
     server_waits: Vec<g31_linux::Fence>,
     worker_slot: Arc<WorkerSlot>,
-    done: gpu_draw::Completion,
+    done: running::Completion,
 }
 
 type DeferredRead = (WriteSlot, SmallBufs, SmallIds);
@@ -834,8 +913,7 @@ enum WorkerMsg {
 }
 
 static PENDING_POOL: std::sync::Mutex<Vec<Vec<Packet>>> = std::sync::Mutex::new(Vec::new());
-static RASTERS_POOL: std::sync::Mutex<Vec<Vec<g31_linux::RasterState>>> =
-    std::sync::Mutex::new(Vec::new());
+static RASTERS_POOL: std::sync::Mutex<Vec<stream::Rasters>> = std::sync::Mutex::new(Vec::new());
 #[allow(clippy::vec_box)]
 static FBOWORK_POOL: std::sync::Mutex<Vec<Box<Option<FboWork>>>> =
     std::sync::Mutex::new(Vec::new());
@@ -866,35 +944,6 @@ fn fast_streak_active() -> bool {
 
 static MT_APP_HEAVY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(target_os = "linux")]
-#[inline]
-fn clock_ns(id: libc::clockid_t) -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: valid timespec out pointer.
-    if unsafe { libc::clock_gettime(id, &mut ts) } == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
-        (ts.tv_sec as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(ts.tv_nsec as u64)
-    } else {
-        0
-    }
-}
-
-/// Extract `utime + stime` ticks (fields 14 and 15) from a Linux
-/// `/proc/self/task/<tid>/stat` line, safely skipping spaces/parentheses inside
-/// `(comm)`.
-#[cfg(any(target_os = "linux", test))]
-fn parse_proc_stat_ticks(stat: &str) -> Option<u64> {
-    let (_, rest) = stat.rsplit_once(')')?;
-    let mut fields = rest.split_ascii_whitespace();
-    let utime: u64 = fields.nth(11)?.parse().ok()?;
-    let stime: u64 = fields.next()?.parse().ok()?;
-    Some(utime.saturating_add(stime))
-}
-
 #[inline]
 pub(super) fn mt_app_heavy() -> bool {
     MT_APP_HEAVY.load(std::sync::atomic::Ordering::Relaxed)
@@ -902,106 +951,43 @@ pub(super) fn mt_app_heavy() -> bool {
 
 static MT_POLL_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Sample non-driver sibling-thread CPU load at most once every 500 ms (or
-/// 1500 ms when no external threads are present) via `/proc/self/task`.
-/// Single-threaded GL processes (only the GL thread plus `g31-*` driver
-/// threads) see zero external threads and never trigger. When external
-/// application threads burn >= 35% of a core (e.g. a multi-threaded emulator
-/// CPU thread or game engine worker), unpin GL + workers across all cores and
-/// disable `g31-ioctl` busy-spinning so 4+ busy threads do not starve on 3
-/// non-IRQ cores.
-#[cfg(target_os = "linux")]
+/// Looks twice a second at how busy the threads of the application are besides
+/// the one that calls the driver. If they take more than a third of a core,
+/// such as the processor thread of an emulator, the driver's threads may run
+/// on every core and `g31-ioctl` no longer waits by spinning. Otherwise four
+/// busy threads would share the three cores that take no interrupts.
 #[cold]
 #[inline(never)]
 fn poll_mt_app_heavy_slow() -> bool {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    const ACTIVE_INTERVAL_NS: u64 = 500_000_000;
-    const IDLE_INTERVAL_NS: u64 = 1_500_000_000;
-    static CLK_TCK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static PREV_WALL: AtomicU64 = AtomicU64::new(0);
-    static PREV_TICKS: AtomicU64 = AtomicU64::new(0);
-    static SAW_EXT: AtomicBool = AtomicBool::new(false);
-    let prev_wall = PREV_WALL.load(Ordering::Relaxed);
-    let wall = clock_ns(libc::CLOCK_MONOTONIC);
-    let interval = if SAW_EXT.load(Ordering::Relaxed) {
-        ACTIVE_INTERVAL_NS
-    } else {
-        IDLE_INTERVAL_NS
-    };
-    if prev_wall != 0 && wall.saturating_sub(prev_wall) < interval {
-        return mt_app_heavy();
-    }
-    // SAFETY: `SYS_gettid` takes no arguments and always returns the caller TID.
-    let tid_raw = unsafe { libc::syscall(libc::SYS_gettid) };
-    let self_tid = if tid_raw > 0 { tid_raw as u64 } else { 0 };
-    let mut ext_threads = 0u32;
-    let mut ext_ticks = 0u64;
-    if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(tid_str) = name.to_str() else {
-                continue;
-            };
-            let Ok(tid) = tid_str.parse::<u64>() else {
-                continue;
-            };
-            if tid == self_tid {
-                continue;
-            }
-            let dir = entry.path();
-            if let Ok(comm) = std::fs::read_to_string(dir.join("comm"))
-                && comm.starts_with("g31-")
-            {
-                continue;
-            }
-            ext_threads += 1;
-            if let Ok(stat) = std::fs::read_to_string(dir.join("stat"))
-                && let Some(t) = parse_proc_stat_ticks(&stat)
-            {
-                ext_ticks = ext_ticks.saturating_add(t);
-            }
-        }
-    }
-    let prev_ticks = PREV_TICKS.swap(ext_ticks, Ordering::Relaxed);
-    PREV_WALL.store(wall, Ordering::Relaxed);
-    SAW_EXT.store(ext_threads != 0, Ordering::Relaxed);
-    if ext_threads == 0 {
-        if mt_app_heavy() {
-            MT_APP_HEAVY.store(false, Ordering::Relaxed);
-        }
-        return false;
-    }
-    if prev_wall == 0 {
-        return mt_app_heavy();
-    }
-    let dt_wall = wall.saturating_sub(prev_wall);
-    if dt_wall == 0 || ext_ticks < prev_ticks {
-        return mt_app_heavy();
-    }
-    let clk_tck = *CLK_TCK.get_or_init(|| {
-        // SAFETY: standard POSIX sysconf query.
-        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        if hz > 0 { hz as u64 } else { 100 }
-    });
-    let dt_ticks = ext_ticks - prev_ticks;
-    let pct_num = u128::from(dt_ticks).saturating_mul(100_000_000_000);
-    let pct_den = u128::from(clk_tck).saturating_mul(u128::from(dt_wall));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const INTERVAL: u64 = 500_000_000;
+    static SEEN_AT: AtomicU64 = AtomicU64::new(0);
+    static SEEN: AtomicU64 = AtomicU64::new(0);
     let was = mt_app_heavy();
-    let now = if was {
-        pct_num >= pct_den.saturating_mul(18)
-    } else {
-        pct_num >= pct_den.saturating_mul(35)
-    };
-    if now != was {
-        MT_APP_HEAVY.store(now, Ordering::Relaxed);
+    let now = g31_linux::threads::nanoseconds(libc::CLOCK_MONOTONIC);
+    let seen_at = SEEN_AT.load(Ordering::Relaxed);
+    let elapsed = now.saturating_sub(seen_at);
+    if elapsed < INTERVAL {
+        return was;
     }
-    now
+    let time = g31_linux::threads::application_time();
+    let seen = SEEN.swap(time, Ordering::Relaxed);
+    SEEN_AT.store(now, Ordering::Relaxed);
+    if seen_at == 0 {
+        return was;
+    }
+    let heavy = is_heavy(was, time.saturating_sub(seen), elapsed);
+    if heavy != was {
+        MT_APP_HEAVY.store(heavy, Ordering::Relaxed);
+    }
+    heavy
 }
 
-#[cfg(not(target_os = "linux"))]
-#[inline]
-fn poll_mt_app_heavy_slow() -> bool {
-    false
+/// Whether `time` of the processor in an interval is much, with two limits so
+/// that the answer does not go back and forth.
+fn is_heavy(was: bool, time: u64, interval: u64) -> bool {
+    let percent = if was { 18 } else { 35 };
+    time.saturating_mul(100) >= interval.saturating_mul(percent)
 }
 
 #[cold]
@@ -1172,11 +1158,11 @@ fn put_pending_buf(mut v: Vec<Packet>) {
 }
 
 std::thread_local! {
-    static TLS_RASTERS_POOL: std::cell::RefCell<Vec<Vec<g31_linux::RasterState>>> =
+    static TLS_RASTERS_POOL: std::cell::RefCell<Vec<stream::Rasters>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn take_rasters_buf(needed: usize) -> Option<Vec<g31_linux::RasterState>> {
+fn take_rasters_buf(needed: usize) -> Option<stream::Rasters> {
     let mut v = TLS_RASTERS_POOL
         .try_with(|cell| cell.borrow_mut().pop())
         .ok()
@@ -1189,13 +1175,10 @@ fn take_rasters_buf(needed: usize) -> Option<Vec<g31_linux::RasterState>> {
                 .unwrap_or_default()
         });
     v.clear();
-    if v.capacity() < needed && v.try_reserve_exact(needed).is_err() {
-        return None;
-    }
-    Some(v)
+    v.try_reserve(needed).then_some(v)
 }
 
-fn put_rasters_buf(mut v: Vec<g31_linux::RasterState>) {
+fn put_rasters_buf(mut v: stream::Rasters) {
     v.clear();
     if v.capacity() > 0 && v.capacity() <= 256 {
         let kept = TLS_RASTERS_POOL
@@ -1445,69 +1428,12 @@ fn prepare_fbo_work(
             .as_ref()
             .and_then(|g| g.leases.as_deref())
             .unwrap_or(&[]);
-        if work.pending.is_empty() {
-            PreparedReads::Empty
-        } else if work.pending.len() == 1 {
-            let packet = &work.pending[0];
-            let prep = packet
-                .state
-                .texture
-                .as_ref()
-                .map(|s| {
-                    s.prepare_draw_all(
-                        &work.device,
-                        packet.state.second_texture.as_deref(),
-                        &packet.state.extra_textures,
-                        owned_writes,
-                        &work.deferred_skip_ids,
-                        Others::Join,
-                    )
-                })
-                .transpose()?;
-            PreparedReads::One(prep)
-        } else {
-            let mut vec: Vec<Option<super::super::texture::Prepared>> = Vec::new();
-            if vec.try_reserve_exact(work.pending.len()).is_err() {
-                return Err(io::ErrorKind::OutOfMemory.into());
-            }
-            let mut last_single: Option<(&super::super::texture::Sample, usize)> = None;
-            for packet in &work.pending {
-                if packet.state.second_texture.is_none()
-                    && packet.state.extra_textures.is_empty()
-                    && let Some(s) = packet.state.texture.as_ref()
-                    && let Some((prev_s, prev_idx)) = last_single
-                    && s.same_single_key(prev_s)
-                    && let Some(prev_prep) = vec[prev_idx].as_ref()
-                {
-                    vec.push(Some(prev_prep.clone_in_pass()));
-                    continue;
-                }
-                let prep = packet
-                    .state
-                    .texture
-                    .as_ref()
-                    .map(|s| {
-                        s.prepare_draw_all(
-                            &work.device,
-                            packet.state.second_texture.as_deref(),
-                            &packet.state.extra_textures,
-                            owned_writes,
-                            &work.deferred_skip_ids,
-                            Others::Join,
-                        )
-                    })
-                    .transpose()?;
-                if packet.state.second_texture.is_none()
-                    && packet.state.extra_textures.is_empty()
-                    && let Some(s) = packet.state.texture.as_ref()
-                    && prep.is_some()
-                {
-                    last_single = Some((s, vec.len()));
-                }
-                vec.push(prep);
-            }
-            PreparedReads::Many(vec)
-        }
+        PreparedReads::new(
+            &work.device,
+            &work.pending,
+            owned_writes,
+            &work.deferred_skip_ids,
+        )?
     };
     let ds = if work.elide_zs {
         None
@@ -1538,12 +1464,7 @@ fn prepare_fbo_work(
         && (ds.is_none() || work.depth_only_restore || work.full_zs_restore)
         && work.clears.is_empty()
     {
-        stream::pass_tile_bounds(
-            work.dst.size,
-            &work.layout,
-            &work.pending,
-            Some(&work.rasters),
-        )
+        stream::pass_tile_bounds(work.dst.size, &work.pending, &work.rasters)
     } else {
         None
     };
@@ -1574,15 +1495,14 @@ fn prepare_fbo_work(
         allow_crc: !work.keep_color && !work.full_zs_restore && work.clears.is_empty(),
         tile_bounds: tile_clip.map(|(_, tb)| tb),
     };
-    let prepared = work
+    let draws = work
         .layout
-        .with_list_draws(
+        .list_draws(
             work.dst.size,
-            work.dst.samples,
             &work.pending,
             &prepared_clears,
             images.as_list(),
-            Some(&work.rasters),
+            &work.rasters,
             stream::Preload {
                 color_geometry: copy_geometry.as_ref(),
                 color: preload_color.as_ref(),
@@ -1590,28 +1510,22 @@ fn prepare_fbo_work(
                 depth_only: preload_depth.as_ref(),
                 depth_full: work.full_zs_restore,
             },
-            |draws, attached| {
-                if draws.len() > 3 || attached != ds.is_some() {
-                    return Ok(Some(Ok(None)));
-                }
-                match pooled.prepare_fast_draws(
-                    work.dst.size,
-                    work.dst.stride,
-                    work.clear_rgba,
-                    draws,
-                    target,
-                    u64::from(work.dst.offset),
-                    ds,
-                    opts,
-                ) {
-                    Ok(prep) => Ok(Some(Ok(prep))),
-                    Err(e) => Ok(Some(Err(e))),
-                }
-            },
         )
-        .map_err(|e| attempt::refused(e))?
-        .transpose()?
-        .flatten();
+        .map_err(|e| attempt::refused(e))?;
+    let draws = draws.filter(|list| list.len() <= 3 && work.layout.attached == ds.is_some());
+    let Some(draws) = draws else {
+        return Ok(None);
+    };
+    let prepared = pooled.prepare_fast_draws(
+        work.dst.size,
+        work.dst.stride,
+        work.clear_rgba,
+        &draws,
+        target,
+        u64::from(work.dst.offset),
+        ds,
+        opts,
+    )?;
     Ok(prepared.map(|p| (images, p)))
 }
 
@@ -1739,7 +1653,7 @@ impl FboWork {
                 &self.deferred_read_owned,
                 || self.take_over(),
             )?;
-            Ok((fence, PreparedReads::Empty))
+            Ok((fence, PreparedReads::default()))
         })
     }
 
@@ -1769,12 +1683,7 @@ impl MrtWork {
     }
 
     #[allow(clippy::type_complexity)]
-    fn execute(
-        &self,
-    ) -> io::Result<(
-        g31_linux::Fence,
-        Vec<Option<super::super::texture::Prepared>>,
-    )> {
+    fn execute(&self) -> io::Result<(g31_linux::Fence, PreparedReads)> {
         attempt::persist(
             || !self.device.is_lost() && self.worker_slot.poll_submitted().is_none(),
             || self.pool.purge(),
@@ -1789,7 +1698,7 @@ impl MrtWork {
                 &self.deferred_read_owned,
                 || self.take_over(),
             )?;
-            Ok((fence, Vec::new()))
+            Ok((fence, PreparedReads::default()))
         })
     }
 }
@@ -1800,7 +1709,7 @@ fn publish(
     write_slot: WriteSlot,
     held_slot: Option<WriteSlot>,
     worker_slot: &WorkerSlot,
-    done: gpu_draw::Completion,
+    done: running::Completion,
 ) {
     let release = move |ok| {
         release_write_slot(&write_slot, ok);
@@ -1855,6 +1764,7 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
     std::thread::Builder::new()
         .name("g31-ioctl".into())
         .spawn(move || {
+            let _own = g31_linux::threads::DriverThread::new();
             if exclude_irq {
                 set_thread_affinity(&worker_cpus);
             }
@@ -2067,6 +1977,56 @@ fn send_fbo_work(mut work: FboWorkBox) -> std::result::Result<(), FboWorkBox> {
     }
 }
 
+/// Draw a pass with one target, on the shortest path that can.
+pub(super) fn submit_list(
+    device: &g31_linux::Device,
+    layout: &stream::Layout,
+    target: &g31_linux::DrawTarget<'_>,
+    draws: &[g31_linux::ListDraw<'_>],
+    waits: g31_linux::PassWaits<'_>,
+) -> io::Result<g31_linux::Fence> {
+    let color = target.color;
+    if draws.len() <= 3
+        && waits.queries.is_empty()
+        && let Some(fence) = device.try_submit_fast_draws(
+            color.size,
+            color.stride,
+            target.clear,
+            draws,
+            color,
+            target.offset,
+            target.depth,
+            waits.inputs,
+            waits.fragment,
+            waits.deferred,
+            waits.writes,
+            waits.reads,
+            target.opts,
+        )?
+    {
+        return Ok(fence);
+    }
+    if device.accepts_draws(target.depth, draws) {
+        return device.submit_draws(target, draws, waits);
+    }
+    let batch = layout
+        .lists_of(color.size, color.stride, target.clear, draws)
+        .map_err(|e| attempt::refused(e))?
+        .ok_or_else(|| io::Error::other("the draws do not fit in one list"))?;
+    device.submit_lists_deferred_waits_opts(
+        batch,
+        color,
+        target.offset,
+        target.depth,
+        waits.inputs,
+        waits.fragment,
+        waits.deferred,
+        waits.writes,
+        waits.reads,
+        target.opts,
+    )
+}
+
 fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedReads)> {
     let mut held_guard = work
         .held_slot
@@ -2076,135 +2036,12 @@ fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedRea
         .as_ref()
         .and_then(|g| g.leases.as_deref())
         .unwrap_or(&[]);
-    let images = if work.pending.is_empty() {
-        PreparedReads::Empty
-    } else if work.pending.len() == 1 {
-        let packet = &work.pending[0];
-        let prep = packet
-            .state
-            .texture
-            .as_ref()
-            .map(|s| {
-                s.prepare_draw_all(
-                    &work.device,
-                    packet.state.second_texture.as_deref(),
-                    &packet.state.extra_textures,
-                    owned_writes,
-                    &work.deferred_skip_ids,
-                    Others::Join,
-                )
-            })
-            .transpose()?;
-        PreparedReads::One(prep)
-    } else if work.pending.len() > 128 {
-        #[inline(never)]
-        fn prepare_many_reads(
-            work: &FboWork,
-            owned_writes: &[g31_linux::ImageWrite],
-        ) -> io::Result<PreparedReads> {
-            let mut items: Vec<super::super::texture::Prepared> = Vec::new();
-            let mut map: Vec<Option<usize>> = Vec::new();
-            if map.try_reserve_exact(work.pending.len()).is_err() {
-                return Err(io::ErrorKind::OutOfMemory.into());
-            }
-            let mut recent: [Option<(&super::super::texture::Sample, usize)>; 512] = [None; 512];
-            for packet in &work.pending {
-                if packet.state.second_texture.is_none()
-                    && packet.state.extra_textures.is_empty()
-                    && let Some(s) = packet.state.texture.as_ref()
-                {
-                    let slot = s.single_cache_slot();
-                    if let Some((prev_s, idx)) = recent[slot]
-                        && s.same_single_key(prev_s)
-                    {
-                        map.push(Some(idx));
-                        continue;
-                    }
-                }
-                let prep = packet
-                    .state
-                    .texture
-                    .as_ref()
-                    .map(|s| {
-                        s.prepare_draw_all(
-                            &work.device,
-                            packet.state.second_texture.as_deref(),
-                            &packet.state.extra_textures,
-                            owned_writes,
-                            &work.deferred_skip_ids,
-                            Others::Join,
-                        )
-                    })
-                    .transpose()?;
-                if let Some(p) = prep {
-                    let idx = items.len();
-                    items.push(p);
-                    if packet.state.second_texture.is_none()
-                        && packet.state.extra_textures.is_empty()
-                        && let Some(s) = packet.state.texture.as_ref()
-                    {
-                        recent[s.single_cache_slot()] = Some((s, idx));
-                    }
-                    map.push(Some(idx));
-                } else {
-                    map.push(None);
-                }
-            }
-            Ok(PreparedReads::Unique { items, map })
-        }
-        prepare_many_reads(work, owned_writes)?
-    } else {
-        let mut items: Vec<super::super::texture::Prepared> = Vec::new();
-        let mut map: Vec<Option<usize>> = Vec::new();
-        if map.try_reserve_exact(work.pending.len()).is_err() {
-            return Err(io::ErrorKind::OutOfMemory.into());
-        }
-        let mut recent: [Option<(&super::super::texture::Sample, usize)>; 16] = [None; 16];
-        let mut recent_next = 0usize;
-        for packet in &work.pending {
-            if packet.state.second_texture.is_none()
-                && packet.state.extra_textures.is_empty()
-                && let Some(s) = packet.state.texture.as_ref()
-                && let Some(idx) = recent
-                    .iter()
-                    .flatten()
-                    .find_map(|&(prev_s, idx)| s.same_single_key(prev_s).then_some(idx))
-            {
-                map.push(Some(idx));
-                continue;
-            }
-            let prep = packet
-                .state
-                .texture
-                .as_ref()
-                .map(|s| {
-                    s.prepare_draw_all(
-                        &work.device,
-                        packet.state.second_texture.as_deref(),
-                        &packet.state.extra_textures,
-                        owned_writes,
-                        &work.deferred_skip_ids,
-                        Others::Join,
-                    )
-                })
-                .transpose()?;
-            if let Some(p) = prep {
-                let idx = items.len();
-                items.push(p);
-                if packet.state.second_texture.is_none()
-                    && packet.state.extra_textures.is_empty()
-                    && let Some(s) = packet.state.texture.as_ref()
-                {
-                    recent[recent_next] = Some((s, idx));
-                    recent_next = (recent_next + 1) & 15;
-                }
-                map.push(Some(idx));
-            } else {
-                map.push(None);
-            }
-        }
-        PreparedReads::Unique { items, map }
-    };
+    let images = PreparedReads::new(
+        &work.device,
+        &work.pending,
+        owned_writes,
+        &work.deferred_skip_ids,
+    )?;
     let ds = if work.elide_zs {
         None
     } else {
@@ -2234,12 +2071,7 @@ fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedRea
         && (ds.is_none() || work.depth_only_restore || work.full_zs_restore)
         && work.clears.is_empty()
     {
-        stream::pass_tile_bounds(
-            work.dst.size,
-            &work.layout,
-            &work.pending,
-            Some(&work.rasters),
-        )
+        stream::pass_tile_bounds(work.dst.size, &work.pending, &work.rasters)
     } else {
         None
     };
@@ -2329,15 +2161,14 @@ fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedRea
         tile_bounds: tile_clip.map(|(_, tb)| tb),
     };
     let deferred_owned = has_deferred_reads.then_some(&work.deferred_read_owned);
-    let submit_res = work
+    let draws = work
         .layout
-        .with_list_draws(
+        .list_draws(
             work.dst.size,
-            work.dst.samples,
             &work.pending,
             &prepared_clears,
             images.as_list(),
-            Some(&work.rasters),
+            &work.rasters,
             stream::Preload {
                 color_geometry: copy_geometry.as_ref(),
                 color: preload_color.as_ref(),
@@ -2345,56 +2176,31 @@ fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedRea
                 depth_only: preload_depth.as_ref(),
                 depth_full: work.full_zs_restore,
             },
-            |draws, attached| {
-                let _hook = SubmittedHookGuard::arm(&work.worker_slot);
-                if draws.len() <= 3 && work.dst.samples == 0 && attached == ds.is_some() {
-                    match pooled.try_submit_fast_draws(
-                        work.dst.size,
-                        work.dst.stride,
-                        work.clear_rgba,
-                        draws,
-                        target,
-                        u64::from(work.dst.offset),
-                        ds,
-                        server_refs,
-                        ready_waits,
-                        wait_fn,
-                        owned_writes,
-                        deferred_owned,
-                        opts,
-                    ) {
-                        Ok(Some(fence)) => return Ok(Some(Ok(fence))),
-                        Ok(None) => {}
-                        Err(e) => return Ok(Some(Err(e))),
-                    }
-                }
-                let batch = match g31_linux::PreparedLists::prepare_draws(
-                    work.dst.size,
-                    work.dst.stride,
-                    work.clear_rgba,
-                    draws,
-                    attached,
-                ) {
-                    Ok(Some(batch)) => batch,
-                    Ok(None) => return Ok(None),
-                    Err(e) => return Ok(Some(Err(e))),
-                };
-                Ok(Some(pooled.submit_lists_deferred_waits_opts(
-                    batch,
-                    target,
-                    u64::from(work.dst.offset),
-                    ds,
-                    server_refs,
-                    ready_waits,
-                    wait_fn,
-                    owned_writes,
-                    deferred_owned,
-                    opts,
-                )))
-            },
         )
         .map_err(|e| attempt::refused(e))?
         .ok_or_else(|| io::Error::other("the draws do not fit in one list"))?;
+    let hook = SubmittedHookGuard::arm(&work.worker_slot);
+    let submit_res = submit_list(
+        &pooled,
+        &work.layout,
+        &g31_linux::DrawTarget {
+            color: target,
+            offset: u64::from(work.dst.offset),
+            clear: work.clear_rgba,
+            depth: ds,
+            opts,
+        },
+        &draws,
+        g31_linux::PassWaits {
+            inputs: server_refs,
+            fragment: ready_waits,
+            deferred: wait_fn,
+            writes: owned_writes,
+            reads: deferred_owned,
+            queries: &[],
+        },
+    );
+    drop(hook);
     if has_deferred_reads {
         let mut extra = work
             .deferred_read_owned
@@ -2414,12 +2220,7 @@ fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedRea
     Ok((fence, images))
 }
 
-fn execute_mrt_work(
-    work: &MrtWork,
-) -> io::Result<(
-    g31_linux::Fence,
-    Vec<Option<super::super::texture::Prepared>>,
-)> {
+fn execute_mrt_work(work: &MrtWork) -> io::Result<(g31_linux::Fence, PreparedReads)> {
     let mut held_guard = work
         .held_slot
         .as_ref()
@@ -2428,57 +2229,18 @@ fn execute_mrt_work(
         .as_ref()
         .and_then(|g| g.leases.as_deref())
         .unwrap_or(&[]);
-    let mut images: Vec<Option<super::super::texture::Prepared>> = Vec::new();
-    if images.try_reserve_exact(work.pending.len()).is_err() {
-        return Err(io::ErrorKind::OutOfMemory.into());
-    }
-    let mut last_single: Option<(&super::super::texture::Sample, usize)> = None;
-    for packet in &work.pending {
-        if packet.state.second_texture.is_none()
-            && packet.state.extra_textures.is_empty()
-            && let Some(s) = packet.state.texture.as_ref()
-            && let Some((prev_s, prev_idx)) = last_single
-            && s.same_single_key(prev_s)
-            && let Some(prev_prep) = images[prev_idx].as_ref()
-        {
-            images.push(Some(prev_prep.clone_in_pass()));
-            continue;
-        }
-        let prep = packet
-            .state
-            .texture
-            .as_ref()
-            .map(|s| {
-                s.prepare_draw_all(
-                    &work.device,
-                    packet.state.second_texture.as_deref(),
-                    &packet.state.extra_textures,
-                    owned_writes,
-                    &work.deferred_skip_ids,
-                    Others::Join,
-                )
-            })
-            .transpose()?;
-        if packet.state.second_texture.is_none()
-            && packet.state.extra_textures.is_empty()
-            && let Some(s) = packet.state.texture.as_ref()
-            && prep.is_some()
-        {
-            last_single = Some((s, images.len()));
-        }
-        images.push(prep);
-    }
+    let images = PreparedReads::new(
+        &work.device,
+        &work.pending,
+        owned_writes,
+        &work.deferred_skip_ids,
+    )?;
     let dst = work
         .colors
         .iter()
         .flatten()
         .next()
         .ok_or_else(|| io::Error::other("no color target"))?;
-    let expanded = polygon::Prepared::default();
-    let stream::Commands { mrt, .. } = work
-        .layout
-        .commands(dst, &work.pending, &work.clears, &images, &expanded)
-        .map_err(|e| attempt::refused(e))?;
     let ds = if work.elide_zs {
         None
     } else {
@@ -2545,22 +2307,54 @@ fn execute_mrt_work(
         (has_pending || work.deferred_war.is_some() || has_deferred_reads)
             .then_some(&resolve_waits as _);
     let server_refs: Vec<&g31_linux::Fence> = work.server_waits.iter().collect();
-    let _hook = (!work.restore && work.clears.is_empty())
-        .then(|| SubmittedHookGuard::arm(&work.worker_slot));
-    let submit_res = pooled.render_pass_streamed_mrt_ordered_chained_deferred(
-        &targets[..work.count],
-        &mrt,
-        ds,
-        work.restore,
-        dst.samples,
-        &server_refs,
-        &[],
-        ready_waits,
-        wait_fn,
-        owned_writes,
-        has_deferred_reads.then_some(&work.deferred_read_owned),
-    );
-    drop(_hook);
+    let deferred_owned = has_deferred_reads.then_some(&work.deferred_read_owned);
+    let targets = &targets[..work.count];
+    let list = images.as_list();
+    let rasters = stream::Rasters::new(&work.layout, &work.pending, dst.size[1], dst.samples)
+        .map_err(|e| attempt::refused(e))?;
+    let ops = work
+        .layout
+        .ops(dst, &work.pending, &work.clears, list, &rasters)
+        .map_err(|e| attempt::refused(e))?;
+    let all = g31_linux::DrawTargets {
+        colors: targets,
+        depth: ds,
+        restore: work.restore,
+        samples: dst.samples,
+    };
+    let submit_res = if let Some(ops) = ops.filter(|ops| pooled.accepts_ops(&all, ops)) {
+        let _hook = SubmittedHookGuard::arm(&work.worker_slot);
+        let waits = g31_linux::PassWaits {
+            inputs: &server_refs,
+            fragment: ready_waits,
+            deferred: wait_fn,
+            writes: owned_writes,
+            reads: deferred_owned,
+            queries: &[],
+        };
+        pooled.submit_ops(&all, &ops, waits)
+    } else {
+        let expanded = polygon::Prepared::default();
+        let stream::Commands { mrt, .. } = work
+            .layout
+            .commands(dst, &work.pending, &work.clears, list, &expanded)
+            .map_err(|e| attempt::refused(e))?;
+        let _hook = (!work.restore && work.clears.is_empty())
+            .then(|| SubmittedHookGuard::arm(&work.worker_slot));
+        pooled.render_pass_streamed_mrt_ordered_chained_deferred(
+            targets,
+            &mrt,
+            ds,
+            work.restore,
+            dst.samples,
+            &server_refs,
+            &[],
+            ready_waits,
+            wait_fn,
+            owned_writes,
+            deferred_owned,
+        )
+    };
     if has_deferred_reads {
         let mut extra = work
             .deferred_read_owned
@@ -2591,6 +2385,7 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
+            let _own = g31_linux::threads::DriverThread::new();
             let allowed = initial_allowed_cpus();
             let worker_cpus = non_irq_cpus(&allowed);
             let can_toggle = lane != 1 && worker_cpus.len() < allowed.len();
@@ -2752,7 +2547,7 @@ impl Outputs {
 }
 
 struct Pass {
-    token: gpu_draw::Running,
+    token: running::Running,
     // None denotes a pass whose reads or writes need full serialization.
     outputs: Option<Outputs>,
     // Additional MRT color attachment reservation IDs beyond `outputs.color`.
@@ -3907,7 +3702,7 @@ impl Queue {
             }
         }
         if self.0.len() > 1
-            && (count > 0 || gpu_draw::Running::any_failed() || self.active_len() >= MAX_INFLIGHT)
+            && (count > 0 || running::Running::any_failed() || self.active_len() >= MAX_INFLIGHT)
         {
             let mut any_tail_done = false;
             for pass in self.0.iter().skip(1) {
@@ -4089,7 +3884,7 @@ pub(in crate::gl) fn flush_pending_gl_mips(c: &mut Binding) -> Result<()> {
             keep_waits,
         }) => {
             let slot = new_write_slot(Some(owned_writes));
-            let (token, done) = gpu_draw::Running::pair();
+            let (token, done) = running::Running::pair();
             let release = slot.clone();
             fence.on_complete(move |ok| {
                 release_write_slot(&release, ok);
@@ -4205,16 +4000,25 @@ pub(in crate::gl) fn can_publish_compute(c: &Binding, device: &Device, plane: &P
         && plane.buffer.private_image()
 }
 
-/// Whether a draw that is recorded, but not submitted, samples `res`.
+/// Whether a draw that is recorded, but not submitted, samples `res`. Most
+/// often the last one does, if any.
 pub(in crate::gl) fn is_recorded(c: &Binding, res: u64) -> bool {
+    any_recorded(c, |s| s.gpu_reservation() == Some(res))
+}
+
+/// Whether this is true of a texture of a draw that waits to be submitted.
+pub(in crate::gl) fn any_recorded(
+    c: &Binding,
+    uses: impl Fn(&super::super::texture::Sample) -> bool,
+) -> bool {
     let aside = c.inputs.aside.iter().flat_map(|r| &r.pending);
-    c.inputs.pending.iter().chain(aside).any(|p| {
+    c.inputs.pending.iter().rev().chain(aside).any(|p| {
         p.state
             .texture
             .iter()
             .chain(p.state.second_texture.as_deref())
             .chain(p.state.extra_textures.iter())
-            .any(|s| s.gpu_reservation() == Some(res))
+            .any(&uses)
     })
 }
 
@@ -4314,7 +4118,7 @@ pub(in crate::gl) fn push_compute_write(
     keep: Box<dyn Send>,
 ) {
     let slot = new_write_slot(Some(vec![writer]));
-    let (token, done) = gpu_draw::Running::pair();
+    let (token, done) = running::Running::pair();
     let release = slot.clone();
     fence.on_complete(move |ok| {
         // Release the lease before waking any CPU waiter of the token.
@@ -4553,27 +4357,37 @@ pub(in crate::gl) fn eligible(c: &Binding) -> bool {
         && i.flight.is_none()
         && !i.feedback_running()
         && i.queries.can_detach()
-        && i.gpu_draw.is_none()
         && (i.clear.is_some() || release)
         && (release || !i.pending.is_empty() && i.clears.is_empty())
         && i.barriers.is_empty()
         && (slots == 1 || (release && slots != 0) || shadow)
-        && i.pending.iter().all(|p| {
-            // A renderbuffer can be rebound for a new MSAA draw without a
-            // texture dependency. Outside the paired queue, finish its
-            // layered read before that bind. In the paired queue a detached
-            // reader keeps the 4x planes leased, and the next four-sample
-            // writer either takes those leases with this pass's fence as its
-            // kernel input (`msaa_detachable`) or drains the queue first.
-            (p.copy_rect.is_none()
-                || p.state.extra_textures.is_empty()
-                || (release && c.fbo_handoff == Mode::Pair))
-                && p.occlusion.is_none()
-                && p.generated.is_none()
-                && !p.raster.expands()
-                && (p.state.program.output_mask() == 1
-                    || (release && p.state.program.output_mask() != 0))
-        })
+        && {
+            let mut last: Option<&Packet> = None;
+            i.pending.iter().all(|p| {
+                let same = last.replace(p).is_some_and(|last| {
+                    p.rare.is_none()
+                        && Arc::ptr_eq(&last.raster, &p.raster)
+                        && Arc::ptr_eq(&last.state.source, &p.state.source)
+                });
+                same || packet_eligible(c, p, release)
+            })
+        }
+}
+
+fn packet_eligible(c: &Binding, p: &Packet, release: bool) -> bool {
+    // A renderbuffer can be rebound for a new MSAA draw without a texture
+    // dependency. Outside the paired queue, finish its layered read before
+    // that bind. In the paired queue a detached reader keeps the 4x planes
+    // leased, and the next four-sample writer either takes those leases with
+    // this pass's fence as its kernel input (`msaa_detachable`) or drains the
+    // queue first.
+    (p.copy_rect.is_none()
+        || p.state.extra_textures.is_empty()
+        || (release && c.fbo_handoff == Mode::Pair))
+        && p.occlusion.is_none()
+        && p.generated.is_none()
+        && !p.raster.expands()
+        && (p.state.program.output_mask() == 1 || (release && p.state.program.output_mask() != 0))
 }
 
 /// A fully cleared four-sample pass with a reset or absent depth plane uses
@@ -4978,7 +4792,7 @@ pub(in crate::gl) fn submit_switch(
     else {
         return job.wait(|| lose(c));
     };
-    let (token, done) = gpu_draw::Running::pair();
+    let (token, done) = running::Running::pair();
     let write_slot: WriteSlot = new_write_slot(Some(write));
     if held.is_empty() {
         extra_held.clear();
@@ -5043,6 +4857,7 @@ fn try_submit_offload(
         || c.batch_encoder.is_some()
         || lost(c)
         || c.inputs.observed()
+        || c.inputs.is_oversized()
         || c.inputs.pending.is_empty()
         || c.inputs.pending.len() + c.inputs.clears.len() > g31_linux::MAX_PACKED_DRAWS
         || !c.inputs.barriers.is_empty()
@@ -5095,97 +4910,12 @@ fn try_submit_offload(
     let mut shader_bytes = 0usize;
     let mut ops = 0usize;
     let mut total_jobs = 0usize;
-    let mut arrays_ok = c.inputs.gpu_draw.is_none() && c.inputs.clears.is_empty();
-    let mut sampled_inline = [0u64; 8];
-    let mut sampled_inline_len = 0usize;
-    let mut sampled_spill: Option<Vec<u64>> = None;
-    let mut sampled_hash: Option<Box<[u64; 256]>> = None;
-    let mut sampled_hash_overflow = false;
-    let mut last_prog_ptr = 0usize;
-    let mut last_prog_needs_tex = false;
-    let mut last_packable_key: Option<(
-        g31_linux::BlendMode,
-        u8,
-        g31_linux::Primitive,
-        bool,
-        bool,
-        bool,
-        bool,
-    )> = None;
+    let mut arrays_ok = c.inputs.clears.is_empty();
+    let mut sampled = Sampled::default();
+    // Draws with the same addresses differ in nothing that matters here.
+    let mut seen: [Option<([usize; 2], u16)>; 32] = [None; 32];
     let mut scan_ok = true;
     for p in &c.inputs.pending {
-        // Layered resolves, four-sample targets, queries, and expanded/multi-pass
-        // draws are built on this thread.
-        if (p.copy_rect.is_some() && !p.state.extra_textures.is_empty())
-            || p.occlusion.is_some()
-            || p.generated.is_some()
-            || p.raster.expands()
-            || p.raster.passes() != 1
-        {
-            scan_ok = false;
-            break;
-        }
-        let prog_ptr = Arc::as_ptr(&p.state.program) as usize;
-        let same_prog = prog_ptr == last_prog_ptr;
-        let needs_tex = if same_prog {
-            last_prog_needs_tex
-        } else {
-            if p.state.program.output_mask() != 1
-                || !g31_linux::is_packable_program(&p.state.program)
-            {
-                scan_ok = false;
-                break;
-            }
-            let nt = p.state.program.needs_sampled_image();
-            if !any_large_shader {
-                let prog = &p.state.program;
-                if prog.fragment_end().saturating_sub(prog.fragment_entry()) >= 4096
-                    || prog.fragment_tuples() >= 1024
-                    || prog.reused_literals() + prog.saved_sample_words() >= 512
-                    || prog.fragment_schedule().saved_words() >= 512
-                {
-                    any_large_shader = true;
-                }
-            }
-            last_prog_ptr = prog_ptr;
-            last_prog_needs_tex = nt;
-            last_packable_key = None;
-            nt
-        };
-        if p.state.texture.is_some() != needs_tex
-            || p.state
-                .texture
-                .as_ref()
-                .is_some_and(|s| s.is_texel_buffer())
-            || (p.indexed.is_some() && p.state.texture.is_some())
-        {
-            scan_ok = false;
-            break;
-        }
-        let Ok(st) = pre_layout.raster(p, dst.size[1], 0) else {
-            scan_ok = false;
-            break;
-        };
-        let packable_key = (
-            st.blend,
-            st.color_mask,
-            st.primitive,
-            st.position_w.is_some(),
-            st.flat_integer.is_some(),
-            st.texel_extent.is_some(),
-            st.programmable_point_size,
-        );
-        if !(same_prog && last_packable_key == Some(packable_key)) {
-            if !g31_linux::is_packable_draw_state(&p.state.program, &st) {
-                scan_ok = false;
-                break;
-            }
-            last_packable_key = Some(packable_key);
-        }
-        any_depth_bias |= st.depth_bias.is_some();
-        rasters.push(st);
-        any_uses_zs |= p.raster.uses_zs();
-        any_writes_zs_or_stencil |= p.raster.writes_zs() || p.raster.uses_stencil();
         let prims = p.primitives();
         ops = ops.saturating_add(prims);
         total_jobs += if p.mesh() { 1 } else { prims.div_ceil(1024) };
@@ -5201,95 +4931,63 @@ fn try_submit_offload(
         }
         if may_cont {
             shader_bytes = shader_bytes.saturating_add(p.state.program.code().len());
-            if all_frozen && !continuation::packet_frozen(p, device_id) {
-                all_frozen = false;
-            }
         }
-        let mut push_sampled = |s: &super::super::texture::Sample| {
-            if let Some(id) = s.gpu_reservation() {
-                if let Some(vec) = sampled_spill.as_mut() {
-                    if id != 0 && !sampled_hash_overflow {
-                        let table = sampled_hash.get_or_insert_with(|| Box::new([0u64; 256]));
-                        let mut idx = (id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize & 255;
-                        let mut inserted = false;
-                        for _ in 0..8 {
-                            let cur = table[idx];
-                            if cur == id {
-                                return;
-                            }
-                            if cur == 0 {
-                                table[idx] = id;
-                                inserted = true;
-                                break;
-                            }
-                            idx = (idx + 1) & 255;
-                        }
-                        if inserted {
-                            vec.push(id);
-                            return;
-                        }
-                        sampled_hash_overflow = true;
-                    }
-                    if !vec.contains(&id) {
-                        vec.push(id);
-                    }
-                    return;
-                }
-                if !sampled_inline[..sampled_inline_len].contains(&id) {
-                    if sampled_inline_len < sampled_inline.len() {
-                        sampled_inline[sampled_inline_len] = id;
-                        sampled_inline_len += 1;
-                    } else {
-                        let mut v = Vec::with_capacity(32);
-                        v.extend_from_slice(&sampled_inline);
-                        v.push(id);
-                        let mut table = Box::new([0u64; 256]);
-                        for &existing in &v {
-                            if existing == 0 {
-                                continue;
-                            }
-                            let mut idx =
-                                (existing.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize & 255;
-                            let mut placed = false;
-                            for _ in 0..8 {
-                                if table[idx] == 0 {
-                                    table[idx] = existing;
-                                    placed = true;
-                                    break;
-                                }
-                                idx = (idx + 1) & 255;
-                            }
-                            if !placed {
-                                sampled_hash_overflow = true;
-                                break;
-                            }
-                        }
-                        sampled_hash = Some(table);
-                        sampled_spill = Some(v);
-                    }
-                }
-            }
+        let key = [
+            Arc::as_ptr(&p.state.source) as usize,
+            Arc::as_ptr(&p.raster) as usize,
+        ];
+        let slot = &mut seen[(key[0] >> 4 ^ key[1] >> 7) % 32];
+        if let Some((_, number)) = slot.filter(|s| s.0 == key && p.rare.is_none()) {
+            rasters.again(number);
+            continue;
+        }
+        let program = &p.state.program;
+        // Layered resolves, four-sample targets, queries, and expanded/multi-pass
+        // draws are built on this thread.
+        if (p.copy_rect.is_some() && !p.state.extra_textures.is_empty())
+            || p.occlusion.is_some()
+            || p.generated.is_some()
+            || p.raster.expands()
+            || p.raster.passes() != 1
+            || !g31_linux::is_packable_program(program)
+            || p.state.texture.is_some() != program.needs_sampled_image()
+            || p.state
+                .texture
+                .as_ref()
+                .is_some_and(|s| s.is_texel_buffer())
+            || (p.indexed.is_some() && p.state.texture.is_some())
+        {
+            scan_ok = false;
+            break;
+        }
+        let Ok(st) = pre_layout.raster(p, dst.size[1], 0) else {
+            scan_ok = false;
+            break;
         };
-        if let Some(s) = p.state.texture.as_ref() {
-            push_sampled(s);
+        if !g31_linux::is_packable_draw_state(program, &st) {
+            scan_ok = false;
+            break;
         }
-        if let Some(s) = p.state.second_texture.as_deref() {
-            push_sampled(s);
-        }
-        if !p.state.extra_textures.is_empty() {
-            for s in &p.state.extra_textures {
-                push_sampled(s);
-            }
-        }
+        any_large_shader |= program
+            .fragment_end()
+            .saturating_sub(program.fragment_entry())
+            >= 4096
+            || program.fragment_tuples() >= 1024
+            || program.reused_literals() + program.saved_sample_words() >= 512
+            || program.fragment_schedule().saved_words() >= 512;
+        any_depth_bias |= st.depth_bias.is_some();
+        rasters.push(st);
+        *slot = Some((key, rasters.number()));
+        any_uses_zs |= p.raster.uses_zs();
+        any_writes_zs_or_stencil |= p.raster.writes_zs() || p.raster.uses_stencil();
+        sampled.add(&p.state.source);
+        all_frozen = all_frozen && continuation::packet_frozen(p, device_id);
     }
     if !scan_ok {
         put_rasters_buf(rasters);
         return None;
     }
-    let sampled_ids: &[u64] = match sampled_spill.as_deref() {
-        Some(v) => v,
-        None => &sampled_inline[..sampled_inline_len],
-    };
+    let sampled_ids = &sampled.ids[..];
     let effective_reset_zs =
         c.inputs.reset_zs || depth.is_some_and(|p| p.initialized.uniform_clear().is_some());
     let no_zs_use = !clears_touch_zs
@@ -5346,7 +5044,7 @@ fn try_submit_offload(
         return None;
     }
     if elide_zs && any_depth_bias {
-        for st in &mut rasters {
+        for st in rasters.states_mut() {
             st.depth_bias = None;
         }
     }
@@ -5646,7 +5344,7 @@ fn try_submit_offload(
     let pending = std::mem::replace(&mut c.inputs.pending, take_pending_buf());
     let clears = std::mem::take(&mut c.inputs.clears);
     c.inputs.submitted(true);
-    let (token, done) = gpu_draw::Running::pair_completion();
+    let (token, done) = running::Running::pair_completion();
     let worker_slot = WorkerSlot::new();
     others::list(c, &worker_slot, sampled_ids, written);
     let has_deferred_war = deferred_war.is_some();
@@ -5810,6 +5508,7 @@ fn try_submit_mrt_offload(
         || c.batch_encoder.is_some()
         || lost(c)
         || c.inputs.observed()
+        || c.inputs.is_oversized()
         || c.inputs.pending.is_empty()
         || !c.inputs.barriers.is_empty()
         || indexed::strict_audit()
@@ -5832,96 +5531,19 @@ fn try_submit_mrt_offload(
     let clears_touch_zs = c.inputs.clears.iter().any(|cl| cl.2 & 0x500 != 0);
     let mut any_uses_zs = false;
     let mut ops = 0usize;
-    let mut sampled_inline = [0u64; 8];
-    let mut sampled_inline_len = 0usize;
-    let mut sampled_spill: Option<Vec<u64>> = None;
-    let mut sampled_hash: Option<Box<[u64; 256]>> = None;
-    let mut sampled_hash_overflow = false;
+    let mut sampled = Sampled::default();
+    let mut last: Option<&Arc<Source>> = None;
     for p in &c.inputs.pending {
         any_uses_zs |= p.raster.uses_zs();
         let prims = p.primitives();
         ops = ops.saturating_add(prims.saturating_mul(p.raster.passes()));
-        let mut push_sampled = |s: &super::super::texture::Sample| {
-            if let Some(id) = s.gpu_reservation() {
-                if let Some(vec) = sampled_spill.as_mut() {
-                    if id != 0 && !sampled_hash_overflow {
-                        let table = sampled_hash.get_or_insert_with(|| Box::new([0u64; 256]));
-                        let mut idx = (id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize & 255;
-                        let mut inserted = false;
-                        for _ in 0..8 {
-                            let cur = table[idx];
-                            if cur == id {
-                                return;
-                            }
-                            if cur == 0 {
-                                table[idx] = id;
-                                inserted = true;
-                                break;
-                            }
-                            idx = (idx + 1) & 255;
-                        }
-                        if inserted {
-                            vec.push(id);
-                            return;
-                        }
-                        sampled_hash_overflow = true;
-                    }
-                    if !vec.contains(&id) {
-                        vec.push(id);
-                    }
-                    return;
-                }
-                if !sampled_inline[..sampled_inline_len].contains(&id) {
-                    if sampled_inline_len < sampled_inline.len() {
-                        sampled_inline[sampled_inline_len] = id;
-                        sampled_inline_len += 1;
-                    } else {
-                        let mut v = Vec::with_capacity(32);
-                        v.extend_from_slice(&sampled_inline);
-                        v.push(id);
-                        let mut table = Box::new([0u64; 256]);
-                        for &existing in &v {
-                            if existing == 0 {
-                                continue;
-                            }
-                            let mut idx =
-                                (existing.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize & 255;
-                            let mut placed = false;
-                            for _ in 0..8 {
-                                if table[idx] == 0 {
-                                    table[idx] = existing;
-                                    placed = true;
-                                    break;
-                                }
-                                idx = (idx + 1) & 255;
-                            }
-                            if !placed {
-                                sampled_hash_overflow = true;
-                                break;
-                            }
-                        }
-                        sampled_hash = Some(table);
-                        sampled_spill = Some(v);
-                    }
-                }
-            }
-        };
-        if let Some(s) = p.state.texture.as_ref() {
-            push_sampled(s);
+        let source = &p.state.source;
+        if !last.is_some_and(|last| Arc::ptr_eq(last, source)) {
+            sampled.add(source);
         }
-        if let Some(s) = p.state.second_texture.as_deref() {
-            push_sampled(s);
-        }
-        if !p.state.extra_textures.is_empty() {
-            for s in &p.state.extra_textures {
-                push_sampled(s);
-            }
-        }
+        last = Some(source);
     }
-    let sampled_ids: &[u64] = match sampled_spill.as_deref() {
-        Some(v) => v,
-        None => &sampled_inline[..sampled_inline_len],
-    };
+    let sampled_ids = &sampled.ids[..];
     let effective_reset_zs =
         c.inputs.reset_zs || depth.is_some_and(|p| p.initialized.uniform_clear().is_some());
     let elide_zs = !clears_touch_zs
@@ -6144,7 +5766,7 @@ fn try_submit_mrt_offload(
     let pending = std::mem::replace(&mut c.inputs.pending, take_pending_buf());
     let clears = std::mem::take(&mut c.inputs.clears);
     c.inputs.submitted(true);
-    let (token, done) = gpu_draw::Running::pair_completion();
+    let (token, done) = running::Running::pair_completion();
     let worker_slot = WorkerSlot::new();
     others::list(c, &worker_slot, sampled_ids, written);
     let has_deferred_war = deferred_war.is_some();
@@ -6239,7 +5861,6 @@ pub(super) fn submit_default_async(
         || c.inputs.flight.is_some()
         || c.inputs.feedback_running()
         || !c.inputs.queries.can_detach()
-        || c.inputs.gpu_draw.is_some()
     {
         return None;
     }
@@ -6266,115 +5887,27 @@ pub(super) fn submit_default_async(
         || (strict && (c.inputs.clear.is_none() || !c.inputs.clears.is_empty()))
         || !c.inputs.barriers.is_empty()
         || c.inputs.observed()
-        || c.inputs.pending.iter().any(|p| {
-            p.generated.is_some() || p.raster.expands() || p.state.program.output_mask() != 1
-        })
+        || c.inputs
+            .pending
+            .iter()
+            .any(|p| p.generated.is_some() || p.raster.expands())
     {
         return None;
     }
-    let max_draws = g31_linux::MAX_PACKED_DRAWS - 4;
-    let max_tris = g31_linux::MAX_MESH_PASS_TRIANGLES - 4;
-    let needs_split = c.inputs.pending.len() + c.inputs.clears.len() > max_draws
-        || c.inputs.operation_count() + c.inputs.clears.len() * 2 > max_tris
-        || (c.inputs.has_wide_general
-            && c.inputs
-                .pending
-                .iter()
-                .any(|p| !g31_linux::is_packable_program(&p.state.program)));
-    if needs_split && c.inputs.pending.len() > 1 {
-        let mut all_pending =
-            std::collections::VecDeque::from(std::mem::take(&mut c.inputs.pending));
-        let mut all_clears = std::collections::VecDeque::from(std::mem::take(&mut c.inputs.clears));
-        let saved_clear = c.inputs.clear.take();
-        let saved_load_dirty = std::mem::take(&mut c.inputs.load_dirty);
-        let saved_reset_zs = std::mem::take(&mut c.inputs.reset_zs);
-        let saved_discard_zs = std::mem::take(&mut c.inputs.discard_zs);
-        let saved_depth = c.inputs.depth;
-        let saved_stencil = c.inputs.stencil;
-        c.inputs.has_wide_general = false;
-        c.inputs.budget.set_triangles(0);
-
-        let mut draw_base = 0usize;
-        let mut first_chunk = true;
-
-        while !all_pending.is_empty() {
-            let mut take_draws = 0usize;
-            let mut take_clears = 0usize;
-            let mut draw_tris = 0usize;
-            let mut chunk_wide = false;
-            let mut chunk_nonpack = false;
-
-            while take_draws < all_pending.len() {
-                let global_idx = draw_base + take_draws;
-                let mut added_clears = 0usize;
-                while take_clears + added_clears < all_clears.len()
-                    && all_clears[take_clears + added_clears].0 <= global_idx
-                {
-                    added_clears += 1;
-                }
-                let p = &all_pending[take_draws];
-                let p_tris = p.primitives() * p.raster.passes();
-                let p_wide =
-                    p.state.program.is_general() && p.state.program.general_attributes().len() > 4;
-                let p_nonpack = !g31_linux::is_packable_program(&p.state.program);
-
-                let next_d = take_draws + 1;
-                let next_c = take_clears + added_clears;
-                let next_ops_budget = draw_tris + p_tris + next_c * 3;
-                let mixes_incompatible = (chunk_wide || p_wide) && (chunk_nonpack || p_nonpack);
-
-                if take_draws > 0
-                    && (next_d + next_c > max_draws
-                        || next_ops_budget > max_tris
-                        || mixes_incompatible)
-                {
-                    break;
-                }
-                take_clears = next_c;
-                take_draws = next_d;
-                draw_tris += p_tris;
-                chunk_wide |= p_wide;
-                chunk_nonpack |= p_nonpack;
+    if c.inputs.is_oversized() {
+        let mut rest = super::Recording::default();
+        c.inputs.swap_recording(&mut rest);
+        loop {
+            let last = rest.next_part(&mut c.inputs);
+            let code = submit_default_async_single(c, device, colors, depth, last);
+            if last {
+                return code;
             }
-            let is_last = take_draws == all_pending.len();
-            if is_last {
-                take_clears = all_clears.len();
+            if code != Some(0) {
+                rest.put_back(&mut c.inputs);
+                return code;
             }
-
-            let chunk_pending: Vec<Packet> = all_pending.drain(..take_draws).collect();
-            let chunk_clears: Vec<(usize, super::super::raster::State, u32, [u8; 4])> = all_clears
-                .drain(..take_clears)
-                .map(|(idx, st, mask, rgba)| (idx.saturating_sub(draw_base), st, mask, rgba))
-                .collect();
-            let chunk_clear_cnt = chunk_clears.len();
-
-            c.inputs.pending = chunk_pending;
-            c.inputs.clears = chunk_clears;
-            c.inputs.has_wide_general = chunk_wide;
-            c.inputs
-                .budget
-                .set_triangles(draw_tris + 2 * chunk_clear_cnt);
-            c.inputs.depth = saved_depth;
-            c.inputs.stencil = saved_stencil;
-            if first_chunk {
-                c.inputs.clear = saved_clear;
-                c.inputs.load_dirty = saved_load_dirty;
-                c.inputs.reset_zs = saved_reset_zs;
-            } else {
-                c.inputs.clear = None;
-                c.inputs.load_dirty = false;
-                c.inputs.reset_zs = false;
-            }
-            c.inputs.discard_zs = is_last && saved_discard_zs;
-
-            let rc = submit_default_async_single(c, device, colors, depth, is_last)?;
-            if rc != 0 {
-                return Some(rc);
-            }
-            draw_base += take_draws;
-            first_chunk = false;
         }
-        return Some(0);
     }
     submit_default_async_single(c, device, colors, depth, true)
 }
@@ -6660,7 +6193,7 @@ fn submit_default_async_single(
         }
         return Some(job.wait(|| lose(c)));
     };
-    let (token, done) = gpu_draw::Running::pair();
+    let (token, done) = running::Running::pair();
     let write_slot: WriteSlot = new_write_slot(Some(write));
     if held_leases_vec.is_empty() {
         held.clear();
@@ -6710,7 +6243,6 @@ pub(super) fn snapshot_fences(c: &mut Binding, device_id: u64) -> Option<Vec<Wai
         || c.inputs.flight.is_some()
         || c.inputs.feedback_running()
         || !c.inputs.queries.can_detach()
-        || c.inputs.gpu_draw.is_some()
         || has_work(c)
     {
         return None;

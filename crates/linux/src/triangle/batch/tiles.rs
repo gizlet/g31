@@ -22,6 +22,9 @@ fn fragment_cost(p: &Program) -> usize {
         .max(p.fragment_tuples())
 }
 
+/// How often one draw covers a tile at most, as far as the cost goes.
+const MESH_LAYERS: usize = 4;
+
 fn scissor_tiles([width, height]: [u32; 2], flip_y: bool, scissor: Option<[i32; 4]>) -> u64 {
     let Some([x, y, w, h]) = scissor else {
         return u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16));
@@ -109,7 +112,8 @@ impl Device {
 
     /// Compute `(max_fragment_cost, total_tile_weighted_cost)` for a slice of
     /// scissored draws so incremental continuation appends do not rescan prior
-    /// segments in O(N^2).
+    /// segments in O(N^2). The triangles of a mesh lie beside each other, and
+    /// only a few behind each other.
     pub fn scissored_fragment_band_stats<'a>(
         size: [u32; 2],
         flip_y: bool,
@@ -121,7 +125,8 @@ impl Device {
             let n = fragment_cost(p) as u64;
             longest = longest.max(n);
             let tiles = scissor_tiles(size, flip_y, scissor);
-            total = total.saturating_add(n.saturating_mul(count as u64).saturating_mul(tiles));
+            let layers = count.min(MESH_LAYERS) as u64;
+            total = total.saturating_add(n.saturating_mul(layers).saturating_mul(tiles));
         }
         (longest, total)
     }

@@ -16,7 +16,7 @@ impl Definition {
         Ok(())
     }
 
-    fn resource_name(&self, mut element: u32) -> String {
+    pub(super) fn resource_name(&self, mut element: u32) -> String {
         let mut name = self.name.clone();
         let mut stride = self.count;
         for dim in &self.dimensions {

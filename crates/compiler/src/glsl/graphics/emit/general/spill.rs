@@ -1,13 +1,41 @@
-//! Last-resort register allocation for straight-line fragment SSA. A slot
-//! holds an immutable 32-bit value until its last use, even across refills.
-use super::{GenEmitter, Op, Result, Stage, TEMP_SENTINEL, error};
+//! What becomes of values when there are more of them than registers.
+//!
+//! A value that has to leave its register goes to the private memory of the
+//! thread. What costs a few instructions on uniforms is computed again. Such a
+//! home holds for the rest of the shader, so that a value can leave its
+//! register again at any time without another store.
+//!
+//! Pixels can jump over a block, and a loop starts again with the registers it
+//! had. So a value from outside cannot get its home in there. Enough registers
+//! have to be free before that, and nobody knows how many before the code is
+//! there: see `Spilling::Always`.
+use super::{GenEmitter, Op, Result, Stage, TEMP_SENTINEL, error, joint};
 use crate::Expr;
 
+/// Where values may leave their registers before their last use.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Spilling {
+    Never,
+    /// In a fragment shader without branches.
+    Straight,
+    /// Everywhere. Blocks and loops start with that many free registers if
+    /// possible.
+    Always {
+        room: u8,
+    },
+}
+
+/// Instructions that a value may cost to be computed again.
+const CHEAP: u8 = 3;
+
+#[derive(Clone)]
 pub(super) struct Spills {
     readers: Vec<Vec<usize>>,
     offsets: Vec<Option<u16>>,
     free: Vec<u16>,
     bytes: u32,
+    /// Values that depend on uniforms only, and are not worth any memory.
+    cheap: Vec<bool>,
 }
 
 impl Spills {
@@ -23,21 +51,35 @@ impl Spills {
             offsets: vec![None; nodes.len()],
             free: Vec::new(),
             bytes: 0,
+            cheap: vec![false; nodes.len()],
         }
     }
 
     // Remaining use counts include each repeated operand. Non-ALU users
     // (including exports) have no SSA index and may be kept in TL longer.
-    fn next_use(&self, node: usize, remaining: u32) -> usize {
+    // In a loop the counts of values from outside say nothing.
+    fn next_use(&self, node: usize, remaining: u32, now: usize) -> usize {
         let readers = &self.readers[node];
-        readers
-            .get(readers.len().saturating_sub(remaining as usize))
-            .copied()
-            .unwrap_or(usize::MAX)
+        let next = if remaining >= FOREVER {
+            readers.partition_point(|&at| at <= now)
+        } else {
+            readers.len().saturating_sub(remaining as usize)
+        };
+        readers.get(next).copied().unwrap_or(usize::MAX)
     }
 
     pub(super) fn offset(&self, node: usize) -> Option<u16> {
         self.offsets[node]
+    }
+
+    pub(super) fn has_home(&self, node: usize) -> bool {
+        self.offsets[node].is_some() || self.cheap[node]
+    }
+
+    /// The nodes that have a place in memory.
+    pub(super) fn stored(&self) -> impl Iterator<Item = usize> {
+        let nodes = self.offsets.iter().enumerate();
+        nodes.filter_map(|(node, offset)| offset.map(|_| node))
     }
 
     fn assign(&mut self, node: usize, line: usize) -> Result<u16> {
@@ -45,7 +87,7 @@ impl Spills {
             slot
         } else {
             let slot = u16::try_from(self.bytes)
-                .map_err(|_| error(line, "fragment spill offset exceeds TL limit"))?;
+                .map_err(|_| error(line, "spill offset exceeds the limit of private memory"))?;
             self.bytes += 4;
             slot
         };
@@ -58,51 +100,128 @@ impl Spills {
             self.free.push(offset);
         }
     }
+
+    /// Forget what a loop has stored.
+    pub(super) fn return_to(&mut self, before: &Self) {
+        self.offsets.clone_from(&before.offsets);
+        let mut used = vec![false; self.bytes as usize / 4];
+        for offset in self.offsets.iter().flatten() {
+            used[usize::from(offset / 4)] = true;
+        }
+        let slots = (0..).zip(used).filter(|&(_, used)| !used);
+        self.free = slots.map(|(i, _)| 4 * i as u16).collect();
+    }
 }
 
+/// How often a value is read that a loop must not lose.
+pub(super) const FOREVER: u32 = u32::MAX / 2;
+
 impl GenEmitter<'_> {
+    /// Let values leave their registers everywhere.
+    pub(super) fn start_spilling(&mut self) {
+        let nodes = &self.shader.nodes;
+        let mut spills = Spills::new(nodes, 0..nodes.len());
+        let mut cost = vec![u8::MAX; nodes.len()];
+        for (i, &node) in nodes.iter().enumerate() {
+            cost[i] = match node {
+                _ if self.is_remat(node) => 0,
+                Expr::Input(..)
+                | Expr::UniformLoad { .. }
+                | Expr::GlobalInvocationX
+                | Expr::LaneId
+                | Expr::ClperOld(..) => u8::MAX,
+                _ => node.sources().fold(1, |sum, s| cost[s].saturating_add(sum)),
+            };
+            if (1..=CHEAP).contains(&cost[i]) && self.live_nodes[i] {
+                spills.cheap[i] = true;
+                // Its operands are computed with it each time.
+                node.sources().for_each(|s| self.rem_uses[s] -= 1);
+            }
+        }
+        self.spills = Some(spills);
+    }
+
+    /// Whether a value can get back into a register from everywhere.
+    pub(super) fn has_home(&self, node: usize) -> bool {
+        self.spills.as_ref().is_some_and(|s| s.has_home(node))
+    }
+
+    /// Whether the instructions of a node have been emitted, or come when
+    /// somebody needs the value.
+    pub(super) fn is_known(&self, node: usize) -> bool {
+        self.node_reg[node].is_some() || self.has_home(node)
+    }
+
+    /// Take a register from a value that can wait for it.
     pub(super) fn spill_reg(&mut self, pinned: u64, line: usize) -> Result<u8> {
-        if !self.wide_regs {
-            return Err(error(
-                line,
-                "register pressure exceeds 28-register general limit",
-            ));
+        match self.spilling {
+            Spilling::Always { .. } => {}
+            _ if !self.wide_regs => {
+                return Err(error(
+                    line,
+                    "register pressure exceeds 28-register general limit",
+                ));
+            }
+            Spilling::Straight
+                if self.shader.stage == Stage::Fragment
+                    && self.demand.is_none()
+                    && self.next_label == 0
+                    && self.shader.general_loops.is_empty()
+                    && !self.in_loop =>
+            {
+                if self.spills.is_none() {
+                    let nodes = &self.shader.nodes;
+                    self.spills = Some(Spills::new(nodes, 0..nodes.len()));
+                }
+            }
+            _ => {
+                return Err(error(
+                    line,
+                    "register pressure exceeds 60-register general limit",
+                ));
+            }
         }
-        // Branch and loop emitters snapshot register ownership. They would
-        // need path-specific spill maps and dominance checks at each merge.
-        if self.shader.stage != Stage::Fragment
-            || self.next_label != 0
-            || !self.shader.general_loops.is_empty()
-            || self.in_loop
-        {
-            return Err(error(
-                line,
-                "register pressure exceeds 60-register general limit",
-            ));
-        }
+        let reg = self
+            .victim(pinned, |_| false)
+            .ok_or(error(line, "all registers pinned"))?;
+        self.evict(reg)?;
+        Ok(reg)
+    }
+
+    /// The register whose value is needed last, those that are `needed` soon
+    /// only if there is no other one.
+    fn victim(&self, pinned: u64, needed: impl Fn(usize) -> bool) -> Option<u8> {
         let avoid = pinned | self.reserved_mask;
-        let pool = self.pool();
-        let spills = self
-            .spills
-            .get_or_insert_with(|| Spills::new(&self.shader.nodes, 0..self.shader.nodes.len()));
-        let (reg, node) = pool
-            .iter()
-            .filter_map(|&r| {
-                let node = self.owner[usize::from(r)]?;
-                (avoid & (1u64 << r) == 0 && node != TEMP_SENTINEL && self.rem_uses[node] != 0)
-                    .then_some((r, node))
-            })
-            .max_by_key(|&(_, node)| {
-                let next = spills.next_use(node, self.rem_uses[node]);
-                let clean = spills.offset(node).is_some();
-                // Evicting an already-spilled value saves a TL store (1 fill vs
-                // 1 store + 1 fill), so prefer clean victims unless needed much sooner.
-                let score = if clean { next.saturating_add(64) } else { next };
-                (score, clean)
-            })
-            .ok_or(error(line, "all fragment registers pinned"))?;
-        if spills.offset(node).is_none() {
-            let offset = spills.assign(node, line)?;
+        let spills = self.spills.as_ref()?;
+        let owned = self.pool().iter().filter_map(|&r| {
+            let node = self.owner[usize::from(r)]?;
+            (avoid & (1u64 << r) == 0
+                && node != TEMP_SENTINEL
+                && self.rem_uses[node] != 0
+                && (self.is_movable(node) || spills.has_home(node)))
+            .then_some((r, node))
+        });
+        let (reg, _) = owned.max_by_key(|&(_, node)| {
+            let next = spills.next_use(node, self.rem_uses[node], self.now);
+            let clean = spills.has_home(node);
+            // Evicting an already-spilled value saves a TL store (1 fill vs
+            // 1 store + 1 fill), so prefer clean victims unless needed much sooner.
+            let score = if clean { next.saturating_add(64) } else { next };
+            (!needed(node), score, clean)
+        })?;
+        Some(reg)
+    }
+
+    /// Store the value of a register if it has no other home yet.
+    pub(super) fn evict(&mut self, reg: u8) -> Result<()> {
+        let node = self.owner[usize::from(reg)].filter(|&node| node != TEMP_SENTINEL);
+        let node = node.ok_or(error(1, "register without a value"))?;
+        let line = self.shader.lines[node];
+        if !self.has_home(node) {
+            let spills = self.spills.as_mut();
+            let offset = spills
+                .ok_or(error(line, "register without another place"))?
+                .assign(node, line)?;
             self.emit(Op::ThreadLocal {
                 reg,
                 offset,
@@ -110,7 +229,149 @@ impl GenEmitter<'_> {
             })?;
         }
         self.free_node(node);
+        Ok(())
+    }
+
+    /// Bring a value back into a register, if it has a home.
+    pub(super) fn refill(&mut self, node: usize, pinned: u64) -> Result<Option<u8>> {
+        if !self.has_home(node) {
+            return Ok(None);
+        }
+        let reg = self.alloc_from_home(node, pinned)?;
+        self.owner[usize::from(reg)] = Some(node);
+        self.node_reg[node] = Some(reg);
+        self.bound_in[node] = self.blocks;
+        Ok(Some(reg))
+    }
+
+    /// A temporary register with the value of a node that has a home.
+    fn alloc_from_home(&mut self, node: usize, pinned: u64) -> Result<u8> {
+        let offset = self.spills.as_ref().and_then(|s| s.offset(node));
+        let Some(offset) = offset else {
+            return self.recompute(node, None, pinned);
+        };
+        let reg = self.alloc_temp(pinned, self.shader.lines[node])?;
+        self.emit(Op::ThreadLocal {
+            reg,
+            offset,
+            store: false,
+        })?;
         Ok(reg)
+    }
+
+    /// Compute a cheap value from uniforms, whatever is in the registers. The
+    /// result goes to `place` or a temporary register.
+    fn recompute(&mut self, node: usize, place: Option<u8>, pinned: u64) -> Result<u8> {
+        let expr = self.shader.nodes[node];
+        let line = self.shader.lines[node];
+        let mut operands: Vec<(usize, u8)> = Vec::with_capacity(3);
+        let mut pins = pinned;
+        for s in expr.sources() {
+            if operands.iter().any(|&(known, _)| known == s) {
+                continue;
+            }
+            let reg = if self.is_remat(self.shader.nodes[s]) {
+                self.materialize(s, pins)?.0
+            } else {
+                self.recompute(s, None, pins)?
+            };
+            operands.push((s, reg));
+            pins |= 1u64 << reg;
+        }
+        operands.iter().for_each(|&(_, reg)| self.free_temp(reg));
+        let dst = match place {
+            Some(dst) => dst,
+            None => self.alloc_temp(pinned, line)?,
+        };
+        let reg = |s: usize| {
+            let found = operands.iter().find(|&&(known, _)| known == s);
+            found.map_or(dst, |&(_, reg)| reg)
+        };
+        self.emit(match expr {
+            Expr::FNma(a, b, c) => Op::NegativeProduct {
+                dst,
+                inputs: [a, b, c].map(reg),
+            },
+            Expr::ToSigned(x) | Expr::ToUnsigned(x) => Op::Move { dst, src: reg(x) },
+            _ => Op::Arithmetic {
+                dst,
+                op: joint::arithmetic(expr, reg, line)?,
+            },
+        })?;
+        Ok(dst)
+    }
+
+    /// Put a value that has a home into a register that nobody reads. It is one
+    /// of those that are `pinned`.
+    pub(super) fn fill(&mut self, dst: u8, node: usize, pinned: u64) -> Result<()> {
+        if let Some(offset) = self.spills.as_ref().and_then(|s| s.offset(node)) {
+            return self.emit(Op::ThreadLocal {
+                reg: dst,
+                offset,
+                store: false,
+            });
+        }
+        self.recompute(node, Some(dst), pinned).map(|_| ())
+    }
+
+    fn free_count(&self) -> usize {
+        let free = |&&r: &&u8| {
+            self.owner[usize::from(r)].is_none() && self.reserved_mask & (1u64 << r) == 0
+        };
+        self.pool().iter().filter(free).count()
+    }
+
+    /// Free registers for a block or a loop that comes next. Values that it
+    /// needs keep theirs if possible, and those that are `pinned` always.
+    pub(super) fn make_room(&mut self, pinned: u64, needed: impl Fn(usize) -> bool) -> Result<()> {
+        let Spilling::Always { room } = self.spilling else {
+            return Ok(());
+        };
+        while self.free_count() < usize::from(room) {
+            let Some(reg) = self.victim(pinned, &needed) else {
+                break;
+            };
+            self.evict(reg)?;
+        }
+        Ok(())
+    }
+
+    /// Bring values back that a loop reads that many times, as long as there
+    /// are more registers than its body may need.
+    pub(super) fn refill_for_loop(&mut self, uses: &[u32]) -> Result<()> {
+        let Spilling::Always { room } = self.spilling else {
+            return Ok(());
+        };
+        let waits = |&i: &usize| uses[i] > 0 && self.node_reg[i].is_none() && self.has_home(i);
+        let mut nodes: Vec<_> = (0..uses.len()).filter(waits).collect();
+        nodes.sort_by_key(|&i| std::cmp::Reverse(uses[i]));
+        for node in nodes {
+            if self.free_count() <= usize::from(room) {
+                break;
+            }
+            self.refill(node, 0)?;
+        }
+        Ok(())
+    }
+
+    /// Nobody needs the value any more.
+    pub(super) fn drop_value(&mut self, node: usize) {
+        self.rem_uses[node] = 0;
+        self.free_node(node);
+        if let Some(spills) = &mut self.spills {
+            spills.release(node);
+        }
+    }
+
+    /// Take values out of the registers that only the pixels of the current
+    /// block have there. They all have another home.
+    pub(super) fn leave_refilled(&mut self) {
+        for node in self.owner.into_iter().flatten() {
+            if node != TEMP_SENTINEL && !self.is_allowed(node) && self.is_movable(node) {
+                debug_assert!(self.has_home(node));
+                self.free_node(node);
+            }
+        }
     }
 }
 
@@ -190,10 +451,7 @@ impl GenEmitter<'_> {
         let nodes = &self.shader.nodes;
         let n = nodes.len();
         let pending = |i: usize| {
-            need[i]
-                && self.rem_uses[i] != 0
-                && self.node_reg[i].is_none()
-                && !self.is_remat(nodes[i])
+            need[i] && self.rem_uses[i] != 0 && !self.is_known(i) && !self.is_remat(nodes[i])
         };
         // Break long reductions into bounded pieces so different chains can
         // consume common inputs before they are spilled.

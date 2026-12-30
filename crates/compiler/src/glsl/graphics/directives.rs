@@ -7,7 +7,7 @@
 //! Expanded tokens stay zero-copy (`&'a str`) and preserve use-site physical lines.
 use super::super::{MAX_DEPTH, MAX_TOKENS, Token};
 use super::{Parser, Result, error};
-use std::collections::{HashMap, HashSet};
+use crate::quick::{Map, Set};
 use std::sync::OnceLock;
 
 const MAX_EXPANSIONS: usize = 65_536;
@@ -131,7 +131,7 @@ fn coalesce_spliced<'a>(tokens: &mut Vec<Token<'a>>, start: usize) -> Result<()>
     if !tokens[start..].iter().any(|t| t.spliced_prev) {
         return Ok(());
     }
-    let mut seen: HashSet<&'a str> = HashSet::new();
+    let mut seen: Set<&'a str> = Set::default();
     for t in tokens.iter() {
         if !t.text.is_empty() && !t.spliced_prev {
             seen.insert(t.text);
@@ -216,10 +216,13 @@ fn is_ident_word(s: &str) -> bool {
 }
 
 /// Valid user-definable macro / parameter name per GLSL ES 3.00 §3.3.
-/// `GL_*`, names containing `__`, and `defined` are reserved; `gl_*` is permitted
-/// as a macro name (matching Mesa `glcpp`, e.g. `#define gl_VertexIndex gl_VertexID`).
+/// `GL_*` and `defined` are reserved; `gl_*` is permitted as a macro name
+/// (matching Mesa `glcpp`, e.g. `#define gl_VertexIndex gl_VertexID`). Names
+/// that contain `__` are reserved as well, but defining one is no error.
 fn macro_identifier(s: &str) -> bool {
-    is_ident_word(s) && !s.starts_with("GL_") && !s.contains("__") && s != "defined"
+    is_ident_word(s)
+        && !s.starts_with("GL_")
+        && !matches!(s, "defined" | "__VERSION__" | "__LINE__" | "__FILE__")
 }
 
 #[derive(Clone)]
@@ -341,7 +344,7 @@ impl<'a> Hidesets<'a> {
 }
 
 struct Expander<'a, 'm> {
-    macros: &'m HashMap<&'a str, Macro<'a>>,
+    macros: &'m Map<&'a str, Macro<'a>>,
     hidesets: &'m mut Hidesets<'a>,
     expansions: usize,
 }
@@ -814,7 +817,7 @@ fn parse_pp_int(s: &str, line: usize) -> Result<i64> {
 fn eval_if_expr<'a>(
     raw: &[Token<'a>],
     line: usize,
-    macros: &HashMap<&'a str, Macro<'a>>,
+    macros: &Map<&'a str, Macro<'a>>,
     hidesets: &mut Hidesets<'a>,
 ) -> Result<bool> {
     if raw.is_empty() {
@@ -934,7 +937,7 @@ fn version_str(version: u16) -> &'static str {
 
 fn flush_chunk<'a>(
     chunk: &[Token<'a>],
-    macros: &HashMap<&'a str, Macro<'a>>,
+    macros: &Map<&'a str, Macro<'a>>,
     hidesets: &mut Hidesets<'a>,
     out: &mut Vec<Token<'a>>,
 ) -> Result<()> {
@@ -976,7 +979,7 @@ pub(super) fn apply(p: &mut Parser<'_>, version: u16, is_es: bool, highp: bool) 
     }) {
         return Ok(false);
     }
-    let mut macros: HashMap<&str, Macro<'_>> = HashMap::new();
+    let mut macros: Map<&str, Macro<'_>> = Map::default();
     macros.insert(
         "__VERSION__",
         Macro {

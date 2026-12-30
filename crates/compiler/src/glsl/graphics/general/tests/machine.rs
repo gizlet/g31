@@ -1,13 +1,16 @@
 //! Runs the instructions of a linked shader for one vertex or pixel. This
 //! covers register allocation, branches and loops. Scheduling and encoding
 //! come after it.
-use super::interp::{TEXELS, texel};
+use super::interp::{TEXELS, split, table, texel};
 use crate::glsl::graphics::emit::Push;
 use g31_bifrost::isa::{Alu, Bitwise, DiscardComparison, FloatCmp, GraphicsOp as Op};
+use g31_bifrost::triangle::list::Integers;
 use std::collections::HashMap;
 
 const DESCRIPTOR: u32 = !0xff;
 const FETCH: u32 = 0xf418_6800;
+/// Where the uniforms are, as far as a shader knows.
+const BUFFER: [u32; 2] = [0x7654_3210, 0x1234_5678];
 /// Position stores need their address, which the hardware puts there.
 const ADDRESS: [(usize, u32); 2] = [(58, 0xadd4_e550), (59, 0xadd4_e551)];
 
@@ -16,8 +19,23 @@ const ADDRESS: [(usize, u32); 2] = [(58, 0xadd4_e550), (59, 0xadd4_e551)];
 pub(super) struct Start {
     pub pixel: [u32; 2],
     pub attributes: Vec<[f32; 4]>,
+    /// Those that the descriptors have integers for.
+    pub integers: Integers,
+    /// What a vertex shader stores behind the position.
+    pub varyings: Vec<[f32; 4]>,
+    pub uniforms: Vec<u32>,
+    /// Whether the pixel belongs to the back of a triangle, for shaders that
+    /// want to know.
+    pub back: Option<bool>,
+    /// The varying, or the texel at a varying, that is in r4 to r7 already.
+    pub message: u16,
     /// Fills registers that the shader has to set before it reads them.
     pub noise: u32,
+    /// Jumps over blocks, and the registers that keep their value then.
+    pub jumps: Vec<(usize, u64)>,
+    /// Which blocks other pixels of the quad need: none, those with a bit, or
+    /// all.
+    pub company: u32,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -26,6 +44,8 @@ pub(super) struct Outcome {
     pub color: Option<[f32; 4]>,
     /// Stored vectors by slot, the position in slot 0.
     pub stored: HashMap<u8, [f32; 4]>,
+    /// Texture lookups that were made on the way.
+    pub lookups: usize,
 }
 
 struct Machine<'a> {
@@ -40,13 +60,18 @@ fn f(word: u32) -> f32 {
     f32::from_bits(word)
 }
 
-/// Push constants for a target that is not flipped, without uniforms.
-pub(super) fn constants(slots: &[Push]) -> Vec<u32> {
+/// Push constants for a target that is not flipped.
+pub(super) fn constants(slots: &[Push], uniforms: &[u32]) -> Vec<u32> {
     let word = |(i, slot): (usize, &Push)| match slot {
+        Push::Literal(bits) => *bits,
         Push::FragCoordYScale => 1f32.to_bits(),
         Push::FragCoordYBias => 0.5f32.to_bits(),
         // Pairs of a scale and an offset.
         Push::Viewport(_) | Push::Depth => [1f32, 0.0][i % 2].to_bits(),
+        Push::Uniform(word) => uniforms[usize::from(*word)],
+        Push::UniformBufferLo => BUFFER[0],
+        Push::UniformBufferHi => BUFFER[1],
+        Push::InstanceId => 0,
         slot => panic!("{slot:?} is not modelled"),
     };
     slots.iter().enumerate().map(word).collect()
@@ -108,6 +133,26 @@ impl Machine<'_> {
             Alu::FMul(a, b) => (v(a) * v(b)).to_bits(),
             Alu::Fma(a, b, c) => v(a).mul_add(v(b), v(c)).to_bits(),
             Alu::Reciprocal(a) => v(a).recip().to_bits(),
+            Alu::ReciprocalSqrt(a) => v(a).sqrt().recip().to_bits(),
+            Alu::SinTable(a) => table(i(a)).sin().to_bits(),
+            Alu::CosTable(a) => table(i(a)).cos().to_bits(),
+            Alu::FExp { fixed, .. } => {
+                let fixed = i(fixed) as i32;
+                ((f64::from(fixed) / f64::from(1 << 24)).exp2() as f32).to_bits()
+            }
+            Alu::FrexpeLog(a) => split(v(a)).1 as u32,
+            Alu::FAddLScale(a, x) => (v(a) + split(v(x)).0).to_bits(),
+            Alu::FLogD(a) => {
+                let m = split(v(a)).0;
+                if m == 1.0 {
+                    std::f32::consts::LOG2_E.to_bits()
+                } else {
+                    (m.log2() / (m - 1.0)).to_bits()
+                }
+            }
+            // All pixels of a quad are the same here.
+            Alu::LaneId => 0,
+            Alu::ClperOld { data, .. } => i(data),
             Alu::Floor(a) => v(a).floor().to_bits(),
             Alu::RoundEven(a) => v(a).round_ties_even().to_bits(),
             Alu::FMin(a, b) => v(a).min(v(b)).to_bits(),
@@ -127,6 +172,34 @@ impl Machine<'_> {
     }
 }
 
+/// The registers that an instruction of a block writes.
+fn written(op: Op) -> std::ops::Range<u8> {
+    match op {
+        Op::Literal { dst, .. }
+        | Op::Move { dst, .. }
+        | Op::Push { dst, .. }
+        | Op::Arithmetic { dst, .. }
+        | Op::ArithmeticLiteral { dst, .. }
+        | Op::ArithmeticPush { dst, .. }
+        | Op::FmaLiterals { dst, .. }
+        | Op::FmaPair { dst, .. }
+        | Op::NegativeProduct { dst, .. }
+        | Op::FragCoordInto { dst, .. } => dst..dst + 1,
+        Op::AttributeInto { dst_base, .. }
+        | Op::AttributeIntoTyped { dst_base, .. }
+        | Op::InterpolateInto { dst_base, .. }
+        | Op::Texc { dst_base, .. }
+        | Op::Sample2DInto { dst_base, .. } => dst_base..dst_base + 4,
+        Op::LoadUniform { quad, dst_base, .. } => dst_base..dst_base + if quad { 4 } else { 1 },
+        Op::ThreadLocal {
+            reg, store: false, ..
+        } => reg..reg + 1,
+        Op::ThreadLocal { store: true, .. } => 0..0,
+        Op::Label(_) | Op::BranchIfZero { .. } | Op::BranchIfAll { .. } | Op::Jump { .. } => 0..0,
+        op => panic!("{op:?} in a block"),
+    }
+}
+
 pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
     let noise = |r: usize| start.noise.wrapping_mul(2 * r as u32 + 1);
     let mut m = Machine {
@@ -141,7 +214,21 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
             m.regs[r] = word;
         }
     } else {
+        if let Some(back) = start.back {
+            m.regs[58] = u32::from(back) << 9;
+        }
         m.regs[59] = start.pixel[0] | start.pixel[1] << 16;
+        if start.message != 0 {
+            let vector = start.varyings[usize::from(start.message >> 4 & 7)];
+            if start.message & 15 == 1 {
+                for (reg, value) in (4..).zip(vector) {
+                    m.set(reg, value.to_bits());
+                }
+            } else {
+                let texel = |v: f32| (v * TEXELS as f32).floor() as i32;
+                m.sample(4, [texel(vector[0]), texel(vector[1])]);
+            }
+        }
     }
     let labels: HashMap<u16, usize> = ops
         .iter()
@@ -162,6 +249,7 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
         };
         at += 1;
         m.replaced = None;
+        let mut next = None;
         match op {
             Op::Label(_) | Op::AlphaTest => {}
             Op::Literal { dst, bits } => m.set(dst, bits),
@@ -187,23 +275,61 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
                 let [a, b, c] = inputs.map(|r| f(m.get(r)));
                 m.set(dst, (-a).mul_add(b, c).to_bits());
             }
-            Op::AttributeInto { index, dst_base } => {
+            Op::AttributeInto { index, dst_base }
+            | Op::AttributeIntoTyped {
+                index, dst_base, ..
+            } => {
+                // Anything else would be converted.
+                let Integers { signed, unsigned } = start.integers;
+                let bits = [signed, unsigned].map(|mask| mask >> index & 1 != 0);
+                let wanted = match op {
+                    Op::AttributeIntoTyped { signed, .. } => [signed, !signed],
+                    _ => [false; 2],
+                };
+                assert_eq!(bits, wanted, "format of attribute {index}");
                 for (lane, value) in (0..).zip(start.attributes[usize::from(index)]) {
                     m.set(dst_base + lane, value.to_bits());
+                }
+            }
+            Op::InterpolateInto { slot, dst_base, .. } => {
+                for (lane, value) in (0..).zip(start.varyings[usize::from(slot)]) {
+                    m.set(dst_base + lane, value.to_bits());
+                }
+            }
+            Op::LoadUniform {
+                quad,
+                dst_base,
+                addr_lo,
+                hi_word,
+            } => {
+                assert_eq!(push[usize::from(hi_word)], BUFFER[1], "address of uniforms");
+                let bytes = m.get(addr_lo).wrapping_sub(BUFFER[0]) as usize;
+                let lanes = if quad { 4 } else { 1 };
+                assert!(bytes.is_multiple_of(4 * lanes), "address of uniforms");
+                let words = &start.uniforms[bytes / 4..][..lanes];
+                for (lane, &word) in (0..).zip(words) {
+                    m.set(dst_base + lane, word);
                 }
             }
             Op::Viewport(axis) => {
                 let [scale, offset] = [0, 1].map(|k| f(push[2 * usize::from(axis) + k]));
                 m.set(axis, f(m.get(axis)).mul_add(scale, offset).to_bits());
             }
-            Op::VaryingAddress(to) => {
-                slot = to;
+            Op::VaryingAddress(_) | Op::VaryingAddressOf(_) => {
+                slot = match op {
+                    Op::VaryingAddress(to) => to,
+                    Op::VaryingAddressOf(r) => m.get(r) as u8,
+                    _ => unreachable!(),
+                };
                 for (r, word) in m.regs.iter_mut().enumerate().take(7).skip(4) {
                     *word = noise(r);
                 }
             }
             Op::StoreVarying => {
                 out.stored.insert(slot, m.vector());
+            }
+            Op::StoreVaryingN(1) => {
+                out.stored.insert(slot, [m.vector()[0]; 4]);
             }
             Op::StoreIdvsPosition => {
                 for (r, word) in ADDRESS {
@@ -218,13 +344,20 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
                 sr_count,
                 ..
             } => {
-                assert_eq!(m.get(desc_reg) & DESCRIPTOR, FETCH);
-                assert_eq!((sr_count, m.get(dst_base)), (1, 0), "level");
-                m.sample(dst_base, uv.map(|r| m.get(r) as i32));
+                let texel = if m.get(desc_reg) & DESCRIPTOR == FETCH {
+                    assert_eq!((sr_count, m.get(dst_base)), (1, 0), "level");
+                    uv.map(|r| m.get(r) as i32)
+                } else {
+                    assert_eq!(m.get(desc_reg) >> 18 & 3, 2, "a flat texture");
+                    uv.map(|r| (f(m.get(r)) * TEXELS as f32).floor() as i32)
+                };
+                m.sample(dst_base, texel);
+                out.lookups += 1;
             }
             Op::Sample2DInto { dst_base, uv, .. } => {
                 let texel = uv.map(|r| (f(m.get(r)) * TEXELS as f32).floor() as i32);
                 m.sample(dst_base, texel);
+                out.lookups += 1;
             }
             Op::ThreadLocal { reg, offset, store } => {
                 if store {
@@ -239,10 +372,15 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
                 target,
             } => {
                 if (m.get(cond) == 0) != invert {
-                    at = labels[&target];
+                    next = Some(target);
                 }
             }
-            Op::Jump { target } => at = labels[&target],
+            Op::BranchIfAll { cond, target } => {
+                if m.get(cond) != 0 && start.company >> (at % 32) & 1 == 0 {
+                    next = Some(target);
+                }
+            }
+            Op::Jump { target } => next = Some(target),
             Op::Discard(cmp, a, b) => {
                 let (a, b) = (f(m.get(a)), f(m.get(b)));
                 killed |= match cmp {
@@ -257,6 +395,28 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
                 break;
             }
             op => panic!("{op:?} is not modelled"),
+        }
+        if let Some(target) = next {
+            let from = std::mem::replace(&mut at, labels[&target]);
+            if let Some((_, kept)) = start.jumps.iter().find(|jump| jump.0 == from - 1) {
+                // Nobody may rely on what the block would have written.
+                for &op in &ops[from..at] {
+                    if let Op::ThreadLocal {
+                        offset,
+                        store: true,
+                        ..
+                    } = op
+                    {
+                        let word = noise(64 + usize::from(offset));
+                        m.memory.insert(offset, word);
+                    }
+                    for r in written(op) {
+                        if kept >> r & 1 == 0 {
+                            m.regs[usize::from(r)] = noise(usize::from(r)) ^ 0x5bd1_e995;
+                        }
+                    }
+                }
+            }
         }
     }
     out

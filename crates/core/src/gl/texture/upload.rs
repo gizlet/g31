@@ -125,22 +125,24 @@ impl Input<'_> {
         }
     }
 }
-/// Storage for a new level. Passes in flight keep the levels that they
-/// sample, so it can take their end to make room.
-fn blank_level(
+/// Storage for a new level, all zeros. Passes in flight keep the levels that
+/// they sample, so it can take their end to make room.
+fn new_level(
     c: &mut Binding,
     budget: &Arc<AtomicUsize>,
     size: [u32; 2],
     internal: u32,
 ) -> Result<Pixels> {
-    match blank(budget, size, internal) {
+    let mut pixels = match Pixels::level(budget, size, internal) {
         Err(OUT_OF_MEMORY) if vertex::handoff::pending(c) => {
             vertex::handoff::join(c)?;
-            blank(budget, size, internal)
+            Pixels::level(budget, size, internal)
         }
         result => result,
     }
-    .map_err(|_| legacy::upload_oom(c))
+    .map_err(|_| legacy::upload_oom(c))?;
+    pixels.written = false;
+    Ok(pixels)
 }
 pub(super) unsafe extern "C" fn image(
     target: u32,
@@ -161,7 +163,11 @@ pub(super) unsafe extern "C" fn image(
         if !(0..=14).contains(&level) || border != 0 || w > 16384 >> level || h > 16384 >> level {
             return Err(INVALID_VALUE);
         }
-        let internal = internal as u32;
+        let asked = internal as u32;
+        let internal = kept_as(c.client, asked);
+        if internal != asked && format != BGRA {
+            return Err(INVALID_OPERATION);
+        }
         let rgtc = blocks::supported(c.client, internal).filter(|_| c.client == Client::Desktop);
         if (matches!(format, RED_INTEGER | RGBA_INTEGER) || word_type(internal).is_some())
             && (c.client != Client::Es
@@ -296,13 +302,14 @@ pub(super) unsafe extern "C" fn image(
                 if same_existing {
                     return Ok(());
                 }
-                let mut bytes = blank_level(c, &budget, size, internal)?;
+                let mut bytes = new_level(c, &budget, size, internal)?;
                 if unpacked_non_null {
                     bytes.written = true;
                     SMALL_TEX_SCRATCH.with_borrow(|scratch| {
                         bytes.bytes.copy_from_slice(&scratch[..pixel_len]);
                     });
                 } else {
+                    bytes.make_opaque(internal);
                     framebuffer::before_orphan(c, &slot_arc, Some(level))?;
                 }
                 let image = Arc::new(Level::new(size, internal, Source::Owned(bytes)));
@@ -335,7 +342,7 @@ pub(super) unsafe extern "C" fn image(
                 return Ok(());
             }
         }
-        let mut bytes = blank_level(c, &budget, size, internal)?;
+        let mut bytes = new_level(c, &budget, size, internal)?;
         if is_depth {
             if !src.is_null() {
                 bytes.written = true;
@@ -383,6 +390,9 @@ pub(super) unsafe extern "C" fn image(
                 }
                 Ok(())
             })?;
+        }
+        if !bytes.written {
+            bytes.make_opaque(internal);
         }
         let signed = rgtc.is_some() && ty == 0x1400;
         let source = if let Some(spec) = rgtc {
@@ -646,6 +656,115 @@ fn depth_sub(
 /// of the GPU, and small changes are written there.
 const LARGE: usize = 64 << 10;
 
+/// Formats that draws can write as they are stored.
+fn patchable(internal: u32) -> bool {
+    legacy_color(internal) || matches!(internal, R8 | RG8 | RGB565 | RGB | RGB8 | RGBA | RGBA8)
+}
+
+/// Get hold of a level that is about to change in part, so that the rest of it
+/// can stay as it is. Draws that are done leave it in the caches of this
+/// context. Returns whether others need it as it is and will do so again: draws
+/// that wait to be submitted, or the GPU time after time.
+fn let_go(c: &mut Binding, slot: &Slot, level: i32) -> Result<bool> {
+    /// Making all of such a texture again takes longer than most passes.
+    const HUGE: usize = 1 << 20;
+    /// A program can wait that often without losing time for its frames.
+    const OFTEN: std::time::Duration = std::time::Duration::from_millis(250);
+    let free = |level: &Arc<Level>| {
+        let gpu = lock(&level.gpu);
+        let images = gpu.images();
+        Arc::strong_count(level) == 1 && (images.is_empty() || SampledImage::is_free(&images))
+    };
+    let mut tex = lock(slot);
+    let bytes = match tex.at(level as usize).map(|l| &l.source) {
+        Some(Source::Owned(pixels)) => pixels.bytes.len(),
+        _ => return Ok(false),
+    };
+    if bytes < LARGE || tex.at(level as usize).is_none_or(free) {
+        return Ok(false);
+    }
+    tex.cached_sample = None;
+    tex.chain = None;
+    c.textures.forget_samples(slot);
+    let Some(shared) = tex.at(level as usize).filter(|l| !free(l)).cloned() else {
+        return Ok(false);
+    };
+    drop(tex);
+    if vertex::handoff::any_recorded(c, |sample| sample.uses(&shared)) {
+        return Ok(true);
+    }
+    drop(shared);
+    if bytes < HUGE || !vertex::handoff::pending(c) {
+        return Ok(false);
+    }
+    vertex::handoff::ready(c, false)?;
+    let mut tex = lock(slot);
+    if tex.at(level as usize).is_none_or(free) {
+        return Ok(false);
+    }
+    let now = std::time::Instant::now();
+    let last = tex.waited.replace(now);
+    drop(tex);
+    if last.is_some_and(|last| now.duration_since(last) < OFTEN) {
+        return Ok(true);
+    }
+    vertex::handoff::join(c).map(|()| false)
+}
+
+/// Move the only level of a texture to memory that later changes can be drawn
+/// into, see `patch_by_draw`. A draw copies it, while others keep what they had.
+fn move_by_draw(c: &mut Binding, slot: &Slot, level: i32) -> Result<bool> {
+    if cfg!(any(test, debug_assertions)) || level != 0 {
+        return Ok(false);
+    }
+    let Some(sample) = blit_sample(slot, level, false, c.textures.utiled) else {
+        return Ok(false);
+    };
+    let Some(device) = c.frames.device.clone() else {
+        return Ok(false);
+    };
+    let (old, plane) = {
+        let tex = lock(slot);
+        let Some(old) = tex.at(0).cloned() else {
+            return Ok(false);
+        };
+        let Source::Owned(pixels) = &old.source else {
+            return Ok(false);
+        };
+        if tex.higher[0].is_some() || !patchable(old.internal) {
+            return Ok(false);
+        }
+        match Plane::texture_to_fill(&device, old.size, old.internal, &pixels.budget) {
+            Ok(plane) => (old.clone(), plane),
+            Err(_) => return Ok(false),
+        }
+    };
+    let Source::Owned(pixels) = &old.source else {
+        return Ok(false);
+    };
+    let id = plane.buffer.mapping().reservation;
+    if !framebuffer::prepare_patch(c, slot, level, id)? {
+        return Ok(false);
+    }
+    let replace = |new: Arc<Level>| {
+        let mut tex = lock(slot);
+        tex.plane_budget = Some(pixels.budget.clone());
+        tex.level = Some(new);
+        tex.cached_sample = None;
+        tex.chain = None;
+        drop(tex);
+        bump_slot_mutation(Arc::as_ptr(slot) as usize);
+        framebuffer::invalidate_completeness();
+    };
+    let source = Source::Rendered(plane);
+    replace(Arc::new(Level::new(old.size, old.internal, source)));
+    let copied = framebuffer::record_patch(c, slot, level, sample, [0; 2], old.size);
+    if copied.is_err() {
+        replace(old.clone());
+    }
+    copied.map(|()| true)
+}
+
 /// Write a part of a texture that the GPU still reads. Instead of waiting for
 /// that, record a draw into the texture, behind the passes that read it.
 /// Returns false if the caller has to write the texels.
@@ -661,8 +780,7 @@ fn patch_by_draw(
     let plain = matches!(input, Input::Saved(_, false) | Input::Client(_, false))
         && !rows.half_float
         && rows.integer.is_none()
-        && rows.raw.is_none()
-        && !legacy_color(rows.format);
+        && rows.raw.is_none();
     if cfg!(any(test, debug_assertions)) || !plain || size.contains(&0) {
         return Ok(false);
     }
@@ -679,7 +797,9 @@ fn patch_by_draw(
                 .checked_add(size[i])
                 .is_some_and(|end| end <= old.size[i])
         };
-        if !matches!(old.internal, R8 | RG8 | RGB565 | RGB | RGB8 | RGBA | RGBA8)
+        let legacy = legacy_color(old.internal) || legacy_color(rows.format);
+        if !patchable(old.internal)
+            || legacy && old.internal != rows.format
             || plane.samples != 0
             || plane.format == framebuffer::RGBA4_FOURCC
             || size == old.size
@@ -761,8 +881,16 @@ fn patch_level(
     }
     framebuffer::before_update(c, &slot, level)?;
     let budget = lock(&c.objects).textures.budget.clone();
+    let drawn = lock(&slot).has_been_drawn(level as usize);
+    let whole = info(&slot, level).is_none_or(|(full, _)| full == size);
+    if !whole
+        && let_go(c, &slot, level)?
+        && move_by_draw(c, &slot, level)?
+        && patch_by_draw(c, &slot, level, at, size, rows, input)?
+    {
+        return Ok(());
+    }
     let mut tex = lock(&slot);
-    let drawn = tex.has_been_drawn(level as usize);
     let old = tex
         .at_mut_for_slot(level, Arc::as_ptr(&slot) as usize)?
         .as_mut()
@@ -1012,7 +1140,7 @@ fn patch_level(
             }
             _ => previous.internal,
         };
-        let replacement = Plane::texture_for_format(device, full, layout, &budget, false)?;
+        let replacement = Plane::texture_to_fill(device, full, layout, &budget)?;
         if size != full {
             if word_type(previous.internal).is_some() {
                 image::seed_word(device, &previous, &replacement)?;
@@ -1040,6 +1168,7 @@ fn patch_level(
         framebuffer::invalidate_completeness();
         return Ok(());
     }
+    let mut in_place = false;
     input.access(c, rows.span, |source| {
         let Source::Owned(store) = &old.source else {
             return Err(INVALID_OPERATION);
@@ -1048,14 +1177,14 @@ fn patch_level(
             return Err(INVALID_VALUE);
         }
         if Arc::strong_count(old) > 1 {
-            let mut replacement = blank(&store.budget, full, old.internal)?;
+            // All of it gets new texels here.
+            let mut replacement = Pixels::level(&store.budget, full, old.internal)?;
             if size != full {
                 replacement.bytes.copy_from_slice(&store.bytes);
             }
             *old = Arc::new(Level::new(full, old.internal, Source::Owned(replacement)));
         }
         let unique = Arc::get_mut(old).ok_or(INVALID_OPERATION)?;
-        *lock(&unique.gpu) = Cache::default();
         let Source::Owned(store) = &mut unique.source else {
             return Err(INVALID_OPERATION);
         };
@@ -1064,11 +1193,16 @@ fn patch_level(
         unsafe {
             rows.copy(source, size, &mut store.bytes, at, full[0], channels);
         }
+        let mut gpu = lock(&unique.gpu);
+        in_place = !whole && gpu.change(&store.bytes, at, size);
+        if !in_place {
+            *gpu = Cache::default();
+        }
         Ok(())
     })?;
     // Only a change after a draw tells that the texture keeps changing. Many
     // are filled piece by piece before the first draw.
-    if drawn {
+    if drawn && !in_place {
         tex.sub_updates = tex.sub_updates.saturating_add(1);
     }
     let promote_dynamic = tex.sub_updates >= 2
@@ -1078,7 +1212,7 @@ fn patch_level(
             let large = matches!(&l.source, Source::Owned(p) if p.bytes.len() >= LARGE);
             match l.internal {
                 R8 | RG8 | RGB565 | RGBA4 | RGBA | RGBA8 => size == full || large,
-                RGB | RGB8 => large,
+                RGB | RGB8 | ALPHA | LUMINANCE | LUMINANCE_ALPHA => large,
                 _ => false,
             }
         })
@@ -1087,8 +1221,7 @@ fn patch_level(
         && let Some(device) = c.frames.device.as_ref()
         && let Some(lvl) = tex.level.clone()
         && let Source::Owned(store) = &lvl.source
-        && let Ok(plane) =
-            Plane::texture_for_format(device, full, lvl.internal, &store.budget, false)
+        && let Ok(plane) = Plane::texture_to_fill(device, full, lvl.internal, &store.budget)
     {
         let ok = plane
             .write_linear_rect([0, 0], full, &texels::pack(plane.format, &store.bytes))
@@ -1159,6 +1292,7 @@ pub(super) extern "C" fn storage_3d(
         if levels != 1 {
             return Err(INVALID_OPERATION);
         }
+        let internal = kept_as(c.client, internal);
         if !matches!(
             internal,
             R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8 | RG16F | RGBA16F
@@ -1166,7 +1300,7 @@ pub(super) extern "C" fn storage_3d(
             return Err(INVALID_ENUM);
         }
         let volume = target == TEXTURE_3D;
-        if (volume && w.max(h).max(d) > MAX_3D) || (!volume && d > 15) {
+        if (volume && w.max(h).max(d) > MAX_3D) || (!volume && d > MAX_LAYERS) {
             return Err(INVALID_VALUE);
         }
         let size = extent(w, h)?;
@@ -1221,13 +1355,17 @@ pub(super) unsafe extern "C" fn image_3d(
             || border != 0
             || depth < 0
             || (volume && w.max(h).max(depth) > MAX_3D >> level)
-            || (!volume && depth > 15)
+            || (!volume && depth > MAX_LAYERS)
             || w > 16384 >> level
             || h > 16384 >> level
         {
             return Err(INVALID_VALUE);
         }
-        let internal = internal as u32;
+        let asked = internal as u32;
+        let internal = kept_as(c.client, asked);
+        if internal != asked && format != BGRA {
+            return Err(INVALID_OPERATION);
+        }
         let is_half = half_float_bpp(internal).is_some();
         if is_half != matches!(ty, HALF_FLOAT | FLOAT) {
             return Err(INVALID_OPERATION);
@@ -1258,9 +1396,11 @@ pub(super) unsafe extern "C" fn image_3d(
         let mut layers = Vec::with_capacity(layers_n);
         vertex::unpack(c, src.expose_provenance(), total_span, |source| {
             for layer in 0..layers_n {
-                let mut bytes = blank(&budget, size, internal)?;
-                if !source.is_null() {
-                    bytes.written = true;
+                let mut bytes = Pixels::level(&budget, size, internal)?;
+                if source.is_null() {
+                    bytes.written = false;
+                    bytes.make_opaque(internal);
+                } else {
                     // SAFETY: total_span covers all `layers_n` consecutive slices.
                     unsafe {
                         let layer_ptr = source.cast::<u8>().add(layer * slice_bytes).cast();
@@ -1343,8 +1483,7 @@ pub(super) unsafe extern "C" fn sub_3d(
                 return Err(INVALID_VALUE);
             }
             for i in 0..d {
-                let mut copy = blank(&budget, full, internal)?;
-                copy.written = true;
+                let mut copy = Pixels::level(&budget, full, internal)?;
                 if let Source::Owned(prev) = &new_layers[z0 + i].source {
                     copy.bytes.copy_from_slice(&prev.bytes);
                 }

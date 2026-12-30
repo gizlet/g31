@@ -17,7 +17,8 @@ pub(super) mod pixel;
 mod selector_tests;
 mod shifted;
 use crate::Type;
-use std::collections::HashMap;
+use crate::quick::{Map, Set};
+use terms::Needs;
 
 const SINCOS_BIAS: f32 = f32::from_bits(0x4940_0000); // 1.5 * 2^19 = 786432.0
 const FRAC_2_PI: f32 = std::f32::consts::FRAC_2_PI;
@@ -34,7 +35,7 @@ struct SharedTrig {
 struct Builder {
     nodes: Vec<Expr>,
     lines: Vec<usize>,
-    gvn: HashMap<Expr, usize>,
+    gvn: Map<Expr, usize>,
     max_nodes: usize,
 }
 
@@ -42,7 +43,7 @@ impl Builder {
     fn new(cap: usize, max_nodes: usize) -> Option<Self> {
         let mut nodes = Vec::new();
         let mut lines = Vec::new();
-        let mut gvn = HashMap::new();
+        let mut gvn = Map::default();
         nodes.try_reserve(cap).ok()?;
         lines.try_reserve(cap).ok()?;
         gvn.try_reserve(cap).ok()?;
@@ -372,7 +373,7 @@ impl Builder {
         x: usize,
         cosine: bool,
         line: usize,
-        cache: &mut HashMap<usize, SharedTrig>,
+        cache: &mut Map<usize, SharedTrig>,
     ) -> Option<usize> {
         if let Some(xv) = self.f32_val(x) {
             let v = if cosine {
@@ -2261,13 +2262,13 @@ fn reassociate_shared_muls(
 ) -> Option<(Vec<Expr>, Vec<usize>)> {
     use Expr::*;
     let uses = count_uses(nodes, roots);
-    let mut existing_mul = std::collections::HashSet::<(usize, usize)>::new();
+    let mut existing_mul = Set::<(usize, usize)>::default();
     for &e in nodes {
         if let FMul(a, b) = e {
             existing_mul.insert((a.min(b), a.max(b)));
         }
     }
-    let mut counts = HashMap::<(usize, usize), usize>::new();
+    let mut counts = Map::<(usize, usize), usize>::default();
     for &e in nodes {
         let (lhs, rhs) = match e {
             FMul(a, b) | Fma(a, b, _) | FNma(a, b, _) => (a, b),
@@ -2543,7 +2544,7 @@ fn factor_common_sum_mul(
         }
     }
 
-    let mut plans = HashMap::<usize, (usize, Vec<SumTerm>)>::new();
+    let mut plans = Map::<usize, (usize, Vec<SumTerm>)>::default();
     for (i, &e) in nodes.iter().enumerate() {
         if !matches!(e, FAdd(..) | FSub(..) | Fma(..) | FNma(..)) {
             continue;
@@ -2556,7 +2557,7 @@ fn factor_common_sum_mul(
         if !flatten_sum(nodes, &uses, i, false, true, &mut terms) || terms.len() < 2 {
             continue;
         }
-        let mut fcounts = HashMap::<usize, usize>::new();
+        let mut fcounts = Map::<usize, usize>::default();
         for t in &terms {
             if t.len < 2 {
                 continue;
@@ -2693,7 +2694,8 @@ fn compact_live(
     Some((out_nodes, out_lines))
 }
 
-fn collect_roots(shader: &Shader<'_>) -> Vec<usize> {
+/// What the shader hands on.
+fn exports(shader: &Shader<'_>) -> Vec<usize> {
     let mut roots = Vec::new();
     roots.extend_from_slice(&shader.main.idx[..shader.main.len]);
     if let Some(v) = shader.varying {
@@ -2722,11 +2724,16 @@ fn collect_roots(shader: &Shader<'_>) -> Vec<usize> {
     for c in shader.clip.into_iter().flatten() {
         roots.push(c);
     }
-    for (_, _, val) in &shader.general_varyings_out {
-        if let Some(v) = val {
+    for varying in &shader.general_varyings_out {
+        if let Some(v) = varying.value {
             roots.extend_from_slice(&v.idx[..v.len]);
         }
     }
+    roots
+}
+
+fn collect_roots(shader: &Shader<'_>) -> Vec<usize> {
+    let mut roots = exports(shader);
     for l in &shader.lookups {
         l.for_each_source(|s| roots.push(s));
     }
@@ -2811,8 +2818,8 @@ fn write_roots(shader: &mut Shader<'_>, roots: &[usize]) {
     for slot in shader.clip.iter_mut().flatten() {
         *slot = next();
     }
-    for (_, _, val) in &mut shader.general_varyings_out {
-        if let Some(v) = val {
+    for varying in &mut shader.general_varyings_out {
+        if let Some(v) = &mut varying.value {
             for lane in &mut v.idx[..v.len] {
                 *lane = next();
             }
@@ -2854,7 +2861,7 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
 
     let mut roots = collect_roots(shader);
     // Pass 1: Constant fold + replace slow 21-op trig expansions with shared 9-op Bifrost trig.
-    let mut trig_by_result = HashMap::<usize, (usize, bool)>::new();
+    let mut trig_by_result = Map::<usize, (usize, bool)>::default();
     for &(res, x, is_cos) in &shader.trig_ops {
         trig_by_result.insert(res, (x, is_cos));
     }
@@ -2865,7 +2872,7 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
     };
     let mut b = Builder::new(shader.nodes.len().min(max_nodes), max_nodes)?;
     let mut map = vec![0usize; shader.nodes.len()];
-    let mut trig_cache = HashMap::<usize, SharedTrig>::new();
+    let mut trig_cache = Map::<usize, SharedTrig>::default();
     let old_uses = count_uses(&shader.nodes, &roots);
     let mut new_uses = Vec::new();
     for (i, &e) in shader.nodes.iter().enumerate() {
@@ -2942,14 +2949,6 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         }
     }
 
-    if shader.general
-        && shader.stage == Stage::Fragment
-        && shader.general_loops.is_empty()
-        && let Some(packed) = byte_select::pack(&nodes, &lines, &mut roots, max_nodes)
-    {
-        (nodes, lines) = packed;
-    }
-
     let mut out = Shader {
         stage: shader.stage,
         language: shader.language,
@@ -3002,11 +3001,18 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         general_varyings_out: shader.general_varyings_out.clone(),
         general_samplers: shader.general_samplers.clone(),
         general_uniforms: shader.general_uniforms.clone(),
-        general_ubo_members: shader.general_ubo_members.clone(),
+        general_ubo_slices: shader.general_ubo_slices.clone(),
         general_loops: shader.general_loops.clone(),
     };
     write_roots(&mut out, &roots);
-    if !out.general_loops.is_empty() && optimize_general_loops(&mut out, max_nodes) {
+    let mut changed = !out.general_loops.is_empty() && optimize_general_loops(&mut out, max_nodes);
+    // What a round removes can leave more selections with one possible arm.
+    const ROUNDS: usize = 4;
+    for _ in 0..ROUNDS {
+        changed |= out.general && settle(&mut out);
+        if !std::mem::take(&mut changed) {
+            break;
+        }
         let mut roots = collect_roots(&out);
         let mut nodes = std::mem::take(&mut out.nodes);
         let mut lines = std::mem::take(&mut out.lines);
@@ -3027,6 +3033,13 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         out.lines = lines;
         write_roots(&mut out, &roots);
     }
+    if out.general && out.stage == Stage::Fragment && out.general_loops.is_empty() {
+        let mut roots = collect_roots(&out);
+        if let Some(packed) = byte_select::pack(&out.nodes, &out.lines, &mut roots, max_nodes) {
+            (out.nodes, out.lines) = packed;
+            write_roots(&mut out, &roots);
+        }
+    }
     if out.stage == Stage::Fragment {
         let mut roots = collect_roots(&out);
         let mut nodes = std::mem::take(&mut out.nodes);
@@ -3044,6 +3057,35 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
     Some(out)
 }
 
+/// Replace selections that matter only in one arm of another selection on the
+/// same condition by what they are there.
+fn settle(shader: &mut Shader<'_>) -> bool {
+    let live = vec![true; shader.nodes.len()];
+    // A loop has to end in pixels that do not need it, too.
+    let Some(needs) = Needs::new(shader, &live, &exports(shader), true) else {
+        return false;
+    };
+    let mut map: Vec<usize> = (0..live.len()).collect();
+    let mut found = false;
+    for i in 0..map.len() {
+        if let Some(arm) = needs.only_arm(shader, i) {
+            map[i] = map[arm];
+            found = true;
+        }
+    }
+    if found {
+        for node in &mut shader.nodes {
+            *node = node.remap(&map);
+        }
+        let mut roots = collect_roots(shader);
+        for r in &mut roots {
+            *r = map[*r];
+        }
+        write_roots(shader, &roots);
+    }
+    found
+}
+
 /// Split repeated `Fma(x, pow2_k, c_i)` (same `(x, k)` appearing >= 2 times)
 /// into one shared `FMul(x, pow2_k)` plus `FAdd(scaled, c_i)`. Because `pow2_k`
 /// is a normal power of two (mantissa == 0), scaling is bit-exact, eliminates
@@ -3055,7 +3097,7 @@ fn factor_repeated_fma_scale(
     max_nodes: usize,
 ) -> bool {
     let uses = count_uses(nodes, roots);
-    let mut counts: HashMap<(usize, u32), u32> = HashMap::new();
+    let mut counts: Map<(usize, u32), u32> = Map::default();
     let is_pow2 = |bits: u32| -> bool {
         let exp = (bits >> 23) & 0xff;
         let mant = bits & 0x007f_ffff;
@@ -3079,7 +3121,7 @@ fn factor_repeated_fma_scale(
     if !counts.values().any(|&cnt| cnt >= 2) {
         return false;
     }
-    let mut shared: HashMap<(usize, u32), usize> = HashMap::new();
+    let mut shared: Map<(usize, u32), usize> = Map::default();
     let mut out_nodes = Vec::with_capacity(nodes.len() + 4);
     let mut out_lines = Vec::with_capacity(lines.len() + 4);
     let mut map = vec![0usize; nodes.len()];
@@ -3353,7 +3395,7 @@ fn subst_node(
     id: usize,
     zero_id: usize,
     zeros: &[usize],
-    memo: &mut HashMap<usize, usize>,
+    memo: &mut Map<usize, usize>,
     max_nodes: usize,
 ) -> Option<usize> {
     if zeros.contains(&id) {
@@ -3409,39 +3451,7 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
         .collect();
     let mut used_out_node = vec![false; n];
     // Mark all roots outside loop bodies.
-    let mut ext_roots = Vec::new();
-    ext_roots.extend_from_slice(&shader.main.idx[..shader.main.len]);
-    if let Some(v) = &shader.varying {
-        ext_roots.extend_from_slice(&v.idx[..v.len]);
-    }
-    for (_, val) in &shader.extra {
-        if let Some(v) = val {
-            ext_roots.extend_from_slice(&v.idx[..v.len]);
-        }
-    }
-    for entry in &shader.outputs.entries {
-        if let Some(v) = &entry.value {
-            ext_roots.extend_from_slice(&v.idx[..v.len]);
-        }
-    }
-    for d in &shader.discards {
-        ext_roots.push(d.left);
-        ext_roots.push(d.right);
-    }
-    if let Some(ps) = shader.point_size {
-        ext_roots.push(ps);
-    }
-    if let Some(fd) = shader.frag_depth {
-        ext_roots.push(fd);
-    }
-    for c in shader.clip.into_iter().flatten() {
-        ext_roots.push(c);
-    }
-    for (_, _, val) in &shader.general_varyings_out {
-        if let Some(v) = val {
-            ext_roots.extend_from_slice(&v.idx[..v.len]);
-        }
-    }
+    let mut ext_roots = exports(shader);
     for l in &shader.lookups {
         l.for_each_source(|s| ext_roots.push(s));
     }
@@ -3570,7 +3580,7 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
                 id
             }
         };
-        let mut memo = HashMap::new();
+        let mut memo = Map::default();
         let mut new_nexts = Vec::with_capacity(nexts.len());
         let mut ok = true;
         for &nx in &nexts {

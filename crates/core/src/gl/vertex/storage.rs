@@ -4,16 +4,13 @@
 use super::*;
 mod atomic;
 pub(in crate::gl) use atomic::dispatch_atomic;
-mod draw;
+mod frozen;
 mod geometry;
 mod image;
 pub(in crate::gl) use image::{dispatch_image, dispatch_vector, dispatch_word};
 mod indirect;
 mod texels;
 pub(super) mod uniform;
-#[cfg(test)]
-pub(super) use draw::inspect_draw;
-pub(super) use draw::{DrawInputs, draw_inputs};
 use g31_compiler::ScalarKernel;
 use g31_linux::{Buffer, Device, Fence, MemoryKind, Status};
 pub(super) use geometry::{GeometryJob, preflight_geometry, publish_geometry};
@@ -60,7 +57,7 @@ impl Indexed {
 // retires, independently of how long the output stays in the GL store.
 struct Submission {
     write: Arc<Write>,
-    _command: Option<draw::Frozen>,
+    _command: Option<frozen::Frozen>,
 }
 
 #[derive(Default)]
@@ -79,7 +76,7 @@ pub(super) struct Bindings {
     failed: Arc<AtomicBool>,
 }
 impl Bindings {
-    fn track(&mut self, write: Arc<Write>, command: Option<draw::Frozen>) {
+    fn track(&mut self, write: Arc<Write>, command: Option<frozen::Frozen>) {
         self.pending.push_back(Submission {
             write,
             _command: command,
@@ -439,6 +436,9 @@ fn indexed(c: &Binding, name: u32, index: u32) -> Result<i64> {
     {
         return c.raster.blend_param(name, index).map(i64::from);
     }
+    if matches!(name, 0x82d6..=0x82d8 | 0x8f4f) {
+        return vao::bindings::indexed(c, name, index);
+    }
     if name == 0x8e52 {
         if index != 0 {
             return Err(INVALID_VALUE);
@@ -535,6 +535,13 @@ unsafe extern "C" fn integer64(name: u32, out: *mut i64) {
         })? {
             return Ok(());
         }
+        if let Some(answer) = super::super::queries::answer(c, name)? {
+            for (i, v) in answer.integers().enumerate() {
+                // SAFETY: GL supplies the destination size for this name.
+                unsafe { out.add(i).write_unaligned(v) }
+            }
+            return Ok(());
+        }
         if name == 0x8005 {
             let value = c
                 .raster
@@ -576,6 +583,15 @@ fn boolean(name: u32, index: Option<u32>, out: *mut u8) {
                 unsafe { out.add(i).write(u8::from(v != 0.)) }
             })?
         {
+            return Ok(());
+        }
+        if index.is_none()
+            && let Some(answer) = super::super::queries::answer(c, name)?
+        {
+            for (i, v) in answer.floats().enumerate() {
+                // SAFETY: GL supplies the destination size for this name.
+                unsafe { out.add(i).write(u8::from(v != 0.)) }
+            }
             return Ok(());
         }
         if name == crate::gl::legacy::alpha::REFERENCE && c.compatibility && index.is_none() {

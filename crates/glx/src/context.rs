@@ -786,8 +786,9 @@ extern "C" fn use_font(font: Xid, first: i32, count: i32, _base: i32) {
 }
 
 extern "C" fn clear_color(r: f32, g: f32, b: f32, a: f32) {
-    with_current(|_, _, s| {
-        s.color = [r, g, b, a].map(|v| (v.clamp(0., 1.) * 255.).round_ties_even() as u8)
+    with_current(|_, current, s| {
+        s.color = [r, g, b, a].map(|v| (v.clamp(0., 1.) * 255.).round_ties_even() as u8);
+        current.context.gl.api.clear_color([r, g, b, a]);
     })
 }
 extern "C" fn clear(mask: u32) {

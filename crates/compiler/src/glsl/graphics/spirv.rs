@@ -317,7 +317,7 @@ impl<'a> Module<'a> {
             {
                 let mut value = Value::floats(n, 1);
                 for (i, node) in value.idx[..n].iter_mut().enumerate() {
-                    *node = self.push(Expr::Input(Type::F32, i as u8))?;
+                    *node = self.push(Expr::Input(Type::F32, i as u16))?;
                 }
                 self.input = Some(value);
                 Place::Input
@@ -614,7 +614,7 @@ impl<'a> Module<'a> {
             general_varyings_out: Vec::new(),
             general_samplers: Vec::new(),
             general_uniforms: Vec::new(),
-            general_ubo_members: Vec::new(),
+            general_ubo_slices: Vec::new(),
             general_loops: Vec::new(),
         })
     }

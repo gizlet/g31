@@ -1,9 +1,13 @@
 //! Shaders with known results, evaluated without a GPU.
 use super::*;
+use g31_bifrost::{isa::GraphicsOp as Op, triangle::list::Integers};
 use interp::{Env, outputs};
+use std::collections::HashMap;
 
+mod forms;
 pub(in crate::glsl::graphics) mod interp;
 mod machine;
+mod pairs;
 mod programs;
 
 const HEAD: &str = "#version 300 es
@@ -549,9 +553,42 @@ fn a_vertex_shader_needs_no_attributes() {
     for (source, name) in [(source, VERTEX_ID), (still, NO_ATTRIBUTE)] {
         let vertex = compile_general_shader(Stage::Vertex, source).unwrap();
         let program = super::super::link(&vertex, &fragment).unwrap();
-        assert_eq!(program.general_attributes(), [(name.to_owned(), None, 1)]);
+        let [attribute] = program.general_attributes() else {
+            panic!("{:?}", program.general_attributes());
+        };
+        assert_eq!((attribute.name.as_str(), attribute.components), (name, 1));
+        assert_eq!(program.integer_inputs(), Integers::default());
         assert_eq!((program.output_mask(), program.written_colors()), (1, 0));
     }
+}
+
+#[test]
+fn a_program_knows_which_inputs_are_integers() {
+    let vertex = "#version 300 es
+        layout(location = 0) in vec4 place;
+        layout(location = 1) in uvec4 unused;
+        layout(location = 2) in ivec2 moved;
+        layout(location = 3) in uint color;
+        flat out uint c;
+        void main() {
+            gl_Position = place + vec4(vec2(moved), float(gl_VertexID), 0.0);
+            c = color;
+        }";
+    let fragment = "#version 300 es
+        precision highp float; flat in uint c; out vec4 color;
+        void main() { color = vec4(uvec4(c >> 24, c >> 16, c >> 8, c) & 255u) / 255.0; }";
+    let vertex = compile_general_shader(Stage::Vertex, vertex).unwrap();
+    let fragment = compile_general_shader(Stage::Fragment, fragment).unwrap();
+    let program = super::super::link(&vertex, &fragment).unwrap();
+    let names = program.general_attributes().iter().map(|a| a.name.as_str());
+    let names: Vec<_> = names.collect();
+    let bit = |name| 1 << names.iter().position(|n| *n == name).unwrap();
+    assert_eq!(names.len(), 4, "{names:?}");
+    let expected = Integers {
+        signed: bit("moved"),
+        unsigned: bit("color"),
+    };
+    assert_eq!(program.integer_inputs(), expected, "{names:?}");
 }
 
 #[test]
@@ -572,6 +609,123 @@ fn a_loop_that_fits_no_form_is_an_error() {
     }
 }
 
+#[test]
+fn stages_can_have_as_many_inputs_and_samplers_as_the_limits_say() {
+    let mut vertex = String::from("#version 300 es\n");
+    let mut fragment = String::from("#version 300 es\nprecision highp float; out vec4 color;\n");
+    let (mut body, mut sum) = (String::new(), String::from("color = vec4(0.0);\n"));
+    for i in 0..MAX_ATTRIBUTES {
+        vertex += &format!("layout(location = {i}) in vec4 a{i};\n");
+    }
+    for i in 0..MAX_VARYINGS {
+        vertex += &format!("out vec4 v{i};\n");
+        body += &format!("v{i} = a{} + {i}.0;\n", MAX_ATTRIBUTES - 1 - i);
+        fragment += &format!("in vec4 v{i};\nuniform sampler2D s{i};\n");
+        sum += &format!("color += v{i} * texture(s{i}, v0.xy);\n");
+    }
+    vertex += &format!("void main() {{ {body} gl_Position = a0; gl_PointSize = a0.y; }}");
+    fragment += &format!("void main() {{ {sum} }}");
+    let vertex = compile_general_shader(Stage::Vertex, &vertex).unwrap();
+    let fragment = compile_general_shader(Stage::Fragment, &fragment).unwrap();
+    emit::VERSIONS.take();
+    let program = link(&vertex, &fragment).unwrap();
+    assert_eq!(program.general_attributes().len(), MAX_ATTRIBUTES);
+    assert_eq!(program.interpolator_count(), MAX_VARYINGS);
+    assert_eq!(program.sampler_count(), MAX_SAMPLERS);
+
+    let versions = emit::VERSIONS.take();
+    let push = machine::constants(&versions[0].slots, &[]);
+    let vector = |i: usize| [i as f32, 3.0, 0.5, 1.0];
+    let start = machine::Start {
+        attributes: (0..MAX_ATTRIBUTES).map(vector).collect(),
+        noise: 0x3f51_7cc1,
+        ..Default::default()
+    };
+    let mut found = HashMap::new();
+    for version in versions.iter().filter(|v| v.stage == Stage::Vertex) {
+        found.extend(machine::run(&version.ops, &push, &start).stored);
+    }
+    assert_eq!(found.remove(&0), Some(vector(0)));
+    assert_eq!(found.remove(&(1 + MAX_VARYINGS as u8)), Some([3.0; 4]));
+    assert_eq!(found.len(), MAX_VARYINGS);
+    for (slot, value) in found {
+        let i = usize::from(slot) - 1;
+        let source = vector(MAX_ATTRIBUTES - 1 - i);
+        assert_eq!(value, source.map(|v| v + i as f32), "{slot}");
+    }
+    // Every unit is read once, and every vector.
+    let (mut units, mut inputs) = (Vec::new(), Vec::new());
+    let words: Vec<u32> = (0..MAX_SAMPLERS as u8)
+        .map(|unit| 0xf478_7800 | (u32::from(unit) * 17))
+        .collect();
+    let last = versions.iter().rfind(|v| v.stage == Stage::Fragment);
+    for op in &last.unwrap().ops {
+        match *op {
+            Op::Sample2DInto { unit, .. } => units.push(usize::from(unit)),
+            Op::Literal { bits, .. } => units.extend(words.iter().position(|w| *w == bits)),
+            Op::InterpolateInto { slot, .. } => inputs.push(usize::from(slot)),
+            _ => {}
+        }
+    }
+    units.sort_unstable();
+    inputs.sort_unstable();
+    inputs.dedup();
+    assert!(units.into_iter().eq(0..MAX_SAMPLERS));
+    assert!(inputs.into_iter().eq(0..MAX_VARYINGS));
+}
+
+#[test]
+fn a_point_size_fits_beside_as_many_uniforms_as_there_is_room_for() {
+    let sum: String = (0..16).map(|i| format!("v += c[{i}] * a.x;")).collect();
+    let vertex = format!(
+        "#version 300 es\nin vec4 a; uniform vec4 c[16]; out vec4 v;
+         void main() {{ v = a; {sum} gl_Position = a; gl_PointSize = c[3].x; }}"
+    );
+    let fragment = "#version 300 es\nprecision highp float; in vec4 v; out vec4 o;
+                    void main() { o = v; }";
+    let vertex = compile_general_shader(Stage::Vertex, &vertex).unwrap();
+    let fragment = compile_general_shader(Stage::Fragment, fragment).unwrap();
+    assert!(link(&vertex, &fragment).unwrap().writes_point_size());
+}
+
+#[test]
+fn both_stages_can_read_the_same_textures() {
+    let vertex = |body: &str| {
+        format!(
+            "#version 300 es\nin vec4 a; out vec4 v; uniform sampler2D heights, both;
+             uniform highp sampler2DArray layers; uniform highp sampler3D volume;
+             void main() {{ gl_Position = a; {body} }}"
+        )
+    };
+    let fragment = "#version 300 es\nprecision highp float; uniform sampler2D own, both;
+                    in vec4 v; out vec4 o;
+                    void main() { o = v + texture(own, v.xy) + texture(both, v.xy); }";
+    let fragment = compile_general_shader(Stage::Fragment, fragment).unwrap();
+    let body = "v = texture(heights, a.xy) + textureLod(both, a.xy, a.z)
+                  + texelFetch(both, ivec2(a.xy), 0) + textureLod(layers, a.xyz, 0.0)
+                  + texture(volume, a.xyz) + vec4(textureSize(heights, 0), 0, 0);";
+    let source = vertex(body);
+    let shader = compile_general_shader(Stage::Vertex, &source).unwrap();
+    let program = link(&shader, &fragment).unwrap();
+    assert!(program.samples_in_vertices());
+    let names: Vec<_> = (0..program.sampler_count())
+        .map(|i| program.sampler_at(i))
+        .collect();
+    assert_eq!(
+        names,
+        ["own", "both", "heights", "layers", "volume"].map(Some)
+    );
+    // Without neighbors there is no level that a bias could change.
+    assert!(
+        compile_general_shader(Stage::Vertex, &vertex("v = texture(both, a.xy, 1.0);")).is_err()
+    );
+    // A name stands for one uniform of the program.
+    let other = "#version 300 es\nprecision highp float; uniform highp sampler3D both;
+                 in vec4 v; out vec4 o; void main() { o = v + texture(both, v.xyz); }";
+    let other = compile_general_shader(Stage::Fragment, other).unwrap();
+    assert!(link(&shader, &other).is_err());
+}
+
 /// Number, source and 16 x 16 pixels, with 9 for all bytes of a discarded one.
 fn write_program(
     file: &mut impl std::io::Write,
@@ -590,33 +744,59 @@ fn write_program(
     Ok(())
 }
 
+/// Which other forms of a program were refused: with uniforms in the place of
+/// constants, and with few registers.
+type Refused = [bool; 3];
+
+/// Check a program as it is and in other forms.
+fn check_program(program: &programs::Program, pixels: &[[i32; 2]], seed: u64) -> Result<Refused> {
+    let few = [12, 17, 22, 28][seed as usize / 4 % 4];
+    let source = program.source();
+    check_source(program, &source, 0, pixels)?;
+    let source = [source.clone(), programs::with_uniforms(&source)];
+    Ok([(1, 0), (0, few), (1, few)]
+        .map(|(form, tight)| check_source(program, &source[form], tight, pixels).is_err()))
+}
+
 /// Check what a program computes for `pixels`, on the expression graph and on
 /// the instructions of every version of the shader.
-fn check_program(program: &programs::Program, pixels: &[[i32; 2]]) -> Result<()> {
+fn check_source(
+    program: &programs::Program,
+    source: &str,
+    tight: usize,
+    pixels: &[[i32; 2]],
+) -> Result<()> {
     let bytes = |v: &[f32]| -> [u8; 4] {
         let bytes: Vec<u8> = v.iter().map(|v| (v * 255.0).round() as u8).collect();
         bytes.try_into().unwrap()
     };
     let position = [0.5, -0.25, 0.0, 1.0];
     let fragment = program.stage == Stage::Fragment;
-    let source = program.source();
     let partner = match program.stage {
         Stage::Fragment => Stage::Vertex,
         Stage::Vertex => Stage::Fragment,
     };
     let partner = compile_general_shader(partner, program.partner())?;
-    let shader = compile_general_shader(program.stage, &source)?;
+    let shader = compile_general_shader(program.stage, source)?;
     emit::VERSIONS.take();
-    if fragment {
-        link(&partner, &shader)?;
+    emit::TIGHT.set(tight);
+    let linked = if fragment {
+        link(&partner, &shader)
     } else {
-        link(&shader, &partner)?;
-    }
+        link(&shader, &partner)
+    };
+    emit::TIGHT.set(0);
+    linked?;
     let versions = emit::VERSIONS.take();
     let mut versions: Vec<_> = versions
         .iter()
         .filter(|v| v.stage == program.stage)
-        .map(|v| (&v.ops, machine::constants(&v.slots)))
+        .map(|v| {
+            (
+                v,
+                machine::constants(&v.slots, &programs::UNIFORMS.map(f32::to_bits)),
+            )
+        })
         .collect();
     // The other versions of a vertex shader share the constants of the first.
     for i in 1..versions.len() {
@@ -634,19 +814,23 @@ fn check_program(program: &programs::Program, pixels: &[[i32; 2]]) -> Result<()>
             let words = |v: [f32; 2]| v.map(f32::to_bits).to_vec();
             env.named.insert("p", words([position[0], position[1]]));
             env.named.insert("at", words(pixel.map(|v| v as f32)));
+            let uniforms = programs::UNIFORMS.map(f32::to_bits);
+            env.named.insert("quarters", uniforms.to_vec());
             env
         })
         .collect();
-    for (&pixel, found) in pixels.iter().zip(outputs(program.stage, &source, &envs)) {
+    for (&pixel, found) in pixels.iter().zip(outputs(program.stage, source, &envs)) {
         let expected = program.run(pixel);
         // The position comes before the varyings.
         let found = found.map(|v| bytes(&v[v.len() - 4..]));
         assert_eq!(found, expected, "graph at {pixel:?}\n{source}");
-        for (ops, push) in &versions {
-            for noise in [0x3f51_7cc1, 0xc2b2_ae35] {
+        for (version, push) in &versions {
+            for (noise, company) in [(0x3f51_7cc1, 0), (0xc2b2_ae35, !0), (0x3f51_7cc1, 0x9a4c)] {
                 let mut start = machine::Start {
                     pixel: pixel.map(|v| v as u32),
                     noise,
+                    jumps: version.jumps.clone(),
+                    company,
                     ..Default::default()
                 };
                 if !fragment {
@@ -656,7 +840,7 @@ fn check_program(program: &programs::Program, pixels: &[[i32; 2]]) -> Result<()>
                     start.attributes =
                         vec![attribute([position[0], position[1]]), attribute([x, y])];
                 }
-                let end = machine::run(ops, push, &start);
+                let end = machine::run(&version.ops, push, &start);
                 if fragment {
                     let found = end.color.map(|v| bytes(&v));
                     assert_eq!(found, expected, "instructions at {pixel:?}\n{source}");
@@ -678,8 +862,12 @@ fn check_program(program: &programs::Program, pixels: &[[i32; 2]]) -> Result<()>
 #[test]
 fn random_programs_compute_what_their_syntax_tree_says() {
     // Programs that failed once: registers needed after a branch, a register
-    // swap between finished colors, and loops inside of loops.
-    const FAILED: [u64; 6] = [20_096, 20_280, 20_698, 71_293, 3_563, 10_834];
+    // swap between finished colors, loops inside of loops, loops that got their
+    // limits from a block that did not run, and with few registers one that two
+    // arms share.
+    const FAILED: [u64; 10] = [
+        20_096, 20_280, 20_698, 71_293, 3_563, 10_834, 1_343, 1_684, 2_066, 3_004_529,
+    ];
     // G31_PROGRAMS asks for more, G31_PROGRAMS_FILE for a file with all of
     // them and their pixels, to run on the hardware.
     let number = |name| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
@@ -692,13 +880,15 @@ fn random_programs_compute_what_their_syntax_tree_says() {
     let mut file = std::env::var_os("G31_PROGRAMS_FILE")
         .map(|path| std::io::BufWriter::new(std::fs::File::create(path).unwrap()));
     let mut refused = Vec::new();
+    let mut counts = [0; 3];
     for &seed in &seeds {
         let stage = if seed % 4 == 3 {
             Stage::Vertex
         } else {
             Stage::Fragment
         };
-        let program = programs::Program::new(stage, &mut programs::Random(seed));
+        let textured = stage == Stage::Fragment || seed % 8 == 7;
+        let program = programs::Program::new(stage, textured, &mut programs::Random(seed));
         let pixels = [
             [0, 0],
             [1, 0],
@@ -709,9 +899,12 @@ fn random_programs_compute_what_their_syntax_tree_says() {
             [12, 15],
             [15, 6],
         ];
-        match check_program(&program, &pixels) {
+        match check_program(&program, &pixels, seed) {
             Err(e) => refused.push((seed, e.reason)),
-            Ok(()) => {
+            Ok(forms) => {
+                for (count, refused) in counts.iter_mut().zip(forms) {
+                    *count += u32::from(refused);
+                }
                 if let Some(file) = &mut file {
                     write_program(file, seed, &program.source(), &program).unwrap();
                 }
@@ -720,5 +913,6 @@ fn random_programs_compute_what_their_syntax_tree_says() {
     }
     let count = seeds.len();
     eprintln!("{} of {count} programs refused: {refused:?}", refused.len());
+    eprintln!("other forms refused: {counts:?}");
     assert!(more.is_some() || refused.is_empty());
 }

@@ -411,25 +411,28 @@ unsafe extern "system" fn push(
 ) {
     unsafe {
         record(cmd, |_, state| {
-            let start = offset as usize;
-            let end = start + size as usize;
             let layout = layout.get()?;
+            let mask = pipeline::push_words_of(offset, size).ok_or(INVALID)?;
+            let compute = stage.contains(vk::ShaderStageFlags::COMPUTE);
+            let graphics = stage.intersects(vk::ShaderStageFlags::ALL_GRAPHICS);
             if layout.device != cmd.get()?.device
-                || stage != vk::ShaderStageFlags::COMPUTE
-                || size == 0
-                || !size.is_multiple_of(4)
-                || !offset.is_multiple_of(4)
-                || end > layout.push
+                || !(compute || graphics)
+                || compute && mask & !layout.push_words != 0
+                || graphics && mask & !layout.graphics_push != 0
             {
                 return Err(INVALID);
             }
-            let mask = ((1u64 << (size / 4)) - 1) << (offset / 4);
-            if mask & !layout.push_words != 0 {
-                return Err(INVALID);
+            let start = offset as usize;
+            let end = start + size as usize;
+            let values = items(values.cast(), size)?;
+            if compute {
+                state.push_ranges[start / 4..end / 4].fill(layout.push_range());
+                state.bytes[start..end].copy_from_slice(values);
+                state.written |= mask;
             }
-            state.push_ranges[start / 4..end / 4].fill(layout.push_range());
-            state.bytes[start..end].copy_from_slice(items(values.cast(), size)?);
-            state.written |= mask;
+            if graphics {
+                state.graphics.push.write(start, values);
+            }
             Ok(())
         })
     }

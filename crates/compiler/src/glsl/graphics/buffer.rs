@@ -1,13 +1,15 @@
 //! Preserve integer texels until an explicit constructor or a permitted
 //! implicit conversion. Signedness is a property of the expression, so a
 //! cast need not use the original sampler's interpretation.
-use super::{Class, Decl, Expr, Interpolation, Language, Reader, Result, Type, Value, error};
+use super::{
+    Class, Decl, Expr, Interpolation, Language, Reader, Result, TexelClass, Type, Value, error,
+};
 
-pub(super) fn sampler_type(name: &str) -> Option<Class> {
+pub(super) fn sampler_type(name: &str) -> Option<TexelClass> {
     match name {
-        "samplerBuffer" => Some(Class::Float),
-        "isamplerBuffer" => Some(Class::Sint),
-        "usamplerBuffer" => Some(Class::Uint),
+        "samplerBuffer" => Some(TexelClass::Float),
+        "isamplerBuffer" => Some(TexelClass::Sint),
+        "usamplerBuffer" => Some(TexelClass::Uint),
         _ => None,
     }
 }
@@ -31,6 +33,9 @@ impl Reader<'_> {
     /// Desktop GLSL 1.40/3.30 §§4.1.10, 5.8 permit implicit conversion
     /// to float on assignment. ESSL needs a float or vector constructor.
     pub(super) fn float_operand(&mut self, value: Value, line: usize) -> Result<Value> {
+        if value.class == Class::Bool {
+            return Err(error(line, "boolean in place of a number"));
+        }
         if value.class != Class::Float && matches!(self.language, Language::Es(_)) {
             return Err(error(
                 line,
@@ -40,10 +45,16 @@ impl Reader<'_> {
         self.cast_float(value, line)
     }
     pub(super) fn integer_texels(&self) -> bool {
-        matches!(self.buffer_sampler, Some(Class::Sint | Class::Uint))
+        matches!(
+            self.buffer_sampler,
+            Some(TexelClass::Sint | TexelClass::Uint)
+        )
     }
 
     pub(super) fn cast_float(&mut self, mut value: Value, line: usize) -> Result<Value> {
+        if value.class == Class::Bool {
+            value.class = Class::Float;
+        }
         if value.class != Class::Float {
             let signed = value.class == Class::Sint;
             for input in &mut value.idx[..value.len] {
@@ -78,11 +89,13 @@ impl Reader<'_> {
         {
             u32::from_str_radix(hex, 16).map_err(|_| error(line, "hex integer out of range"))?
         } else {
-            let v = number
-                .parse::<u32>()
+            let octal = number.len() > 1 && number.starts_with('0');
+            let radix = if octal { 8 } else { 10 };
+            let v = u32::from_str_radix(number, radix)
                 .map_err(|_| error(line, "integer out of range"))?;
-            if number.len() > 1 && number.starts_with('0')
-                || class == Class::Sint && v > i32::MAX as u32
+            // Larger numbers keep their bits in the general front end only.
+            if self.profile != super::Profile::General
+                && (octal || class == Class::Sint && v > i32::MAX as u32)
             {
                 return Err(error(line, "expected a representable decimal integer"));
             }
@@ -711,6 +724,17 @@ pub(super) fn float_bounds_with(
         return ANY;
     };
     let d = depth - 1;
+    // Nothing is known about a sum or a product without bounds for each of
+    // its operands. Most often the first one has none.
+    let bounds = |i: usize| float_bounds_with(nodes, i, d, hints);
+    let finite = |i: usize| Some(bounds(i)).filter(|b| b.0.is_finite() && b.1.is_finite());
+    let product = |(al, ah): (f64, f64), (bl, bh): (f64, f64)| {
+        let p = [al * bl, al * bh, ah * bl, ah * bh];
+        (
+            p.into_iter().fold(f64::INFINITY, f64::min),
+            p.into_iter().fold(f64::NEG_INFINITY, f64::max),
+        )
+    };
     match expr {
         Expr::Literal(Type::F32, bits) => {
             let v = f64::from(f32::from_bits(bits));
@@ -744,8 +768,11 @@ pub(super) fn float_bounds_with(
             }
         }
         Expr::FSelect { yes, no, .. } => {
-            let (yl, yh) = float_bounds_with(nodes, yes, d, hints);
-            let (nl, nh) = float_bounds_with(nodes, no, d, hints);
+            let (yl, yh) = bounds(yes);
+            if (yl, yh) == ANY {
+                return ANY;
+            }
+            let (nl, nh) = bounds(no);
             (yl.min(nl), yh.max(nh))
         }
         Expr::FMin(a, b) => {
@@ -767,38 +794,31 @@ pub(super) fn float_bounds_with(
             (al.round_ties_even(), ah.round_ties_even())
         }
         Expr::FAdd(a, b) => {
-            let (al, ah) = float_bounds_with(nodes, a, d, hints);
-            let (bl, bh) = float_bounds_with(nodes, b, d, hints);
-            if al.is_finite() && ah.is_finite() && bl.is_finite() && bh.is_finite() {
-                (al + bl, ah + bh)
-            } else {
-                ANY
-            }
+            let Some((al, ah)) = finite(a) else {
+                return ANY;
+            };
+            let Some((bl, bh)) = finite(b) else {
+                return ANY;
+            };
+            (al + bl, ah + bh)
         }
         Expr::FSub(a, b) => {
             if nodes.get(b) == Some(&Expr::Floor(a)) {
                 return (0.0, 1.0);
             }
-            let (al, ah) = float_bounds_with(nodes, a, d, hints);
-            let (bl, bh) = float_bounds_with(nodes, b, d, hints);
-            if al.is_finite() && ah.is_finite() && bl.is_finite() && bh.is_finite() {
-                (al - bh, ah - bl)
-            } else {
-                ANY
-            }
+            let Some((al, ah)) = finite(a) else {
+                return ANY;
+            };
+            let Some((bl, bh)) = finite(b) else {
+                return ANY;
+            };
+            (al - bh, ah - bl)
         }
         Expr::FMul(a, b) => {
-            let (al, ah) = float_bounds_with(nodes, a, d, hints);
-            let (bl, bh) = float_bounds_with(nodes, b, d, hints);
-            if al.is_finite() && ah.is_finite() && bl.is_finite() && bh.is_finite() {
-                let p = [al * bl, al * bh, ah * bl, ah * bh];
-                (
-                    p.into_iter().fold(f64::INFINITY, f64::min),
-                    p.into_iter().fold(f64::NEG_INFINITY, f64::max),
-                )
-            } else {
-                ANY
-            }
+            let Some(a) = finite(a) else {
+                return ANY;
+            };
+            finite(b).map_or(ANY, |b| product(a, b))
         }
         Expr::Fma(a, b, c) => {
             // Exact modular remainder `u - d * (u >= d - 0.5)` for `u in [0, 2*d - 1]`
@@ -828,24 +848,17 @@ pub(super) fn float_bounds_with(
             if let Some(r) = check_mod(a, b, c).or_else(|| check_mod(b, a, c)) {
                 return r;
             }
-            let (al, ah) = float_bounds_with(nodes, a, d, hints);
-            let (bl, bh) = float_bounds_with(nodes, b, d, hints);
-            let (cl, ch) = float_bounds_with(nodes, c, d, hints);
-            if al.is_finite()
-                && ah.is_finite()
-                && bl.is_finite()
-                && bh.is_finite()
-                && cl.is_finite()
-                && ch.is_finite()
-            {
-                let p = [al * bl, al * bh, ah * bl, ah * bh];
-                (
-                    p.into_iter().fold(f64::INFINITY, f64::min) + cl,
-                    p.into_iter().fold(f64::NEG_INFINITY, f64::max) + ch,
-                )
-            } else {
-                ANY
-            }
+            let Some(a) = finite(a) else {
+                return ANY;
+            };
+            let Some(b) = finite(b) else {
+                return ANY;
+            };
+            let Some((cl, ch)) = finite(c) else {
+                return ANY;
+            };
+            let (low, high) = product(a, b);
+            (low + cl, high + ch)
         }
         _ => ANY,
     }

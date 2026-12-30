@@ -37,7 +37,7 @@ fn upper_bound(nodes: &[Expr], id: usize, depth: u8, slot: &mut Option<u8>) -> O
         },
         Expr::FloatToInt { input, signed } => match nodes[input] {
             Expr::Input(Type::F32, lane @ 4..=59) if signed && slot.is_none() => {
-                *slot = Some(lane);
+                *slot = Some(lane as u8);
                 Some(LIMIT)
             }
             Expr::Input(Type::F32, GENERAL_FRAG_COORD_X) => Some(u16::MAX.into()),

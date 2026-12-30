@@ -42,14 +42,20 @@ pub struct BatchPool {
     /// BOs are reused by any lane instead of triggering per-lane cold-heap
     /// `SlotGate::drain()` + GPU MMU fault storms.
     shared_heaps: Option<Arc<Mutex<SharedHeaps>>>,
+    pieces: Option<Arc<pieces::Pieces>>,
     mesh: MeshMode,
     ordered: bool,
     sparse_upload: bool,
     mixed: bool,
 }
 mod ordered;
+mod pieces;
 
 const FAST_DATA_BUDGET: u64 = 64 << 20;
+/// Passes with very many vertices need a lot of memory for each frame, and the
+/// kernel takes tens of milliseconds to clear that much. What was in use such a
+/// short time ago stays, up to twice the budget.
+const RECENT: std::time::Duration = std::time::Duration::from_secs(1);
 const FAST_CODE_BUDGET: u64 = 16 << 20;
 const FAST_HEAP_BUDGET: u64 = 1024 << 20;
 const FAST_DATA_SLOTS: usize = 96;
@@ -75,6 +81,8 @@ struct RetiredBo {
     file_id: u64,
     bo: Buffer,
     finish: Fence,
+    /// When the last pass that uses it was submitted.
+    since: std::time::Instant,
 }
 
 struct RetiredCode {
@@ -800,11 +808,13 @@ impl FastCache {
             return;
         }
         let file_id = bo.file_id();
+        let now = std::time::Instant::now();
         list.push(RetiredBo {
             size: sz,
             file_id,
             bo,
             finish,
+            since: now,
         });
         *total_bytes += sz;
         if list.len() > max_slots || *total_bytes > budget {
@@ -817,7 +827,18 @@ impl FastCache {
                 keep
             });
             while list.len() > max_slots || *total_bytes > budget {
-                let old = list.remove(0);
+                // To let go of memory that a pass still uses would free
+                // nothing now, and the next pass would need new memory.
+                let slots = list.len() > max_slots;
+                let much = *total_bytes > 2 * budget;
+                let surplus = |e: &RetiredBo| {
+                    e.finish.status() == Status::Success
+                        && (much || now.duration_since(e.since) > RECENT)
+                };
+                let Some(at) = list.iter().position(|e| slots || surplus(e)) else {
+                    break;
+                };
+                let old = list.remove(at);
                 *total_bytes = total_bytes.saturating_sub(old.size);
                 dropped.push(old.bo);
             }
@@ -963,6 +984,7 @@ impl BatchPool {
             fast: self.fast.as_ref().map(|_| Arc::default()),
             tls_ring: Arc::clone(&self.tls_ring),
             shared_heaps: self.shared_heaps.clone(),
+            pieces: self.pieces.clone(),
             mesh: self.mesh,
             ordered: self.ordered,
             sparse_upload: self.sparse_upload,
@@ -979,6 +1001,7 @@ impl BatchPool {
             fast: self.fast.clone(),
             tls_ring: Arc::clone(&self.tls_ring),
             shared_heaps: self.shared_heaps.clone(),
+            pieces: self.pieces.clone(),
             mesh: self.mesh,
             ordered: self.ordered,
             sparse_upload: self.sparse_upload,
@@ -1142,6 +1165,7 @@ impl BatchPool {
     pub fn with_fast_cache(mut self) -> Self {
         self.fast = Some(Arc::new(Mutex::new(FastCache::default())));
         self.shared_heaps = Some(Arc::new(Mutex::new(SharedHeaps::default())));
+        self.pieces = Some(Arc::default());
         self
     }
 
@@ -2714,13 +2738,15 @@ impl BatchPool {
     pub fn purge(&self) -> bool {
         let fast_purged = self.fast.as_deref().is_some_and(FastCache::purge);
         let heaps_purged = self.shared_heaps.as_deref().is_some_and(SharedHeaps::purge);
+        let pieces_purged = self.pieces.as_deref().is_some_and(pieces::Pieces::purge);
+        let purged = fast_purged || heaps_purged || pieces_purged;
         let old = {
             let Ok(mut slots) = self.slots.try_lock() else {
-                return fast_purged || heaps_purged;
+                return purged;
             };
             std::mem::take(&mut *slots)
         };
-        fast_purged || heaps_purged || old.iter().any(Option::is_some)
+        purged || old.iter().any(Option::is_some)
     }
 }
 
@@ -3094,6 +3120,16 @@ fn checkout<'a>(
     )
 }
 
+/// What to allocate for a pass, so that others of about the same size can use
+/// it again: a power of two, with three steps in between where it is large.
+fn size_class(bytes: u32) -> u32 {
+    let Some(above) = bytes.checked_next_power_of_two() else {
+        return bytes;
+    };
+    let step = if above > 1 << 20 { above / 8 } else { above };
+    bytes.next_multiple_of(step)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn checkout_with<'a>(
     device: &'a Device,
@@ -3123,10 +3159,7 @@ fn checkout_with<'a>(
             hash_bytes(source)
         };
         let geom_alloc = if !strict_audit() && sizes.geometry >= 4096 {
-            sizes
-                .geometry
-                .checked_next_power_of_two()
-                .unwrap_or(sizes.geometry)
+            size_class(sizes.geometry)
         } else {
             sizes.geometry
         };

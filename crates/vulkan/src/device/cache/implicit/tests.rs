@@ -99,7 +99,7 @@ fn run(mode: &str) {
     }
     drop(d);
     if mode != "disabled" {
-        let file = Disk::open(uuid(0x7003, revision), id).unwrap();
+        let file = open(uuid(0x7003, revision), id).unwrap();
         let mut data = file.read().unwrap();
         let found = blob::parse(0x7003, revision, &data).unwrap();
         assert_eq!(keys.len(), found.len());

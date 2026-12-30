@@ -457,11 +457,12 @@ fn frozen_textured_arrays_match_row_jobs_in_both_layouts_and_reject_bad_tails() 
                     program: &p,
                     uniforms: &banks[n][..p.uniform_words()],
                     texture: Some(&texture),
-                    state: RasterState {
+                    state: (RasterState {
                         scissor: Some([32 * n as i32, 0, 32, 64]),
                         blend: BlendMode::SrcAlpha,
                         ..Default::default()
-                    },
+                    })
+                    .into(),
                     per_instance: 32,
                     points: xy,
                     z: color.then_some(&z),
@@ -515,7 +516,8 @@ fn preload_programs_match_packed_quad_inputs() {
         Inputs::for_program(clear),
         Some(Inputs::General {
             attrs: 1,
-            streams: 0
+            streams: 0,
+            integers: Integers::default(),
         })
     );
     assert_eq!(clear.uniform_words(), 4);
@@ -532,10 +534,11 @@ fn preload_programs_match_packed_quad_inputs() {
         program: clear,
         uniforms: &fill,
         texture: None,
-        state: RasterState {
+        state: (RasterState {
             scissor: Some([4, 4, 16, 16]),
             ..Default::default()
-        },
+        })
+        .into(),
         per_instance: 2,
         points: &pts,
         z: None,
@@ -557,7 +560,7 @@ fn non_general_fast_clone_preserves_compact_and_non_compact_attr_tables() {
     assert!(!prog.is_general());
     let tex = image(8);
     let values = [1.0f32; 20];
-    let first = [[[0.0f32; 4]; 3]; 8];
+    let first = [[[0.0f32; 4]; 3]; 4];
 
     let make_compact = || {
         let mut vbo = vec![0u8; 4 * 24];
@@ -576,7 +579,7 @@ fn non_general_fast_clone_preserves_compact_and_non_compact_attr_tables() {
             buf_idx: 0,
             offset: 0,
             stride: 0,
-        }; 8];
+        }; triangle::list::MAX_ATTRIBUTES];
         attrs[0] = RawAttrSpec {
             fmt: RawAttrFmt::F32_3,
             buf_idx: 0,
@@ -978,7 +981,7 @@ fn direct_client_meshes_keep_buffer_tables_in_cloned_records() {
     assert!((1..=8).contains(&n));
     let device = faults::fixture();
     let bo = Buffer::batch_fixture(&device, 9, crate::MemoryKind::Data, 1 << 16);
-    let mut first = [[[0.0f32; 4]; 3]; 8];
+    let mut first = [[[0.0f32; 4]; 3]; 4];
     first[0] = INPUT.points.map(|[x, y]| [x, y, 0., 1.]);
     // Two client streams: odd attributes come from a second buffer at an
     // offset that is not 64-byte aligned.
@@ -1135,7 +1138,7 @@ fn d16_vulkan_general_mesh_reuses_the_shader_with_independent_depth_state() {
         .program;
     assert!(shader.is_general());
     let inputs = Inputs::for_program(&shader).unwrap();
-    let mut first = [[[0.0f32; 4]; 3]; 8];
+    let mut first = [[[0.0f32; 4]; 3]; 4];
     first[0] = INPUT.points.map(|[x, y]| [x, y, 0., 1.]);
     let (_, _, bytes) = GeneralMesh::staged_layout(3, 0, 1).unwrap();
     let mut payload = vec![0; bytes];
@@ -1366,7 +1369,7 @@ fn gl_instance_id_r62_and_mixed_terrain_pack_in_one_pass() {
             2,
             0,
             vec![0u8; t_bytes],
-            [[[0.0; 4]; 3]; 8],
+            [[[0.0; 4]; 3]; 4],
             true,
         )
         .unwrap(),
@@ -1384,7 +1387,7 @@ fn gl_instance_id_r62_and_mixed_terrain_pack_in_one_pass() {
             0,
             0,
             vec![0u8; b_bytes],
-            [[[0.0; 4]; 3]; 8],
+            [[[0.0; 4]; 3]; 4],
             true,
         )
         .unwrap(),
@@ -1665,6 +1668,105 @@ fn u32_index_4vbo_soa_instanced_and_vulkan_direct_mesh() {
 }
 
 #[test]
+fn a_part_of_a_mesh_reads_what_a_mesh_of_its_own_would() {
+    let device = crate::submit::faults::fixture();
+    let buffers: [Buffer; 3] = std::array::from_fn(|i| {
+        Buffer::batch_fixture(&device, 10 + i as u32, crate::MemoryKind::Data, 8192)
+    });
+    // Places alone, two other attributes together, and room behind them.
+    let attr = |fmt, buf_idx, offset, stride| RawAttrSpec {
+        fmt,
+        buf_idx,
+        offset,
+        stride,
+    };
+    let attrs = [
+        attr(RawAttrFmt::F32_3, 0, 0, 12),
+        attr(RawAttrFmt::U8N4, 1, 0, 16),
+        attr(RawAttrFmt::F32_2, 1, 4, 16),
+    ];
+    const VERTICES: usize = 400;
+    // Vertices from `start` on with the number `first` in their indices.
+    let mesh = |start: usize, count: usize, first: u32, at: u64, indices: usize| {
+        let slot = |offset, stride: usize, size: usize| DirectBuf {
+            offset: offset + (start * stride) as u64,
+            stride: stride as u32,
+            bytes: ((count - 1) * stride + size) as u32,
+        };
+        let none = (0, slot(0, 0, 0));
+        let slots = [
+            (1, slot(48, 12, 12)),
+            (2, slot(192, 16, 12)),
+            none,
+            none,
+            none,
+            none,
+        ];
+        let mut bos: [Option<Buffer>; 8] = Default::default();
+        for (to, from) in bos.iter_mut().zip(&buffers) {
+            *to = Some(from.clone());
+        }
+        GeneralMesh::new_direct_dedup_ext(
+            &device,
+            bos,
+            3,
+            (indices > 0).then_some((0, at, indices, IndexType::U16)),
+            slots,
+            [0; MAX_DIRECT_BUFFERS],
+            2,
+            &attrs,
+            count,
+            1,
+            None,
+        )
+        .and_then(|mesh| mesh.starting_at(first))
+        .map(std::sync::Arc::new)
+    };
+    let whole = mesh(100, 40, 100, 600, 60).unwrap();
+    for (start, count, first, at, indices) in [
+        (100, 40, 100, 600, 60),
+        (140, 4, 140, 840, 6),
+        (0, 4, 0, 0, 6),
+        (30, 370, 12, 2, 600),
+        (99, 3, 99, 6000, 3),
+    ] {
+        let own = mesh(start, count, first, at, indices).unwrap();
+        let by = start as i32 - 100;
+        let part = GeneralMesh::shifted(&whole, by, count, first, at, indices).unwrap();
+        for streams in [0, 2] {
+            assert_eq!(part.layout(streams).unwrap(), own.layout(streams).unwrap());
+        }
+        assert!(part.is_direct() && !part.is_inline());
+        let numbers = |m: &GeneralMesh| (m.vertices(), m.indices_len(), m.triangles(), m.attrs());
+        assert_eq!(numbers(&part), numbers(&own));
+        assert_eq!(part.index_type(), own.index_type());
+        let handles = |m: &GeneralMesh| -> Vec<u32> {
+            m.extra_gpu_bos()
+                .iter()
+                .flatten()
+                .map(|b| b.handle())
+                .collect()
+        };
+        assert_eq!(handles(&part), handles(&own));
+        // A part is no whole for others.
+        assert!(GeneralMesh::shifted(&std::sync::Arc::new(part), 0, 3, 0, 0, 3).is_none());
+    }
+    let part = |by, count, first, at, indices| {
+        GeneralMesh::shifted(&whole, by, count, first, at, indices).is_some()
+    };
+    assert!(part(0, 3, 0, 0, 3));
+    assert!(!part(-105, 3, 0, 0, 3), "in front of the buffer");
+    assert!(part(VERTICES as i32 - 3, 3, 0, 0, 3));
+    assert!(!part(600, 3, 0, 0, 3), "behind the buffer");
+    assert!(!part(0, 700, 0, 0, 3), "more than the buffer has");
+    assert!(part(0, 3, 0, 8186, 3) && !part(0, 3, 0, 8188, 3));
+    assert!(!part(0, 3, 0, 1, 3), "half an index");
+    assert!(!part(0, 3, 0, 0, 4) && !part(0, 3, 0, 0, 0) && !part(0, 2, 0, 0, 3));
+    let bare = mesh(0, 30, 0, 0, 0).unwrap();
+    assert!(GeneralMesh::shifted(&bare, 0, 3, 0, 0, 3).is_none());
+}
+
+#[test]
 fn rustcraft_12byte_raw_mesh_zero_unpack_compact() {
     // Rustcraft vertex layout: GL_SHORT×3 @ 0, GL_UNSIGNED_BYTE×2 @ 6, GL_UNSIGNED_BYTE×4 @ 8, stride 12.
     let mut vbo = Vec::new();
@@ -1675,7 +1777,8 @@ fn rustcraft_12byte_raw_mesh_zero_unpack_compact() {
         vbo.extend_from_slice(&[(i as u8) * 10, (i as u8) * 20]);
         vbo.extend_from_slice(&[255, (i as u8) * 40, 128, 200]);
     }
-    let attrs = [
+    let mut attrs = [RawAttrSpec::NONE; triangle::list::MAX_ATTRIBUTES];
+    attrs[..3].copy_from_slice(&[
         RawAttrSpec {
             fmt: RawAttrFmt::I16S3,
             buf_idx: 0,
@@ -1694,37 +1797,7 @@ fn rustcraft_12byte_raw_mesh_zero_unpack_compact() {
             offset: 8,
             stride: 12,
         },
-        RawAttrSpec {
-            fmt: RawAttrFmt::Const([0; 4]),
-            buf_idx: 0,
-            offset: 0,
-            stride: 0,
-        },
-        RawAttrSpec {
-            fmt: RawAttrFmt::Const([0; 4]),
-            buf_idx: 0,
-            offset: 0,
-            stride: 0,
-        },
-        RawAttrSpec {
-            fmt: RawAttrFmt::Const([0; 4]),
-            buf_idx: 0,
-            offset: 0,
-            stride: 0,
-        },
-        RawAttrSpec {
-            fmt: RawAttrFmt::Const([0; 4]),
-            buf_idx: 0,
-            offset: 0,
-            stride: 0,
-        },
-        RawAttrSpec {
-            fmt: RawAttrFmt::Const([0; 4]),
-            buf_idx: 0,
-            offset: 0,
-            stride: 0,
-        },
-    ];
+    ]);
     let mut raw = RawMesh {
         bufs: vec![RawBuf::Owned(vbo.clone())],
         raw_indices: RawBuf::Owned(
@@ -1756,7 +1829,7 @@ fn rustcraft_12byte_raw_mesh_zero_unpack_compact() {
     );
     assert_eq!(compact.offsets[..3], [0, 6, 8]);
     assert_eq!(compact.class_masks(3), (0b001, 0b110));
-    let mesh = GeneralMesh::new_raw_with_mode(raw, [[[0.0; 4]; 3]; 8], false).unwrap();
+    let mesh = GeneralMesh::new_raw_with_mode(raw, [[[0.0; 4]; 3]; 4], false).unwrap();
     assert_eq!(&mesh.staged()[..vbo.len()], vbo.as_slice());
     assert_eq!(mesh.read_vec4(1, 0, 0), [5.0, 3.0, -2.0, 1.0]);
     assert_eq!(mesh.read_vec4(1, 0, 1), [10.0, 20.0, 0.0, 1.0]);

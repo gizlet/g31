@@ -153,6 +153,10 @@ fn query(name: u32, double: bool, mut write: impl FnMut(usize, f64)) {
         if super::super::dispatch::values(c, name, |i, v| write(i, v.into()))? {
             return Ok(());
         }
+        if let Some(answer) = super::super::queries::answer(c, name)? {
+            answer.floats().enumerate().for_each(|(i, v)| write(i, v));
+            return Ok(());
+        }
         let state = &c.legacy;
         match name {
             alpha::REFERENCE if c.compatibility => write(0, f64::from(state.alpha.reference)),

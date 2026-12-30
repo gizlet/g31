@@ -17,7 +17,7 @@ fn snapshot(last: [f32; 4], tail: u16, swapped: bool, inline: bool) -> GeneralMe
         buf_idx: 0,
         offset: 0,
         stride: 16,
-    }; 8];
+    }; triangle::list::MAX_ATTRIBUTES];
     attrs[1].offset = 8;
     if swapped {
         attrs.swap(0, 1);
@@ -47,7 +47,7 @@ fn snapshot(last: [f32; 4], tail: u16, swapped: bool, inline: bool) -> GeneralMe
         compact: None,
     };
     assert!(raw.enable_compact());
-    let mut first = [[[0.; 4]; 3]; 8];
+    let mut first = [[[0.; 4]; 3]; 4];
     for (k, &[x, y, u, v]) in vertices[..3].iter().enumerate() {
         first[0][k] = [x, y, 0., 1.];
         first[1][k] = [u, v, 0., 1.];
@@ -135,7 +135,7 @@ fn xyuv_uses_one_rgba_fetch_and_preserves_general_slots_and_shading() {
         program: &p,
         uniforms: &uniforms,
         texture: Some(&texture),
-        state,
+        state: state.into(),
     };
     assert!(
         PreparedLists::prepare_draws(INPUT.size, INPUT.stride, INPUT.clear, &[list], false)

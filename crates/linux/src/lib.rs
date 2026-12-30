@@ -14,6 +14,7 @@ mod probe;
 mod records;
 mod report;
 mod submit;
+pub mod threads;
 mod tiled;
 mod timing;
 pub mod trace;
@@ -50,7 +51,7 @@ pub use gather::VertexGather;
 pub use image::VectorKernel;
 pub use image::{ImageStoreSource, indirect::IndirectImageResult};
 pub use memory::{
-    Buffer, ImageRead, ImageWrite, MemoryKind, StorageLayout, TextureCharge, UploadRing,
+    Buffer, Contents, ImageRead, ImageWrite, MemoryKind, StorageLayout, TextureCharge, UploadRing,
 };
 pub use mip::MipStep;
 pub use records::robust::RobustProgram;
@@ -60,11 +61,12 @@ pub use submit::{
 };
 pub use timing::{ClockReport, SYSTEM_TIMESTAMP_BITS, Timestamp, TimestampGuard};
 pub use triangle::batch::{
-    BatchDraw, BatchPool, DirectBuf, GeneralMesh, HostBatch, IndexType, IndexedMesh, IndirectBatch,
-    ListDraw, ListSubmitOpts, MAX_DIRECT_BUFFERS, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS,
+    BatchDraw, BatchPool, Corners, DirectBuf, DrawState, DrawTarget, DrawTargets, GeneralMesh,
+    HostBatch, IndexType, IndexedMesh, IndirectBatch, Integers, ListDraw, ListSubmitOpts,
+    MAX_ATTRIBUTES, MAX_DIRECT_BUFFERS, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS,
     MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, MeshFrame, OpaqueBudget, PackedClearOp,
-    PreparedFastSubmit, PreparedLists, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf,
-    TriangleArrays, clear_quad_program, color_preload_program, decode_raw_attr_bits,
+    PassOp, PassWaits, PreparedFastSubmit, PreparedLists, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh,
+    SharedBuf, TriangleArrays, clear_quad_program, color_preload_program, decode_raw_attr_bits,
     depth_only_restore_program, depth_restore_program, f16_to_f32, is_packable_draw,
     is_packable_draw_state, is_packable_program,
 };
@@ -79,10 +81,10 @@ pub use triangle::pass::{
 };
 pub use triangle::polygon::Expanded;
 pub use triangle::raster::{
-    BlockSupport, DepthFormat, DepthStencil, LinearMip, RasterDraw, SampledImage,
+    BlockSupport, DepthFormat, DepthStencil, LinearMip, Packing, RasterDraw, SampledImage,
     afbc_texture_bytes, texture_bytes, utiled_texture_bytes, validate_mips,
 };
-pub use triangle::vertices::{PreparedIndirectGroup, VertexBatch, validate_gles_indirect};
+pub use triangle::vertices::VertexBatch;
 pub use triangle::{MarkedTriangle, TriangleCode, TriangleTiming};
 
 use std::{
@@ -179,7 +181,7 @@ struct Render {
     syncobj_pool: std::sync::Mutex<Vec<u32>>,
     /// Small already-mapped `MemoryKind::Data` BOs recycled across short-lived
     /// texture uploads and sampler view rebinds (`<= 64 KiB`, release non-strict).
-    tex_bo_pool: std::sync::Mutex<Vec<memory::PooledBo>>,
+    cache: std::sync::Mutex<memory::Cache>,
     /// Up to 3 active fragment-chain tips used to gate JS1 submissions onto an
     /// earlier JS0 completion so Panfrost `mmu->as_count` stays `<= 3` (avoiding
     /// `panfrost_mmu_as_get` `WARN_ON` while keeping JS0 and JS1 overlapped).
@@ -251,7 +253,7 @@ impl Device {
                         image_scratch: Default::default(),
                         progress: Default::default(),
                         syncobj_pool: Default::default(),
-                        tex_bo_pool: Default::default(),
+                        cache: Default::default(),
                         slot_gate: Default::default(),
                         heap_fault_gate: std::sync::RwLock::new(()),
                         mesh_arena: Default::default(),

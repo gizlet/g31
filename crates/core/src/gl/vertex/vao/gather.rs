@@ -190,6 +190,52 @@ fn signed_and_unsigned_views_of_one_buffer_do_not_share_decodes() {
 }
 
 #[test]
+fn integers_for_a_shader_keep_their_bits() {
+    let mut arrays = Arrays::default();
+    let mut a = attribute(0);
+    (a.ty, a.size, a.stride, a.integer) = (0x1405, 2, 8, true);
+    let words = [0x7f80_00ffu32, 0xffc0_0000, 0xffff_ffff, 1];
+    {
+        let mut bytes = lock(a.buffer.as_ref().unwrap());
+        bytes.resize(16).unwrap();
+        let words = words.map(u32::to_le_bytes);
+        bytes.data.copy_from_slice(words.as_flattened());
+    }
+    let float = Attribute {
+        ty: FLOAT,
+        integer: false,
+        ..a.clone()
+    };
+    arrays.zero.attrs[0] = a;
+    arrays.zero.attrs[1] = float;
+    arrays.values[2] = Value::Unsigned([0x7f80_0001, 2, 3, 4]);
+    arrays.values[3] = Value::Signed([-1, -2, -3, -4]);
+    let sequence = order(1, vec![1, 0], 1);
+    let gather = |location, integers| {
+        // SAFETY: all enabled arrays are in a buffer.
+        unsafe { arrays.gather_lanes(location, integers, &sequence, |[v, ..]| v.map(f32::to_bits)) }
+    };
+    let [a, b, c, d] = words;
+    assert_eq!(gather(0, true).unwrap(), [[c, d, 0, 1], [a, b, 0, 1]]);
+    assert_eq!(gather(2, true).unwrap(), [[0x7f80_0001, 2, 3, 4]; 2]);
+    let signed = [-1i32, -2, -3, -4].map(|v| v as u32);
+    assert_eq!(gather(3, true).unwrap(), [signed; 2]);
+    assert_eq!(gather(4, true).unwrap(), [[0, 0, 0, 1]; 2]);
+    assert_eq!(gather(4, false).unwrap(), [[0, 0, 0, 1f32.to_bits()]; 2]);
+    // The shader and the array have different types.
+    assert_eq!(gather(0, false), Err(INVALID_OPERATION));
+    assert_eq!(gather(1, true), Err(INVALID_OPERATION));
+
+    // Meshes have the same words, whatever shader comes.
+    let lanes = |location: usize| arrays.values[location].lanes().map(|v| v.map(f32::to_bits));
+    assert_eq!(lanes(2), Some([0x7f80_0001, 2, 3, 4]));
+    assert_eq!(lanes(3), Some(signed));
+    assert_eq!(lanes(4), Some([0, 0, 0, 1f32.to_bits()]));
+    arrays.values[5] = Value::Float([f32::NAN; 4]);
+    assert_eq!(arrays.values[5].lanes(), None);
+}
+
+#[test]
 fn client_arrays_are_not_retained_or_reinterpreted_as_vbos() {
     let mut arrays = Arrays::default();
     let sequence = order(2, vec![4, 0, 4, 1], 3);
@@ -361,7 +407,7 @@ fn a_gathered_mesh_keeps_its_instances_apart() {
     lock(paint.buffer.as_ref().unwrap()).data = colors;
     arrays.zero.attrs[5] = paint;
     // A constant, the number of the vertex, and one value for two instances.
-    let loc = [3, VERTEX_NUMBER as u8, 5, 0, 0, 0, 0, 0];
+    let loc = crate::gl::locations([3, VERTEX_NUMBER as u8, 5]);
     let mut order = order(3, vec![7, 9, 8, 9, 7, 300], 5);
     // SAFETY: nothing reads client memory.
     let mesh = unsafe { arrays.general_mesh_from_gather(3, loc, &mut order) };
@@ -384,4 +430,30 @@ fn a_gathered_mesh_keeps_its_instances_apart() {
     };
     let kept = arrays.general_mesh(3, loc, &order, None, 0, 6, TRIANGLES, None, 0);
     assert!(kept.unwrap().is_none());
+}
+
+#[test]
+fn a_mesh_is_found_again_beside_indices_that_it_does_not_read() {
+    let mut arrays = Arrays::default();
+    let position = attribute(0);
+    lock(position.buffer.as_ref().unwrap()).data = vec![0; 6 * 16];
+    arrays.zero.attrs[0] = position;
+    arrays.zero.element = attribute(0).buffer;
+    let loc = crate::gl::locations([0]);
+    let order = order(3, vec![0, 1, 2], 1);
+    let mesh = arrays.general_mesh(1, loc, &order, None, 0, 3, TRIANGLES, None, 0);
+    let mesh = mesh.unwrap().unwrap();
+    let look = |arrays: &Arrays, first| {
+        // SAFETY: the vertices are in a buffer.
+        let hit = unsafe {
+            arrays.cached_general_mesh(
+                1, loc, None, first, 3, 1, TRIANGLES, None, 0, None, true, false, None,
+            )
+        };
+        hit.unwrap().map(|(mesh, ..)| mesh)
+    };
+    assert!(look(&arrays, 0).is_some_and(|found| Arc::ptr_eq(&found, &mesh)));
+    assert!(look(&arrays, 3).is_none_or(|other| !Arc::ptr_eq(&other, &mesh)));
+    arrays.zero.element = None;
+    assert!(look(&arrays, 0).is_some_and(|found| Arc::ptr_eq(&found, &mesh)));
 }

@@ -68,6 +68,11 @@ impl Occlusion {
         })))
     }
 
+    /// Where the GPU counts.
+    pub fn address(&self) -> u64 {
+        self.0.counter.gpu()
+    }
+
     pub(crate) fn check(&self, device: &Device) -> io::Result<()> {
         if !Arc::ptr_eq(&self.0.owner, &device.0) || device.id() != self.0.bo.file_id() {
             return Err(invalid("foreign occlusion report"));
@@ -195,16 +200,32 @@ impl<'a> Batch<'a> {
             }));
             batch.reports.push(report);
         }
-        batch.reports.sort_unstable_by_key(|r| r.bo.handle());
-        batch.reports.dedup_by(|a, b| std::ptr::eq(*a, *b));
-        if batch
+        batch.distinct()
+    }
+    /// The reports of a pass whose draws have the addresses already.
+    pub fn of(device: &Device, queries: &[&'a Occlusion]) -> io::Result<Self> {
+        let mut batch = Self::default();
+        for query in queries {
+            query.check(device)?;
+            batch.reports.push(query.0.as_ref());
+        }
+        batch.distinct()
+    }
+    fn distinct(mut self) -> io::Result<Self> {
+        self.reports.sort_unstable_by_key(|r| r.bo.handle());
+        self.reports.dedup_by(|a, b| std::ptr::eq(*a, *b));
+        if self
             .reports
             .windows(2)
             .any(|pair| pair[0].bo.handle() == pair[1].bo.handle())
         {
             return Err(invalid("aliased occlusion generations"));
         }
-        Ok(batch)
+        Ok(self)
+    }
+    /// Whether one of them counts at this address.
+    pub fn counts_at(&self, address: u64) -> bool {
+        self.reports.iter().any(|r| r.counter.gpu() == address)
     }
     pub fn at(&self, i: usize) -> Option<&Binding> {
         self.slots.get(i)?.as_ref()

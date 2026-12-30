@@ -103,7 +103,7 @@ impl<'a> Parser<'a> {
         match self.word_source(node(&self.ids, v, ty)?)? {
             Expr::Literal(Type::I32 | Type::U32, word) => Some(Operand::Literal(word)),
             Expr::Input(Type::I32 | Type::U32, i) if u32::from(i) < self.push_bytes / 4 => {
-                Some(Operand::Push(i))
+                Some(Operand::Push(i as u8))
             }
             _ => None,
         }

@@ -1,27 +1,30 @@
-//! General 28-register Bifrost v7 emitter and linker for `Profile::General`.
-//!
-//! Supports 1..=4 vertex attributes of arbitrary width, 0..=3 smooth/flat
-//! varyings (with subset varying matching between VS and FS), 0..=4 `sampler2D`
-//! uniforms with up to 8 texture lookups, uniform arrays (`LOAD.i128` +
-//! `ClampIndex`), uniform push overflow (`LOAD.i32`), `FCompare`, `FSelect`,
-//! `FloatToInt`, and direct encoding through `general::encode`.
+//! Bifrost v7 instructions for the graphs of `Profile::General`, and the linker
+//! of both stages. A shader gets 28 registers, or up to 63 if those are not
+//! enough. The limits are in `general.rs` of the front end.
 use super::*;
 use crate::Type;
 mod offset;
+mod skips;
 mod spill;
 mod tiles;
 use crate::glsl::graphics::{
     ATTRIBUTE_BASE, SamplerKind,
     general::{
-        GENERAL_FRAG_COORD_X, GENERAL_FRAG_COORD_Y, GENERAL_INSTANCE_ID, GENERAL_LOOKUP_BASE,
-        GENERAL_LOOKUP_END, GENERAL_LOOP_VAR_BASE, GENERAL_TILE_BASE, GENERAL_UBO_TAG,
-        GENERAL_VARYING_BASE, GeneralUniform, MAX_GENERAL_FS_VARYINGS, MAX_GENERAL_LOOKUPS,
-        MAX_GENERAL_LOOPS,
+        ATTRIBUTE_END, GENERAL_FACING, GENERAL_FRAG_COORD_W, GENERAL_FRAG_COORD_X,
+        GENERAL_FRAG_COORD_Y, GENERAL_FRAG_COORD_Z, GENERAL_INSTANCE_ID, GENERAL_LOOKUP_BASE,
+        GENERAL_LOOKUP_END, GENERAL_LOOP_VAR_BASE, GENERAL_POINT_COORD, GENERAL_TILE_BASE,
+        GENERAL_UBO_TAG, GENERAL_VARYING_BASE, GeneralUniform, Lookups, MAX_ATTRIBUTES,
+        MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS, MAX_SAMPLERS, MAX_VARYINGS, Varying,
     },
     lookups,
+    terms::Terms,
 };
 use g31_bifrost::isa::schedule::general as sched;
+use spill::Spilling;
 pub use tiles::TilePosition;
+
+/// Samplers that the short form of a lookup can name.
+const SHORT_UNITS: u8 = 8;
 
 /// 28 work registers (`r0..r15`, `r48..r59`); `r60` is reserved for `ATEST`.
 const POOL: [u8; 28] = [
@@ -144,7 +147,7 @@ struct GenEmitter<'a> {
     promoted_push: Vec<(u16, u8)>,
     /// Stage-local `general_uniforms` index -> linked `Program` word offset.
     uniform_linked_word: Vec<u16>,
-    /// Stage-local `general_ubo_members` index -> linked `Program` word offset.
+    /// Stage-local `general_ubo_slices` index -> linked `Program` word offset.
     ubo_linked_word: Vec<u16>,
     /// Stage-local `general_uniforms` index -> whether read from uniform buffer.
     ubuf_slots: Option<(u8, u8)>, // (lo_slot, hi_slot)
@@ -153,7 +156,7 @@ struct GenEmitter<'a> {
     /// For FS: declared varying index -> (hardware varying slot 0..3, lane offset 0..4).
     var_loc: Vec<Option<(u8, u8)>>,
     /// For FS: whether hardware varying slot `s` is flat-interpolated.
-    var_slot_flat: [bool; MAX_GENERAL_FS_VARYINGS],
+    var_slot_flat: [bool; MAX_VARYINGS],
     /// For FS: lookup index -> compacted sampler unit (0..4).
     lookup_unit: Vec<Option<u8>>,
     live_nodes: Vec<bool>,
@@ -161,13 +164,16 @@ struct GenEmitter<'a> {
     node_reg: Vec<Option<u8>>,
     owner: [Option<usize>; 64],
     spills: Option<spill::Spills>,
+    spilling: Spilling,
+    /// Position of the current instruction in the order of evaluation.
+    now: usize,
     reserved_mask: u64,
     /// Optional `FS_PUSH` word index holding `(y_scale, y_bias)` for `gl_FragCoord.y`.
     frag_coord_y_slot: Option<u8>,
     /// Optional `VS_PUSH` word index holding base `gl_InstanceID` offset (`Push::InstanceId`).
     instance_id_slot: Option<u8>,
-    attr_done: [bool; 8],
-    var_done: [bool; MAX_GENERAL_FS_VARYINGS],
+    attr_done: [bool; MAX_ATTRIBUTES],
+    var_done: [bool; MAX_VARYINGS],
     lookup_done: [bool; MAX_GENERAL_LOOKUPS],
     /// Dead-lane register bits for in-flight texture lookups (cleared when any
     /// live lane of lookup `k` is materialized, avoiding WAW scoreboard stalls).
@@ -178,8 +184,10 @@ struct GenEmitter<'a> {
     point_coord_loaded: bool,
     tile_loaded: bool,
     any_tile_load: bool,
-    tex_skip_mask: u32,
+    tex_skip_mask: Lookups,
     quad_hint: Option<u8>,
+    /// A lookup and the registers where its result is needed.
+    arm_quad: Option<(usize, u8)>,
     wide_regs: bool,
     compact_alu: bool,
     r03_lits: [Option<u32>; 4],
@@ -189,15 +197,34 @@ struct GenEmitter<'a> {
     /// so narrow skinning shaders share `ClampIndex + Shl + ubuf_lo` across columns
     /// without needing to hold all 12–16 matrix lanes simultaneously.
     mat_base_cache: Vec<MatBaseEntry>,
-    /// Roots that the code after the current phase needs. A branch must not
-    /// drop their values, and must not sample a texture in one arm only if
-    /// they read it.
-    later: Vec<usize>,
-    /// Selections that enclosing branches replace. What they need in the
-    /// current arm is a target of its own.
-    replaced: Vec<bool>,
-    /// Whether a branch may skip one side of a selection.
-    branches: bool,
+    /// What has to hold for each node to matter, if blocks may be skipped.
+    demand: Option<&'a skips::Demand>,
+    /// What the current block is for.
+    held: Terms,
+    /// What holds for each pixel that gets here. A block for a whole quad also
+    /// runs in pixels that do not need it.
+    sure: Terms,
+    /// Number of blocks around the current instruction.
+    blocks: u8,
+    /// The same for the instruction that gave each node its register.
+    bound_in: Vec<u8>,
+    /// Loops around the current instruction, one bit for each.
+    open_loops: u8,
+    /// The jumps over blocks, and the registers that keep their value then.
+    #[cfg(test)]
+    jumps: Vec<(usize, u64)>,
+}
+
+/// What a loop finds when it starts, and what comes back after it.
+struct LoopHead {
+    reserved_mask: u64,
+    owner: [Option<usize>; 64],
+    node_reg: Vec<Option<u8>>,
+    rem_uses: Vec<u32>,
+    lookup_done: [bool; MAX_GENERAL_LOOKUPS],
+    pending_tex_dead: [u64; MAX_GENERAL_LOOKUPS],
+    loop_done: [bool; MAX_GENERAL_LOOPS],
+    spills: Option<spill::Spills>,
 }
 
 #[derive(Clone, Copy)]
@@ -226,6 +253,10 @@ impl<'a> GenEmitter<'a> {
                 &POOL_60
             }
         } else {
+            #[cfg(test)]
+            if TIGHT.get() > 0 {
+                return &POOL[POOL.len() - TIGHT.get()..];
+            }
             &POOL
         }
     }
@@ -299,6 +330,7 @@ impl<'a> GenEmitter<'a> {
                 }
             }
             Op::AttributeInto { dst_base, .. }
+            | Op::AttributeIntoTyped { dst_base, .. }
             | Op::InterpolateInto { dst_base, .. }
             | Op::Sample2DInto { dst_base, .. }
             | Op::Texc { dst_base, .. }
@@ -357,6 +389,7 @@ impl<'a> GenEmitter<'a> {
             Reg(u8),
             Lit(u32),
             Push(u8),
+            Home(usize),
         }
         let mut vals = Vec::with_capacity(nodes.len());
         for &n in nodes {
@@ -365,11 +398,11 @@ impl<'a> GenEmitter<'a> {
                 Expr::Literal(_, bits) => SrcVal::Lit(bits),
                 Expr::Input(_, slot @ 4..=59) => SrcVal::Push(self.push_map[usize::from(slot - 4)]),
                 _ if let Some(slot) = self.promoted_push_slot(expr) => SrcVal::Push(slot),
-                _ => {
-                    let r = self.node_reg[n]
-                        .ok_or(error(line, "branch/loop value missing register"))?;
-                    SrcVal::Reg(r)
-                }
+                _ => match self.node_reg[n] {
+                    Some(r) => SrcVal::Reg(r),
+                    None if self.has_home(n) => SrcVal::Home(n),
+                    None => return Err(error(line, "branch/loop value missing register")),
+                },
             };
             vals.push(v);
         }
@@ -405,8 +438,10 @@ impl<'a> GenEmitter<'a> {
                 self.free_temp(tmp);
             }
         }
+        let done = dst_regs.iter().fold(0u64, |mask, &r| mask | (1 << r));
         for (&dst, &v) in dst_regs.iter().zip(&vals) {
             match v {
+                SrcVal::Home(node) => self.fill(dst, node, done)?,
                 SrcVal::Lit(bits) => {
                     if reuse_r03_lits && dst < 4 && self.r03_lits[usize::from(dst)] == Some(bits) {
                         self.mrt_reused_lit = true;
@@ -427,43 +462,6 @@ impl<'a> GenEmitter<'a> {
             self.rem_uses[ent.idx_node] =
                 self.rem_uses[ent.idx_node].saturating_add(u32::from(ent.rem_lanes));
         }
-    }
-
-    /// Mark every node that has to be known for `roots`, but nothing behind
-    /// values in registers and those that `stop` names.
-    fn mark_needed(&self, marked: &mut [bool], roots: Vec<usize>, stop: &[bool]) {
-        let mut stack = roots;
-        while let Some(i) = stack.pop() {
-            if i >= marked.len() || std::mem::replace(&mut marked[i], true) {
-                continue;
-            }
-            if self.node_reg[i].is_some() || self.replaced[i] || stop[i] {
-                continue;
-            }
-            let node = self.shader.nodes[i];
-            stack.extend(node.sources());
-            if let Some(lookup) = self.shader.lookup_of(node)
-                && let Expr::Input(_, slot) = node
-                && !self.lookup_done[usize::from(slot - GENERAL_LOOKUP_BASE) / 4]
-            {
-                lookup.for_each_source(|s| stack.push(s));
-            }
-            if let Some(id) = self.shader.loop_of(node)
-                && !self.loop_done[id]
-            {
-                let l = &self.shader.general_loops[id];
-                stack.extend(l.reads(|j| self.live_nodes[l.phis[j]]));
-            }
-        }
-    }
-
-    /// Evaluate `targets` without losing what `then` needs.
-    fn eval_before(&mut self, targets: &[usize], then: &[usize]) -> Result<()> {
-        let known = self.later.len();
-        self.later.extend_from_slice(then);
-        let done = self.eval_phase(targets);
-        self.later.truncate(known);
-        done
     }
 
     fn emit_loop(&mut self, lid: usize) -> Result<()> {
@@ -559,7 +557,7 @@ impl<'a> GenEmitter<'a> {
         }
         // All results of a lookup share one use of each coordinate.
         for (k, lookup) in self.shader.lookups.iter().enumerate() {
-            let slots = GENERAL_LOOKUP_BASE + 4 * k as u8;
+            let slots = GENERAL_LOOKUP_BASE + 4 * k as u16;
             let used = (0..n).any(|i| {
                 body_need[i]
                     && in_loop[i]
@@ -574,6 +572,8 @@ impl<'a> GenEmitter<'a> {
                 });
             }
         }
+        let tests = self.loop_tests(&live_outs);
+        pre_targets.extend(tests.iter().map(|&(cond, _)| cond));
         self.eval_phase(&pre_targets)?;
 
         // Allocate dedicated loop-carried registers and initialize them from `live_init`.
@@ -591,43 +591,36 @@ impl<'a> GenEmitter<'a> {
                 self.dec_use(init_n);
             }
         }
+        self.make_room(0, |node| inv_uses[node] > 0)?;
+        self.refill_for_loop(&inv_uses)?;
 
         // Pin all currently live pre-loop registers + `loop_regs` across the loop body
         // so loop invariants stay intact across every iteration.
         let mut inv_live_mask = loop_regs_mask;
-        for &r in self.pool() {
-            if let Some(u) = self.owner[usize::from(r)]
-                && u != TEMP_SENTINEL
-            {
+        for (r, owner) in self.owner.iter().enumerate() {
+            if owner.is_some_and(|node| node != TEMP_SENTINEL) {
                 inv_live_mask |= 1u64 << r;
             }
         }
-        let saved_reserved = self.reserved_mask;
-        let saved_owner = self.owner;
-        let saved_node_reg = self.node_reg.clone();
-        let saved_rem_uses = self.rem_uses.clone();
-        let saved_lookup_done = self.lookup_done;
-        let saved_tex_dead = self.pending_tex_dead;
-        let saved_loop_done = self.loop_done;
-
+        let head = LoopHead {
+            reserved_mask: self.reserved_mask,
+            owner: self.owner,
+            node_reg: self.node_reg.clone(),
+            rem_uses: self.rem_uses.clone(),
+            lookup_done: self.lookup_done,
+            pending_tex_dead: self.pending_tex_dead,
+            loop_done: self.loop_done,
+            spills: self.spills.clone(),
+        };
         self.reserved_mask |= inv_live_mask;
-        for &r in self.pool() {
-            if let Some(u) = self.owner[usize::from(r)]
-                && u != TEMP_SENTINEL
-            {
-                self.rem_uses[u] = u32::MAX / 2;
-            }
-        }
-        for (j, &phi_n) in live_phis.iter().enumerate() {
-            let r = loop_regs[j];
-            self.owner[usize::from(r)] = Some(phi_n);
-            self.node_reg[phi_n] = Some(r);
-            self.rem_uses[phi_n] = u32::MAX / 2;
-        }
+        self.enter_loop(&head, &live_phis, &loop_regs);
 
         let l_body = self.alloc_label();
         let l_check = self.alloc_label();
         let l_exit = self.alloc_label();
+        let sure = self.sure;
+        self.test_loop(&live_outs, l_exit, loop_regs_mask)?;
+        self.enter_loop(&head, &live_phis, &loop_regs);
         // Loop rotation: jump once to the condition check at the bottom so each
         // loop iteration ends with a single conditional back-edge `BRANCHZ.ne`
         // (eliminating the per-iteration unconditional `JUMP`).
@@ -635,6 +628,7 @@ impl<'a> GenEmitter<'a> {
         self.emit(Op::Label(l_body))?;
         let prev_in_loop = self.in_loop;
         self.in_loop = true;
+        self.open_loops |= 1 << lid;
 
         // Evaluate early-break exit before the loop body when safe so `broken`
         // short-circuits immediately without executing the rest of the iteration
@@ -642,7 +636,7 @@ impl<'a> GenEmitter<'a> {
         if lp.early_break
             && let Some(b) = lp.broken
         {
-            self.eval_before(&[b], &live_next)?;
+            self.eval_phase(&[b])?;
             let (rb, tb) = self.materialize(b, 0)?;
             self.emit(Op::BranchIfZero {
                 cond: rb,
@@ -683,7 +677,12 @@ impl<'a> GenEmitter<'a> {
             None
         };
 
+        let reserved_mask = self.reserved_mask;
+        if let Some((rb, _)) = brk_reg {
+            self.reserved_mask |= 1u64 << rb;
+        }
         self.move_nodes_to_regs(&live_next, &loop_regs, line)?;
+        self.reserved_mask = reserved_mask;
 
         if let Some((rb, tb)) = brk_reg {
             self.emit(Op::BranchIfZero {
@@ -698,25 +697,7 @@ impl<'a> GenEmitter<'a> {
 
         // Reset temporary `in_loop` register state before `L_check` (which is also
         // entered directly from the pre-loop `Jump { target: l_check }`).
-        self.lookup_done = saved_lookup_done;
-        self.pending_tex_dead = saved_tex_dead;
-        self.loop_done = saved_loop_done;
-        self.owner = saved_owner;
-        self.node_reg = saved_node_reg.clone();
-        self.rem_uses = saved_rem_uses.clone();
-        for &r in self.pool() {
-            if let Some(u) = self.owner[usize::from(r)]
-                && u != TEMP_SENTINEL
-            {
-                self.rem_uses[u] = u32::MAX / 2;
-            }
-        }
-        for (j, &phi_n) in live_phis.iter().enumerate() {
-            let r = loop_regs[j];
-            self.owner[usize::from(r)] = Some(phi_n);
-            self.node_reg[phi_n] = Some(r);
-            self.rem_uses[phi_n] = u32::MAX / 2;
-        }
+        self.enter_loop(&head, &live_phis, &loop_regs);
 
         self.emit(Op::Label(l_check))?;
         self.eval_phase(&[lp.cond])?;
@@ -733,15 +714,11 @@ impl<'a> GenEmitter<'a> {
         }
         self.emit(Op::Label(l_exit))?;
         self.in_loop = prev_in_loop;
+        self.open_loops &= !(1 << lid);
+        self.sure = sure;
 
         // Restore pre-loop allocator state, retire loop-only invariants, and bind `lp.outs`.
-        self.lookup_done = saved_lookup_done;
-        self.pending_tex_dead = saved_tex_dead;
-        self.loop_done = saved_loop_done;
-        self.reserved_mask = saved_reserved;
-        self.owner = saved_owner;
-        self.node_reg = saved_node_reg;
-        self.rem_uses = saved_rem_uses;
+        self.return_to(&head);
         for &r in &loop_regs {
             self.free_temp(r);
         }
@@ -760,734 +737,39 @@ impl<'a> GenEmitter<'a> {
         Ok(())
     }
 
-    fn compute_node_lookups(&self, need: &[bool]) -> Vec<u32> {
-        let n = self.shader.nodes.len();
-        let mut lks = vec![0u32; n];
-        for (i, &e) in self.shader.nodes.iter().enumerate() {
-            if !need[i] || self.node_reg[i].is_some() {
-                continue;
-            }
-            if let Expr::Input(_, slot) = e
-                && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
-            {
-                let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
-                if k < self.shader.lookups.len() && !self.lookup_done[k] {
-                    lks[i] = 1u32 << k;
-                }
-            } else {
-                let mut m = 0u32;
-                for s in e.sources() {
-                    m |= lks[s];
-                }
-                lks[i] = m;
-            }
+    /// Go back to what the registers had before a loop.
+    fn return_to(&mut self, head: &LoopHead) {
+        self.reserved_mask = head.reserved_mask;
+        self.owner = head.owner;
+        self.node_reg.clone_from(&head.node_reg);
+        self.rem_uses.clone_from(&head.rem_uses);
+        self.lookup_done = head.lookup_done;
+        self.pending_tex_dead = head.pending_tex_dead;
+        self.loop_done = head.loop_done;
+        if let (Some(spills), Some(before)) = (&mut self.spills, &head.spills) {
+            spills.return_to(before);
         }
-        lks
     }
 
-    fn emit_branch_target(
-        &mut self,
-        vals: &[usize],
-        dst_regs: &[u8],
-        live_after_mask: u64,
-        l_join: u16,
-        force_split: bool,
-        line: usize,
-    ) -> Result<()> {
-        let mut shared_cond: Option<usize> = None;
-        let mut can_split = true;
-        for &v in vals {
-            if let Expr::FSelect { cond, .. } = self.shader.nodes[v] {
-                if let Some(prev) = shared_cond {
-                    if prev != cond {
-                        can_split = false;
-                        break;
-                    }
-                } else {
-                    shared_cond = Some(cond);
-                }
-            }
+    /// Where an iteration starts: all values from outside stay where they are,
+    /// and nothing of the body has been computed.
+    fn enter_loop(&mut self, head: &LoopHead, phis: &[usize], regs: &[u8]) {
+        let reserved_mask = self.reserved_mask;
+        self.return_to(head);
+        self.reserved_mask = reserved_mask;
+        let owned = self.owner.into_iter().flatten();
+        let mut kept: Vec<_> = owned.filter(|&node| node != TEMP_SENTINEL).collect();
+        if let Some(spills) = &self.spills {
+            kept.extend(spills.stored());
         }
-        if can_split && let Some(cond) = shared_cond {
-            let n = self.shader.nodes.len();
-            let mut sub_need = vec![false; n];
-            for &v in vals {
-                if self.node_reg[v].is_none() {
-                    sub_need[v] = true;
-                }
-            }
-            for i in (0..n).rev() {
-                if sub_need[i] && self.node_reg[i].is_none() {
-                    for s in self.shader.nodes[i].sources() {
-                        if self.node_reg[s].is_none() {
-                            sub_need[s] = true;
-                        }
-                    }
-                }
-            }
-            let lks = self.compute_node_lookups(&sub_need);
-            if lks[cond] == 0 {
-                let mut yes_vals = Vec::with_capacity(vals.len());
-                let mut no_vals = Vec::with_capacity(vals.len());
-                let mut y_lks = 0u32;
-                let mut n_lks = 0u32;
-                for &v in vals {
-                    if let Expr::FSelect { cond: c, yes, no } = self.shader.nodes[v]
-                        && c == cond
-                    {
-                        yes_vals.push(yes);
-                        no_vals.push(no);
-                        y_lks |= lks[yes];
-                        n_lks |= lks[no];
-                    } else {
-                        yes_vals.push(v);
-                        no_vals.push(v);
-                    }
-                }
-                if force_split || (y_lks ^ n_lks) != 0 {
-                    self.eval_before(&[cond], &[&yes_vals[..], &no_vals].concat())?;
-                    let (rc, tc) = self.materialize(cond, live_after_mask)?;
-                    let l_else = self.alloc_label();
-                    self.emit(Op::BranchIfZero {
-                        cond: rc,
-                        invert: false,
-                        target: l_else,
-                    })?;
-                    if tc {
-                        self.free_temp(rc);
-                    } else if !self.is_remat(self.shader.nodes[cond]) {
-                        self.dec_use(cond);
-                    }
-
-                    let snap_node_reg = self.node_reg.clone();
-                    let snap_owner = self.owner;
-                    let snap_rem_uses = self.rem_uses.clone();
-                    let snap_lookup_done = self.lookup_done;
-                    let snap_var_done = self.var_done;
-                    let snap_attr_done = self.attr_done;
-                    let snap_point_coord = self.point_coord_loaded;
-                    let snap_tile_loaded = self.tile_loaded;
-                    let snap_reserved = self.reserved_mask;
-
-                    self.reserved_mask |= live_after_mask;
-                    self.emit_branch_target(
-                        &yes_vals,
-                        dst_regs,
-                        live_after_mask,
-                        l_join,
-                        false,
-                        line,
-                    )?;
-                    self.emit(Op::Jump { target: l_join })?;
-
-                    self.node_reg = snap_node_reg;
-                    self.owner = snap_owner;
-                    self.rem_uses = snap_rem_uses;
-                    self.lookup_done = snap_lookup_done;
-                    self.var_done = snap_var_done;
-                    self.attr_done = snap_attr_done;
-                    self.point_coord_loaded = snap_point_coord;
-                    self.tile_loaded = snap_tile_loaded;
-                    self.reserved_mask = snap_reserved | live_after_mask;
-                    self.emit(Op::Label(l_else))?;
-                    self.emit_branch_target(
-                        &no_vals,
-                        dst_regs,
-                        live_after_mask,
-                        l_join,
-                        false,
-                        line,
-                    )?;
-                    return Ok(());
-                }
-            }
+        for node in kept {
+            self.rem_uses[node] = spill::FOREVER;
         }
-
-        if let Some(&base) = dst_regs.first()
-            && self.quad_bases().contains(&base)
-            && !vals.is_empty()
-            && vals.len() <= 4
-            && vals.len() == dst_regs.len()
-            && dst_regs
-                .iter()
-                .enumerate()
-                .all(|(k, &r)| usize::from(r) == usize::from(base) + k)
-            && ((0xfu64 << base) & (self.reserved_mask | self.pending_dead_mask())) == 0
-            && (0..4).all(|j| self.owner[usize::from(base + j)] != Some(TEMP_SENTINEL))
-            && let Expr::Input(_, first_slot) = self.shader.nodes[vals[0]]
-            && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&first_slot)
-            && (first_slot - GENERAL_LOOKUP_BASE).is_multiple_of(4)
-        {
-            let k = usize::from(first_slot - GENERAL_LOOKUP_BASE) / 4;
-            if k < self.shader.lookups.len()
-                && !self.lookup_done[k]
-                && matches!(self.shader.lookups[k].kind, lookups::LookupKind::Sample2D)
-                && vals.iter().enumerate().all(|(pos, &v)| {
-                    matches!(self.shader.nodes[v], Expr::Input(_, s) if s == first_slot + pos as u8)
-                })
-                && let Some(unit) = self.lookup_unit[k]
-                && let (Some(ru), Some(rv)) = (
-                    self.node_reg[self.shader.lookups[k].uv[0]],
-                    self.node_reg[self.shader.lookups[k].uv[1]],
-                )
-            {
-                // Leaf branch directly yields lanes 0..vals.len() of a single `Sample2D`
-                // into a quad that is dead past the merge; `TEXS.2D` reads `uv`
-                // synchronously before writing `dst_base`, eliminating branch-end moves.
-                self.lookup_done[k] = true;
-                self.emit(Op::Sample2DInto {
-                    unit,
-                    dst_base: base,
-                    uv: [ru, rv],
-                    skip: (self.tex_skip_mask & (1u32 << k)) != 0,
-                })?;
-                for j in 0..4u8 {
-                    let r = usize::from(base + j);
-                    if let Some(old) = self.owner[r].take()
-                        && old != TEMP_SENTINEL
-                    {
-                        self.node_reg[old] = None;
-                    }
-                }
-                return Ok(());
-            }
+        for (&phi, &r) in phis.iter().zip(regs) {
+            self.owner[usize::from(r)] = Some(phi);
+            self.node_reg[phi] = Some(r);
+            self.rem_uses[phi] = spill::FOREVER;
         }
-
-        let prev_hint = self.quad_hint;
-        if let Some(&base) = dst_regs.first()
-            && self.quad_bases().contains(&base)
-            && dst_regs
-                .iter()
-                .enumerate()
-                .all(|(k, &r)| usize::from(r) == usize::from(base) + k)
-        {
-            self.quad_hint = Some(base);
-        }
-        // The moves below are one more use, also where an arm reads the
-        // selection that this branch replaces.
-        for &v in vals {
-            self.rem_uses[v] = self.rem_uses[v].saturating_add(1);
-        }
-        let res = self.eval_phase(vals);
-        self.quad_hint = prev_hint;
-        res?;
-        self.move_nodes_to_regs(vals, dst_regs, line)?;
-        for &v in vals {
-            self.rem_uses[v] -= 1;
-        }
-        Ok(())
-    }
-
-    fn try_emit_branching_selects(&mut self, targets: &[usize], need: &[bool]) -> Result<bool> {
-        let n = self.shader.nodes.len();
-        let lks = self.compute_node_lookups(need);
-
-        // Prefer the texture-guarding `FSelect` that skips the most exclusive
-        // lookups while sharing the fewest lookups between its two arms (so
-        // inner conditional sample blocks like `warp`/`aberr` split before an
-        // outer optional sample like `paper` hoists all of them unconditionally).
-        let mut pivot: Option<(usize, usize, bool)> = None;
-        let mut best_score: Option<(u32, u32, usize)> = None;
-        let mut seen_conds: Vec<usize> = Vec::new();
-        for i in (0..n).rev() {
-            if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
-                continue;
-            }
-            if let Expr::FSelect { cond, yes, no } = self.shader.nodes[i]
-                && lks[cond] == 0
-                && (lks[yes] ^ lks[no]) != 0
-                && !seen_conds.contains(&cond)
-            {
-                seen_conds.push(cond);
-                let mut g_cnt = 0usize;
-                let mut gy = 0u32;
-                let mut gn = 0u32;
-                for j in 0..n {
-                    if need[j]
-                        && self.node_reg[j].is_none()
-                        && self.rem_uses[j] > 0
-                        && let Expr::FSelect {
-                            cond: c,
-                            yes: y,
-                            no: nn,
-                        } = self.shader.nodes[j]
-                        && c == cond
-                        && (lks[y] ^ lks[nn]) != 0
-                    {
-                        g_cnt += 1;
-                        gy |= lks[y];
-                        gn |= lks[nn];
-                    }
-                }
-                let excl_cnt = (gy ^ gn).count_ones();
-                if g_cnt == 0 || g_cnt > 4 || excl_cnt == 0 {
-                    continue;
-                }
-                let shared_cnt = (gy & gn).count_ones();
-                // Maximize excl_cnt, minimize shared_cnt, break ties by highest i.
-                let score = (excl_cnt, u32::MAX - shared_cnt, i);
-                if best_score.is_none_or(|b| score > b) {
-                    best_score = Some(score);
-                    pivot = Some((i, cond, true));
-                }
-            }
-        }
-        // In fragment shaders (outside loops), lower a uniform-condition `FSelect`
-        // that guards a dynamic `UniformLoad` (with a cheap <= 2-op alternate arm)
-        // so uniform early-outs skip index arithmetic and `LOAD.i128` memory reads.
-        if pivot.is_none() && self.shader.stage == Stage::Fragment && !self.in_loop {
-            let mut is_uniform = vec![false; n];
-            let mut has_dyn_uload = vec![false; n];
-            for (k, &ek) in self.shader.nodes.iter().enumerate() {
-                has_dyn_uload[k] = matches!(
-                    ek,
-                    Expr::UniformLoad {
-                        dynamic_index: Some(_),
-                        ..
-                    }
-                ) || ek.sources().any(|s| has_dyn_uload[s]);
-                is_uniform[k] = match ek {
-                    Expr::Literal(..) => true,
-                    Expr::Input(_, slot) => (4..=59).contains(&slot),
-                    Expr::UniformLoad { dynamic_index, .. } => {
-                        dynamic_index.is_none_or(|d| is_uniform[d])
-                    }
-                    Expr::GlobalInvocationX | Expr::LaneId | Expr::ClperOld(..) => false,
-                    _ => ek.sources().all(|s| is_uniform[s]),
-                };
-            }
-            for i in (0..n).rev() {
-                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
-                    continue;
-                }
-                if let Expr::FSelect { cond, yes, no } = self.shader.nodes[i]
-                    && lks[cond] == 0
-                    && is_uniform[cond]
-                    && (has_dyn_uload[yes] ^ has_dyn_uload[no])
-                {
-                    let cheap = if has_dyn_uload[yes] { no } else { yes };
-                    let mut rc = vec![false; n];
-                    rc[cheap] = true;
-                    let mut cnt = 0usize;
-                    for k in (0..n).rev() {
-                        if rc[k] && self.node_reg[k].is_none() {
-                            let ek = self.shader.nodes[k];
-                            if !self.is_remat(ek) && !matches!(ek, Expr::Input(..)) {
-                                cnt += 1;
-                                if cnt > 2 {
-                                    break;
-                                }
-                            }
-                            for s in ek.sources() {
-                                if self.node_reg[s].is_none() {
-                                    rc[s] = true;
-                                }
-                            }
-                        }
-                    }
-                    if cnt <= 2 {
-                        pivot = Some((i, cond, false));
-                        break;
-                    }
-                }
-            }
-        }
-        // In vertex shaders (outside loops), lower heavy single-sided `FSelect`
-        // groups (one arm <= 3 exclusive ops, the other >= 18 exclusive ALU ops,
-        // e.g. optional grass sway or per-vertex lamp lighting) to `BRANCHZ` so
-        // untaken warps skip the heavy body completely in both IDVS stages.
-        if pivot.is_none()
-            && self.shader.stage == Stage::Vertex
-            && !self.in_loop
-            && !self.wide_regs
-            && self.shader.fast_opt
-        {
-            let mut seen_vs_conds: Vec<usize> = Vec::new();
-            for i in 0..n {
-                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
-                    continue;
-                }
-                let Expr::FSelect { cond, .. } = self.shader.nodes[i] else {
-                    continue;
-                };
-                if seen_vs_conds.contains(&cond) {
-                    continue;
-                }
-                seen_vs_conds.push(cond);
-                let mut g = Vec::new();
-                let mut total_stage_selects = 0usize;
-                for j in 0..n {
-                    if self.live_nodes[j]
-                        && self.node_reg[j].is_none()
-                        && self.rem_uses[j] > 0
-                        && matches!(self.shader.nodes[j], Expr::FSelect { cond: c, .. } if c == cond)
-                    {
-                        total_stage_selects += 1;
-                        if need[j] {
-                            g.push(j);
-                        }
-                    }
-                }
-                // Only split when the current phase covers every live select on `cond`
-                // (avoiding duplicating a shared heavy arm across separate VS output phases).
-                if g.is_empty() || g.len() > 4 || g.len() != total_stage_selects {
-                    continue;
-                }
-                let mut in_g = vec![false; n];
-                for &id in &g {
-                    in_g[id] = true;
-                }
-                let mut ry = vec![false; n];
-                let mut rn = vec![false; n];
-                for &id in &g {
-                    if let Expr::FSelect { yes, no, .. } = self.shader.nodes[id] {
-                        ry[yes] = true;
-                        rn[no] = true;
-                    }
-                }
-                for r in [&mut ry, &mut rn] {
-                    for k in (0..n).rev() {
-                        if r[k] && self.node_reg[k].is_none() {
-                            for s in self.shader.nodes[k].sources() {
-                                if self.node_reg[s].is_none() {
-                                    r[s] = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                // Do not split if `cond` itself depends on an arm (impossible in SSA)
-                // or if another unmaterialized `FSelect` sits inside the heavy arm
-                // before it has had a chance to split? No, forward order handles inner first.
-                let mut out_need = vec![false; n];
-                if cond < n && self.node_reg[cond].is_none() {
-                    out_need[cond] = true;
-                }
-                for &t in targets {
-                    if t < n && !in_g[t] && self.node_reg[t].is_none() {
-                        out_need[t] = true;
-                    }
-                }
-                for k in (0..n).rev() {
-                    if out_need[k] && self.node_reg[k].is_none() {
-                        for s in self.shader.nodes[k].sources() {
-                            if !in_g[s] && self.node_reg[s].is_none() {
-                                out_need[s] = true;
-                            }
-                        }
-                    }
-                }
-                let count_excl = |a: &[bool], b: &[bool]| -> usize {
-                    (0..n)
-                        .filter(|&k| {
-                            a[k] && !b[k]
-                                && !out_need[k]
-                                && self.node_reg[k].is_none()
-                                && !self.is_remat(self.shader.nodes[k])
-                                && !matches!(self.shader.nodes[k], Expr::Input(..))
-                        })
-                        .count()
-                };
-                let cy = count_excl(&ry, &rn);
-                let cn = count_excl(&rn, &ry);
-                if (cy >= 18 && cn <= 3) || (cn >= 18 && cy <= 3) {
-                    pivot = Some((g[0], cond, false));
-                    break;
-                }
-            }
-        }
-        // Inside loops, also short-circuit `FSelect` with one cheap side (<= 2 ops)
-        // and one heavy exclusive ALU side (>= 6 ops, e.g. `c_mid && (i % 3 == cell_mod3)`).
-        if pivot.is_none() && self.in_loop {
-            for i in 0..n {
-                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
-                    continue;
-                }
-                if let Expr::FSelect { cond, yes, no } = self.shader.nodes[i] {
-                    // Only split inside a loop on a condition that is already materialized
-                    // (e.g. a hoisted loop-invariant) so we never evaluate and discard an
-                    // expensive condition before the branch only to recompute it after merge.
-                    if self.node_reg[cond].is_none() {
-                        continue;
-                    }
-                    let mut ry = vec![false; n];
-                    let mut rn = vec![false; n];
-                    ry[yes] = true;
-                    rn[no] = true;
-                    for r in [&mut ry, &mut rn] {
-                        for k in (0..n).rev() {
-                            if r[k] && self.node_reg[k].is_none() {
-                                for s in self.shader.nodes[k].sources() {
-                                    if self.node_reg[s].is_none() {
-                                        r[s] = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let mut out_need = vec![false; n];
-                    for &t in targets {
-                        if t < n && t != i && self.node_reg[t].is_none() {
-                            out_need[t] = true;
-                        }
-                    }
-                    for k in (0..n).rev() {
-                        if out_need[k] && self.node_reg[k].is_none() {
-                            for s in self.shader.nodes[k].sources() {
-                                if s != i && self.node_reg[s].is_none() {
-                                    out_need[s] = true;
-                                }
-                            }
-                        }
-                    }
-                    let count_excl = |a: &[bool], b: &[bool]| -> usize {
-                        (0..n)
-                            .filter(|&k| {
-                                a[k] && !b[k]
-                                    && !out_need[k]
-                                    && self.node_reg[k].is_none()
-                                    && !self.is_remat(self.shader.nodes[k])
-                                    && !matches!(self.shader.nodes[k], Expr::Input(..))
-                            })
-                            .count()
-                    };
-                    let cy = count_excl(&ry, &rn);
-                    let cn = count_excl(&rn, &ry);
-                    if (cy >= 5 && cn <= 1) || (cn >= 5 && cy <= 1) {
-                        pivot = Some((i, cond, false));
-                        break;
-                    }
-                }
-            }
-        }
-        let Some((_, cond, is_tex_pivot)) = pivot else {
-            return Ok(false);
-        };
-        self.flush_mat_base_cache();
-
-        let mut group = Vec::new();
-        for i in 0..n {
-            if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
-                continue;
-            }
-            if let Expr::FSelect { cond: c, yes, no } = self.shader.nodes[i]
-                && c == cond
-                && (!is_tex_pivot || (lks[yes] ^ lks[no]) != 0)
-            {
-                group.push(i);
-            }
-        }
-        let mut in_group = vec![false; n];
-        for &g in &group {
-            in_group[g] = true;
-        }
-        // Leave out selections that only an arm of the others reads.
-        let mut outside_need = vec![false; n];
-        let roots = targets.iter().chain(&self.later).copied().collect();
-        self.mark_needed(&mut outside_need, roots, &in_group);
-        group.retain(|&g| outside_need[g]);
-        if group.is_empty() || group.len() > 4 {
-            return Ok(false);
-        }
-        in_group.fill(false);
-        for &g in &group {
-            in_group[g] = true;
-            outside_need[g] = false;
-        }
-
-        let mut all_y = 0u32;
-        let mut all_n = 0u32;
-        for &g in &group {
-            if let Expr::FSelect { yes, no, .. } = self.shader.nodes[g] {
-                all_y |= lks[yes];
-                all_n |= lks[no];
-            }
-        }
-        let excl = all_y ^ all_n;
-        if is_tex_pivot && excl == 0 {
-            return Ok(false);
-        }
-
-        for i in 0..n {
-            if outside_need[i]
-                && let Expr::Input(_, slot) = self.shader.nodes[i]
-                && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
-            {
-                let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
-                if (excl & (1u32 << k)) != 0 {
-                    return Ok(false);
-                }
-            }
-        }
-
-        // Hoist shared pure subexpressions used by BOTH `yes` and `no` (e.g. `luv`, `idx`, `band`)
-        // plus any lookup shared by both branches ONCE before the ladder.
-        let mut reach_y = vec![false; n];
-        let mut reach_n = vec![false; n];
-        for &g in &group {
-            if let Expr::FSelect { yes, no, .. } = self.shader.nodes[g] {
-                reach_y[yes] = true;
-                reach_n[no] = true;
-            }
-        }
-        for reach in [&mut reach_y, &mut reach_n] {
-            for i in (0..n).rev() {
-                if reach[i] && self.node_reg[i].is_none() {
-                    for s in self.shader.nodes[i].sources() {
-                        reach[s] = true;
-                    }
-                    if let Expr::Input(_, slot) = self.shader.nodes[i]
-                        && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
-                    {
-                        let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
-                        if k < self.shader.lookups.len() {
-                            self.shader.lookups[k].for_each_source(|s| reach[s] = true);
-                        }
-                    }
-                }
-            }
-        }
-        let mut hoist = Vec::new();
-        for i in 0..n {
-            let shared_arms = reach_y[i] && reach_n[i];
-            let shared_vs_out =
-                self.shader.stage == Stage::Vertex && (reach_y[i] || reach_n[i]) && outside_need[i];
-            if (shared_arms || shared_vs_out)
-                && lks[i] == 0
-                && self.node_reg[i].is_none()
-                && !self.is_remat(self.shader.nodes[i])
-                && !matches!(
-                    self.shader.nodes[i],
-                    Expr::Input(..) | Expr::FCompare(..) | Expr::FSelect { .. }
-                )
-            {
-                hoist.push(i);
-            }
-        }
-        // Its registers are fixed. Loaded in an arm, it could overwrite a value
-        // that is needed after the branch.
-        if self.shader.stage == Stage::Fragment && !self.point_coord_loaded {
-            hoist.extend((0..n).filter(|&i| {
-                (reach_y[i] || reach_n[i])
-                    && self.node_reg[i].is_none()
-                    && matches!(self.shader.nodes[i], Expr::Input(_, slot)
-                        if (POINT_INPUT..POINT_INPUT + 2).contains(&slot))
-            }));
-        }
-        let shared_lks = all_y & all_n;
-        if shared_lks != 0 {
-            for (i, node) in self.shader.nodes.iter().enumerate().take(n) {
-                if let Expr::Input(_, slot) = *node
-                    && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
-                {
-                    let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
-                    if (shared_lks & (1u32 << k)) != 0 {
-                        hoist.push(i);
-                    }
-                }
-            }
-        }
-        if !hoist.is_empty() {
-            self.eval_before(&hoist, targets)?;
-        }
-
-        let mut live_after_mask = self.reserved_mask;
-        for &r in self.pool() {
-            if let Some(u) = self.owner[usize::from(r)]
-                && (u == TEMP_SENTINEL
-                    || outside_need[u]
-                    || (self.shader.stage == Stage::Vertex && self.rem_uses[u] > 0)
-                    || (self.reserved_mask & (1u64 << r)) != 0)
-            {
-                live_after_mask |= 1u64 << r;
-            }
-        }
-
-        let l_join = self.alloc_label();
-        let mut dst_regs = Vec::with_capacity(group.len());
-        let mut dst_mask = 0u64;
-        for _ in 0..group.len() {
-            let r = self
-                .pool()
-                .iter()
-                .copied()
-                .find(|&r| ((live_after_mask | self.reserved_mask | dst_mask) & (1u64 << r)) == 0)
-                .ok_or(error(1, "no destination registers for conditional branch"))?;
-            dst_regs.push(r);
-            dst_mask |= 1u64 << r;
-        }
-
-        let pre_owner = self.owner;
-        let pre_node_reg = self.node_reg.clone();
-        let pre_rem_uses = (self.shader.stage == Stage::Vertex).then(|| self.rem_uses.clone());
-        let pre_reserved = self.reserved_mask;
-        let pre_var_done = self.var_done;
-        let pre_attr_done = self.attr_done;
-        let pre_point_coord = self.point_coord_loaded;
-        let pre_tile_loaded = self.tile_loaded;
-        let pre_lookup_done = self.lookup_done;
-        let pre_pending_dead = self.pending_tex_dead;
-
-        let known = self.later.len();
-        self.later.extend_from_slice(targets);
-        for &g in &group {
-            self.replaced[g] = true;
-        }
-        // The condition comes first. It may use up a value that the code after
-        // the branch reads again, but must not reuse its register.
-        self.reserved_mask |= live_after_mask;
-        self.emit_branch_target(&group, &dst_regs, live_after_mask, l_join, true, 1)?;
-        for &g in &group {
-            self.replaced[g] = false;
-        }
-        self.later.truncate(known);
-        self.emit(Op::Label(l_join))?;
-
-        self.reserved_mask = pre_reserved;
-        if let Some(rem) = pre_rem_uses {
-            self.rem_uses = rem;
-        }
-        self.var_done = pre_var_done;
-        self.attr_done = pre_attr_done;
-        self.point_coord_loaded = pre_point_coord;
-        self.tile_loaded = pre_tile_loaded;
-        self.lookup_done = pre_lookup_done;
-        self.pending_tex_dead = pre_pending_dead;
-        self.owner = [None; 64];
-        self.node_reg = vec![None; n];
-        for &r in self.pool() {
-            if (live_after_mask & (1u64 << r)) != 0
-                && let Some(u) = pre_owner[usize::from(r)]
-            {
-                self.owner[usize::from(r)] = Some(u);
-                if u != TEMP_SENTINEL {
-                    self.node_reg[u] = pre_node_reg[u];
-                }
-            }
-        }
-        if self.shader.stage == Stage::Vertex {
-            for (idx, &node) in self.shader.nodes.iter().enumerate() {
-                if self.rem_uses[idx] > 0
-                    && self.node_reg[idx].is_none()
-                    && let Expr::Input(_, slot) = node
-                    && (ATTRIBUTE_BASE..ATTRIBUTE_BASE + 32).contains(&slot)
-                {
-                    let a = usize::from(slot - ATTRIBUTE_BASE) / 4;
-                    if a < self.attr_done.len() {
-                        self.attr_done[a] = false;
-                    }
-                }
-            }
-        }
-        for k in 0..self.shader.lookups.len() {
-            if (excl & (1u32 << k)) != 0 {
-                self.lookup_done[k] = true;
-            }
-        }
-        for (&g, &r) in group.iter().zip(&dst_regs) {
-            self.bind_node(g, r);
-        }
-        Ok(true)
     }
 
     fn alloc_reg(&mut self, avoid_mask: u64, line: usize) -> Result<u8> {
@@ -1554,8 +836,10 @@ impl<'a> GenEmitter<'a> {
 
     fn bind_node(&mut self, node: usize, reg: u8) {
         debug_assert!(self.owner[usize::from(reg)].is_none());
+        debug_assert!(self.is_allowed(node), "somebody else reads {node}");
         self.owner[usize::from(reg)] = Some(node);
         self.node_reg[node] = Some(reg);
+        self.bound_in[node] = self.blocks;
     }
 
     fn free_node(&mut self, node: usize) {
@@ -1582,17 +866,25 @@ impl<'a> GenEmitter<'a> {
     /// to a free register outside `mask | pinned`.
     fn vacate_mask(&mut self, mask: u64, pinned: u64, line: usize) -> Result<()> {
         let avoid = mask | pinned | self.reserved_mask;
-        for &r in self.pool() {
-            if (mask & (1u64 << r)) == 0 {
-                continue;
-            }
+        for r in (0..64).filter(|r| mask >> r & 1 != 0) {
             match self.owner[usize::from(r)] {
                 None => {}
                 Some(TEMP_SENTINEL) => {
                     return Err(error(line, "cannot vacate pinned temporary register"));
                 }
                 Some(node) => {
-                    let dst = self.alloc_reg(avoid, line)?;
+                    if !self.is_movable(node) && !self.has_home(node) {
+                        return Err(error(line, "register in use by code after a block"));
+                    }
+                    let place = self.free_reg(avoid).filter(|_| self.is_movable(node));
+                    let dst = match place {
+                        Some(dst) => dst,
+                        None if matches!(self.spilling, Spilling::Always { .. }) => {
+                            self.evict(r)?;
+                            continue;
+                        }
+                        None => self.spill_reg(avoid, line)?,
+                    };
                     self.emit(Op::Move { dst, src: r })?;
                     self.owner[usize::from(r)] = None;
                     self.owner[usize::from(dst)] = Some(node);
@@ -1644,7 +936,11 @@ impl<'a> GenEmitter<'a> {
             if (mask & pinned) != 0 {
                 continue;
             }
-            if (0..4).any(|k| self.owner[usize::from(base + k)] == Some(TEMP_SENTINEL)) {
+            let owners = (0..4).filter_map(|k| self.owner[usize::from(base + k)]);
+            if owners
+                .into_iter()
+                .any(|node| node == TEMP_SENTINEL || !self.is_movable(node) && !self.has_home(node))
+            {
                 continue;
             }
             let busy = (0..4)
@@ -1676,9 +972,14 @@ impl<'a> GenEmitter<'a> {
             }
         }
         let dst_base = self.alloc_quad(pinned, line)?;
-        self.emit(Op::AttributeInto {
-            index: hw_idx,
-            dst_base,
+        let index = hw_idx;
+        self.emit(match self.shader.general_attrs[decl_idx].sign() {
+            Some(signed) => Op::AttributeIntoTyped {
+                index,
+                dst_base,
+                signed,
+            },
+            None => Op::AttributeInto { index, dst_base },
         })?;
         for (l, node_opt) in lanes.into_iter().enumerate() {
             if let Some(n) = node_opt {
@@ -1696,9 +997,7 @@ impl<'a> GenEmitter<'a> {
             if self.live_nodes[i]
                 && self.rem_uses[i] > 0
                 && let Expr::Input(_, slot) = expr
-                && (GENERAL_VARYING_BASE
-                    ..GENERAL_VARYING_BASE + (MAX_GENERAL_FS_VARYINGS as u8) * 4)
-                    .contains(&slot)
+                && (GENERAL_VARYING_BASE..GENERAL_LOOKUP_BASE).contains(&slot)
             {
                 let decl_idx = usize::from(slot - GENERAL_VARYING_BASE) / 4;
                 let local_lane = usize::from(slot - GENERAL_VARYING_BASE) % 4;
@@ -1808,9 +1107,9 @@ impl<'a> GenEmitter<'a> {
             if self.live_nodes[i]
                 && self.rem_uses[i] > 0
                 && let Expr::Input(_, slot) = expr
-                && (POINT_INPUT..POINT_INPUT + 2).contains(&slot)
+                && (GENERAL_POINT_COORD..GENERAL_POINT_COORD + 2).contains(&slot)
             {
-                pc_lanes[usize::from(slot - POINT_INPUT)] = Some(i);
+                pc_lanes[usize::from(slot - GENERAL_POINT_COORD)] = Some(i);
             }
         }
         self.vacate_mask((1 << 8) | (1 << 9), pinned, line)?;
@@ -1881,7 +1180,7 @@ impl<'a> GenEmitter<'a> {
         let nodes = &self.shader.nodes;
         let pending = |i: usize| {
             need[i]
-                && self.node_reg[i].is_none()
+                && !self.is_known(i)
                 && self.rem_uses[i] != 0
                 && !matches!(
                     nodes[i],
@@ -1944,9 +1243,12 @@ impl<'a> GenEmitter<'a> {
     fn eval_phase(&mut self, targets: &[usize]) -> Result<()> {
         let n = self.shader.nodes.len();
         'restart: loop {
+            if self.emit_block(targets)? {
+                continue 'restart;
+            }
             let mut need = vec![false; n];
             for &t in targets {
-                if t < n && self.node_reg[t].is_none() {
+                if t < n && !self.is_known(t) {
                     need[t] = true;
                 }
             }
@@ -1954,9 +1256,9 @@ impl<'a> GenEmitter<'a> {
             let mut need_loop = [false; MAX_GENERAL_LOOPS];
             loop {
                 for i in (0..n).rev() {
-                    if need[i] && self.node_reg[i].is_none() {
+                    if need[i] && !self.is_known(i) {
                         for s in self.shader.nodes[i].sources() {
-                            if self.node_reg[s].is_none() {
+                            if !self.is_known(s) {
                                 need[s] = true;
                             }
                         }
@@ -1965,12 +1267,10 @@ impl<'a> GenEmitter<'a> {
                 let mut added = false;
                 for (i, &e) in self.shader.nodes.iter().enumerate() {
                     if need[i]
-                        && self.node_reg[i].is_none()
+                        && !self.is_known(i)
                         && let Expr::Input(_, slot) = e
                     {
-                        if self.shader.stage == Stage::Fragment
-                            && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
-                        {
+                        if (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot) {
                             let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
                             if k < self.shader.lookups.len()
                                 && !self.lookup_done[k]
@@ -1978,7 +1278,7 @@ impl<'a> GenEmitter<'a> {
                             {
                                 need_lookup[k] = true;
                                 self.shader.lookups[k].for_each_source(|s| {
-                                    if self.node_reg[s].is_none() {
+                                    if !self.is_known(s) {
                                         need[s] = true;
                                     }
                                 });
@@ -2000,50 +1300,24 @@ impl<'a> GenEmitter<'a> {
             // Emit any needed `GeneralLoop` in program order before evaluating post-loop nodes.
             for (lid, &want) in need_loop.iter().enumerate() {
                 if want && !self.loop_done[lid] {
-                    let known = self.later.len();
-                    self.later.extend_from_slice(targets);
                     self.emit_loop(lid)?;
-                    self.later.truncate(known);
                     continue 'restart;
                 }
-            }
-            // Lower conditional texture / uniform-gated dynamic-UBO `FSelect` trees
-            // (or heavy loop-internal branches) to `BRANCHZ`.
-            let has_dyn_uload = self.shader.stage == Stage::Fragment
-                && !self.in_loop
-                && need.iter().enumerate().any(|(i, &w)| {
-                    w && self.node_reg[i].is_none()
-                        && matches!(
-                            self.shader.nodes[i],
-                            Expr::UniformLoad {
-                                dynamic_index: Some(_),
-                                ..
-                            }
-                        )
-                });
-            if self.branches
-                && ((self.shader.stage == Stage::Fragment
-                    && (need_lookup.iter().any(|&b| b) || has_dyn_uload))
-                    || (self.shader.stage == Stage::Vertex && self.shader.fast_opt)
-                    || self.in_loop)
-                && self.try_emit_branching_selects(targets, &need)?
-            {
-                continue 'restart;
             }
             // Pre-issue concurrent vertex attribute loads when register pressure is low
             // so Bifrost hardware overlaps all LD_ATTR messages across scoreboard slots.
             if self.shader.stage == Stage::Vertex {
-                let mut attr_need = [false; 8];
+                let mut attr_need = [false; MAX_ATTRIBUTES];
                 let mut attr_lanes = 0usize;
                 for (i, &e) in self.shader.nodes.iter().enumerate() {
                     if need[i]
-                        && self.node_reg[i].is_none()
+                        && !self.is_known(i)
                         && self.rem_uses[i] > 0
                         && let Expr::Input(_, slot) = e
-                        && (ATTRIBUTE_BASE..ATTRIBUTE_BASE + 32).contains(&slot)
+                        && (ATTRIBUTE_BASE..ATTRIBUTE_END).contains(&slot)
                     {
                         let d = usize::from(slot - ATTRIBUTE_BASE) / 4;
-                        if d < 8 && !self.attr_done[d] {
+                        if !self.attr_done[d] {
                             attr_need[d] = true;
                             attr_lanes += 1;
                         }
@@ -2154,21 +1428,21 @@ impl<'a> GenEmitter<'a> {
                 let materialize_sources = |this: &mut Self, k: usize| -> Result<()> {
                     let mut one_need = vec![false; n];
                     this.shader.lookups[k].for_each_source(|src| {
-                        if this.node_reg[src].is_none() && this.rem_uses[src] > 0 {
+                        if !this.is_known(src) && this.rem_uses[src] > 0 {
                             one_need[src] = true;
                         }
                     });
                     for i in (0..n).rev() {
-                        if one_need[i] && this.node_reg[i].is_none() {
+                        if one_need[i] && !this.is_known(i) {
                             for s in this.shader.nodes[i].sources() {
-                                if this.node_reg[s].is_none() && this.rem_uses[s] > 0 {
+                                if !this.is_known(s) && this.rem_uses[s] > 0 {
                                     one_need[s] = true;
                                 }
                             }
                         }
                     }
                     for i in 0..n {
-                        if !one_need[i] || this.node_reg[i].is_some() || this.rem_uses[i] == 0 {
+                        if !one_need[i] || this.is_known(i) || this.rem_uses[i] == 0 {
                             continue;
                         }
                         let e = this.shader.nodes[i];
@@ -2238,7 +1512,7 @@ impl<'a> GenEmitter<'a> {
             let mut only_select_cond = vec![true; n];
             let mut has_select_cond_use = vec![false; n];
             for (i, &e) in self.shader.nodes.iter().enumerate() {
-                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
+                if !need[i] || self.is_known(i) || self.rem_uses[i] == 0 {
                     continue;
                 }
                 match e {
@@ -2260,7 +1534,7 @@ impl<'a> GenEmitter<'a> {
             // clamped base address across all rows of a strided vec4 table.
             let mut uload_only = vec![false; n];
             for (i, &e) in self.shader.nodes.iter().enumerate() {
-                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
+                if !need[i] || self.is_known(i) || self.rem_uses[i] == 0 {
                     continue;
                 }
                 if let Expr::UniformLoad {
@@ -2281,7 +1555,7 @@ impl<'a> GenEmitter<'a> {
                 }
             }
             for (i, &e) in self.shader.nodes.iter().enumerate() {
-                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
+                if !need[i] || self.is_known(i) || self.rem_uses[i] == 0 {
                     continue;
                 }
                 if matches!(e, Expr::UniformLoad { .. }) || uload_only[i] {
@@ -2299,7 +1573,7 @@ impl<'a> GenEmitter<'a> {
                 for (k, &want) in need_lookup.iter().enumerate() {
                     if want && !self.lookup_done[k] {
                         for u in self.shader.lookups[k].uv {
-                            if u < n && !uv_only[u] && self.node_reg[u].is_none() {
+                            if u < n && !uv_only[u] && !self.is_known(u) {
                                 uv_only[u] = true;
                                 stack.push(u);
                             }
@@ -2308,7 +1582,7 @@ impl<'a> GenEmitter<'a> {
                 }
                 while let Some(id) = stack.pop() {
                     for s in self.shader.nodes[id].sources() {
-                        if s < n && need[s] && !uv_only[s] && self.node_reg[s].is_none() {
+                        if s < n && need[s] && !uv_only[s] && !self.is_known(s) {
                             uv_only[s] = true;
                             stack.push(s);
                         }
@@ -2373,7 +1647,7 @@ impl<'a> GenEmitter<'a> {
             let mut any_tile = false;
             if self.shader.stage == Stage::Fragment && !self.tile_loaded {
                 for (i, &e) in self.shader.nodes.iter().enumerate() {
-                    if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
+                    if !need[i] || self.is_known(i) || self.rem_uses[i] == 0 {
                         continue;
                     }
                     if matches!(e, Expr::Input(_, slot) if (GENERAL_TILE_BASE..GENERAL_TILE_BASE + 4).contains(&slot))
@@ -2403,7 +1677,7 @@ impl<'a> GenEmitter<'a> {
                 for pos in 0..order.as_ref().map_or(n, Vec::len) {
                     let i = order.as_ref().map_or(pos, |ids| ids[pos]);
                     if !need[i]
-                        || self.node_reg[i].is_some()
+                        || self.is_known(i)
                         || self.rem_uses[i] == 0
                         || dep_tile[i] != tile_pass
                     {
@@ -2440,6 +1714,7 @@ impl<'a> GenEmitter<'a> {
                             preissue_tex_wave(self, &need_lookup, &dep_lookup, k)?;
                         }
                     }
+                    self.now = pos;
                     let (r, is_temp) = self.materialize(i, 0)?;
                     if is_temp {
                         self.free_temp(r);
@@ -2499,7 +1774,7 @@ impl<'a> GenEmitter<'a> {
             for &t in targets {
                 if t < n
                     && self.rem_uses[t] > 0
-                    && self.node_reg[t].is_none()
+                    && !self.is_known(t)
                     && !self.is_remat(self.shader.nodes[t])
                 {
                     let (r, is_temp) = self.materialize(t, 0)?;
@@ -2557,14 +1832,7 @@ impl<'a> GenEmitter<'a> {
         }
         let expr = self.shader.nodes[node];
         let line = self.shader.lines[node];
-        if let Some(offset) = self.spills.as_ref().and_then(|s| s.offset(node)) {
-            let reg = self.alloc_reg(pinned, line)?;
-            self.emit(Op::ThreadLocal {
-                reg,
-                offset,
-                store: false,
-            })?;
-            self.bind_node(node, reg);
+        if let Some(reg) = self.refill(node, pinned)? {
             return Ok((reg, false));
         }
         match expr {
@@ -2581,7 +1849,7 @@ impl<'a> GenEmitter<'a> {
             }
             Expr::Input(_, slot)
                 if self.shader.stage == Stage::Vertex
-                    && (ATTRIBUTE_BASE..ATTRIBUTE_BASE + 32).contains(&slot) =>
+                    && (ATTRIBUTE_BASE..ATTRIBUTE_END).contains(&slot) =>
             {
                 let decl_idx = usize::from(slot - ATTRIBUTE_BASE) / 4;
                 if !self.attr_done[decl_idx] {
@@ -2593,9 +1861,7 @@ impl<'a> GenEmitter<'a> {
             }
             Expr::Input(_, slot)
                 if self.shader.stage == Stage::Fragment
-                    && (GENERAL_VARYING_BASE
-                        ..GENERAL_VARYING_BASE + (MAX_GENERAL_FS_VARYINGS as u8) * 4)
-                        .contains(&slot) =>
+                    && (GENERAL_VARYING_BASE..GENERAL_LOOKUP_BASE).contains(&slot) =>
             {
                 let decl_idx = usize::from(slot - GENERAL_VARYING_BASE) / 4;
                 let (hw_slot, _) = self
@@ -2615,7 +1881,7 @@ impl<'a> GenEmitter<'a> {
             }
             Expr::Input(_, slot)
                 if self.shader.stage == Stage::Fragment
-                    && (POINT_INPUT..POINT_INPUT + 2).contains(&slot) =>
+                    && (GENERAL_POINT_COORD..GENERAL_POINT_COORD + 2).contains(&slot) =>
             {
                 if !self.point_coord_loaded {
                     self.emit_point_coord(pinned, line)?;
@@ -2746,6 +2012,23 @@ impl<'a> GenEmitter<'a> {
                 self.bind_node(node, dst);
                 Ok((dst, false))
             }
+            Expr::Input(_, slot @ (GENERAL_FRAG_COORD_Z | GENERAL_FRAG_COORD_W))
+                if self.shader.stage == Stage::Fragment =>
+            {
+                let dst = self.alloc_reg(pinned, line)?;
+                self.emit(Op::FragCoordInto {
+                    dst,
+                    w: slot == GENERAL_FRAG_COORD_W,
+                })?;
+                self.bind_node(node, dst);
+                Ok((dst, false))
+            }
+            Expr::Input(_, GENERAL_FACING) if self.shader.stage == Stage::Fragment => {
+                let dst = self.alloc_reg(pinned, line)?;
+                self.emit(Op::Move { dst, src: 58 })?;
+                self.bind_node(node, dst);
+                Ok((dst, false))
+            }
             Expr::Input(_, GENERAL_INSTANCE_ID) if self.shader.stage == Stage::Vertex => {
                 let dst = self.alloc_reg(pinned, line)?;
                 self.emit(Op::Move { dst, src: 62 })?;
@@ -2761,10 +2044,7 @@ impl<'a> GenEmitter<'a> {
                 self.bind_node(node, dst);
                 Ok((dst, false))
             }
-            Expr::Input(_, slot)
-                if self.shader.stage == Stage::Fragment
-                    && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot) =>
-            {
+            Expr::Input(_, slot) if (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot) => {
                 let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
                 if !self.lookup_done[k] {
                     self.emit_lookup(k, pinned)?;
@@ -2862,14 +2142,19 @@ impl<'a> GenEmitter<'a> {
         let pin_u = pinned | (1u64 << ru);
         let (rv, tv) = self.materialize(lookup.uv[1], uv_pin | (1u64 << ru))?;
         let pin_uv = pin_u | (1u64 << rv);
+        let wanted = self.arm_quad.filter(|&(lookup, _)| lookup == k);
+        let outer = std::mem::replace(&mut self.quad_hint, wanted.map(|(_, base)| base));
         let dst_base = match lookup.kind {
+            lookups::LookupKind::Sample2D if unit >= SHORT_UNITS => {
+                self.emit_access(lookups::Access::PLAIN, unit, [ru, rv], pin_uv, lookup.line)?
+            }
             lookups::LookupKind::Sample2D => {
                 let dst_base = self.alloc_quad(pin_uv, lookup.line)?;
                 self.emit(Op::Sample2DInto {
                     unit,
                     dst_base,
                     uv: [ru, rv],
-                    skip: (self.tex_skip_mask & (1u32 << k)) != 0,
+                    skip: (self.tex_skip_mask & (1 << k)) != 0,
                 })?;
                 dst_base
             }
@@ -3189,6 +2474,9 @@ impl<'a> GenEmitter<'a> {
                 }
                 dst_base
             }
+            lookups::LookupKind::Any(access) => {
+                self.emit_access(access, unit, [ru, rv], pin_uv, lookup.line)?
+            }
             lookups::LookupKind::Array { layer, lod } => match lod {
                 lookups::ArrayLod::Implicit | lookups::ArrayLod::Zero => {
                     let zero_lod = matches!(lod, lookups::ArrayLod::Zero);
@@ -3394,6 +2682,7 @@ impl<'a> GenEmitter<'a> {
                 }
             },
         };
+        self.quad_hint = outer;
         if tu {
             self.free_temp(ru);
         } else {
@@ -3408,9 +2697,171 @@ impl<'a> GenEmitter<'a> {
         Ok(())
     }
 
+    /// Get where a vertex shader stores this output, in r4 to r6.
+    fn varying_address(&mut self, slot: usize) -> Result<()> {
+        if slot < 16 {
+            return self.emit(Op::VaryingAddress(slot as u8));
+        }
+        self.emit(Op::Literal {
+            dst: 4,
+            bits: slot as u32,
+        })?;
+        self.emit(Op::VaryingAddressOf(4))
+    }
+
+    /// A lookup with any operands. They have to be in this order in front of
+    /// the result: third coordinate, level, depth to compare, layer, offset.
+    fn emit_access(
+        &mut self,
+        access: lookups::Access,
+        unit: u8,
+        uv: [u8; 2],
+        pinned: u64,
+        line: usize,
+    ) -> Result<u8> {
+        use lookups::ArrayLod;
+        let fixed = |v: f32| ((v.clamp(-16.0, 16.0) * 256.0).round() as i32 as u32) & 0xffff;
+        // What becomes of the number in a node.
+        #[derive(Clone, Copy)]
+        enum Form {
+            Float,
+            /// Level as 8:8 fixed point.
+            Level,
+            /// Level of a texel, in the same place.
+            Texel,
+            Layer,
+        }
+        let level = match access.lod {
+            ArrayLod::Bias(v) | ArrayLod::Explicit(v) if access.fetch => Some((v, Form::Texel)),
+            ArrayLod::Bias(v) | ArrayLod::Explicit(v) => Some((v, Form::Level)),
+            ArrayLod::Implicit | ArrayLod::Zero => None,
+        };
+        let operands = [
+            access.z.map(|v| (v, Form::Float)),
+            level,
+            access.reference.map(|v| (v, Form::Float)),
+            access.layer.map(|v| (v, Form::Layer)),
+        ];
+        let mut pins = pinned;
+        let mut sources = Vec::with_capacity(4);
+        for (node, form) in operands.into_iter().flatten() {
+            if let Expr::Literal(_, bits) = self.shader.nodes[node] {
+                self.dec_use(node);
+                let number = f32::from_bits(bits);
+                sources.push(Err(match form {
+                    Form::Float => bits,
+                    Form::Level => fixed(number),
+                    Form::Texel => bits.wrapping_shl(8),
+                    Form::Layer => (number.max(0.0) + 0.5) as u32,
+                }));
+                continue;
+            }
+            let (reg, temporary) = self.materialize(node, pins)?;
+            pins |= 1u64 << reg;
+            sources.push(Ok((reg, form, temporary, node)));
+        }
+        sources.extend(access.offset.map(Err));
+        let count = sources.len() as u8;
+        if count > 3 {
+            return Err(error(line, "too many operands of a texture lookup"));
+        }
+        let base = self.alloc_quad(pins, line)?;
+        // The place of the description holds constants until then.
+        let spare = base + count;
+        for (dst, source) in (base..).zip(&sources) {
+            let (src, form) = match *source {
+                Err(bits) => {
+                    self.emit(Op::Literal { dst, bits })?;
+                    continue;
+                }
+                Ok((src, form, ..)) => (src, form),
+            };
+            let literal = |this: &mut Self, bits| this.emit(Op::Literal { dst: spare, bits });
+            let arithmetic = |this: &mut Self, op| this.emit(Op::Arithmetic { dst, op });
+            match form {
+                Form::Float => self.emit(Op::Move { dst, src })?,
+                Form::Level => {
+                    literal(self, (-16.0f32).to_bits())?;
+                    arithmetic(self, Alu::FMax(src, spare))?;
+                    literal(self, 16.0f32.to_bits())?;
+                    arithmetic(self, Alu::FMin(dst, spare))?;
+                    literal(self, 256.0f32.to_bits())?;
+                    arithmetic(self, Alu::FMul(dst, spare))?;
+                    arithmetic(
+                        self,
+                        Alu::FloatToInt {
+                            src: dst,
+                            signed: true,
+                        },
+                    )?;
+                    literal(self, 0xffff)?;
+                    arithmetic(
+                        self,
+                        Alu::Bitwise {
+                            left: dst,
+                            right: spare,
+                            op: g31_bifrost::isa::Bitwise::And,
+                        },
+                    )?;
+                }
+                Form::Texel => {
+                    literal(self, 8)?;
+                    arithmetic(
+                        self,
+                        Alu::Bitwise {
+                            left: src,
+                            right: spare,
+                            op: g31_bifrost::isa::Bitwise::Shl,
+                        },
+                    )?;
+                }
+                Form::Layer => {
+                    literal(self, 0.5f32.to_bits())?;
+                    arithmetic(self, Alu::FAdd(src, spare))?;
+                    literal(self, 0)?;
+                    arithmetic(self, Alu::FMax(dst, spare))?;
+                    arithmetic(
+                        self,
+                        Alu::FloatToInt {
+                            src: dst,
+                            signed: false,
+                        },
+                    )?;
+                }
+            }
+        }
+        let operation = lookups::Operation {
+            fetch: access.fetch,
+            volume: access.z.is_some(),
+            array: access.layer.is_some(),
+            shadow: access.reference.is_some(),
+            offset: access.offset.is_some(),
+            lod: access.lod,
+        };
+        self.emit(Op::Literal {
+            dst: spare,
+            bits: operation.encode(unit),
+        })?;
+        self.emit(Op::Texc {
+            dst_base: base,
+            uv,
+            desc_reg: spare,
+            sr_count: count,
+            implicit_lod: operation.implicit(),
+        })?;
+        for (reg, _, temporary, node) in sources.into_iter().flatten() {
+            if temporary {
+                self.free_temp(reg);
+            } else {
+                self.dec_use(node);
+            }
+        }
+        Ok(base)
+    }
+
     fn bind_lookup_lanes(&mut self, k: usize, dst_base: u8) {
         // Bind all live lanes of lookup `k` and record dead lanes to avoid WAW stalls.
-        let base_slot = GENERAL_LOOKUP_BASE + 4 * k as u8;
+        let base_slot = GENERAL_LOOKUP_BASE + 4 * k as u16;
         let mut live_lanes_mask = 0u8;
         for (i, &e) in self.shader.nodes.iter().enumerate() {
             if self.live_nodes[i]
@@ -3419,7 +2870,7 @@ impl<'a> GenEmitter<'a> {
                 && s >= base_slot
                 && s < base_slot + 4
             {
-                let lane = s - base_slot;
+                let lane = (s - base_slot) as u8;
                 self.bind_node(i, dst_base + lane);
                 live_lanes_mask |= 1u8 << lane;
             }
@@ -3478,9 +2929,8 @@ impl<'a> GenEmitter<'a> {
                 let mut cols = [[None::<usize>; 4]; 4];
                 let mut col_counts = [0usize; 4];
                 for (i, &e) in self.shader.nodes.iter().enumerate() {
-                    if self.live_nodes[i]
-                        && self.rem_uses[i] > 0
-                        && self.node_reg[i].is_none()
+                    if self.is_open(i)
+                        && !self.is_known(i)
                         && let Expr::UniformLoad {
                             base_word: b,
                             dynamic_index: d,
@@ -3902,17 +3352,16 @@ impl<'a> GenEmitter<'a> {
                     decompose_strided_vec4_index(&self.shader.nodes, idx_node)
                 && array_len >= stride
                 && array_len.is_multiple_of(stride)
-                && self.node_reg[scaled_node].is_none()
-                && cast_inner.is_none_or(|c| self.node_reg[c].is_none())
-                && self.node_reg[mul_node].is_none()
+                && !self.is_known(scaled_node)
+                && cast_inner.is_none_or(|c| !self.is_known(c))
+                && !self.is_known(mul_node)
             {
                 let mut rows = [[None::<usize>; 4]; 4];
                 let mut row_counts = [0usize; 4];
                 let mut row_idx = [None::<(usize, bool)>; 4];
                 for (i, &e) in self.shader.nodes.iter().enumerate() {
-                    if self.live_nodes[i]
-                        && self.rem_uses[i] > 0
-                        && self.node_reg[i].is_none()
+                    if self.is_open(i)
+                        && !self.is_known(i)
                         && let Expr::UniformLoad {
                             base_word: b,
                             dynamic_index: Some(d),
@@ -3923,7 +3372,7 @@ impl<'a> GenEmitter<'a> {
                         && b == u_idx
                         && a == array_len
                         && l < 4
-                        && self.node_reg[d].is_none()
+                        && !self.is_known(d)
                         && let Some((r, sc, _, _, st, roff, is_add)) =
                             decompose_strided_vec4_index(&self.shader.nodes, d)
                         && r == raw_idx
@@ -4012,8 +3461,8 @@ impl<'a> GenEmitter<'a> {
                         }
                         this.rem_uses[n] -= 1;
                         if this.rem_uses[n] == 0 {
-                            if this.node_reg[n].is_some() {
-                                this.free_node(n);
+                            if this.is_known(n) {
+                                this.drop_value(n);
                                 return false;
                             }
                             return true;
@@ -4191,13 +3640,17 @@ impl<'a> GenEmitter<'a> {
 
             // Check whether multiple lanes in the same 4-word aligned column/vec4 are live.
             let col_base = lane & !3;
+            // Elements of 16 bytes or a multiple start on a 16-byte boundary if
+            // the first one does.
+            let wide = matches!(stride_words, 4 | 16)
+                || stride_words.is_multiple_of(4)
+                    && (linked_word + u16::from(col_base)).is_multiple_of(4);
             let mut group = [None; 4];
             let mut group_count = 0usize;
-            if stride_words == 4 || stride_words == 16 {
+            if wide {
                 for (i, &e) in self.shader.nodes.iter().enumerate() {
-                    if self.live_nodes[i]
-                        && self.rem_uses[i] > 0
-                        && self.node_reg[i].is_none()
+                    if self.is_open(i)
+                        && !self.is_known(i)
                         && let Expr::UniformLoad {
                             base_word: b,
                             dynamic_index: d,
@@ -4217,7 +3670,7 @@ impl<'a> GenEmitter<'a> {
                     }
                 }
             }
-            let quad = (stride_words == 4 || stride_words == 16) && group_count > 1;
+            let quad = wide && group_count > 1;
             let (idx_reg, idx_temp) = self.materialize(idx_node, pinned)?;
             let pin_idx = pinned | (1u64 << idx_reg);
 
@@ -4375,11 +3828,7 @@ impl<'a> GenEmitter<'a> {
             };
             add_node(chunk_word, usize::from(word & 3), node);
             for (i, &e) in self.shader.nodes.iter().enumerate() {
-                if i == node
-                    || !self.live_nodes[i]
-                    || self.rem_uses[i] == 0
-                    || self.node_reg[i].is_some()
-                {
+                if i == node || !self.is_open(i) || self.is_known(i) {
                     continue;
                 }
                 if let Expr::UniformLoad {
@@ -4527,7 +3976,7 @@ impl<'a> GenEmitter<'a> {
             });
         if free_regs >= 8 && group.iter().any(Option::is_none) {
             for (i, &e) in self.shader.nodes.iter().enumerate() {
-                if !self.live_nodes[i] || self.rem_uses[i] == 0 || self.node_reg[i].is_some() {
+                if !self.is_open(i) || self.is_known(i) {
                     continue;
                 }
                 if let Some(w) = static_uniform_linked_word(
@@ -4876,7 +4325,8 @@ impl<'a> GenEmitter<'a> {
                 }
             }
         }
-        self.vacate_mask(need_vacate, 0, line)?;
+        // What moves away must not go where an output comes to.
+        self.vacate_mask(need_vacate, out_mask, line)?;
         let dst_regs = [0u8, 1, 2, 3];
         self.move_nodes_to_regs_opts(values, &dst_regs[..values.len()], reuse_r03_lits, line)?;
         for &n in values {
@@ -4900,14 +4350,65 @@ impl<'a> GenEmitter<'a> {
     }
 }
 
-fn mark_general_live_roots(
+/// Samplers that the shaders of a program use, in the order of their units.
+#[derive(Default)]
+struct Samplers {
+    names: Vec<String>,
+    kinds: Vec<SamplerKind>,
+}
+
+impl Samplers {
+    /// Add what one of the shaders uses. Returns the unit of each lookup.
+    fn add(&mut self, shader: &Shader<'_>, live: &[bool]) -> Result<Vec<Option<u8>>> {
+        let declared = &shader.general_samplers;
+        let mut used = vec![false; declared.len()];
+        for (lookup, &live) in shader.lookups.iter().zip(live) {
+            used[usize::from(lookup.unit)] |= live;
+        }
+        // The driver needs a sampler to know the size of its texture, and the
+        // application sets all elements of an array at once.
+        let array = |name: &str| name.rfind('[').map(|end| name[..end].to_owned());
+        for (i, (name, _)) in declared.iter().enumerate() {
+            let size = |u: &GeneralUniform<'_>| {
+                u.name.strip_prefix(super::super::TEXTURE_SIZE) == Some(name)
+            };
+            used[i] |= shader.general_uniforms.iter().any(size);
+        }
+        for i in 0..used.len() {
+            let name = array(&declared[i].0);
+            used[i] |=
+                name.is_some() && (0..used.len()).any(|k| used[k] && array(&declared[k].0) == name);
+        }
+        let mut units = vec![None; declared.len()];
+        for (i, &(ref name, kind)) in declared.iter().enumerate() {
+            if !used[i] {
+                continue;
+            }
+            let known = self.names.iter().position(|old| old == name);
+            if known.is_some_and(|k| self.kinds[k] != kind) {
+                return Err(error(1, "sampler type differs between stages"));
+            }
+            units[i] = Some(known.unwrap_or(self.names.len()) as u8);
+            if known.is_none() {
+                self.names.push(owned(name)?);
+                self.kinds.push(kind);
+            }
+        }
+        if self.names.len() > MAX_SAMPLERS {
+            return Err(error(1, "too many samplers in use"));
+        }
+        let unit = |lookup: &lookups::Lookup| units[usize::from(lookup.unit)];
+        Ok(shader.lookups.iter().map(unit).collect())
+    }
+}
+
+/// The nodes that a shader, or the part of a vertex shader, exports.
+fn general_roots(
     shader: &Shader<'_>,
     include_pos: bool,
     packed_vs_varyings: &[PackedVarying],
     include_point_size: bool,
-) -> (Vec<bool>, Vec<bool>, Vec<u32>) {
-    let n = shader.nodes.len();
-    let mut live = vec![false; n];
+) -> Vec<usize> {
     let mut roots = Vec::new();
     if shader.stage == Stage::Vertex {
         if include_pos {
@@ -4931,6 +4432,18 @@ fn mark_general_live_roots(
             roots.push(z);
         }
     }
+    roots
+}
+
+fn mark_general_live_roots(
+    shader: &Shader<'_>,
+    include_pos: bool,
+    packed_vs_varyings: &[PackedVarying],
+    include_point_size: bool,
+) -> (Vec<bool>, Vec<bool>, Vec<u32>) {
+    let n = shader.nodes.len();
+    let mut live = vec![false; n];
+    let roots = general_roots(shader, include_pos, packed_vs_varyings, include_point_size);
     for &r in &roots {
         if r < n {
             live[r] = true;
@@ -4954,9 +4467,7 @@ fn mark_general_live_roots(
             if live[i]
                 && let Expr::Input(_, slot) = e
             {
-                if shader.stage == Stage::Fragment
-                    && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
-                {
+                if (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot) {
                     let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
                     if k < live_lookups.len() && !live_lookups[k] {
                         live_lookups[k] = true;
@@ -5042,28 +4553,40 @@ fn mark_general_live_roots(
     (live, live_lookups, rem_uses)
 }
 
+fn scalar_of(class: super::super::Class, line: usize) -> Result<blocks::Scalar> {
+    use super::super::Class;
+    Ok(match class {
+        Class::Float => blocks::Scalar::Float,
+        Class::Sint => blocks::Scalar::Int,
+        Class::Uint => blocks::Scalar::Uint,
+        Class::Bool => blocks::Scalar::Bool,
+        Class::Sampler(_) => return Err(error(line, "sampler in place of a number")),
+    })
+}
+
 fn allocate_linked_uniform(
-    u: GeneralUniform<'_>,
+    u: &GeneralUniform<'_>,
     uniforms: &mut Vec<Uniform>,
     words: &mut usize,
 ) -> Result<(usize, u16)> {
-    let scalar = match u.class {
-        super::super::Class::Float => super::super::blocks::Scalar::Float,
-        super::super::Class::Sint => super::super::blocks::Scalar::Int,
-        super::super::Class::Uint => super::super::blocks::Scalar::Uint,
-    };
+    let scalar = scalar_of(u.class, u.line)?;
     if let Some((idx, old)) = uniforms
         .iter()
         .enumerate()
         .find(|(_, old)| old.name == u.name)
     {
         if usize::from(old.components) != u.width
+            || usize::from(old.columns) != u.columns
             || usize::from(old.array_len) != u.array_len
             || old.scalar != scalar
         {
             return Err(error(u.line, "uniform type differs between stages"));
         }
-        return Ok((idx, old.word));
+        let word = old.word;
+        if uniforms[idx].initial.is_empty() {
+            uniforms[idx].initial.clone_from(&u.initial);
+        }
+        return Ok((idx, word));
     }
     // Align vec4/mat4 arrays and static-overflow vec4/mat4 uniforms to a 4-word
     // (16-byte) boundary for hardware LOAD.i128.
@@ -5080,11 +4603,13 @@ fn allocate_linked_uniform(
     let word = *words as u16;
     let idx = uniforms.len();
     uniforms.push(Uniform {
-        name: owned(u.name)?,
+        name: owned(&u.name)?,
         components: u.width as u8,
+        columns: u.columns as u8,
         array_len: u.array_len as u16,
         word,
         scalar,
+        initial: u.initial.clone(),
     });
     *words += total;
     Ok((idx, word))
@@ -5097,19 +4622,29 @@ pub(in crate::glsl::graphics) struct Version {
     pub stage: Stage,
     pub ops: Vec<Op>,
     pub slots: Vec<Push>,
+    /// What the hardware loads into r4 and those behind it before the start.
+    pub message: u16,
+    /// Jumps over blocks, and the registers that keep their value then.
+    pub jumps: Vec<(usize, u64)>,
 }
 #[cfg(test)]
 thread_local! {
     pub(in crate::glsl::graphics) static VERSIONS: std::cell::RefCell<Vec<Version>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// How many registers a shader has at first, to see what happens when
+    /// there are not enough. 0 for the usual number.
+    pub(in crate::glsl::graphics) static TIGHT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 #[cfg(test)]
 impl GenEmitter<'_> {
-    fn keep_version(&self) {
+    fn keep_version(&self, message: u16) {
         let version = Version {
             stage: self.shader.stage,
             ops: self.ops.clone(),
             slots: self.slots.clone(),
+            message,
+            jumps: self.jumps.clone(),
         };
         VERSIONS.with_borrow_mut(|versions| versions.push(version));
     }
@@ -5121,6 +4656,7 @@ struct StageUniformPlan {
     needs_ubuf: bool,
     needs_frag_pos: bool,
     needs_frag_y: bool,
+    needs_facing: bool,
     reads_instance_id: bool,
 }
 
@@ -5136,6 +4672,7 @@ fn plan_stage_uniforms(
     let mut needs_ubuf = false;
     let mut needs_frag_pos = false;
     let mut needs_frag_y = false;
+    let mut needs_facing = false;
     let mut reads_instance_id = false;
     for (i, &e) in shader.nodes.iter().enumerate() {
         if !live_nodes[i] {
@@ -5157,6 +4694,9 @@ fn plan_stage_uniforms(
                 needs_frag_pos = true;
                 needs_frag_y = true;
             }
+            Expr::Input(_, GENERAL_FACING) if shader.stage == Stage::Fragment => {
+                needs_facing = true;
+            }
             Expr::UniformLoad { base_word, .. } => {
                 if base_word < GENERAL_UBO_TAG {
                     live_ubuf_uniform[usize::from(base_word)] = true;
@@ -5168,7 +4708,7 @@ fn plan_stage_uniforms(
     }
 
     let mut uniform_linked_word = vec![0u16; shader.general_uniforms.len()];
-    for (u_idx, &u) in shader.general_uniforms.iter().enumerate() {
+    for (u_idx, u) in shader.general_uniforms.iter().enumerate() {
         if let Some(first_slot) = u.push_slot {
             let start_off = usize::from(first_slot - 4);
             let any_live = (0..u.width).any(|k| live_push_slots[start_off + k]);
@@ -5191,6 +4731,7 @@ fn plan_stage_uniforms(
         needs_ubuf,
         needs_frag_pos,
         needs_frag_y,
+        needs_facing,
         reads_instance_id,
     })
 }
@@ -5205,6 +4746,8 @@ struct StageBuilt {
     quad_helpers: bool,
     wide_regs: bool,
     mrt_reused_lit: bool,
+    /// Memory of a thread for values that have no register.
+    private_bytes: u32,
 }
 
 /// Fast hardware `VAR_TEX` + `v2f16` path for general fragment shaders (including
@@ -5216,7 +4759,7 @@ struct StageBuilt {
 fn try_build_general_var_tex_fp16(
     shader: &Shader<'_>,
     fs_var_loc: &[Option<(u8, u8)>],
-    fs_var_slot_flat: [bool; MAX_GENERAL_FS_VARYINGS],
+    fs_var_slot_flat: [bool; MAX_VARYINGS],
     lookup_unit: &[Option<u8>],
     colors: Slots,
     code: &mut Vec<u8>,
@@ -5529,6 +5072,7 @@ fn try_build_general_var_tex_fp16(
             wait_7: enc.wait_7,
             fp16_blend: true,
             preload_frag_pos: false,
+            preload_facing: false,
             frag_coord_y_slot: None,
             vs_wide_regs: false,
             fs_wide_regs: enc.wide_regs,
@@ -5540,6 +5084,7 @@ fn try_build_general_var_tex_fp16(
         quad_helpers: true,
         wide_regs: enc.wide_regs,
         mrt_reused_lit: false,
+        private_bytes: enc.tls_per_thread,
     })
 }
 
@@ -5550,7 +5095,7 @@ fn build_general_stage(
     ubo_linked_word: Vec<u16>,
     packed_vs_varyings: &[PackedVarying],
     fs_var_loc: &[Option<(u8, u8)>],
-    fs_var_slot_flat: [bool; MAX_GENERAL_FS_VARYINGS],
+    fs_var_slot_flat: [bool; MAX_VARYINGS],
     vs_attr_hw_slot: &[Option<u8>],
     lookup_unit: &[Option<u8>],
     live_nodes: Vec<bool>,
@@ -5561,6 +5106,7 @@ fn build_general_stage(
     if shader.stage == Stage::Fragment
         && !plan.needs_ubuf
         && !plan.needs_frag_pos
+        && !plan.needs_facing
         && !plan.live_push_slots.iter().any(|&b| b)
         && let Some(built) = try_build_general_var_tex_fp16(
             shader,
@@ -5582,7 +5128,7 @@ fn build_general_stage(
     }
 
     let mut push_map = [0u8; 56];
-    for (u_idx, &u) in shader.general_uniforms.iter().enumerate() {
+    for (u_idx, u) in shader.general_uniforms.iter().enumerate() {
         if let Some(first_slot) = u.push_slot {
             let start_off = usize::from(first_slot - 4);
             let linked_word = plan.uniform_linked_word[u_idx];
@@ -5754,24 +5300,24 @@ fn build_general_stage(
         && shader.general_loops.is_empty()
         && !shader.nodes.iter().any(|e| matches!(e, Expr::ClperOld(..)))
     {
-        let mut lks = vec![0u32; n];
+        let mut lks: Vec<Lookups> = vec![0; n];
         for (i, &e) in shader.nodes.iter().enumerate() {
             if let Expr::Input(_, slot) = e
                 && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
             {
                 let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
                 if k < shader.lookups.len() {
-                    lks[i] = 1u32 << k;
+                    lks[i] = 1 << k;
                 }
             } else {
-                let mut m = 0u32;
+                let mut m = 0;
                 for s in e.sources() {
                     m |= lks[s];
                 }
                 lks[i] = m;
             }
         }
-        let mut dep_uv = 0u32;
+        let mut dep_uv = 0;
         for lk in &shader.lookups {
             if matches!(
                 lk.kind,
@@ -5782,11 +5328,7 @@ fn build_general_stage(
                 lk.for_each_source(|src| dep_uv |= lks[src]);
             }
         }
-        let all = if shader.lookups.len() >= 32 {
-            u32::MAX
-        } else {
-            (1u32 << shader.lookups.len()) - 1
-        };
+        let all = (0..shader.lookups.len()).fold(0, |all, k| all | 1 << k);
         all & !dep_uv
     } else {
         0
@@ -5803,20 +5345,34 @@ fn build_general_stage(
         && colors.secondary.is_none();
     // Retry narrow allocation on register exhaustion. The wide retry targets
     // spill traffic and only runs after saving a working wide program.
-    // Values can still get lost where the arms of a branch meet. As the last
-    // resort, evaluate both sides of every selection.
-    let mut branched = false;
-    let attempts = [true, false].into_iter().flat_map(|branches| {
-        [
-            (branches, false, false, false),
-            (branches, false, false, true),
-            (branches, true, false, false),
-            (branches, true, false, true),
-            (branches, true, true, false),
-        ]
+    let roots = general_roots(shader, true, packed_vs_varyings, true);
+    let demand = skips::Demand::new(shader, &live_nodes, &roots, fs_var_loc);
+    let first = [
+        (true, false, false, false),
+        (true, true, false, false),
+        (false, false, false, false),
+        (false, false, false, true),
+        (false, true, false, false),
+        (false, true, false, true),
+        (false, true, true, false),
+    ];
+    let first = first.map(|(skips, wide, joint, compact)| Attempt {
+        joint,
+        compact,
+        ..Attempt::new(skips, wide, Spilling::Straight)
     });
-    for (branches, wide_regs, joint_varyings, compact_alu) in attempts {
-        if !branches && (!branched || fallback.is_some()) {
+    for attempt in Attempt::before_last(first) {
+        let Attempt {
+            skips,
+            wide: wide_regs,
+            joint: joint_varyings,
+            compact: compact_alu,
+            spilling,
+        } = attempt;
+        if skips && demand.is_none() {
+            continue;
+        }
+        if fallback.is_some() && spilling != Spilling::Straight {
             break;
         }
         if compact_alu && (!can_reorder || (wide_regs && fallback.is_none())) {
@@ -5844,11 +5400,15 @@ fn build_general_stage(
             node_reg: vec![None; n],
             owner: [None; 64],
             spills: None,
-            reserved_mask: if plan.needs_frag_pos { 1u64 << 59 } else { 0 },
+            spilling,
+            now: 0,
+            // The hardware loads these registers before the shader starts.
+            reserved_mask: u64::from(plan.needs_frag_pos) << 59
+                | u64::from(plan.needs_facing) << 58,
             frag_coord_y_slot,
             instance_id_slot,
-            attr_done: [false; 8],
-            var_done: [false; MAX_GENERAL_FS_VARYINGS],
+            attr_done: [false; MAX_ATTRIBUTES],
+            var_done: [false; MAX_VARYINGS],
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
             pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
             loop_done: [false; MAX_GENERAL_LOOPS],
@@ -5859,15 +5419,25 @@ fn build_general_stage(
             any_tile_load: false,
             tex_skip_mask,
             quad_hint: None,
+            arm_quad: None,
             wide_regs,
             compact_alu,
             r03_lits: [None; 4],
             mrt_reused_lit: false,
             mat_base_cache: Vec::new(),
-            later: Vec::new(),
-            replaced: vec![false; n],
-            branches,
+            demand: demand.as_ref().filter(|_| skips),
+            held: 0,
+            sure: 0,
+            blocks: 0,
+            bound_in: vec![0; n],
+            open_loops: 0,
+            #[cfg(test)]
+            jumps: Vec::new(),
         };
+
+        if matches!(spilling, Spilling::Always { .. }) {
+            emitter.start_spilling();
+        }
 
         let mut message_preload_2 = 0;
         let emit_res: Result<()> = (|| {
@@ -5882,14 +5452,20 @@ fn build_general_stage(
                 // Export all packed varyings into slots 1..=streams
                 for (i, pv) in packed_vs_varyings.iter().enumerate() {
                     emitter.place_outputs(&pv.lanes, true, 0x7f, 1)?;
-                    emitter.emit(Op::VaryingAddress((i + 1) as u8))?;
+                    emitter.varying_address(i + 1)?;
                     emitter.emit(Op::StoreVarying)?;
                 }
                 if let Some(ps) = shader.point_size {
                     emitter.place_outputs(&[ps], false, 0x7f, 1)?;
-                    clamp_point(&mut emitter.ops, &mut emitter.slots)?;
-                    let ps_slot = (1 + packed_vs_varyings.len()) as u8;
-                    emitter.emit(Op::VaryingAddress(ps_slot))?;
+                    let largest = g31_bifrost::raster::MAX_POINT_SIZE;
+                    for (bound, op) in [(1f32, Alu::FMax(0, 4)), (largest, Alu::FMin(0, 4))] {
+                        emitter.emit(Op::Literal {
+                            dst: 4,
+                            bits: bound.to_bits(),
+                        })?;
+                        emitter.emit(Op::Arithmetic { dst: 0, op })?;
+                    }
+                    emitter.varying_address(1 + packed_vs_varyings.len())?;
                     emitter.emit(Op::StoreVaryingN(1))?;
                 }
                 // Export gl_Position into slot 0 (use inline literals for perspective bounds
@@ -5938,7 +5514,7 @@ fn build_general_stage(
                     let has_slot0 = shader.nodes.iter().enumerate().any(|(i, &e)| {
                         emitter.live_nodes[i]
                             && emitter.rem_uses[i] > 0
-                            && matches!(e, Expr::Input(_, slot) if (GENERAL_VARYING_BASE..GENERAL_VARYING_BASE + (MAX_GENERAL_FS_VARYINGS as u8) * 4).contains(&slot)
+                            && matches!(e, Expr::Input(_, slot) if (GENERAL_VARYING_BASE..GENERAL_LOOKUP_BASE).contains(&slot)
                                 && fs_var_loc.get(usize::from(slot - GENERAL_VARYING_BASE) / 4).copied().flatten().is_some_and(|(s, _)| s == 0))
                     });
                     if has_slot0 {
@@ -5980,7 +5556,7 @@ fn build_general_stage(
                                 }
                             }
                             if hits >= 3 && best.is_none_or(|(_, _, bh)| hits > bh) {
-                                best = Some((i, slot, hits));
+                                best = Some((i, slot as u8, hits));
                             }
                         }
                     }
@@ -6001,14 +5577,6 @@ fn build_general_stage(
                             emitter.bind_node(node, r);
                         }
                     }
-                }
-                let lanes = |entry: usize| {
-                    let value = shader.outputs.entries[entry].value.as_ref();
-                    value.map_or(&[][..], |v| &v.idx[..v.len])
-                };
-                emitter.later.extend(shader.frag_depth);
-                for entry in colors.primary.into_iter().chain([colors.secondary]) {
-                    emitter.later.extend(entry.map_or(&[][..], lanes));
                 }
                 if !shader.discards.is_empty() {
                     let mut d_roots = Vec::with_capacity(shader.discards.len() * 2);
@@ -6084,8 +5652,6 @@ fn build_general_stage(
                         src_nodes.push(node);
                         dst_regs.push(4 + lane as u8);
                     }
-                    emitter.later.clear();
-                    emitter.later.extend(shader.frag_depth);
                     emitter.eval_phase(&src_nodes)?;
                     emitter.move_nodes_to_regs(&src_nodes, &dst_regs, 1)?;
                     let prim_len = prim_val.map_or(0, |pv| pv.len.min(4));
@@ -6122,11 +5688,6 @@ fn build_general_stage(
                         let val = shader.outputs.entries[*entry_i]
                             .value
                             .ok_or(error(1, "unassigned fragment output"))?;
-                        emitter.later.clear();
-                        emitter.later.extend(shader.frag_depth.filter(|_| idx == 0));
-                        for &(_, entry) in &targets[idx + 1..] {
-                            emitter.later.extend(lanes(entry));
-                        }
                         emitter.place_outputs_opts(
                             &val.idx[..val.len],
                             true,
@@ -6153,7 +5714,6 @@ fn build_general_stage(
             Ok(())
         })();
         if let Err(err) = emit_res {
-            branched |= emitter.next_label != 0;
             if compact_alu {
                 continue;
             }
@@ -6191,6 +5751,7 @@ fn build_general_stage(
                 wait_7: enc.wait_7,
                 fp16_blend: false,
                 preload_frag_pos: plan.needs_frag_pos,
+                preload_facing: plan.needs_facing,
                 frag_coord_y_slot,
                 vs_wide_regs: false,
                 fs_wide_regs: enc.wide_regs,
@@ -6203,7 +5764,7 @@ fn build_general_stage(
         };
 
         #[cfg(test)]
-        emitter.keep_version();
+        emitter.keep_version(message_preload_2);
         let built = StageBuilt {
             push: emitter.slots,
             push_map: emitter.push_map,
@@ -6214,8 +5775,9 @@ fn build_general_stage(
             quad_helpers: enc.has_quad_helpers,
             wide_regs: enc.wide_regs,
             mrt_reused_lit: emitter.mrt_reused_lit,
+            private_bytes: enc.tls_per_thread,
         };
-        if enc.tls_per_thread != 0 || fallback.is_some() {
+        if spilling == Spilling::Straight && (enc.tls_per_thread != 0 || fallback.is_some()) {
             let traffic = emitter
                 .ops
                 .iter()
@@ -6250,6 +5812,67 @@ fn build_general_stage(
     Err(last_reg_err.unwrap_or_else(|| error(1, "register pressure exceeds 60-register limit")))
 }
 
+/// A way to emit a shader that may need too many registers.
+#[derive(Clone, Copy)]
+struct Attempt {
+    /// Jump over blocks.
+    skips: bool,
+    /// Use all registers, with half as many threads.
+    wide: bool,
+    /// Compute all that a vertex shader stores before it stores anything.
+    joint: bool,
+    /// Take another order of evaluation.
+    compact: bool,
+    spilling: Spilling,
+}
+
+impl Attempt {
+    fn new(skips: bool, wide: bool, spilling: Spilling) -> Self {
+        Self {
+            skips,
+            wide,
+            joint: false,
+            compact: false,
+            spilling,
+        }
+    }
+
+    /// Those for the two halves of a vertex shader.
+    fn of_half() -> impl Iterator<Item = Self> {
+        let first = [(true, false), (true, true), (false, false), (false, true)];
+        Self::before_last(first.map(|(skips, wide)| Self::new(skips, wide, Spilling::Never)))
+    }
+
+    /// Without enough registers in any of the `first` ones, values have to
+    /// leave theirs.
+    fn before_last<const N: usize>(first: [Self; N]) -> impl Iterator<Item = Self> {
+        const ROOMS: [u8; 4] = [8, 18, 30, 42];
+        let all = |wide, rooms: [u8; 4]| {
+            [true, false].into_iter().flat_map(move |skips| {
+                rooms.map(|room| Self::new(skips, wide, Spilling::Always { room }))
+            })
+        };
+        #[cfg(test)]
+        if TIGHT.get() > 0 {
+            let few = all(false, [3, 6, 9, 13]);
+            return few.chain(all(true, ROOMS)).collect::<Vec<_>>().into_iter();
+        }
+        first
+            .into_iter()
+            .chain(all(true, ROOMS))
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+}
+
+/// A vertex shader in two parts.
+struct Halves {
+    /// Where the position shader and the varying shader start.
+    entries: (usize, usize),
+    wide: (bool, bool),
+    private_bytes: u32,
+}
+
 /// Emit split Bifrost v7 IDVS Position + Varying vertex shaders sharing the
 /// unified VS push-uniform layout and attribute slots. Each sub-stage chooses
 /// 32-reg (`wide=false`) when it fits, falling back independently to 64-reg.
@@ -6265,14 +5888,25 @@ fn build_general_idvs(
     vs_attr_hw_slot: &[Option<u8>],
     packed_vs_varyings: &[PackedVarying],
     code: &mut Vec<u8>,
-) -> Option<(usize, usize, bool, bool)> {
+) -> Option<Halves> {
     let start = code.len();
     let n = vertex.nodes.len();
 
     // 1. Position VS (primary): only gl_Position, r58..r59 reserved for IDVS pos addr.
     let (pos_live_base, _, pos_rem_base) = mark_general_live_roots(vertex, true, &[], false);
-    let mut pos_result: Option<(usize, bool)> = None;
-    for try_wide in [false, true] {
+    let mut pos_result: Option<(usize, bool, u32)> = None;
+    let roots = general_roots(vertex, true, &[], false);
+    let demand = skips::Demand::new(vertex, &pos_live_base, &roots, &[]);
+    for attempt in Attempt::of_half() {
+        let Attempt {
+            skips,
+            wide: try_wide,
+            spilling,
+            ..
+        } = attempt;
+        if skips && demand.is_none() {
+            continue;
+        }
         code.truncate(start);
         let mut pos_em = GenEmitter {
             shader: vertex,
@@ -6285,18 +5919,20 @@ fn build_general_idvs(
             ubuf_slots,
             attr_hw_slot: vs_attr_hw_slot.to_vec(),
             var_loc: Vec::new(),
-            var_slot_flat: [false; MAX_GENERAL_FS_VARYINGS],
+            var_slot_flat: [false; MAX_VARYINGS],
             lookup_unit: Vec::new(),
             live_nodes: pos_live_base.clone(),
             rem_uses: pos_rem_base.clone(),
             node_reg: vec![None; n],
             owner: [None; 64],
             spills: None,
+            spilling,
+            now: 0,
             reserved_mask: (1u64 << 58) | (1u64 << 59),
             frag_coord_y_slot: None,
             instance_id_slot,
-            attr_done: [false; 8],
-            var_done: [false; MAX_GENERAL_FS_VARYINGS],
+            attr_done: [false; MAX_ATTRIBUTES],
+            var_done: [false; MAX_VARYINGS],
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
             pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
             loop_done: [false; MAX_GENERAL_LOOPS],
@@ -6307,15 +5943,24 @@ fn build_general_idvs(
             any_tile_load: false,
             tex_skip_mask: 0,
             quad_hint: None,
+            arm_quad: None,
             wide_regs: try_wide,
             compact_alu: false,
             r03_lits: [None; 4],
             mrt_reused_lit: false,
             mat_base_cache: Vec::new(),
-            later: Vec::new(),
-            replaced: vec![false; n],
-            branches: true,
+            demand: demand.as_ref().filter(|_| skips),
+            held: 0,
+            sure: 0,
+            blocks: 0,
+            bound_in: vec![0; n],
+            open_loops: 0,
+            #[cfg(test)]
+            jumps: Vec::new(),
         };
+        if matches!(spilling, Spilling::Always { .. }) {
+            pos_em.start_spilling();
+        }
         let pos = vertex.main;
         if pos_em.place_outputs(&pos.idx[..4], false, 0x1f, 1).is_err() {
             continue;
@@ -6388,12 +6033,12 @@ fn build_general_idvs(
         let pos_entry = code.len();
         if let Some(enc) = sched::encode(&pos_em.ops, false, code).ok().flatten() {
             #[cfg(test)]
-            pos_em.keep_version();
-            pos_result = Some((pos_entry, enc.wide_regs));
+            pos_em.keep_version(0);
+            pos_result = Some((pos_entry, enc.wide_regs, enc.tls_per_thread));
             break;
         }
     }
-    let Some((pos_entry, pos_wide)) = pos_result else {
+    let Some((pos_entry, pos_wide, pos_bytes)) = pos_result else {
         code.truncate(start);
         return None;
     };
@@ -6402,8 +6047,19 @@ fn build_general_idvs(
     let var_start = code.len();
     let (var_live_base, _, var_rem_base) =
         mark_general_live_roots(vertex, false, packed_vs_varyings, false);
-    let mut var_result: Option<(usize, bool)> = None;
-    for try_wide in [false, true] {
+    let mut var_result: Option<(usize, bool, u32)> = None;
+    let roots = general_roots(vertex, false, packed_vs_varyings, false);
+    let demand = skips::Demand::new(vertex, &var_live_base, &roots, &[]);
+    for attempt in Attempt::of_half() {
+        let Attempt {
+            skips,
+            wide: try_wide,
+            spilling,
+            ..
+        } = attempt;
+        if skips && demand.is_none() {
+            continue;
+        }
         code.truncate(var_start);
         let mut var_em = GenEmitter {
             shader: vertex,
@@ -6416,18 +6072,20 @@ fn build_general_idvs(
             ubuf_slots,
             attr_hw_slot: vs_attr_hw_slot.to_vec(),
             var_loc: Vec::new(),
-            var_slot_flat: [false; MAX_GENERAL_FS_VARYINGS],
+            var_slot_flat: [false; MAX_VARYINGS],
             lookup_unit: Vec::new(),
             live_nodes: var_live_base.clone(),
             rem_uses: var_rem_base.clone(),
             node_reg: vec![None; n],
             owner: [None; 64],
             spills: None,
+            spilling,
+            now: 0,
             reserved_mask: 0,
             frag_coord_y_slot: None,
             instance_id_slot,
-            attr_done: [false; 8],
-            var_done: [false; MAX_GENERAL_FS_VARYINGS],
+            attr_done: [false; MAX_ATTRIBUTES],
+            var_done: [false; MAX_VARYINGS],
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
             pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
             loop_done: [false; MAX_GENERAL_LOOPS],
@@ -6438,19 +6096,28 @@ fn build_general_idvs(
             any_tile_load: false,
             tex_skip_mask: 0,
             quad_hint: None,
+            arm_quad: None,
             wide_regs: try_wide,
             compact_alu: false,
             r03_lits: [None; 4],
             mrt_reused_lit: false,
             mat_base_cache: Vec::new(),
-            later: Vec::new(),
-            replaced: vec![false; n],
-            branches: true,
+            demand: demand.as_ref().filter(|_| skips),
+            held: 0,
+            sure: 0,
+            blocks: 0,
+            bound_in: vec![0; n],
+            open_loops: 0,
+            #[cfg(test)]
+            jumps: Vec::new(),
         };
+        if matches!(spilling, Spilling::Always { .. }) {
+            var_em.start_spilling();
+        }
         let mut var_ok = true;
         for (i, pv) in packed_vs_varyings.iter().enumerate() {
             if var_em.place_outputs(&pv.lanes, true, 0x7f, 1).is_err()
-                || var_em.emit(Op::VaryingAddress((i + 1) as u8)).is_err()
+                || var_em.varying_address(i + 1).is_err()
                 || var_em.emit(Op::StoreVarying).is_err()
             {
                 var_ok = false;
@@ -6463,16 +6130,20 @@ fn build_general_idvs(
         let var_entry = code.len();
         if let Some(enc) = sched::encode(&var_em.ops, false, code).ok().flatten() {
             #[cfg(test)]
-            var_em.keep_version();
-            var_result = Some((var_entry, enc.wide_regs));
+            var_em.keep_version(0);
+            var_result = Some((var_entry, enc.wide_regs, enc.tls_per_thread));
             break;
         }
     }
-    let Some((var_entry, var_wide)) = var_result else {
+    let Some((var_entry, var_wide, var_bytes)) = var_result else {
         code.truncate(start);
         return None;
     };
-    Some((pos_entry, var_entry, pos_wide, var_wide))
+    Some(Halves {
+        entries: (pos_entry, var_entry),
+        wide: (pos_wide, var_wide),
+        private_bytes: pos_bytes.max(var_bytes),
+    })
 }
 
 fn detect_position_bounds(
@@ -6488,7 +6159,8 @@ fn detect_position_bounds(
             f.is_finite().then_some(AffineTerm::Const(f))
         }
         Expr::Input(_, slot @ 4..=59) => {
-            for (u_idx, &u) in vertex.general_uniforms.iter().enumerate() {
+            let slot = slot as u8;
+            for (u_idx, u) in vertex.general_uniforms.iter().enumerate() {
                 if let Some(first) = u.push_slot
                     && slot >= first
                     && usize::from(slot - first) < u.width
@@ -6517,11 +6189,11 @@ fn detect_position_bounds(
     };
     let attr_of = |idx: usize| {
         if let Expr::Input(_, slot) = *vertex.nodes.get(idx)?
-            && (ATTRIBUTE_BASE..ATTRIBUTE_BASE + 32).contains(&slot)
+            && (ATTRIBUTE_BASE..ATTRIBUTE_END).contains(&slot)
         {
             let rel = slot - ATTRIBUTE_BASE;
             let k = usize::from(rel / 4);
-            let lane = rel % 4;
+            let lane = (rel % 4) as u8;
             let hw = (*vs_attr_hw_slot.get(k)?)?;
             return Some((hw, lane));
         }
@@ -6550,7 +6222,8 @@ fn detect_affine_pos2d(
                 f.is_finite().then_some(AffineTerm::Const(f))
             }
             Expr::Input(_, slot @ 4..=59) => {
-                for (u_idx, &u) in vertex.general_uniforms.iter().enumerate() {
+                let slot = slot as u8;
+                for (u_idx, u) in vertex.general_uniforms.iter().enumerate() {
                     if let Some(first) = u.push_slot
                         && slot >= first
                         && usize::from(slot - first) < u.width
@@ -6565,11 +6238,11 @@ fn detect_affine_pos2d(
         },
         |idx| {
             if let Expr::Input(_, slot) = *vertex.nodes.get(idx)?
-                && (ATTRIBUTE_BASE..ATTRIBUTE_BASE + 32).contains(&slot)
+                && (ATTRIBUTE_BASE..ATTRIBUTE_END).contains(&slot)
             {
                 let rel = slot - ATTRIBUTE_BASE;
                 let k = usize::from(rel / 4);
-                let lane = rel % 4;
+                let lane = (rel % 4) as u8;
                 let hw = (*vs_attr_hw_slot.get(k)?)?;
                 return Some((hw, lane));
             }
@@ -6605,7 +6278,7 @@ fn guard_expression(nodes: &[Expr], a: usize, b: usize) -> Option<(u8, GuardInpu
         }
         _ => return None,
     };
-    Some((slot, input, literal, left))
+    Some((slot as u8, input, literal, left))
 }
 
 fn zero_bias_guard(slot: u8, word: u16) -> UniformGuard {
@@ -6653,17 +6326,14 @@ fn detect_uniform_guards(
     fs_plan: &StageUniformPlan,
 ) -> Vec<super::UniformGuard> {
     let n = fragment.nodes.len();
-    let mut lks = vec![0u64; n];
+    let mut lks: Vec<Lookups> = vec![0; n];
     let mut has_dyn = vec![false; n];
     for (i, &e) in fragment.nodes.iter().enumerate() {
-        let mut m = 0u64;
+        let mut m = 0;
         let mut d = false;
         match e {
             Expr::Input(_, slot) if (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot) => {
-                let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
-                if k < 64 {
-                    m |= 1u64 << k;
-                }
+                m |= 1 << (usize::from(slot - GENERAL_LOOKUP_BASE) / 4);
             }
             Expr::UniformLoad {
                 dynamic_index: Some(_),
@@ -6681,7 +6351,7 @@ fn detect_uniform_guards(
         has_dyn[i] = d;
     }
     let word_of_slot = |slot: u8| -> Option<u16> {
-        for (u_idx, &u) in fragment.general_uniforms.iter().enumerate() {
+        for (u_idx, u) in fragment.general_uniforms.iter().enumerate() {
             if let Some(first) = u.push_slot
                 && slot >= first
                 && usize::from(slot - first) < u.width
@@ -6811,9 +6481,9 @@ fn detect_uniform_guards(
         && let lookups::LookupKind::Bias { bias } = lk.kind
         && let Expr::Input(Type::F32, slot @ 4..=59) = fragment.nodes[bias]
         && fs_live[bias]
-        && let Some(word) = word_of_slot(slot)
+        && let Some(word) = word_of_slot(slot as u8)
     {
-        let guard = zero_bias_guard(slot, word);
+        let guard = zero_bias_guard(slot as u8, word);
         if !guards.contains(&guard) {
             guards.push(guard);
         }
@@ -6854,7 +6524,7 @@ fn detect_spec_uniform(
         return None;
     }
     let mut cands: Vec<(usize, Option<u8>, bool)> = Vec::new();
-    for (u_idx, &u) in stage.general_uniforms.iter().enumerate() {
+    for (u_idx, u) in stage.general_uniforms.iter().enumerate() {
         if u.width == 1
             && u.array_len == 1
             && matches!(u.class, Class::Uint | Class::Sint)
@@ -6872,7 +6542,7 @@ fn detect_spec_uniform(
         match e {
             Expr::Literal(..) => {}
             Expr::Input(_, slot @ 4..=59) => {
-                if let Some(k) = cands.iter().position(|&(_, ps, _)| ps == Some(slot)) {
+                if let Some(k) = cands.iter().position(|&(_, ps, _)| ps == Some(slot as u8)) {
                     pure[i] = 1u16 << k;
                 } else {
                     tainted[i] = true;
@@ -6967,7 +6637,7 @@ pub(super) fn link_general(
     let vertex = if is_vs_specialized && let Some(ref mut vs_mut) = opt_vs {
         let mut sub_any = false;
         for &(u_idx, unsigned, bits) in vs_const_specs {
-            if let Some(u) = vs_mut.general_uniforms.get(usize::from(u_idx)).copied() {
+            if let Some(u) = vs_mut.general_uniforms.get(usize::from(u_idx)).cloned() {
                 let lit = Expr::Literal(
                     if unsigned {
                         crate::Type::U32
@@ -6978,7 +6648,7 @@ pub(super) fn link_general(
                 );
                 for node in &mut vs_mut.nodes {
                     match *node {
-                        Expr::Input(_, slot) if u.push_slot == Some(slot) => {
+                        Expr::Input(_, slot) if u.push_slot == u8::try_from(slot).ok() => {
                             *node = lit;
                             sub_any = true;
                         }
@@ -7013,7 +6683,7 @@ pub(super) fn link_general(
     let fragment = if is_specialized && let Some(ref mut fs_mut) = opt_fs {
         let mut sub_any = false;
         for &(u_idx, unsigned, bits) in fs_const_specs {
-            if let Some(u) = fs_mut.general_uniforms.get(usize::from(u_idx)).copied() {
+            if let Some(u) = fs_mut.general_uniforms.get(usize::from(u_idx)).cloned() {
                 let lit = Expr::Literal(
                     if unsigned {
                         crate::Type::U32
@@ -7024,7 +6694,7 @@ pub(super) fn link_general(
                 );
                 for node in &mut fs_mut.nodes {
                     match *node {
-                        Expr::Input(_, slot) if u.push_slot == Some(slot) => {
+                        Expr::Input(_, slot) if u.push_slot == u8::try_from(slot).ok() => {
                             *node = lit;
                             sub_any = true;
                         }
@@ -7074,7 +6744,7 @@ pub(super) fn link_general(
                 && let Expr::Input(Type::F32, slot @ 4..=59) = fs_mut.nodes[bias]
                 && guard_specs
                     .iter()
-                    .any(|&(g, taken)| taken && g == zero_bias_guard(slot, g.word))
+                    .any(|&(g, taken)| taken && g == zero_bias_guard(slot as u8, g.word))
             {
                 lk.kind = lookups::LookupKind::Sample2D;
                 sub_any = true;
@@ -7084,7 +6754,7 @@ pub(super) fn link_general(
             && g.input == GuardInput::UnitScale
         {
             for e in &mut fs_mut.nodes {
-                if *e == Expr::Input(Type::F32, g.slot) {
+                if *e == Expr::Input(Type::F32, g.slot.into()) {
                     *e = Expr::Literal(Type::F32, 1.0f32.to_bits());
                     sub_any = true;
                 }
@@ -7111,6 +6781,12 @@ pub(super) fn link_general(
             && (fu.width != vu.width || fu.array_len != vu.array_len)
         {
             return Err(error(fu.line, "uniform type differs between stages"));
+        }
+    }
+
+    for fu in &fragment.general_uniforms {
+        if vertex.general_samplers.iter().any(|(n, _)| *n == fu.name) {
+            return Err(error(fu.line, "sampler/uniform name collision"));
         }
     }
 
@@ -7146,14 +6822,12 @@ pub(super) fn link_general(
             continue;
         }
         if let Expr::Input(_, slot) = e {
-            if (GENERAL_VARYING_BASE..GENERAL_VARYING_BASE + (MAX_GENERAL_FS_VARYINGS as u8) * 4)
-                .contains(&slot)
-            {
+            if (GENERAL_VARYING_BASE..GENERAL_LOOKUP_BASE).contains(&slot) {
                 let k = usize::from(slot - GENERAL_VARYING_BASE) / 4;
                 if k < fs_var_live.len() {
                     fs_var_live[k] = true;
                 }
-            } else if (POINT_INPUT..POINT_INPUT + 2).contains(&slot) {
+            } else if (GENERAL_POINT_COORD..GENERAL_POINT_COORD + 2).contains(&slot) {
                 fs_point_coord = true;
             }
         }
@@ -7163,29 +6837,33 @@ pub(super) fn link_general(
     // interpolation into shared 4-lane hardware slots (e.g. vec3 + float -> 1 vec4).
     let mut fs_var_loc: Vec<Option<(u8, u8)>> = vec![None; fragment.general_varyings_in.len()];
     let mut packed_vs_varyings: Vec<PackedVarying> = Vec::new();
-    let mut fs_var_slot_flat = [false; MAX_GENERAL_FS_VARYINGS];
+    let mut fs_var_slot_flat = [false; MAX_VARYINGS];
     let mut first_varying_name: Option<String> = None;
-    let mut flat_mask: u8 = 0;
-    for (k, &(decl, cls)) in fragment.general_varyings_in.iter().enumerate() {
+    let mut flat_mask: u16 = 0;
+    for (k, input) in fragment.general_varyings_in.iter().enumerate() {
         if !fs_var_live[k] {
             continue;
         }
-        let Some((vs_decl, vs_cls, vs_val)) = vertex
-            .general_varyings_out
-            .iter()
-            .find(|(d, _, _)| d.name == decl.name)
-        else {
+        let decl = input.decl;
+        let mut outputs = vertex.general_varyings_out.iter();
+        let same = |v: &&Varying<'_>| match (v.location, input.location) {
+            (Some(a), Some(b)) => a == b,
+            _ => (v.decl.name, v.block, v.part) == (decl.name, input.block, input.part),
+        };
+        let Some(output) = outputs.find(same) else {
             return Err(error(decl.line, "fragment varying has no vertex producer"));
         };
-        if vs_decl.width != decl.width
-            || *vs_cls != cls
+        if output.decl.width != decl.width
+            || output.class != input.class
             || !decl
                 .interpolation
-                .matches(vs_decl.interpolation, vertex.language)
+                .matches(output.decl.interpolation, vertex.language)
         {
             return Err(error(decl.line, "varying type or interpolation mismatch"));
         }
-        let val = vs_val.ok_or(error(decl.line, "vertex varying was never assigned"))?;
+        let val = output
+            .value
+            .ok_or(error(decl.line, "vertex varying was never assigned"))?;
         if first_varying_name.is_none() {
             first_varying_name = Some(owned(decl.name)?);
         }
@@ -7199,8 +6877,8 @@ pub(super) fn link_general(
             fs_var_loc[k] = Some((slot_idx as u8, lane_off));
         } else {
             let hw_slot = packed_vs_varyings.len() as u8;
-            if usize::from(hw_slot) >= MAX_GENERAL_FS_VARYINGS {
-                return Err(error(decl.line, "more than 5 active varyings unsupported"));
+            if usize::from(hw_slot) >= MAX_VARYINGS {
+                return Err(error(decl.line, "too many varyings"));
             }
             if decl.interpolation == Interpolation::Flat {
                 flat_mask |= 1 << hw_slot;
@@ -7214,40 +6892,24 @@ pub(super) fn link_general(
         }
     }
 
-    // Compact live samplers (0..=4) in declaration order.
-    let mut used_sampler = vec![false; fragment.general_samplers.len()];
-    for (k, &active) in fs_live_lookups.iter().enumerate() {
-        if active {
-            used_sampler[usize::from(fragment.lookups[k].unit)] = true;
-        }
-    }
-    let mut samplers: Vec<String> = Vec::new();
-    let mut sampler_kinds: Vec<SamplerKind> = Vec::new();
-    let mut sampler_remap = vec![None; fragment.general_samplers.len()];
-    for (i, &(name, kind)) in fragment.general_samplers.iter().enumerate() {
-        if used_sampler[i] {
-            sampler_remap[i] = Some(samplers.len() as u8);
-            samplers.push(owned(name)?);
-            sampler_kinds.push(kind);
-        }
-    }
-    let mut lookup_unit = vec![None; fragment.lookups.len()];
-    for (k, &active) in fs_live_lookups.iter().enumerate() {
-        if active {
-            lookup_unit[k] = sampler_remap[usize::from(fragment.lookups[k].unit)];
-        }
-    }
-
-    // 4. Vertex liveness -> compact live attributes (1..=8).
-    let (vs_live, _, vs_rem_uses) =
+    // 4. Vertex liveness -> compact live attributes.
+    let (vs_live, vs_live_lookups, vs_rem_uses) =
         mark_general_live_roots(vertex, true, &packed_vs_varyings, true);
+    let mut samplers = Samplers::default();
+    let lookup_unit = samplers.add(fragment, &fs_live_lookups)?;
+    let vs_lookup_unit = samplers.add(vertex, &vs_live_lookups)?;
+    let vertex_samples = vs_live_lookups.contains(&true);
+    let Samplers {
+        names: samplers,
+        kinds: sampler_kinds,
+    } = samplers;
     let mut vs_attr_live = vec![false; vertex.general_attrs.len()];
     for (i, &e) in vertex.nodes.iter().enumerate() {
         if !vs_live[i] {
             continue;
         }
         if let Expr::Input(_, slot) = e
-            && (ATTRIBUTE_BASE..ATTRIBUTE_BASE + 32).contains(&slot)
+            && (ATTRIBUTE_BASE..ATTRIBUTE_END).contains(&slot)
         {
             let k = usize::from(slot - ATTRIBUTE_BASE) / 4;
             if k < vs_attr_live.len() {
@@ -7259,20 +6921,31 @@ pub(super) fn link_general(
         vs_attr_live[0] = true;
     }
     let mut vs_attr_hw_slot = vec![None; vertex.general_attrs.len()];
-    let mut general_attributes: Vec<(String, Option<u8>, u8)> = Vec::new();
-    for (k, &(decl, loc)) in vertex.general_attrs.iter().enumerate() {
+    let mut general_attributes: Vec<super::Attribute> = Vec::new();
+    let mut integer_inputs = super::Integers::default();
+    for (k, attribute) in vertex.general_attrs.iter().enumerate() {
+        let decl = attribute.decl;
         if !vs_attr_live[k] {
             continue;
         }
         let hw = general_attributes.len() as u8;
-        if hw >= 8 {
-            return Err(error(
-                decl.line,
-                "more than 8 live vertex attributes unsupported",
-            ));
+        if usize::from(hw) >= MAX_ATTRIBUTES {
+            return Err(error(decl.line, "too many vertex attributes"));
         }
         vs_attr_hw_slot[k] = Some(hw);
-        general_attributes.push((owned(decl.name)?, loc, decl.width as u8));
+        match attribute.sign() {
+            Some(true) => integer_inputs.signed |= 1 << hw,
+            Some(false) => integer_inputs.unsigned |= 1 << hw,
+            None => {}
+        }
+        general_attributes.push(super::Attribute {
+            name: owned(decl.name)?,
+            location: attribute.location,
+            components: decl.width as u8,
+            column: attribute.part,
+            columns: attribute.columns,
+            scalar: scalar_of(attribute.class, decl.line)?,
+        });
     }
 
     // 5. Allocate default uniforms first, then link std140 UBO blocks at 16-byte boundary.
@@ -7302,8 +6975,8 @@ pub(super) fn link_general(
     } else {
         blocks::Interface::default()
     };
-    let mut vs_ubo_linked_word = vec![0u16; vertex.general_ubo_members.len()];
-    let mut fs_ubo_linked_word = vec![0u16; fragment.general_ubo_members.len()];
+    let mut vs_ubo_linked_word = vec![0u16; vertex.general_ubo_slices.len()];
+    let mut fs_ubo_linked_word = vec![0u16; fragment.general_ubo_slices.len()];
     if !blocks.blocks.is_empty() {
         let mut block_active = vec![(false, false); blocks.blocks.len()];
         let find_linked_block =
@@ -7316,7 +6989,7 @@ pub(super) fn link_general(
                 && let Expr::UniformLoad { base_word, .. } = e
                 && base_word >= GENERAL_UBO_TAG
             {
-                let m = &vertex.general_ubo_members[usize::from(base_word - GENERAL_UBO_TAG)];
+                let m = &vertex.general_ubo_slices[usize::from(base_word - GENERAL_UBO_TAG)];
                 if let Some(bi) = find_linked_block(&blocks.blocks, vertex, m.block) {
                     block_active[bi].0 = true;
                 }
@@ -7327,7 +7000,7 @@ pub(super) fn link_general(
                 && let Expr::UniformLoad { base_word, .. } = e
                 && base_word >= GENERAL_UBO_TAG
             {
-                let m = &fragment.general_ubo_members[usize::from(base_word - GENERAL_UBO_TAG)];
+                let m = &fragment.general_ubo_slices[usize::from(base_word - GENERAL_UBO_TAG)];
                 if let Some(bi) = find_linked_block(&blocks.blocks, fragment, m.block) {
                     block_active[bi].1 = true;
                 }
@@ -7343,18 +7016,18 @@ pub(super) fn link_general(
             if words > usize::from(u16::MAX) {
                 return Err(error(1, "linked uniform buffer word limit"));
             }
-            for (m_idx, m) in vertex.general_ubo_members.iter().enumerate() {
+            for (m_idx, m) in vertex.general_ubo_slices.iter().enumerate() {
                 if let Some(bi) = find_linked_block(&blocks.blocks, vertex, m.block)
                     && let Some(start) = block_starts[bi]
                 {
-                    vs_ubo_linked_word[m_idx] = (ubo_base_word as u16) + start + m.word_offset;
+                    vs_ubo_linked_word[m_idx] = (ubo_base_word as u16) + start + m.word;
                 }
             }
-            for (m_idx, m) in fragment.general_ubo_members.iter().enumerate() {
+            for (m_idx, m) in fragment.general_ubo_slices.iter().enumerate() {
                 if let Some(bi) = find_linked_block(&blocks.blocks, fragment, m.block)
                     && let Some(start) = block_starts[bi]
                 {
-                    fs_ubo_linked_word[m_idx] = (ubo_base_word as u16) + start + m.word_offset;
+                    fs_ubo_linked_word[m_idx] = (ubo_base_word as u16) + start + m.word;
                 }
             }
         }
@@ -7394,8 +7067,10 @@ pub(super) fn link_general(
     let (linear_pos3d, tile_position) =
         detect_position_bounds(vertex, &vs_plan, &vs_attr_hw_slot, affine_pos2d.is_some());
     // 6. Emit VS and FS machine code.
-    let want_idvs_meta =
-        vertex.fast_opt && !packed_vs_varyings.is_empty() && vertex.point_size.is_none();
+    let want_idvs_meta = vertex.fast_opt
+        && !packed_vs_varyings.is_empty()
+        && vertex.point_size.is_none()
+        && !vertex_samples;
     let idvs_uni_words = if want_idvs_meta {
         vs_plan.uniform_linked_word.clone()
     } else {
@@ -7412,9 +7087,9 @@ pub(super) fn link_general(
         vs_ubo_linked_word,
         &packed_vs_varyings,
         &[],
-        [false; MAX_GENERAL_FS_VARYINGS],
+        [false; MAX_VARYINGS],
         &vs_attr_hw_slot,
-        &[],
+        &vs_lookup_unit,
         vs_live,
         vs_rem_uses,
         colors,
@@ -7436,7 +7111,9 @@ pub(super) fn link_general(
         colors,
         &mut code,
     )?;
-    fs_built.fragment_config.vs_wide_regs = vs_built.wide_regs;
+    let fragment_config = &mut fs_built.fragment_config;
+    fragment_config.vs_wide_regs = vs_built.wide_regs;
+    fragment_config.tls_per_thread = vs_built.private_bytes.max(fragment_config.tls_per_thread);
 
     let (idvs_entries, idvs_wide) = if want_idvs_meta {
         let ubuf_slots = vs_built
@@ -7467,7 +7144,11 @@ pub(super) fn link_general(
             &packed_vs_varyings,
             &mut code,
         ) {
-            Some((pos, var, pw, vw)) => (Some((pos, var)), (pw, vw)),
+            Some(halves) => {
+                let bytes = &mut fs_built.fragment_config.tls_per_thread;
+                *bytes = halves.private_bytes.max(*bytes);
+                (Some(halves.entries), halves.wide)
+            }
             None => (None, (false, false)),
         }
     } else {
@@ -7476,7 +7157,7 @@ pub(super) fn link_general(
 
     let (first_attr_name, first_attr_width) = general_attributes
         .first()
-        .map(|(n, _, w)| (n.clone(), *w))
+        .map(|a| (a.name.clone(), a.components))
         .ok_or(error(1, "missing vertex attribute"))?;
     let sampler0 = samplers.first().cloned();
     let sampler1 = samplers.get(1).cloned();
@@ -7502,6 +7183,7 @@ pub(super) fn link_general(
         attribute_active: true,
         attributes: Vec::new(),
         general_attributes,
+        integer_inputs,
         general_streams,
         samplers,
         sampler_kinds,
@@ -7546,6 +7228,7 @@ pub(super) fn link_general(
         vs_spec_uniform: vs_spec_cand.filter(|_| vs_built.wide_regs || fragment_entry >= 2048),
         fs_spec_uniform: fs_spec_cand.filter(|_| fs_built.wide_regs || fs_code_len >= 768),
         mrt_preserves_regs: fs_built.mrt_reused_lit,
+        vertex_samples,
         push_flags,
         id: next_program_id(),
     })

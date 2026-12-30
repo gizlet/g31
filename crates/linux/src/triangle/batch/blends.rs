@@ -121,6 +121,19 @@ impl Key {
     }
 }
 
+/// The shader that does `color` for a target, and its identity.
+pub(super) fn compile(
+    slot: usize,
+    color: ColorState,
+    state: &RasterState,
+    mode: SampleMode,
+) -> io::Result<(u64, std::sync::Arc<[u8]>)> {
+    if slot == 0 && mode == SampleMode::Single {
+        return compile_single_slot0(color);
+    }
+    Key::new(slot, color, state, mode).compile_with_id()
+}
+
 pub(super) fn compile_single_slot0(color: ColorState) -> io::Result<(u64, std::sync::Arc<[u8]>)> {
     type TlsSlot = Option<(ColorState, u64, std::sync::Arc<[u8]>)>;
     std::thread_local! {

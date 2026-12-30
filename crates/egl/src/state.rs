@@ -251,8 +251,6 @@ pub struct Context {
     pub color: [u8; 4],
     pub error: u32,
     pub lost: bool,
-    // Retain the color-only pass kind across recoverable admission errors.
-    pub(super) indirect_pending: bool,
     // A TLS owner can exit without unbinding. Only this exact draw
     // surface can then be reattached to retire its outstanding batch.
     poll_draw: Option<Weak<Mutex<Surface>>>,
@@ -299,7 +297,7 @@ impl Context {
     // Unlike submit(), this path never drains compute or waits on an
     // imported dependency. Polling a raster generation is not a release
     // of later EGL fence commands, even when this one batch is complete.
-    pub(super) fn poll_raster(&mut self, issue: impl FnOnce(bool) -> Result<i32>) -> Result<()> {
+    pub(super) fn poll_raster(&mut self, issue: impl FnOnce() -> Result<i32>) -> Result<()> {
         if self.lost {
             return Err(CONTEXT_LOST);
         }
@@ -314,12 +312,8 @@ impl Context {
             }
         }
         self.dependencies.clear();
-        match issue(self.indirect_pending) {
-            Ok(g31_abi::OCCLUSION_PENDING | g31_abi::OCCLUSION_RETRY) => Ok(()),
-            Ok(0) => {
-                self.indirect_pending = false;
-                Ok(())
-            }
+        match issue() {
+            Ok(0 | g31_abi::OCCLUSION_PENDING | g31_abi::OCCLUSION_RETRY) => Ok(()),
             Ok(error) => self.framebuffer_result(error),
             Err(e) => {
                 if e == CONTEXT_LOST {
@@ -331,7 +325,7 @@ impl Context {
     }
 
     // The optional callback owns only user framebuffer transitions.
-    // Marker, dependency and indirect paths go through submit unchanged.
+    // Marker and dependency paths go through submit unchanged.
     pub(super) fn switch_fbo(&mut self, target: u32, name: u32) -> Option<Result<()>> {
         self.switch_with(|context| {
             let switch = g31_abi::FrameHandoff::resident()?;
@@ -344,7 +338,6 @@ impl Context {
         bind: impl FnOnce(&Self) -> Option<i32>,
     ) -> Option<Result<()>> {
         if self.lost
-            || self.indirect_pending
             || self.poll_draw.is_some()
             || !self.dependencies.is_empty()
             || !self.markers.is_empty()
@@ -403,15 +396,6 @@ struct Current {
     draw: Option<Arc<Mutex<Surface>>>,
     read: Option<Arc<Mutex<Surface>>>,
 }
-// A weak token keeps the identity stable without making a detached
-// context look busy. Different contexts share the same resident GL API.
-pub(super) fn draw_owner() -> Option<Weak<Mutex<Context>>> {
-    CURRENT.with_borrow(|slot| {
-        let owner = &slot.as_ref()?.context;
-        let context = lock(owner);
-        (context.gl().is_some() && !context.stale()).then(|| Arc::downgrade(owner))
-    })
-}
 thread_local! {
     static CURRENT:RefCell<Option<Current>>=const{RefCell::new(None)};
     static FAST_DRAW: std::cell::Cell<Option<(unsafe extern "C" fn(P) -> bool, P)>> =
@@ -426,7 +410,7 @@ pub(super) fn fast_draw_ready() -> bool {
     if let Some((is_curr, handle)) = FAST_DRAW.get() {
         // SAFETY: `FAST_DRAW` is armed only while `CURRENT` pins the context
         // owning `handle` and resident `table`, and cleared on every context
-        // switch, unbind, loss, sync dependency, or indirect pending mark.
+        // switch, unbind, loss or sync dependency.
         if unsafe { is_curr(handle) } {
             return true;
         }
@@ -452,6 +436,12 @@ pub fn bound(display: P) -> Result<Arc<Mutex<Context>>> {
         }
         Ok(current.context.clone())
     })
+}
+/// The context of this thread and its display.
+pub(super) fn current_binding() -> Result<(P, Arc<Mutex<Context>>)> {
+    let display = CURRENT.with_borrow(|slot| slot.as_ref().map(|c| c.display));
+    let display = std::ptr::with_exposed_provenance_mut(display.ok_or(BAD_MATCH)?);
+    Ok((display, bound(display)?))
 }
 pub fn before_gpu() -> Result<()> {
     CURRENT.with_borrow(|slot| {
@@ -515,7 +505,6 @@ pub(super) fn blit(request: g31_abi::blit::Request) {
             && {
                 let context = lock(&current.context);
                 !context.lost
-                    && !context.indirect_pending
                     && context.poll_draw.is_none()
                     && context.dependencies.is_empty()
                     && context.markers.is_empty()
@@ -571,14 +560,14 @@ fn poll_query_using(query: &'static g31_abi::GlOcclusion) -> Result<()> {
             return Err(BAD_CONTEXT);
         }
         let mut submitted = None;
-        context.poll_raster(|color_only| {
+        context.poll_raster(|| {
             if (frames(&query.base).bound)(false) {
                 // SAFETY: the bound FBO supplies all its own attachments.
                 Ok(unsafe { (query.poll)(null_mut(), null_mut(), 0, 0, 0, 0, null_mut(), false) })
             } else {
                 match draw.ok_or(BAD_SURFACE)?.try_lock() {
                     Ok(mut target) => {
-                        let rc = target.poll_query(query, color_only)?;
+                        let rc = target.poll_query(query)?;
                         submitted = Some(rc);
                         Ok(rc)
                     }
@@ -612,24 +601,21 @@ enum SubmitMode {
 }
 
 pub fn flush_current() -> Result<()> {
-    submit(SubmitMode::Flush, false)
+    submit(SubmitMode::Flush)
 }
 pub fn async_flush_current() -> Result<()> {
-    submit(SubmitMode::AsyncFlush, false)
+    submit(SubmitMode::AsyncFlush)
 }
 pub fn finish_current() -> Result<()> {
-    submit(SubmitMode::Finish, false)
+    submit(SubmitMode::Finish)
 }
 pub fn compute_current() -> Result<()> {
-    submit(SubmitMode::Compute, false)
+    submit(SubmitMode::Compute)
 }
 fn swap_current() -> Result<()> {
-    submit(SubmitMode::AsyncSwap, false)
+    submit(SubmitMode::AsyncSwap)
 }
-pub(super) fn flush_indirect_current() -> Result<()> {
-    submit(SubmitMode::Flush, true)
-}
-fn submit(mode: SubmitMode, indirect: bool) -> Result<()> {
+fn submit(mode: SubmitMode) -> Result<()> {
     before_gpu()?;
     CURRENT.with_borrow(|slot| {
         let Some(current) = slot else { return Ok(()) };
@@ -640,17 +626,14 @@ fn submit(mode: SubmitMode, indirect: bool) -> Result<()> {
         if context.stale() {
             return Ok(());
         }
-        let pending = (table.pending)();
-        if indirect && pending {
-            context.indirect_pending = true;
-            invalidate_fast_draw();
+        if mode == SubmitMode::AsyncSwap {
+            context.switch_fbo(g31_abi::FRAME_END, 0);
         }
+        let pending = (table.pending)();
         let fbo = frames(table);
         let fbo_bound = (fbo.bound)(false);
         if !cfg!(any(test, debug_assertions))
             && matches!(mode, SubmitMode::AsyncFlush | SubmitMode::AsyncSwap)
-            && !indirect
-            && !context.indirect_pending
             && !context.markers.has_blocking()
             && (fbo_bound
                 || mode == SubmitMode::AsyncSwap
@@ -679,11 +662,10 @@ fn submit(mode: SubmitMode, indirect: bool) -> Result<()> {
             )
             && fbo_bound
             && pending
-            && !indirect
             && let Some(result) = context.switch_fbo(g31_abi::FRAME_FLUSH_ASYNC, 0)
         {
             result?;
-            // The switch admitted no markers, indirect state or imported
+            // The switch admitted no markers or imported
             // dependencies, and left no recorded work on the bound FBO.
             // A dispatch is submitted after the queued pass; it need not
             // wait for that pass on the CPU.
@@ -695,7 +677,6 @@ fn submit(mode: SubmitMode, indirect: bool) -> Result<()> {
         let defer_swap = !cfg!(any(test, debug_assertions))
             && matches!(mode, SubmitMode::AsyncSwap | SubmitMode::AsyncFlush)
             && !fbo_bound
-            && !context.indirect_pending
             && !has_blocking_markers
             && (mode == SubmitMode::AsyncSwap
                 || current.draw.as_ref().is_some_and(|s| lock(s).is_native()));
@@ -713,7 +694,7 @@ fn submit(mode: SubmitMode, indirect: bool) -> Result<()> {
         if fbo_bound {
             context.framebuffer_result((fbo.flush)())?;
         } else if let Some(target) = &current.draw {
-            if let Err(e) = lock(target).flush(table, context.indirect_pending) {
+            if let Err(e) = lock(target).flush(table) {
                 if e == CONTEXT_LOST {
                     context.lose();
                 }
@@ -731,7 +712,6 @@ fn submit(mode: SubmitMode, indirect: bool) -> Result<()> {
             // A remaining default pass still requires a draw surface.
             return Err(BAD_SURFACE);
         }
-        context.indirect_pending = false;
         context.markers.settle(Ok(()));
         Ok(())
     })
@@ -899,7 +879,7 @@ pub fn current<T>(
 }
 
 #[cfg(test)]
-mod indirect;
+mod submission;
 #[cfg(test)]
 mod tests {
     use super::*;

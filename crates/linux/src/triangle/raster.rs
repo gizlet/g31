@@ -15,7 +15,7 @@ mod upload;
 mod utiled;
 pub use mips::{LinearMip, validate_mips};
 pub use upload::{BlockSupport, texture_bytes};
-pub use utiled::{afbc_texture_bytes, utiled_texture_bytes};
+pub use utiled::{Packing, afbc_texture_bytes, utiled_texture_bytes};
 
 #[derive(Clone, Debug)]
 pub struct SampledImage {
@@ -65,6 +65,14 @@ impl SampledImage {
         }
     }
 
+    /// Whether `resample` can look at the texels through this sampler.
+    pub fn serves(&self, sampler: Sampler) -> bool {
+        match self.info.source {
+            TextureSource::UTiled(_, packing) => packing.serves(sampler),
+            _ => true,
+        }
+    }
+
     pub(super) fn views(&self) -> impl Iterator<Item = &SampledImage> {
         std::iter::successors(Some(self), |cur| cur.second.as_deref())
     }
@@ -80,7 +88,7 @@ impl SampledImage {
                 && self.info.external(0).is_none()
                 && !matches!(
                     self.info.source,
-                    TextureSource::UTiled(_) | TextureSource::Afbc(_)
+                    TextureSource::UTiled(..) | TextureSource::Afbc(_)
                 )
             {
                 let dev_id = device.id();
@@ -99,7 +107,7 @@ impl SampledImage {
         }
         let count = self.view_count();
         if count > g31_bifrost::texture::pair::MAX_MULTI_SAMPLERS {
-            return Err(invalid("more than 8 sampled textures per draw"));
+            return Err(invalid("too many sampled textures in one draw"));
         }
         for view in self.views() {
             if view.attachment_load || !pair::ordinary(view.info) {
@@ -112,7 +120,7 @@ impl SampledImage {
     fn validate_view(&self, device: &Device) -> io::Result<()> {
         if matches!(
             self.info.source,
-            TextureSource::UTiled(_) | TextureSource::Afbc(_)
+            TextureSource::UTiled(..) | TextureSource::Afbc(_)
         ) && (self.attachment_load
             || self.buffer.is_imported()
             || self.source.as_ref().is_some_and(Buffer::is_imported))
@@ -490,8 +498,8 @@ pub(super) enum TextureSource {
     Array(Option<Mapping>, Format, u16),
     /// Linear volume. A single surface describes all Z slices at level zero.
     Volume(Option<Mapping>, Format, u16),
-    /// Private RGBA8 mip chain. A separate descriptor holds the original mapping.
-    UTiled(Option<Mapping>),
+    /// Private mip chain. A separate descriptor holds the original mapping.
+    UTiled(Option<Mapping>, Packing),
     /// Private AFBC Tiled (YTR) RGBA8 mip chain starting at `UTILED_PIXELS`.
     Afbc(Option<Mapping>),
     Mips(Mapping, Format, [LinearMip; MAX_MIPS]),
@@ -578,7 +586,8 @@ impl TextureInfo {
             | TextureSource::Array(_, format, _)
             | TextureSource::Volume(_, format, _)
             | TextureSource::Mips(_, format, _) => format,
-            TextureSource::UTiled(_) | TextureSource::Afbc(_) => Format::Rgba8,
+            TextureSource::UTiled(_, packing) => packing.format,
+            TextureSource::Afbc(_) => Format::Rgba8,
             TextureSource::Plane(p) => p.format,
             TextureSource::Texels(..) => {
                 return Err(invalid(
@@ -596,7 +605,7 @@ impl TextureInfo {
             | TextureSource::Texels(m, ..) => Some(m),
             TextureSource::Array(m, _, _)
             | TextureSource::Volume(m, _, _)
-            | TextureSource::UTiled(m)
+            | TextureSource::UTiled(m, _)
             | TextureSource::Afbc(m) => m,
             TextureSource::Inline(_) => None,
         }
@@ -627,7 +636,9 @@ impl TextureInfo {
             TextureSource::Volume(None, format, depth) => {
                 TextureSource::Volume(Some(self.mapping), format, depth)
             }
-            TextureSource::UTiled(None) => TextureSource::UTiled(Some(self.mapping)),
+            TextureSource::UTiled(None, packing) => {
+                TextureSource::UTiled(Some(self.mapping), packing)
+            }
             TextureSource::Afbc(None) => TextureSource::Afbc(Some(self.mapping)),
             source => source,
         };
@@ -687,8 +698,8 @@ impl TextureInfo {
             } else {
                 (p.stride, u64::from(p.stride) * u64::from(self.size[1]))
             }
-        } else if matches!(self.source, TextureSource::UTiled(_)) {
-            let l = utiled::level(self.size, mip)?;
+        } else if let TextureSource::UTiled(_, packing) = self.source {
+            let l = utiled::level(self.size, mip, packing)?;
             (l.pitch * 16, u64::from(l.bytes))
         } else if let Some(level) = self.external(mip) {
             let span = level.range(self.size, mip, self.format()?)?;
@@ -718,7 +729,10 @@ impl TextureInfo {
         let count = usize::from(self.levels);
         let layers = self.layers();
         let format = self.format()?;
-        let tiled = matches!(self.source, TextureSource::UTiled(_));
+        let tiled = match self.source {
+            TextureSource::UTiled(_, packing) => Some(packing),
+            _ => None,
+        };
         let afbc = matches!(self.source, TextureSource::Afbc(_));
         let allocation =
             if let TextureSource::Array(_, _, n) | TextureSource::Volume(_, _, n) = self.source {
@@ -738,11 +752,11 @@ impl TextureInfo {
                             .ok_or_else(|| invalid("array storage overflow"))?,
                     )
                     .ok_or_else(|| invalid("array storage overflow"))?
-            } else if tiled {
-                if self.clamped {
+            } else if let Some(packing) = tiled {
+                if self.clamped || !packing.serves(self.sampler) {
                     return Err(invalid("invalid tiled upload interpretation"));
                 }
-                utiled_texture_bytes(self.size, count)?
+                utiled_texture_bytes(self.size, count, packing)?
             } else if afbc {
                 if self.clamped {
                     return Err(invalid("invalid AFBC upload interpretation"));
@@ -868,7 +882,7 @@ impl TextureInfo {
             }
             let mut offset = if afbc {
                 sampled::AFBC_PIXELS as u64
-            } else if tiled {
+            } else if tiled.is_some() {
                 sampled::UTILED_PIXELS as u64
             } else {
                 sampled::PIXELS as u64
@@ -894,8 +908,8 @@ impl TextureInfo {
                     pitch,
                     bytes: length,
                     ..
-                } = if tiled {
-                    utiled::level(self.size, i)?
+                } = if let Some(packing) = tiled {
+                    utiled::level(self.size, i, packing)?
                 } else {
                     upload::layout(self.size, i, format)?
                 };
@@ -905,7 +919,7 @@ impl TextureInfo {
                         .checked_add(offset)
                         .ok_or_else(|| invalid("mip address overflow"))?,
                     bytes: u64::from(length),
-                    layout: if tiled {
+                    layout: if tiled.is_some() {
                         Layout::UTiled { pitch }
                     } else {
                         Layout::Linear { pitch }
@@ -930,7 +944,12 @@ impl TextureInfo {
             srgb: self.srgb,
             mips: &surfaces[..count],
         }
-        .encode_with_features(gpu, self.sampler, self.params, features)
+        .encode_with_features(
+            gpu,
+            self.sampler,
+            tiled.map_or(self.params, |packing| packing.view(self.params)),
+            features,
+        )
         .map_err(io::Error::other)
     }
 }
@@ -1191,7 +1210,7 @@ impl Device {
             .validate()
             .map_err(|_| invalid("invalid sampler parameters"))?;
         let plan = upload::Upload::new(size, levels, format, sampler, clamped)?;
-        let mut buffer = self.allocate_tex_upload(plan.bytes)?;
+        let mut buffer = self.allocate_unzeroed(plan.bytes)?;
         let info = TextureInfo {
             mapping: buffer.mapping(),
             size,
@@ -1241,8 +1260,8 @@ impl Device {
             .validate()
             .map_err(|_| invalid("invalid sampler parameters"))?;
         upload::available(self.info(), old.format()?, old.srgb, sampler)?;
-        if matches!(old.source, TextureSource::UTiled(_)) {
-            utiled_texture_bytes(old.size, usize::from(old.levels))?;
+        if let TextureSource::UTiled(_, packing) = old.source {
+            utiled_texture_bytes(old.size, usize::from(old.levels), packing)?;
         } else if matches!(old.source, TextureSource::Afbc(_)) {
             utiled::afbc_texture_bytes(old.size, usize::from(old.levels))?;
         } else {
@@ -1254,7 +1273,7 @@ impl Device {
                 old.format()?,
             )?;
         }
-        let buffer = self.allocate_tex_upload(TEXTURE_BYTES as u32)?;
+        let buffer = self.allocate_unzeroed(TEXTURE_BYTES as u32)?;
         let info = old.rebound(buffer.mapping(), sampler, params);
         let source = image.source.as_ref().unwrap_or(&image.buffer).clone();
         info.check_owner(self.id(), buffer.mapping(), Some(source.mapping()))?;
@@ -1319,7 +1338,7 @@ impl Device {
             };
             return Ok((buffer, info));
         }
-        let buffer = self.allocate_tex_upload(TEXTURE_BYTES as u32)?;
+        let buffer = self.allocate_unzeroed(TEXTURE_BYTES as u32)?;
         let info = TextureInfo {
             mapping: buffer.mapping(),
             size,

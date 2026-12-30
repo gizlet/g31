@@ -8,6 +8,7 @@ pub mod dot;
 pub mod geometry;
 pub mod glsl;
 pub mod polygon;
+mod quick;
 pub use glsl::graphics;
 pub mod spirv;
 pub mod subgroup;
@@ -21,7 +22,7 @@ use g31_bifrost::{
     Dispatch1D, encode_scalar_compute,
     isa::{self, Alu},
 };
-use std::{collections::HashMap, fmt};
+use std::fmt;
 
 /// Bound compile-time CPU, code and temporary storage even on invalid input.
 pub const MAX_NODES: usize = 4096;
@@ -65,7 +66,7 @@ pub enum Type {
 pub enum Expr {
     /// Hardware global invocation index, only in an indexed kernel.
     GlobalInvocationX,
-    Input(Type, u8),
+    Input(Type, u16),
     Literal(Type, u32),
     IAdd(usize, usize),
     ISub(usize, usize),
@@ -537,7 +538,7 @@ fn lower(source: &[Expr], output: usize, indexed: bool) -> Result<ScalarKernel, 
     let mut map = reserve(source.len())?;
     let mut nodes = reserve(source.len())?;
     let mut inputs = [None; isa::MAX_INPUT_WORDS as usize];
-    let mut seen = HashMap::new();
+    let mut seen = quick::Map::default();
     seen.try_reserve(source.len())
         .map_err(|_| Error::OutOfMemory)?;
     for (i, &expr) in source.iter().enumerate() {
@@ -606,7 +607,7 @@ fn emit(
             continue;
         }
         if let Expr::Input(_, slot) = expr {
-            inputs = inputs.max(slot + 1);
+            inputs = inputs.max(slot as u8 + 1);
         }
         for source in expr.sources() {
             live[source] += 1;
@@ -633,7 +634,7 @@ fn emit(
         let r = |index: usize| registers[index];
         let op = match expr {
             Expr::GlobalInvocationX => Alu::GlobalInvocationX,
-            Expr::Input(_, slot) => Alu::Uniform(slot),
+            Expr::Input(_, slot) => Alu::Uniform(slot as u8),
             Expr::Literal(_, bits) => {
                 let slot = next_uniform;
                 *constants

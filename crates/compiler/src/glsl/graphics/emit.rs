@@ -11,7 +11,7 @@ pub use alpha::AlphaTest;
 mod feedback;
 mod general;
 #[cfg(test)]
-pub(super) use general::VERSIONS;
+pub(super) use general::{TIGHT, VERSIONS};
 mod geometry;
 mod inputs;
 mod joint;
@@ -21,6 +21,7 @@ mod polygon;
 mod samples;
 pub use feedback::{FeedbackOutput, FeedbackProgram, FeedbackVarying, link_with_feedback};
 use g31_bifrost::isa::{Alu, GraphicsOp as Op, PREFETCH_PADDING};
+use g31_bifrost::triangle::list::Integers;
 pub use polygon::PolygonProgram;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,18 +120,35 @@ pub struct VsSpecUniform {
     pub unsigned: bool,
 }
 
+/// A vector that a vertex shader reads from a buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attribute {
+    pub name: String,
+    /// Location that the shader asks for.
+    pub location: Option<u8>,
+    pub components: u8,
+    /// Number of this column of a matrix, and how many the matrix has.
+    pub column: u8,
+    pub columns: u8,
+    pub scalar: super::blocks::Scalar,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Uniform {
     pub name: String,
     /// A scalar or vector occupies 1..=4 words. A column-major mat4
     /// occupies 16 consecutive words and a single GL uniform location.
     pub components: u8,
+    /// Columns of a matrix, or 1.
+    pub columns: u8,
     /// Array element count (`1` for non-array uniforms, `> 1` for uniform arrays).
     pub array_len: u16,
     /// Uniform offset in the caller's packed 32-bit word input slice.
     pub word: u16,
     /// Element scalar type (`Float`, `Int`, or `Uint`).
     pub scalar: super::blocks::Scalar,
+    /// The words that it starts with if the shader names a value, else none.
+    pub initial: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -633,7 +651,8 @@ pub struct Program {
     attribute: String,
     attribute_active: bool,
     attributes: Vec<(String, Option<u8>)>,
-    general_attributes: Vec<(String, Option<u8>, u8)>,
+    general_attributes: Vec<Attribute>,
+    integer_inputs: Integers,
     general_streams: u8,
     samplers: Vec<String>,
     sampler_kinds: Vec<SamplerKind>,
@@ -664,7 +683,7 @@ pub struct Program {
     user_discard: bool,
     quad_helpers: bool,
     point_size: bool,
-    flat_mask: u8,
+    flat_mask: u16,
     point_coord: bool,
     capture: Option<FeedbackProgram>,
     polygon: Option<Box<polygon::Recipe>>,
@@ -682,6 +701,7 @@ pub struct Program {
     vs_spec_uniform: Option<VsSpecUniform>,
     fs_spec_uniform: Option<VsSpecUniform>,
     mrt_preserves_regs: bool,
+    vertex_samples: bool,
     push_flags: PushFlags,
     id: u64,
 }
@@ -698,6 +718,10 @@ impl Program {
     pub fn fast_scheduled(&self) -> bool {
         self.fast_scheduled
     }
+    /// Whether the vertex shader reads textures as well.
+    pub fn samples_in_vertices(&self) -> bool {
+        self.vertex_samples
+    }
     pub fn mrt_preserves_regs(&self) -> bool {
         self.mrt_preserves_regs
     }
@@ -709,6 +733,12 @@ impl Program {
     }
     pub fn fs_spec_uniform(&self) -> Option<VsSpecUniform> {
         self.fs_spec_uniform
+    }
+    /// Whether other code can replace this one for some values of uniforms.
+    pub fn has_specializations(&self) -> bool {
+        !self.uniform_guards.is_empty()
+            || self.vs_spec_uniform.is_some()
+            || self.fs_spec_uniform.is_some()
     }
     pub fn fragment_config(&self) -> g31_bifrost::raster::FragmentConfig {
         self.fragment_config
@@ -835,9 +865,13 @@ impl Program {
     pub fn four_attributes(&self) -> Option<&[(String, Option<u8>)]> {
         (!self.attributes.is_empty()).then_some(&self.attributes)
     }
-    /// General-profile active attributes `(name, explicit_location, width)` in hardware slot order.
-    pub fn general_attributes(&self) -> &[(String, Option<u8>, u8)] {
+    /// General-profile active attributes in hardware slot order.
+    pub fn general_attributes(&self) -> &[Attribute] {
         &self.general_attributes
+    }
+    /// Which of these the shader reads as integers.
+    pub fn integer_inputs(&self) -> Integers {
+        self.integer_inputs
     }
     /// Whether this program was linked via the general 28-register backend.
     pub fn is_general(&self) -> bool {
@@ -991,7 +1025,7 @@ impl Program {
     }
     /// Hardware flat inputs in fragment descriptor order. Position and
     /// point size are vertex-only. Clip distances always stay smooth.
-    pub fn flat_mask(&self) -> u8 {
+    pub fn flat_mask(&self) -> u16 {
         self.flat_mask
     }
     pub fn clip_distance_mask(&self) -> u8 {
@@ -1635,11 +1669,11 @@ impl Emitter<'_> {
             }
             if let Expr::Input(_, slot @ (0..4 | COLOR_INPUT..=65)) = e {
                 let src = if slot < 4 {
-                    8 + slot
+                    8 + slot as u8
                 } else if slot >= POINT_INPUT {
-                    12 + (slot - POINT_INPUT)
+                    12 + (slot - POINT_INPUT) as u8
                 } else {
-                    12 + (slot - COLOR_INPUT)
+                    12 + (slot - COLOR_INPUT) as u8
                 };
                 self.assigned[i] = src;
                 if i == root {
@@ -1664,12 +1698,12 @@ impl Emitter<'_> {
                 {
                     let index = (slot - super::ATTRIBUTE_BASE) / 4;
                     if loaded != Some(index) {
-                        self.emit(Op::AttributeAt(index))?;
+                        self.emit(Op::AttributeAt(index as u8))?;
                         loaded = Some(index);
                     }
                     Op::Move {
                         dst,
-                        src: 8 + (slot % 4),
+                        src: 8 + (slot % 4) as u8,
                     }
                 }
                 Expr::Input(_, super::SIZE_INPUT) => Op::SignedPush {
@@ -1856,14 +1890,14 @@ impl Emitter<'_> {
                 .iter()
                 .enumerate()
                 .all(|(i, &node)| match self.shader.nodes[node] {
-                    Expr::Input(crate::Type::F32, lane) => lane == i as u8,
+                    Expr::Input(crate::Type::F32, lane) => lane == i as u16,
                     Expr::IntegerToFloat { input, signed } => {
-                        self.shader.nodes[input] == Expr::Input(crate::Type::U32, i as u8)
+                        self.shader.nodes[input] == Expr::Input(crate::Type::U32, i as u16)
                             && self.shader.buffer_sampler
                                 == Some(if signed {
-                                    super::Class::Sint
+                                    super::TexelClass::Sint
                                 } else {
-                                    super::Class::Uint
+                                    super::TexelClass::Uint
                                 })
                     }
                     _ => false,
@@ -1948,14 +1982,14 @@ impl Emitter<'_> {
                         dst: 8 + lane,
                         src: lane,
                     })?;
-                } else if let Some(kind @ (super::Class::Sint | super::Class::Uint)) =
+                } else if let Some(kind @ (super::TexelClass::Sint | super::TexelClass::Uint)) =
                     self.shader.buffer_sampler
                 {
                     self.emit(Op::Arithmetic {
                         dst: lane,
                         op: Alu::IntegerToFloat {
                             src: lane,
-                            signed: kind == super::Class::Sint,
+                            signed: kind == super::TexelClass::Sint,
                         },
                     })?;
                 }
@@ -2017,7 +2051,7 @@ impl Emitter<'_> {
                 .is_some_and(|d| d.interpolation == Interpolation::Flat);
         let use_fp16 = !self.shader.disable_fp16_blend;
         if can_var_tex
-            && (0..4).all(|i| nodes[value.idx[i]] == Expr::Input(crate::Type::F32, i as u8))
+            && (0..4).all(|i| nodes[value.idx[i]] == Expr::Input(crate::Type::F32, i as u16))
         {
             self.preload_override = Some(g31_bifrost::raster::FragmentConfig::var_tex(
                 0, 0, use_fp16, true, false,
@@ -2054,7 +2088,7 @@ impl Emitter<'_> {
                 let Expr::FMul(a, b) = *nodes.get(expr_idx)? else {
                     return None;
                 };
-                let tex = Expr::Input(crate::Type::F32, lane);
+                let tex = Expr::Input(crate::Type::F32, u16::from(lane));
                 if *nodes.get(a)? == tex {
                     uniform_word(b)
                 } else if *nodes.get(b)? == tex {
@@ -2064,7 +2098,7 @@ impl Emitter<'_> {
                 }
             };
             let match_pair = |a: usize, b: usize, lane: u8| -> Option<u16> {
-                let tex = Expr::Input(crate::Type::F32, lane);
+                let tex = Expr::Input(crate::Type::F32, u16::from(lane));
                 if *nodes.get(a)? == tex {
                     uniform_word(b)
                 } else if *nodes.get(b)? == tex {
@@ -2207,8 +2241,8 @@ impl Emitter<'_> {
             };
             // Collect multiplicative leaves (up to 3) of `value.idx[lane]`.
             let match_lane = |root: usize, lane: u8| -> Option<Option<u16>> {
-                let tex = Expr::Input(crate::Type::F32, lane);
-                let col = Expr::Input(crate::Type::F32, COLOR_INPUT + lane);
+                let tex = Expr::Input(crate::Type::F32, u16::from(lane));
+                let col = Expr::Input(crate::Type::F32, COLOR_INPUT + u16::from(lane));
                 let mut leaves = [0usize; 3];
                 let mut nleaves = 0usize;
                 let mut stack = [root, 0, 0];
@@ -2307,7 +2341,7 @@ impl Emitter<'_> {
             let Expr::FMul(left, right) = nodes[value.idx[i]] else {
                 return Ok(false);
             };
-            let texel = Expr::Input(crate::Type::F32, i as u8);
+            let texel = Expr::Input(crate::Type::F32, i as u16);
             let uniform = if nodes[left] == texel {
                 nodes[right]
             } else if self.shader.fast_opt && nodes[right] == texel {
@@ -2417,7 +2451,7 @@ impl Emitter<'_> {
             || value.idx[..4]
                 .iter()
                 .enumerate()
-                .any(|(lane, &id)| nodes[id] != Expr::Input(F32, lane as u8))
+                .any(|(lane, &id)| nodes[id] != Expr::Input(F32, lane as u16))
             || [left, right].iter().any(|&id| {
                 !matches!(
                     nodes[id],
@@ -2434,7 +2468,7 @@ impl Emitter<'_> {
         let mut registers = [4, 5];
         for (reg, root) in registers.iter_mut().zip([left, right]) {
             if let Expr::Input(F32, lane @ 0..4) = nodes[root] {
-                *reg = lane;
+                *reg = lane as u8;
             } else {
                 self.scalar_with(root, *reg, 0)?;
             }
@@ -2771,9 +2805,11 @@ fn prepare<'a>(
             uniforms.push(Uniform {
                 name: owned(u.name)?,
                 components: u.width as u8,
+                columns: if u.width == 16 { 4 } else { 1 },
                 array_len: 1,
                 word,
                 scalar: super::blocks::Scalar::Float,
+                initial: Vec::new(),
             });
             *words += u.width;
             word
@@ -3390,7 +3426,7 @@ fn link_bound(
     let affine_pos2d = (mask == 0 && position.width >= 2 && vertex.attributes.is_empty())
         .then(|| {
             detect_affine_pos2d_with(vertex, term_of, |idx| match *vertex.nodes.get(idx)? {
-                Expr::Input(crate::Type::F32, lane @ 0..=1) => Some((0, lane)),
+                Expr::Input(crate::Type::F32, lane @ 0..=1) => Some((0, lane as u8)),
                 _ => None,
             })
         })
@@ -3402,7 +3438,7 @@ fn link_bound(
                 Expr::Input(crate::Type::F32, lane @ 0..=2)
                     if usize::from(lane) < position.width =>
                 {
-                    Some((0, lane))
+                    Some((0, lane as u8))
                 }
                 _ => None,
             };
@@ -3459,16 +3495,17 @@ fn link_bound(
         vs_spec_uniform: None,
         fs_spec_uniform: None,
         mrt_preserves_regs: false,
+        vertex_samples: false,
         push_flags,
         id: next_program_id(),
         clip_mask: mask,
         point_size: vertex.point_size.is_some(),
-        flat_mask: u8::from(
+        flat_mask: u16::from(
             interpolant.active
                 && fragment
                     .input
                     .is_some_and(|d| d.interpolation == Interpolation::Flat),
-        ) | (u8::from(
+        ) | (u16::from(
             fragment
                 .color_varying
                 .is_some_and(|d| d.interpolation == Interpolation::Flat),
@@ -3497,6 +3534,7 @@ fn link_bound(
             || live_inputs(vertex, interpolant.value) & ((1 << position.width) - 1) != 0,
         attributes,
         general_attributes: Vec::new(),
+        integer_inputs: Integers::default(),
         general_streams: 0,
         samplers: Vec::new(),
         sampler_kinds: Vec::new(),

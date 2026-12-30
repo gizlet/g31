@@ -161,7 +161,7 @@ mod tests {
             buf_idx: 0,
             offset: 4,
             stride: 12,
-        }; 8];
+        }; g31_linux::MAX_ATTRIBUTES];
         let raw = RawMesh {
             bufs: vec![RawBuf::Owned(
                 [7f32, -0.5, 0., 7., 0., 0., 7., 0., 0.5, 7., -0.5, 0.5]

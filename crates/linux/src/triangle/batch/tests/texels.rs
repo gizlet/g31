@@ -87,24 +87,6 @@ fn gl_instance_id_is_private_to_each_vs_bank_across_non_aligned_batch_splits() {
     }
     assert_eq!(seen, [0, 0, 0, 1, 1, 1, 2, 2, 2]);
 }
-#[test]
-fn indirect_draws_cannot_reuse_one_instance_id_for_every_slice() {
-    let vs = compile_shader(
-        ShaderStage::Vertex,
-        "#version 330 core
-        layout(location=0) in vec2 p;void main(){gl_Position=vec4(p,float(gl_InstanceID),1.0);}",
-    )
-    .unwrap();
-    let fs = compile_shader(
-        ShaderStage::Fragment,
-        "#version 330 core
-        out vec4 result;void main(){result=vec4(1.0);}",
-    )
-    .unwrap();
-    let p = link(&vs, &fs).unwrap();
-    assert!(crate::validate_gles_indirect(&p, [32; 2], false, RasterState::default()).is_err());
-}
-
 fn binding(handle: u32, bytes: &[u8], format: Format) -> TextureInfo {
     let map_bo = |id: u32| Mapping {
         handle: id,

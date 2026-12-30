@@ -10,6 +10,7 @@ mod probe;
 mod snapshot_tests;
 pub(in crate::triangle) mod stream;
 use super::{Buffer, Device, Fence, MemoryKind, Program, ShaderStage, invalid};
+use crate::Contents;
 use crate::{
     BatchDraw, Compare, DepthStencil, DepthTest, MAX_BATCH_DRAWS, RasterDraw, RasterState,
     SampledImage, Sampler, StencilOp, StencilTest, Triangle,
@@ -268,21 +269,38 @@ pub(super) fn clear_shader() -> io::Result<&'static Program> {
     Ok(CLEAR.get_or_init(|| program))
 }
 
+/// Shaders that write a constant to the output `color`, and
+pub(super) const CLEAR_VERTEX: &str = "#version 300 es
+layout(location = 0) in vec2 position;
+void main() { gl_Position = vec4(position, 0.0, 1.0); }";
+pub(super) const CLEAR_FRAGMENT: &str = "#version 300 es
+precision highp float;
+uniform vec4 fill;
+out vec4 color;
+void main() { color = fill; }";
+/// shaders that write a texture to it.
+pub(super) const COPY_VERTEX: &str = "#version 300 es
+layout(location = 0) in vec2 position;
+layout(location = 1) in vec2 coords;
+out vec2 uv;
+void main() { uv = coords; gl_Position = vec4(position, 0.0, 1.0); }";
+pub(super) const COPY_FRAGMENT: &str = "#version 300 es
+precision highp float;
+in vec2 uv;
+uniform highp sampler2D source;
+out vec4 color;
+void main() { color = texture(source, uv); }";
+
 pub(super) fn clear_uv_shader() -> io::Result<&'static Program> {
     static CLEAR_UV: OnceLock<Program> = OnceLock::new();
     if let Some(p) = CLEAR_UV.get() {
         return Ok(p);
     }
-    let mut vs = g31_compiler::graphics::compile_general_shader(
-        ShaderStage::Vertex,
-        "#version 300 es\nlayout(location=0) in vec2 position;void main(){gl_Position=vec4(position,0.0,1.0);}",
-    )
-    .map_err(io::Error::other)?;
-    let mut fs = g31_compiler::graphics::compile_general_shader(
-        ShaderStage::Fragment,
-        "#version 300 es\nprecision highp float;uniform vec4 fill;layout(location=0) out vec4 result;void main(){result=fill;}",
-    )
-    .map_err(io::Error::other)?;
+    let mut vs = g31_compiler::graphics::compile_general_shader(ShaderStage::Vertex, CLEAR_VERTEX)
+        .map_err(io::Error::other)?;
+    let mut fs =
+        g31_compiler::graphics::compile_general_shader(ShaderStage::Fragment, CLEAR_FRAGMENT)
+            .map_err(io::Error::other)?;
     if !super::batch::strict_audit() {
         vs.enable_fast_opt();
         fs.enable_fast_opt();
@@ -305,14 +323,10 @@ pub(super) fn copy_uv_shader() -> io::Result<&'static Program> {
     if let Some(p) = COPY_UV.get() {
         return Ok(p);
     }
-    let mut vs = g31_compiler::graphics::compile_uv_vertex(
-        "#version 300 es\nlayout(location=0) in vec2 position; layout(location=1) in vec2 coords; out vec2 uv; void main(){uv=coords;gl_Position=vec4(position,0.0,1.0);}",
-    )
-    .map_err(io::Error::other)?;
-    let mut fs = g31_compiler::graphics::compile_sampled_fragment(
-        "#version 300 es\nprecision highp float; in vec2 uv; uniform highp sampler2D source; layout(location=0) out vec4 color; void main(){color=texture(source,uv);}",
-    )
-    .map_err(io::Error::other)?;
+    let mut vs =
+        g31_compiler::graphics::compile_uv_vertex(COPY_VERTEX).map_err(io::Error::other)?;
+    let mut fs = g31_compiler::graphics::compile_sampled_fragment(COPY_FRAGMENT)
+        .map_err(io::Error::other)?;
     if !super::batch::strict_audit() {
         vs.enable_fast_opt();
         fs.enable_fast_opt();
@@ -484,7 +498,8 @@ impl Device {
         budget: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         limit: usize,
     ) -> io::Result<(Buffer, u32)> {
-        self.allocate_texture_color_format(size, crate::TargetFormat::Rgba8, budget, limit)
+        let format = crate::TargetFormat::Rgba8;
+        self.allocate_texture_color_format(size, format, budget, limit, Contents::Zero)
     }
 
     /// Reserve texture-budgeted backing for a renderable target format at its
@@ -495,10 +510,14 @@ impl Device {
         format: crate::TargetFormat,
         budget: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         limit: usize,
+        contents: Contents,
     ) -> io::Result<(Buffer, u32)> {
         let (bytes, stride) = color_layout_bpp(size, format.bytes_per_pixel())?;
         let charge = crate::TextureCharge::reserve(budget, limit, bytes, self.info().page_size)?;
-        let mut buffer = self.allocate(bytes, MemoryKind::Data)?;
+        let mut buffer = match contents {
+            Contents::Zero => self.allocate(bytes, MemoryKind::Data)?,
+            Contents::Any => self.allocate_unzeroed(bytes)?,
+        };
         buffer.set_target_format(format);
         buffer.charge_texture(&charge, None)?;
         Ok((buffer, stride))

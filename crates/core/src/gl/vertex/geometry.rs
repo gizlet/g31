@@ -196,11 +196,7 @@ pub(super) fn prepare<'a>(
     outputs
         .try_reserve_exact(batches.len())
         .map_err(|_| OUT_OF_MEMORY)?;
-    let packet = Packet {
-        copy_rect: None,
-        indexed: None,
-        general_mesh: None,
-        extra: None,
+    let rare = Rare {
         occlusion: c.inputs.queries.occlusion(),
         generated: Some(Box::new(Generated {
             capacity,
@@ -208,18 +204,9 @@ pub(super) fn prepare<'a>(
             batches: batches.len(),
             outputs,
         })),
-        per_instance: per_instance as usize,
-        edges: polygon::Edges::Uniform(7),
-        mrt_blends: std::sync::OnceLock::new(),
-        raster,
-        state,
-        vertices: Vec::new(),
-        uv: None,
-        position_z: None,
-        position_w: None,
-        colors: None,
-        flat_integer: None,
+        ..Rare::NONE
     };
+    let packet = Packet::with(state, raster.captured(), per_instance as usize, rare);
     Ok(Prepared {
         batches,
         capture,
@@ -265,7 +252,9 @@ pub(super) fn draw(
         inputs.push_packet(packet, page)?;
         inputs.pending.last_mut().ok_or(INVALID_OPERATION)?
     };
-    let outputs = &mut current.generated.as_mut().ok_or(INVALID_OPERATION)?.outputs;
+    let rare = current.rare.as_deref_mut().ok_or(INVALID_OPERATION)?;
+    let generated = rare.generated.as_mut().ok_or(INVALID_OPERATION)?;
+    let outputs = &mut generated.outputs;
     let state = &current.state;
     let mut issued = false;
     let generated = || -> Result<()> {
