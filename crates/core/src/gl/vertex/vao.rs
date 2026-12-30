@@ -2,6 +2,7 @@
 //! references are shared. Deleting a name detaches the *current* array,
 //! preserving every inactive VAO and every other context's storage pins.
 use super::*;
+pub(super) mod bindings;
 pub(super) mod conventional;
 mod direct;
 pub(super) use direct::{IndexRanges, Uploads};
@@ -75,6 +76,7 @@ pub(super) struct Array {
     pub element: Option<Store>,
     pub attrs: [Attribute; MAX],
     pub conventional: HashMap<u32, Attribute>,
+    bindings: Option<Box<bindings::Bindings>>,
     mesh_cache: std::cell::RefCell<Option<indexed::CachedMesh>>,
     general_mesh_cache: std::cell::RefCell<indexed::GeneralMeshCache>,
     last_general_hit: std::cell::Cell<usize>,
@@ -1284,7 +1286,11 @@ extern "C" fn divisor(index: u32, n: u32) {
     vertices(|c| {
         let i = location(index)?;
         require(c)?;
-        c.inputs.vaos.active_mut()?.attrs[i].divisor = n;
+        let array = c.inputs.vaos.active_mut()?;
+        array.attrs[i].divisor = n;
+        if array.bindings.is_some() {
+            array.own_binding(i, false);
+        }
         Ok(())
     })
 }
@@ -1348,7 +1354,8 @@ pub(super) fn set(index: u32, format: Format, stride: i32, offset: usize) {
             return Err(INVALID_OPERATION);
         }
         let array_ref = &c.inputs.array;
-        let attr = &mut c.inputs.vaos.active_mut()?.attrs[index];
+        let array = c.inputs.vaos.active_mut()?;
+        let attr = &mut array.attrs[index];
         let Format {
             size,
             ty,
@@ -1362,6 +1369,7 @@ pub(super) fn set(index: u32, format: Format, stride: i32, offset: usize) {
             _ => false,
         };
         if same_buf
+            && array.bindings.is_none()
             && attr.client == client
             && attr.offset == offset
             && attr.size == size
@@ -1382,6 +1390,9 @@ pub(super) fn set(index: u32, format: Format, stride: i32, offset: usize) {
         attr.normalized = normalized;
         attr.integer = integer;
         attr.stride = stride;
+        if array.bindings.is_some() {
+            array.own_binding(index, true);
+        }
         Ok(())
     })
 }
@@ -1618,8 +1629,10 @@ fn value(c: &Binding, index: u32, key: u32) -> Result<(Value, usize)> {
         return Ok((c.inputs.vaos.values[i], 4));
     }
     require(c)?;
-    let a = &c.inputs.vaos.active()?.attrs[i];
+    let array = c.inputs.vaos.active()?;
+    let a = &array.attrs[i];
     let n = match key {
+        _ if let Some(n) = bindings::attribute(array, i, key) => n,
         0x8622 => a.enabled as i32,
         0x8623 => a.size,
         0x8624 => a.stride as i32,
@@ -1721,7 +1734,14 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glVertexAttrib4fv" => attrib_vec::<4> as _,
         b"glVertexAttribI4i" => attrib_i as _,
         b"glVertexAttribI4ui" => attrib_u as _,
-        _ => integer::lookup(name),
+        _ => {
+            let f = bindings::lookup(name);
+            if f.is_null() {
+                integer::lookup(name)
+            } else {
+                f
+            }
+        }
     }
 }
 

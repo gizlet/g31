@@ -59,7 +59,10 @@
     X(glUniformBlockBinding, UNIFORMBLOCKBINDING) \
     X(glUniform4fv, UNIFORM4FV) X(glUniformMatrix4fv, UNIFORMMATRIX4FV) X(glUnmapBuffer, UNMAPBUFFER) X(glUseProgram, USEPROGRAM) \
     X(glVertexAttrib4f, VERTEXATTRIB4F) X(glVertexAttrib4fv, VERTEXATTRIB4FV) X(glVertexAttribDivisor, VERTEXATTRIBDIVISOR) X(glVertexAttribPointer, VERTEXATTRIBPOINTER) \
-    X(glViewport, VIEWPORT) X(glWaitSync, WAITSYNC)
+    X(glViewport, VIEWPORT) X(glWaitSync, WAITSYNC) X(glClientWaitSync, CLIENTWAITSYNC) X(glGetSynciv, GETSYNCIV) X(glIsSync, ISSYNC) \
+    X(glBindVertexBuffer, BINDVERTEXBUFFER) X(glVertexAttribBinding, VERTEXATTRIBBINDING) X(glVertexAttribFormat, VERTEXATTRIBFORMAT) \
+    X(glVertexAttribIFormat, VERTEXATTRIBIFORMAT) X(glVertexBindingDivisor, VERTEXBINDINGDIVISOR) \
+    X(glProgramUniform1i, PROGRAMUNIFORM1I) X(glProgramUniform4f, PROGRAMUNIFORM4F) X(glProgramUniformMatrix4fv, PROGRAMUNIFORMMATRIX4FV)
 #define DECLARE_EGL(name, NAME) static PFNEGL##NAME##PROC name;
 #define DECLARE_GL(name, NAME) static PFNGL##NAME##PROC name;
 EGL_CALLS(DECLARE_EGL)
@@ -2585,6 +2588,140 @@ static void changed_texture(int arg) {
     }
 }
 
+// Attributes that name a binding for their buffer, as in OpenGL ES 3.1.
+enum { BIND_OFFSET, BIND_APART, BIND_INSTANCES, BIND_CONSTANT, BIND_INTEGERS, BIND_POINTER, BIND_WAYS };
+static const char *const binding_ways[] = {"offset", "apart", "instances", "constant", "integers", "pointer"};
+static void bindings(int way) {
+    struct vertex { float at[2]; unsigned char c[4]; };
+    static struct target t;
+    struct vertex both[16];
+    unsigned char colors[16][4];
+    float corners[4][2], places[4][2];
+    unsigned numbers[4];
+    GLuint vao, b[5];
+    char vs[600];
+    for (int i = 0; i < 16; i++) { // four squares after each other
+        both[i].at[0] = (i / 4 % 2 + i % 2) * .5f, both[i].at[1] = (i / 8 + i / 2 % 2) * .5f;
+        for (int k = 0; k < 4; k++) both[i].c[k] = colors[i][k] = lroundf(palette[i / 4][k] * 255);
+        if (i < 4) memcpy(corners[i], both[i].at, sizeof *corners);
+    }
+    for (int i = 0; i < 4; i++) places[i][0] = i % 2 * .5f, places[i][1] = i / 2 * .5f, numbers[i] = i;
+    snprintf(vs, sizeof vs, "#version 300 es\nlayout(location = 0) in vec2 p;\nlayout(location = 1) in %s c;\nlayout(location = 2) in vec2 shift;\n"
+             "uniform vec4 colors[4];\nflat out vec4 v;\nvoid main() { gl_Position = vec4((p + shift) * 2.0 - 1.0, 0.0, 1.0); v = %s; }\n",
+             way == BIND_INTEGERS ? "uint" : "vec4", way == BIND_INTEGERS ? "colors[c]" : "c");
+    GLuint p = program(vs, "#version 300 es\nprecision highp float;\nflat in vec4 v;\nout vec4 o;\nvoid main() { o = v; }\n");
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    const void *data[5] = {both, corners, colors, places, numbers};
+    const size_t sizes[5] = {sizeof both, sizeof corners, sizeof colors, sizeof places, sizeof numbers};
+    glGenBuffers(5, b);
+    for (int i = 0; i < 5; i++) glBindBuffer(GL_ARRAY_BUFFER, b[i]), glBufferData(GL_ARRAY_BUFFER, sizes[i], data[i], GL_STATIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glEnableVertexAttribArray(0), glEnableVertexAttribArray(1);
+    glVertexAttribFormat(0, 2, GL_FLOAT, 0, 0);
+    if (way == BIND_INTEGERS) glVertexAttribIFormat(1, 1, GL_UNSIGNED_INT, 0);
+    else glVertexAttribFormat(1, 4, GL_UNSIGNED_BYTE, 1, way == BIND_OFFSET || way == BIND_POINTER ? 8 : 0);
+    glVertexAttribBinding(0, 3);
+    glVertexAttribBinding(1, way == BIND_OFFSET || way == BIND_POINTER ? 3 : 5);
+    if (way == BIND_INSTANCES || way == BIND_INTEGERS) {
+        glEnableVertexAttribArray(2);
+        glVertexAttribFormat(2, 2, GL_FLOAT, 0, 0);
+        glVertexAttribBinding(2, 7);
+        glBindVertexBuffer(3, b[1], 0, 8);
+        glBindVertexBuffer(7, b[3], 0, 8);
+        for (int i = 0; i < 4 && way == BIND_INTEGERS; i++) {
+            char name[16];
+            snprintf(name, sizeof name, "colors[%d]", i);
+            glUniform4fv(glGetUniformLocation(p, name), 1, palette[i]);
+        }
+        glBindVertexBuffer(5, way == BIND_INTEGERS ? b[4] : b[2], 0, way == BIND_INTEGERS ? 4 : 16);
+        glVertexBindingDivisor(5, 1), glVertexBindingDivisor(7, 1);
+        glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, 4);
+    } else for (int i = 0; i < 4; i++) {
+        if (way == BIND_OFFSET || way == BIND_POINTER) glBindVertexBuffer(3, b[0], i * 4 * sizeof *both, sizeof *both);
+        else glBindVertexBuffer(3, b[0], i * 4 * sizeof *both, sizeof *both), glBindVertexBuffer(5, b[2], i * 16, way == BIND_CONSTANT ? 0 : 4);
+        if (way == BIND_POINTER && i % 2) { // the color comes from another buffer for this square
+            glBindBuffer(GL_ARRAY_BUFFER, b[2]);
+            glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, 1, 0, (void *)(intptr_t)(i * 16));
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+        } else if (way == BIND_POINTER) {
+            glVertexAttribFormat(1, 4, GL_UNSIGNED_BYTE, 1, 8);
+            glVertexAttribBinding(1, 3);
+        }
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+    no_error("drawing");
+    for (int i = 0; i < 4; i++) put(&t, i % 2 * 32, i / 2 * 32, i % 2 * 32 + 32, i / 2 * 32 + 32, palette[i]);
+    check(&t, "with bindings for the buffers");
+}
+
+// Uniforms of a program change while another one is in use.
+static void program_uniforms(int arg) {
+    (void)arg;
+    static struct target t;
+    static const char VS[] = "#version 300 es\nlayout(location = 0) in vec2 p;\nuniform mat4 m;\nvoid main() { gl_Position = m * vec4(p, 0.0, 1.0); }\n";
+    static const char FS[] = "#version 300 es\nprecision highp float;\nuniform vec4 color[2];\nuniform int which;\nout vec4 o;\nvoid main() { o = color[which]; }\n";
+    GLuint programs[2] = {program(VS, FS), program(VS, FS)};
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    glBindVertexArray(unit_square());
+    for (int i = 0; i < 16; i++) {
+        GLuint now = programs[i / 2 % 2], other = programs[!(i / 2 % 2)];
+        int x = i % 4 * 16, y = i / 4 * 16;
+        const float *c = palette[(i * 5 + i / 4) % 3];
+        const float m[16] = {.5f, 0, 0, 0, 0, .5f, 0, 0, 0, 0, 1, 0, x / 32.f - 1, y / 32.f - 1, 0, 1};
+        glUseProgram(other); // the one that does not draw
+        glProgramUniform4f(now, glGetUniformLocation(now, i % 2 ? "color[1]" : "color[0]"), c[0], c[1], c[2], c[3]);
+        glProgramUniform1i(now, glGetUniformLocation(now, "which"), i % 2);
+        if (i % 3) glUseProgram(now);
+        glProgramUniformMatrix4fv(now, glGetUniformLocation(now, "m"), 1, 0, m);
+        if (i % 3 == 0) glUseProgram(now);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        put(&t, x, y, x + 16, y + 16, c);
+    }
+    no_error("drawing");
+    check(&t, "with uniforms set by the name of the program");
+}
+
+// A fence is done when the work before it is, and not earlier.
+static void fence_state(int waits) {
+    static struct target t;
+    GLuint p = program(RECT_VS, "#version 300 es\nprecision highp float;\nuniform vec4 color;\nuniform int n;\nout vec4 o;\n"
+                                "void main() { float s = gl_FragCoord.x; for (int i = 0; i < n; i++) s = fract(s * 1.37 + 0.11);\n"
+                                "o = color + s * 1e-6; }\n");
+    if (!make(&t, RGBA8, 0)) return;
+    GLsync none = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    clear(&t, D, -1);
+    glUseProgram(p);
+    glUniform4fv(glGetUniformLocation(p, "color"), 1, B);
+    glUniform1i(glGetUniformLocation(p, "n"), 20000);
+    draw_rect(p, 0, 0, W, H, 0);
+    put(&t, 0, 0, W, H, B);
+    GLsync f = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    no_error("glFenceSync");
+    if (!f || !none || f == none) fail("glFenceSync returns %p and %p", (void *)none, (void *)f);
+    GLint state = 0, n = 0;
+    glGetSynciv(f, GL_SYNC_STATUS, 1, &n, &state);
+    if (n != 1 || state != GL_UNSIGNALED) fail("status 0x%x at the start of long work", state);
+    GLenum now = glClientWaitSync(f, 0, 0);
+    if (now != GL_TIMEOUT_EXPIRED) fail("the first wait gives 0x%x", now);
+    if (waits) now = glClientWaitSync(f, GL_SYNC_FLUSH_COMMANDS_BIT, 3000000000ull);
+    else for (int i = 0; i < 3000 && state != GL_SIGNALED; i++) usleep(1000), glGetSynciv(f, GL_SYNC_STATUS, 1, 0, &state);
+    if (waits && now != GL_CONDITION_SATISFIED) fail("waiting gives 0x%x", now);
+    glGetSynciv(f, GL_SYNC_STATUS, 1, 0, &state);
+    if (state != GL_SIGNALED) fail("status 0x%x after the wait", state);
+    if (glClientWaitSync(f, 0, 0) != GL_ALREADY_SIGNALED || glClientWaitSync(none, 0, 0) != GL_ALREADY_SIGNALED) fail("not signaled any more");
+    glWaitSync(f, 0, GL_TIMEOUT_IGNORED);
+    if (!glIsSync(f)) fail("glIsSync does not know it");
+    glDeleteSync(f), glDeleteSync(none), glDeleteSync(0);
+    if (glIsSync(f)) fail("a deleted fence is still there");
+    no_error("the commands for fences");
+    check(&t, "after the fence");
+}
+
 // A large texture that gets new parts between the draws, such as one with letters.
 static const struct { const char *name; GLenum internal, format; int bytes; } atlas_formats[] = {
     {"rgba", GL_RGBA, GL_RGBA, 4}, {"rgb", GL_RGB, GL_RGB, 3}, {"r8", GL_R8, GL_RED, 1}, {"rg8", GL_RG8, GL_RG, 2},
@@ -4513,6 +4650,10 @@ int main(int argc, char **argv) {
     static const int change_formats[] = {RGBA8, 1, 2, 4, 5, SRGB, 11};
     for (int i = 0; i < 7 * G_WAYS; i++) add(changed_texture, change_formats[i / G_WAYS] * G_WAYS + i % G_WAYS, "change-%s-%s", formats[change_formats[i / G_WAYS]].name, change_ways[i % G_WAYS]);
     for (int i = 0; i < T_FORMATS * T_WAYS; i++) add(atlas_changed, i, "atlas-%s-%s", atlas_formats[i / T_WAYS].name, atlas_ways[i % T_WAYS]);
+    for (int i = 0; i < BIND_WAYS; i++) add(bindings, i, "bindings-%s", binding_ways[i]);
+    add(program_uniforms, 0, "program-uniforms");
+    add(fence_state, 0, "fence-poll");
+    add(fence_state, 1, "fence-wait");
     add(empty_main, 0, "shader-emptymain");
     add(empty_main, 1, "shader-onlydiscard");
     add(empty_main, 2, "shader-masked");

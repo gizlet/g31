@@ -739,6 +739,7 @@ impl Inputs {
             {
                 forget(&mut attribute.buffer)
             }
+            array.forget_bindings(forget);
         }
     }
     #[cfg(test)]

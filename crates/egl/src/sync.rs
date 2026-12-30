@@ -6,6 +6,7 @@ use super::{
     *,
 };
 use g31_abi::interop::Interop;
+pub(super) mod objects;
 use std::{
     os::fd::{FromRawFd, OwnedFd},
     sync::{Arc, Condvar, Mutex, Weak},
@@ -95,6 +96,31 @@ impl Sync {
     }
     pub(super) fn ready(&self) -> Result<bool> {
         self.wait(0)
+    }
+    /// Let what the current context does next wait for it.
+    fn before_next(self: Arc<Self>, ctx: &Mutex<state::Context>) -> Result<()> {
+        // Seal preceding work and any local fence issued before this wait.
+        // Never call a blocking wait on the incoming fence at this entry.
+        let has_blocking = lock(ctx).markers.has_blocking();
+        if (state::dispatch()?.pending)() || !lock(ctx).markers.is_empty() {
+            if !cfg!(any(test, debug_assertions)) && !has_blocking {
+                state::async_flush_current()?
+            } else {
+                state::flush_current()?
+            }
+        }
+        let ready0 = self.wait(0)?;
+        let attached = !ready0
+            && !cfg!(any(test, debug_assertions))
+            && self.original.is_some()
+            && (self.table.wait_fence)(self.key as P, g31_abi::interop::ATTACH_SERVER_WAIT) == 1;
+        if !ready0 && !attached {
+            let mut context = lock(ctx);
+            context.dependencies.try_reserve(1).map_err(|_| BAD_ALLOC)?;
+            context.dependencies.push(self);
+            state::invalidate_fast_draw();
+        }
+        Ok(())
     }
     pub fn before_gpu(&self) -> Result<()> {
         if self.wait(FOREVER)? {
@@ -293,29 +319,8 @@ extern "C" fn server_wait(d: P, key: P, flags: i32) -> u32 {
         if flags != 0 {
             return Err(BAD_PARAMETER);
         }
-        let ctx = state::bound(d)?;
-        // Seal preceding work and any local fence issued before this wait.
-        // Never call a blocking wait on the incoming fence at this entry.
-        let has_blocking = lock(&ctx).markers.has_blocking();
-        if (state::dispatch()?.pending)() || !lock(&ctx).markers.is_empty() {
-            if !cfg!(any(test, debug_assertions)) && !has_blocking {
-                state::async_flush_current()?
-            } else {
-                state::flush_current()?
-            }
-        }
-        let ready0 = sync.wait(0)?;
-        let attached = !ready0
-            && !cfg!(any(test, debug_assertions))
-            && sync.original.is_some()
-            && (sync.table.wait_fence)(sync.key as P, g31_abi::interop::ATTACH_SERVER_WAIT) == 1;
-        if !ready0 && !attached {
-            let mut context = lock(&ctx);
-            context.dependencies.try_reserve(1).map_err(|_| BAD_ALLOC)?;
-            context.dependencies.push(sync);
-            state::invalidate_fast_draw();
-        }
-        Ok(1)
+        let context = state::bound(d)?;
+        sync.before_next(&context).map(|()| 1)
     }))
 }
 fn query(d: P, key: P, field: i32) -> Result<i32> {

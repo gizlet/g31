@@ -245,17 +245,25 @@ fn with_numbers<T>(
     within(|c| set(c, numbers))
 }
 
-unsafe extern "C" fn integers<const N: usize>(location: i32, count: i32, data: *const u32) {
+pub(in crate::gl) unsafe extern "C" fn integers<const N: usize>(
+    location: i32,
+    count: i32,
+    data: *const u32,
+) {
     with_numbers(location, count, N, data, |c, words| {
         c.set_integers(location, N, true, words)
     })
 }
-unsafe extern "C" fn unsigned<const N: usize>(location: i32, count: i32, data: *const u32) {
+pub(in crate::gl) unsafe extern "C" fn unsigned<const N: usize>(
+    location: i32,
+    count: i32,
+    data: *const u32,
+) {
     with_numbers(location, count, N, data, |c, words| {
         c.set_integers(location, N, false, words)
     })
 }
-unsafe extern "C" fn matrices<const COLUMNS: usize, const ROWS: usize>(
+pub(in crate::gl) unsafe extern "C" fn matrices<const COLUMNS: usize, const ROWS: usize>(
     location: i32,
     count: i32,
     transpose: u8,
@@ -264,6 +272,10 @@ unsafe extern "C" fn matrices<const COLUMNS: usize, const ROWS: usize>(
     with_numbers(location, count, COLUMNS * ROWS, data, |c, values| {
         c.set_matrices(location, [COLUMNS, ROWS], transpose != 0, values)
     })
+}
+/// One vector of integers.
+pub(in crate::gl) fn set_integers<const SIGNED: bool>(location: i32, words: &[u32]) {
+    within(|c| c.set_integers(location, words.len(), SIGNED, words))
 }
 extern "C" fn integer2(location: i32, x: u32, y: u32) {
     within(|c| c.set_integers(location, 2, true, &[x, y]))

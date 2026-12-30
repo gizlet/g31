@@ -19,6 +19,10 @@ fn record(c: &mut state::Context, e: u32) {
         c.error = e
     }
 }
+/// An error of a command that the core does not know.
+pub(super) fn report(error: u32) {
+    current(false, (), |c, _| record(c, error))
+}
 fn color(bytes: [f32; 4]) -> [u8; 4] {
     bytes.map(|v| (v.clamp(0.0, 1.0) * 255.).round_ties_even() as u8)
 }
@@ -342,7 +346,7 @@ pub(super) fn proc(name: &CStr) -> Proc {
         b"glReadPixels" => read_pixels as Proc,
         b"glReadnPixels" => read_bounded as Proc,
         b"glGetError" => error as Proc,
-        _ => null(),
+        name => super::sync::objects::proc(name),
     }
 }
 #[cfg(test)]

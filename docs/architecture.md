@@ -164,6 +164,12 @@ the GPU finds the buffers. As long as nobody writes to them or changes the
 array object, the next one only counts how many vertices it starts further on.
 The checks `part-*` of `glcheck` look for that.
 
+In OpenGL ES 3.1 an attribute can name a
+[binding](../crates/core/src/gl/vertex/vao/bindings.rs), which has the buffer,
+its offset, the stride and the divisor. An array object gets its bindings when
+a program sets one. They pass on what they have to their attributes, so that a
+draw does not need to know about them.
+
 Other memory that is needed again and again is kept as well. The storage of a
 pass goes to [the next pass](../crates/linux/src/triangle/batch/pool.rs) of
 about the same size, up to 64 MiB for each thread that submits, or twice as
@@ -2517,6 +2523,13 @@ Each checks 245 old values, 14 discarded updates, one query and 1,194
 guard words. The final value is −16,777,217. Each signed image case
 also checks 1,792 framebuffer pixels. The host tests cannot
 establish actual cache visibility, prefetch or physical contention.
+
+## Fences
+
+The fences of OpenGL ES 3.0 are the
+[sync objects](../crates/egl/src/sync/objects.rs) of EGL. All work before
+`glFenceSync` goes to the kernel with the fence. `glWaitSync` makes later work
+of a context wait, not the CPU. GLX has no fences yet.
 
 ## Offscreen submission timeline
 

@@ -436,6 +436,9 @@ fn indexed(c: &Binding, name: u32, index: u32) -> Result<i64> {
     {
         return c.raster.blend_param(name, index).map(i64::from);
     }
+    if matches!(name, 0x82d6..=0x82d8 | 0x8f4f) {
+        return vao::bindings::indexed(c, name, index);
+    }
     if name == 0x8e52 {
         if index != 0 {
             return Err(INVALID_VALUE);

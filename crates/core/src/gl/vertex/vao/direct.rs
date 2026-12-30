@@ -612,10 +612,12 @@ impl<'a> Direct<'a> {
                 if bytes > stride || stride > usize::from(u16::MAX) {
                     return Ok(None);
                 }
+                // The GPU counts in vertices, which a large one would exceed.
+                let instances = u32::try_from(span.instances).unwrap_or(u32::MAX);
                 let group = Group {
                     source,
                     stride,
-                    divisor: attr.divisor,
+                    divisor: attr.divisor.min(instances),
                     start: attr.offset,
                     end,
                 };

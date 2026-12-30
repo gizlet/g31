@@ -6,7 +6,7 @@ pub(super) mod blocks;
 pub(super) mod library;
 mod patches;
 pub(super) mod repeat;
-mod uniforms;
+pub(super) mod uniforms;
 use g31_compiler::glsl::tessellation;
 use g31_compiler::graphics::{self, Language, Program, Stage};
 pub(super) use patches::Patches;
@@ -977,6 +977,8 @@ enum Installed {
     Graphics(Arc<Executable>),
     Compute(Arc<ComputeProgram>),
 }
+/// The program that another one has replaced for a moment.
+pub(super) struct ProgramInUse(Option<(u32, Installed)>);
 impl Installed {
     fn graphics(&self) -> Result<&Executable> {
         match self {
@@ -996,6 +998,9 @@ pub struct Link {
     pub(super) feedback_separate: bool,
     active_feedback: Arc<AtomicUsize>,
     pub(super) validated: bool,
+    /// Hints of the application, which it can read back.
+    pub(super) retrievable: bool,
+    pub(super) separable: bool,
     installed: usize,
     pub deleted: bool,
     pub log: String,
@@ -1215,6 +1220,10 @@ impl Objects {
                     INVALID_VALUE
                 }
             })
+    }
+    pub(super) fn program_mut(&mut self, name: u32) -> Result<&mut Link> {
+        self.program(name)?;
+        self.programs.get_mut(&name).ok_or(INVALID_VALUE)
     }
     pub fn new_shader(&mut self, stage: Stage) -> Result<u32> {
         self.create_shader(ShaderKind::Graphics(stage))
@@ -2222,6 +2231,16 @@ impl Binding {
         }
         self.bound_epoch = PROGRAM_EPOCH.load(std::sync::atomic::Ordering::Acquire);
         Ok(())
+    }
+    /// Take `program` for the one in use, until `restore_program`. Nothing but
+    /// commands that set uniforms may come in between.
+    pub(super) fn exchange_program(&mut self, program: u32) -> Result<ProgramInUse> {
+        let binary = lock(&self.objects).program(program)?.executable.clone();
+        let binary = binary.ok_or(INVALID_OPERATION)?;
+        Ok(ProgramInUse(self.bound.replace((program, binary))))
+    }
+    pub(super) fn restore_program(&mut self, before: ProgramInUse) {
+        self.bound = before.0;
     }
     pub fn uniform(&self, location: i32, values: &[f32]) -> Result<()> {
         self.uniform_array(location, values.len(), 1, values)

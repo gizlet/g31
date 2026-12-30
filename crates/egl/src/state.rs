@@ -437,6 +437,12 @@ pub fn bound(display: P) -> Result<Arc<Mutex<Context>>> {
         Ok(current.context.clone())
     })
 }
+/// The context of this thread and its display.
+pub(super) fn current_binding() -> Result<(P, Arc<Mutex<Context>>)> {
+    let display = CURRENT.with_borrow(|slot| slot.as_ref().map(|c| c.display));
+    let display = std::ptr::with_exposed_provenance_mut(display.ok_or(BAD_MATCH)?);
+    Ok((display, bound(display)?))
+}
 pub fn before_gpu() -> Result<()> {
     CURRENT.with_borrow(|slot| {
         let Some(c) = slot else { return Ok(()) };

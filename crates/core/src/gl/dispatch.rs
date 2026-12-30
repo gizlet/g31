@@ -1,5 +1,6 @@
 //! API-facing shader and program operations shared by EGL and GLX.
 mod arb;
+mod program;
 #[cfg(test)]
 mod teardown;
 use super::{compute, interface, objects::*};
@@ -733,6 +734,7 @@ fn parameter(t: &Objects, name: u32, pname: u32, is_shader: bool) -> Result<i32>
     } else {
         let program = t.program(name)?;
         match pname {
+            _ if let Some(value) = program::parameter(program, pname) => value,
             0x8916..=0x8918 | 0x887f => program.geometry_parameter(pname)?,
             0x8e75..=0x8e79 => program
                 .patches()
@@ -1290,6 +1292,10 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
     let arb = arb::lookup(name);
     if !arb.is_null() {
         return arb;
+    }
+    let program = program::lookup(name);
+    if !program.is_null() {
+        return program;
     }
     let legacy = super::legacy::lookup(name);
     if !legacy.is_null() {
