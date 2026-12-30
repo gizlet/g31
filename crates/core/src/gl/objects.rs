@@ -3,13 +3,13 @@
 //! on a context. Uniform words are copied before recording work.
 use super::{Locations, MAX_INPUTS, MAX_SAMPLERS, SamplerUnits, compute::ComputeProgram};
 pub(super) mod blocks;
-mod disk_cache;
 mod patches;
 pub(super) mod repeat;
 mod uniforms;
 use g31_compiler::glsl::tessellation;
 use g31_compiler::graphics::{self, Language, Program, Stage};
 pub(super) use patches::Patches;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::{
     Arc, Mutex, MutexGuard, Weak,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -328,12 +328,15 @@ const SPEC_VARIANTS_CAP: usize = 64;
 const VARIANTS_CAP: usize = 32;
 const PROGRAM_MEMO_CAP: usize = 256;
 
-type ProgramMemoEntry = ([u8; 32], Arc<Program>);
+/// Two hashes, with other secrets in each process, of all that the code of a
+/// program depends on.
+type ProgramKey = [u64; 2];
+type ProgramMemoEntry = (ProgramKey, Arc<Program>);
 
 static PROGRAM_MEMO: std::sync::LazyLock<Mutex<Vec<ProgramMemoEntry>>> =
     std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
 
-fn program_memo_get(key: [u8; 32]) -> Option<Arc<Program>> {
+fn program_memo_get(key: ProgramKey) -> Option<Arc<Program>> {
     let mut memo = lock(&*PROGRAM_MEMO);
     let idx = memo.iter().position(|(k, _)| *k == key)?;
     let entry = memo.remove(idx);
@@ -342,7 +345,7 @@ fn program_memo_get(key: [u8; 32]) -> Option<Arc<Program>> {
     Some(hit)
 }
 
-fn program_memo_insert(key: [u8; 32], program: Arc<Program>) {
+fn program_memo_insert(key: ProgramKey, program: Arc<Program>) {
     let mut memo = lock(&*PROGRAM_MEMO);
     if let Some(idx) = memo.iter().position(|(k, _)| *k == key) {
         memo.remove(idx);
@@ -369,39 +372,24 @@ fn link_options_flags(options: &Binding) -> u32 {
 
 fn program_cache_key(
     options: &Binding,
-    vs: &str,
-    fs: &str,
+    sources: [&str; 2],
     outputs: &[(&str, u32, u32)],
     feedback: &[&str],
     separate: bool,
     full_texel_extent: bool,
-) -> [u8; 32] {
-    let mut h = disk_cache::Hasher::new();
-    h.update(&disk_cache::compiler_fingerprint());
-    let flags = link_options_flags(options)
-        | (u32::from(separate) << 16)
-        | (u32::from(full_texel_extent) << 17);
-    h.update(&flags.to_le_bytes());
-    h.update_str(vs);
-    h.update_str(fs);
-    let mut sorted_outputs: Vec<(&str, u32, u32)> = outputs.to_vec();
-    sorted_outputs.sort_unstable();
-    h.update(&(sorted_outputs.len() as u32).to_le_bytes());
-    for (name, slot, index) in sorted_outputs {
-        h.update(&slot.to_le_bytes());
-        h.update(&index.to_le_bytes());
-        h.update_str(name);
-    }
-    h.update(&(feedback.len() as u32).to_le_bytes());
-    for name in feedback {
-        h.update_str(name);
-    }
-    if options.trig.is_some() {
-        h.update(&[1]);
-    } else {
-        h.update(&[0]);
-    }
-    h.finalize()
+) -> ProgramKey {
+    static HASHERS: std::sync::LazyLock<[RandomState; 2]> =
+        std::sync::LazyLock::new(Default::default);
+    let flags = (
+        link_options_flags(options),
+        options.trig.is_some(),
+        separate,
+        full_texel_extent,
+    );
+    let mut outputs = outputs.to_vec();
+    outputs.sort_unstable();
+    let inputs = (flags, sources, outputs, feedback);
+    HASHERS.each_ref().map(|h| h.hash_one(&inputs))
 }
 
 #[inline]
@@ -1326,11 +1314,10 @@ impl Objects {
             && let Some(ref va) = vs_src
             && (ids.len() == 1 || fs_src.is_some())
         {
-            let fb_str = fs_src.as_deref().unwrap_or("");
+            let fs = fs_src.as_deref().unwrap_or("");
             let key = program_cache_key(
                 options,
-                va,
-                fb_str,
+                [va, fs],
                 &output_req,
                 &fb_names,
                 feedback.separate,
@@ -1343,11 +1330,7 @@ impl Objects {
                     geometry: None,
                 });
             }
-            Some((
-                key,
-                va.clone(),
-                fs_src.clone().unwrap_or_else(|| Arc::from("")),
-            ))
+            Some(key)
         } else {
             None
         };
@@ -1395,16 +1378,8 @@ impl Objects {
                 program.require_texel_storage();
             }
             let program = Arc::new(program);
-            if let Some((key, vs_s, fs_s)) = cache_key {
+            if let Some(key) = cache_key {
                 program_memo_insert(key, program.clone());
-                if let Some(disk) = disk_cache::default_cache() {
-                    let flags = link_options_flags(options)
-                        | (u32::from(feedback.separate) << 16)
-                        | (u32::from(full_texel_extent) << 17);
-                    let manifest =
-                        disk_cache::encode_manifest(&vs_s, &fs_s, flags, &output_req, &fb_names);
-                    let _ = disk.write_entry(key, &manifest);
-                }
             }
             Stages {
                 program,

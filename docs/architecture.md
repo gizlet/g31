@@ -89,6 +89,66 @@ boundaries, validate each vertex, charge the same tile and heap budgets
 and check both physical submission graphs. A decline before submission
 uses the original row path.
 
+### Whole passes in one buffer
+
+Release builds hand most passes to one [encoder](../crates/linux/src/triangle/batch/direct.rs).
+It writes every draw once, straight into the memory that the GPU reads.
+Shader states, windows and texture tables that several draws have in common
+are there once. Vertices and indices stay in the buffers of the application
+where the shader can read them there. A pass can have 4,096 draws and about a
+million triangles, one or eight color targets and one or four samples, clears
+between the draws and sample queries. Larger recordings are
+[submitted in parts](../crates/core/src/gl/vertex/parts.rs). OpenGL passes of
+up to three draws and Vulkan passes of up to two take a shorter path. What the
+encoder does not take, such as a D16 attachment, goes the older ways that the
+other sections describe.
+
+Three things keep the work for each draw small. A draw that differs from the
+one before only in vertices and uniforms [takes everything else over](../crates/core/src/gl/objects/repeat.rs).
+Other draws [share their state](../crates/core/src/gl/vertex/recent.rs) with an
+earlier draw of the pass. The encoder then knows from the address alone that a
+state is there already.
+
+Builds for tests and with debug assertions use the older paths, which check
+each job a second time. The [checks on a board](../tests/device/README.md)
+cover the encoder.
+
+## General shaders
+
+A program that the smaller front ends below do not know goes to the
+[general one](../crates/compiler/src/glsl/graphics/general.rs). It reads a
+shader once and makes a graph of scalar values of it.
+
+- Functions are put in the place of their calls. They can change parameters and
+  outputs, return early, discard and take samplers.
+- Both arms of an `if` are computed unless the condition is a constant. What
+  they store depends on the condition.
+- A loop with few iterations is copied. Any other loop runs on the GPU if
+  nothing speaks against it.
+- Structures, arrays and matrices are sets of scalars. An index that is known
+  only at run time selects between them.
+- Up to 56 words of uniforms are constants of the draw. The shader loads the
+  others from memory, as it does with uniform blocks.
+- A variable that is read before it has a value is zero.
+
+| At most | |
+| --- | ---: |
+| attributes | 16 |
+| vectors between the stages | 16 |
+| samplers of both stages | 16 |
+| texture lookups in a shader | 128 |
+| loops of a shader that run on the GPU | 8 |
+| values that these loops change | 36 |
+| copies of loops in a function | 128 |
+| elements of an array | 1,024 |
+
+A shader beyond a limit, or one that needs more registers than there are, is
+refused, and the info log names the reason. `glGetActiveUniform` and the
+functions like it show the names that the shader declares.
+
+The [tests](../crates/compiler/src/glsl/graphics/general/tests.rs) execute both
+the graph and the instructions of a program and compare the results.
+
 ## Four vertex attributes and long fragment shaders
 
 The [four-input path](../crates/compiler/tests/four_attributes.rs)
@@ -981,9 +1041,11 @@ The CPU does not choose an element or compile a new shader for a different
 selector. The eligible array length depends on the other live words,
 registers and stage. In the [isolated fragment test](../crates/compiler/tests/graphics/dynamic.rs)
 15 vec4 entries fit and 16 exceed the push limit. Larger logical blocks
-are still available through static indexing. General integer arithmetic,
-nested dynamic indices, packed blocks and blocks declared in geometry,
-tessellation or compute shaders still require further compiler work.
+are still available through static indexing. The
+[general front end](#general-shaders) has none of these limits. It loads
+members of structures, arrays with several indices and matrices from the
+buffer, and arrays of blocks with a constant index. Packed blocks and blocks
+declared in geometry, tessellation or compute shaders are not supported.
 
 [The application fixture](../crates/egl/tests/uniforms.c) has an 80-byte
 block with a matrix, shift, scale and color array, plus a default uniform.
@@ -1522,10 +1584,9 @@ can flush the current framebuffer. Polling availability checks dependencies
 without a GPU wait. A [deferred stream](../crates/core/src/gl/vertex/stream.rs)
 pins the recorded packets and attachment leases while the existing
 [completion service](../crates/linux/src/submit/streams.rs) advances
-ready batches. Each step reserves room for up to four jobs for an indirect
-group, six for a single target or 27 for multiple targets. Geometry
-patching in a deferred step stops after 16 chunks. A later step retains
-the exact predecessor fence. The ordinary blocking path drains the same
+ready batches. Each step reserves room for up to six jobs for a single
+target or 27 for multiple targets. A later step retains the exact
+predecessor fence. The ordinary blocking path drains the same
 in-flight pass before using its destination again.
 
 The [comparison](../crates/egl/tests/occlusion.c) covers a full clear over
@@ -2204,7 +2265,7 @@ and general addressing remain unsupported.
 
 For glDispatchComputeIndirect the [GL path](../crates/core/src/gl/vertex/storage/image.rs)
 validates a four-byte aligned, unmapped 12-byte command even if the
-destination is missing. It [captures the argument range](../crates/core/src/gl/vertex/storage/draw/upload.rs)
+destination is missing. It [captures the argument range](../crates/core/src/gl/vertex/storage/frozen/upload.rs)
 and its page charge under the buffer lock, then releases the lock before
 waiting for producers. One covering GPU write supplies the command directly.
 Otherwise GPU copies overlay the host shadow in issue order. Only a
@@ -2393,44 +2454,22 @@ exclusive shader time, or overlap between JS0 and JS1.
 ## GLES indirect draws
 
 The diagnostic ES path accepts `glDrawArraysIndirect` and
-`glDrawElementsIndirect` for triangle lists. Both commands use a bound
+`glDrawElementsIndirect`. Both commands use a bound
 `GL_DRAW_INDIRECT_BUFFER`. In [OpenGL ES 3.2 §10.5](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf)
 the pointer denotes a four-byte-aligned offset. The command occupies
 16 or 20 bytes. Indexed draws interpret firstIndex in elements, add a
-signed base vertex and accept unsigned 8-, 16- or 32-bit indices. The
-last command word must be zero. These commands do not add indirect
-drawing to the desktop 3.3 or 3.1 profiles.
+signed base vertex and accept unsigned 8-, 16- or 32-bit indices. These
+commands do not add indirect drawing to the desktop 3.3 or 3.1 profiles.
 
-The [input capture](../crates/core/src/gl/vertex/storage/draw.rs)
-checks the VAO, original buffer spans, mapping state and generation.
-A single covering GPU write supplies a pinned input directly. Otherwise
-a private buffer starts with the host shadow and receives the overlapping
-GPU writes in issue order. Source references and charges are frozen
-together, including when all three roles use one store. The shared store
-locks are released before waiting on producers or issuing overlay copies.
-The draw path never reads back GPU-produced counts, indices or positions.
-A subsequent application map can still require readback.
-
-The [EGL entry points](../crates/egl/src/gl.rs) validate the current
-owner, resolve server waits and submit older work before capturing the
-new pass. A bound FBO can be used without a window surface. A default
-surface flush preserves any independent depth initialization state.
-[Core admission](../crates/core/src/gl/vertex/gpu_draw.rs) preserves
-the packet on a busy target. One exclusive [Linux write lease](../crates/linux/src/triangle/vertices/group.rs)
-covers all slices. Only the first can load a clear. Later slices restore
-the previous color. A failure after launch never replays the accepted
-prefix or publishes partial results.
-
-Current limits are one color output at location zero, one per-vertex
-float vec2 at location zero, a graphics program without uniforms or
-textures, and one or four samples. The path preserves viewport, scissor,
-orientation and ES last-vertex convention. Active transform feedback,
-generated-primitive queries, primitive restart, blending, depth and
-stencil tests and partial color masks are outside this profile. The
-bounded GPU template covers 1,024 complete triangles per instance and
-four instances. It uses eight sequential slices and a synchronous group
-completion boundary. Real device measurements of allocation traffic,
-empty-batch cost, visibility and latency are outstanding.
+The tiler of this GPU takes no numbers from memory. The CPU
+[reads them](../crates/core/src/gl/vertex/indirect.rs) during the call and
+goes on with an ordinary draw, so every program, state and primitive that
+works with direct draws works here. If a dispatch or a feedback pass fills
+the buffer, the call waits for it, as it does for vertices and indices.
+Later changes of the buffer do not affect the draw. An offset that is not a
+multiple of four, a missing or mapped buffer, a command beyond the end of the
+buffer and an enabled array without a buffer give the errors of the
+specification.
 
 The [packaged application](../crates/egl/tests/indirect.c) alternates
 two compute writers with both draw forms. It changes offsets in an
@@ -2441,8 +2480,9 @@ the C fixture's source and feeds actual emitted command words to the
 Each software reference width checks 60 dispatches, 30 array and 30
 indexed draws, 7,680 pixels, 270 command words and 4,530 guard words.
 Only the independent software vendor checks 45 generated primitives.
-The explicit board path is separate from host CI and has no qualification
-result until the selected board actually runs it.
+The `indirect-*` [checks on a board](../tests/device/README.md) draw with
+commands from the CPU, commands that change between draws and commands from
+a compute shader.
 
 ## Integration status
 

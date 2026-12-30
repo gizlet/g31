@@ -14,6 +14,7 @@ mod probe;
 mod records;
 mod report;
 mod submit;
+pub mod threads;
 mod tiled;
 mod timing;
 pub mod trace;

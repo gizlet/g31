@@ -944,35 +944,6 @@ fn fast_streak_active() -> bool {
 
 static MT_APP_HEAVY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(target_os = "linux")]
-#[inline]
-fn clock_ns(id: libc::clockid_t) -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: valid timespec out pointer.
-    if unsafe { libc::clock_gettime(id, &mut ts) } == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
-        (ts.tv_sec as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(ts.tv_nsec as u64)
-    } else {
-        0
-    }
-}
-
-/// Extract `utime + stime` ticks (fields 14 and 15) from a Linux
-/// `/proc/self/task/<tid>/stat` line, safely skipping spaces/parentheses inside
-/// `(comm)`.
-#[cfg(any(target_os = "linux", test))]
-fn parse_proc_stat_ticks(stat: &str) -> Option<u64> {
-    let (_, rest) = stat.rsplit_once(')')?;
-    let mut fields = rest.split_ascii_whitespace();
-    let utime: u64 = fields.nth(11)?.parse().ok()?;
-    let stime: u64 = fields.next()?.parse().ok()?;
-    Some(utime.saturating_add(stime))
-}
-
 #[inline]
 pub(super) fn mt_app_heavy() -> bool {
     MT_APP_HEAVY.load(std::sync::atomic::Ordering::Relaxed)
@@ -980,106 +951,43 @@ pub(super) fn mt_app_heavy() -> bool {
 
 static MT_POLL_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Sample non-driver sibling-thread CPU load at most once every 500 ms (or
-/// 1500 ms when no external threads are present) via `/proc/self/task`.
-/// Single-threaded GL processes (only the GL thread plus `g31-*` driver
-/// threads) see zero external threads and never trigger. When external
-/// application threads burn >= 35% of a core (e.g. a multi-threaded emulator
-/// CPU thread or game engine worker), unpin GL + workers across all cores and
-/// disable `g31-ioctl` busy-spinning so 4+ busy threads do not starve on 3
-/// non-IRQ cores.
-#[cfg(target_os = "linux")]
+/// Looks twice a second at how busy the threads of the application are besides
+/// the one that calls the driver. If they take more than a third of a core,
+/// such as the processor thread of an emulator, the driver's threads may run
+/// on every core and `g31-ioctl` no longer waits by spinning. Otherwise four
+/// busy threads would share the three cores that take no interrupts.
 #[cold]
 #[inline(never)]
 fn poll_mt_app_heavy_slow() -> bool {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    const ACTIVE_INTERVAL_NS: u64 = 500_000_000;
-    const IDLE_INTERVAL_NS: u64 = 1_500_000_000;
-    static CLK_TCK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static PREV_WALL: AtomicU64 = AtomicU64::new(0);
-    static PREV_TICKS: AtomicU64 = AtomicU64::new(0);
-    static SAW_EXT: AtomicBool = AtomicBool::new(false);
-    let prev_wall = PREV_WALL.load(Ordering::Relaxed);
-    let wall = clock_ns(libc::CLOCK_MONOTONIC);
-    let interval = if SAW_EXT.load(Ordering::Relaxed) {
-        ACTIVE_INTERVAL_NS
-    } else {
-        IDLE_INTERVAL_NS
-    };
-    if prev_wall != 0 && wall.saturating_sub(prev_wall) < interval {
-        return mt_app_heavy();
-    }
-    // SAFETY: `SYS_gettid` takes no arguments and always returns the caller TID.
-    let tid_raw = unsafe { libc::syscall(libc::SYS_gettid) };
-    let self_tid = if tid_raw > 0 { tid_raw as u64 } else { 0 };
-    let mut ext_threads = 0u32;
-    let mut ext_ticks = 0u64;
-    if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(tid_str) = name.to_str() else {
-                continue;
-            };
-            let Ok(tid) = tid_str.parse::<u64>() else {
-                continue;
-            };
-            if tid == self_tid {
-                continue;
-            }
-            let dir = entry.path();
-            if let Ok(comm) = std::fs::read_to_string(dir.join("comm"))
-                && comm.starts_with("g31-")
-            {
-                continue;
-            }
-            ext_threads += 1;
-            if let Ok(stat) = std::fs::read_to_string(dir.join("stat"))
-                && let Some(t) = parse_proc_stat_ticks(&stat)
-            {
-                ext_ticks = ext_ticks.saturating_add(t);
-            }
-        }
-    }
-    let prev_ticks = PREV_TICKS.swap(ext_ticks, Ordering::Relaxed);
-    PREV_WALL.store(wall, Ordering::Relaxed);
-    SAW_EXT.store(ext_threads != 0, Ordering::Relaxed);
-    if ext_threads == 0 {
-        if mt_app_heavy() {
-            MT_APP_HEAVY.store(false, Ordering::Relaxed);
-        }
-        return false;
-    }
-    if prev_wall == 0 {
-        return mt_app_heavy();
-    }
-    let dt_wall = wall.saturating_sub(prev_wall);
-    if dt_wall == 0 || ext_ticks < prev_ticks {
-        return mt_app_heavy();
-    }
-    let clk_tck = *CLK_TCK.get_or_init(|| {
-        // SAFETY: standard POSIX sysconf query.
-        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        if hz > 0 { hz as u64 } else { 100 }
-    });
-    let dt_ticks = ext_ticks - prev_ticks;
-    let pct_num = u128::from(dt_ticks).saturating_mul(100_000_000_000);
-    let pct_den = u128::from(clk_tck).saturating_mul(u128::from(dt_wall));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const INTERVAL: u64 = 500_000_000;
+    static SEEN_AT: AtomicU64 = AtomicU64::new(0);
+    static SEEN: AtomicU64 = AtomicU64::new(0);
     let was = mt_app_heavy();
-    let now = if was {
-        pct_num >= pct_den.saturating_mul(18)
-    } else {
-        pct_num >= pct_den.saturating_mul(35)
-    };
-    if now != was {
-        MT_APP_HEAVY.store(now, Ordering::Relaxed);
+    let now = g31_linux::threads::nanoseconds(libc::CLOCK_MONOTONIC);
+    let seen_at = SEEN_AT.load(Ordering::Relaxed);
+    let elapsed = now.saturating_sub(seen_at);
+    if elapsed < INTERVAL {
+        return was;
     }
-    now
+    let time = g31_linux::threads::application_time();
+    let seen = SEEN.swap(time, Ordering::Relaxed);
+    SEEN_AT.store(now, Ordering::Relaxed);
+    if seen_at == 0 {
+        return was;
+    }
+    let heavy = is_heavy(was, time.saturating_sub(seen), elapsed);
+    if heavy != was {
+        MT_APP_HEAVY.store(heavy, Ordering::Relaxed);
+    }
+    heavy
 }
 
-#[cfg(not(target_os = "linux"))]
-#[inline]
-fn poll_mt_app_heavy_slow() -> bool {
-    false
+/// Whether `time` of the processor in an interval is much, with two limits so
+/// that the answer does not go back and forth.
+fn is_heavy(was: bool, time: u64, interval: u64) -> bool {
+    let percent = if was { 18 } else { 35 };
+    time.saturating_mul(100) >= interval.saturating_mul(percent)
 }
 
 #[cold]
@@ -1856,6 +1764,7 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
     std::thread::Builder::new()
         .name("g31-ioctl".into())
         .spawn(move || {
+            let _own = g31_linux::threads::DriverThread::new();
             if exclude_irq {
                 set_thread_affinity(&worker_cpus);
             }
@@ -2476,6 +2385,7 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
+            let _own = g31_linux::threads::DriverThread::new();
             let allowed = initial_allowed_cpus();
             let worker_cpus = non_irq_cpus(&allowed);
             let can_toggle = lane != 1 && worker_cpus.len() < allowed.len();

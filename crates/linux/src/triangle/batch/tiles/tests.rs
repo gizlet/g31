@@ -304,6 +304,11 @@ fn automatic_partition_agrees_with_the_planner_for_real_fragment_code() {
         [64, 64],
         [(&p, 2)].into_iter()
     ));
+    // The many triangles of a mesh share those pixels.
+    assert!(!Device::needs_fragment_bands(
+        [64, 64],
+        [(&p, 4096)].into_iter()
+    ));
     assert!(Device::needs_fragment_bands(size, [(&p, 2)].into_iter()));
     assert!(!Device::needs_scissored_fragment_bands(
         size,

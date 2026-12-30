@@ -4446,7 +4446,10 @@ fn try_submit_bound(
             )
         }),
     );
-    if (needs_bands || c.force_tile_rows) && (deferred || multi || dst.samples == 4) {
+    // Other passes are drawn at once, however long that takes.
+    let has_bands = !(deferred || multi || dst.samples == 4);
+    let needs_bands = needs_bands && has_bands;
+    if c.force_tile_rows && !has_bands {
         return Err(INVALID_OPERATION);
     }
     let attached = if flip_y {
@@ -5181,9 +5184,7 @@ fn try_submit_bound(
                         Ok(None)
                     };
                     let candidate = match tiled {
-                        Ok(None) if needs_bands || c.force_tile_rows => {
-                            return Err(INVALID_OPERATION);
-                        }
+                        Ok(None) if c.force_tile_rows => return Err(INVALID_OPERATION),
                         Ok(None)
                             if !use_chained
                                 && c.packed_triangles

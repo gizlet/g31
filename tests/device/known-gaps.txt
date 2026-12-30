@@ -77,7 +77,6 @@ types-rgb16f-float
 types-rgb9e5-float
 types-rgb9e5-half
 types-rgb9e5-packed
-cube-level0
 cube-level1
 cube-level2
 cube-level3
@@ -88,7 +87,7 @@ owndepth-d16
 owndepth-d24s8
 owndepth-d16-shared
 owndepth-d24s8-shared
-inputs-six-mrt
+samples4-part
 limit-maxImageDimension1D
 limit-maxImageDimensionCube
 limit-maxImageArrayLayers

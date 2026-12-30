@@ -2596,6 +2596,7 @@ fn retire_sender() -> Option<&'static std::sync::mpsc::SyncSender<RetiredTex>> {
         let _ = std::thread::Builder::new()
             .name("g31-tex-retire".into())
             .spawn(move || {
+                let _own = g31_linux::threads::DriverThread::new();
                 while let Ok(item) = rx.recv() {
                     match item {
                         RetiredTex::Sample(s) => drop(s),

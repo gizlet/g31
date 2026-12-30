@@ -1620,7 +1620,10 @@ impl Progress {
         let (sender, receiver) = retire_channel();
         let worker = std::thread::Builder::new()
             .name("g31-retire".into())
-            .spawn(move || retire(reader, receiver, poll_flag))?
+            .spawn(move || {
+                let _own = crate::threads::DriverThread::new();
+                retire(reader, receiver, poll_flag)
+            })?
             .thread()
             .id();
         Ok(Self {

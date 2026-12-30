@@ -914,13 +914,13 @@ fn fast_streak_activates_after_sustained_hits_and_resets_immediately() {
 }
 
 #[test]
-fn parse_proc_stat_ticks_handles_spaces_and_parens_in_comm() {
-    let normal = "1234 (EmuThread) R 1 2 3 0 -1 4194304 100 0 2 0 42 15 0 0 20 0 4 0 1000";
-    assert_eq!(parse_proc_stat_ticks(normal), Some(57));
-    let nested = "5678 (PoolW (IO) 4) S 1 2 3 0 -1 4194304 10 0 0 0 120 30 0 0 20 0 4 0 1000";
-    assert_eq!(parse_proc_stat_ticks(nested), Some(150));
-    assert_eq!(parse_proc_stat_ticks("malformed no paren"), None);
-    assert_eq!(parse_proc_stat_ticks("12 (short) R 1 2 3"), None);
+fn a_busy_application_stays_busy_until_it_does_much_less() {
+    const SECOND: u64 = 1_000_000_000;
+    assert!(!is_heavy(false, SECOND / 100 * 34, SECOND));
+    assert!(is_heavy(false, SECOND / 100 * 35, SECOND));
+    assert!(is_heavy(true, SECOND / 100 * 18, SECOND));
+    assert!(!is_heavy(true, SECOND / 100 * 17, SECOND));
+    assert!(!is_heavy(true, 0, SECOND));
 }
 
 #[test]
