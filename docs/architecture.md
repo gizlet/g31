@@ -179,6 +179,16 @@ its offset, the stride and the divisor. An array object gets its bindings when
 a program sets one. They pass on what they have to their attributes, so that a
 draw does not need to know about them.
 
+A mesh in buffers that do not change is copied once, without the vertices that
+its indices leave out. The copy
+[stays with the array object](../crates/core/src/gl/vertex/vao/indexed.rs) for
+the next draws. Small ones share [slabs](../crates/linux/src/memory/meshes.rs)
+of 1 MiB, which belong to their meshes and to the jobs that read them. When a
+buffer is deleted or gets other data, no draw can use the copy again. The array
+object then looks at some of its meshes at the end of each frame, and at four of
+them for each new one, and drops those. A game that goes from level to level so
+needs the memory for one of them.
+
 Other memory that is needed again and again is kept as well. The storage of a
 pass goes to [the next pass](../crates/linux/src/triangle/batch/pool.rs) of
 about the same size, up to 64 MiB for each thread that submits, or twice as

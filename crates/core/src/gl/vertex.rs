@@ -912,6 +912,7 @@ unsafe extern "C" fn delete(n: i32, keys: *const u32) {
             }
             c.inputs.forget(&store);
         }
+        c.inputs.vaos.doubt_meshes();
         Ok(())
     })
 }
@@ -963,6 +964,10 @@ unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u
         }
         b.mapping = None;
         b.bump();
+        if usage == 0x88e4 && !new {
+            // Meshes that stay have the earlier data.
+            c.inputs.vaos.doubt_meshes();
+        }
         Ok(())
     });
 }

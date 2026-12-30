@@ -189,6 +189,26 @@ impl Arrays {
         array.last.get_mut().forget();
         Ok(array)
     }
+    /// Array objects that a program keeps while its buffers come and go.
+    fn lasting(&mut self) -> impl Iterator<Item = &mut Array> {
+        let active = self.named.get_mut(&self.bound).and_then(Option::as_mut);
+        [Some(&mut self.zero), active].into_iter().flatten()
+    }
+    /// Some buffers are gone or have other data, so that meshes with them are
+    /// of no use any more.
+    pub(super) fn doubt_meshes(&mut self) {
+        for array in self.lasting() {
+            array.general_mesh_cache.get_mut().doubt();
+        }
+    }
+    /// Give back a few of these. A frame has no time for thousands.
+    pub(super) fn sweep_meshes(&mut self) {
+        for array in self.lasting() {
+            if array.general_mesh_cache.get_mut().sweep(64) {
+                array.index_remap_cache.get_mut().retain(|r| !r.is_dead());
+            }
+        }
+    }
     fn unmapped_attributes(&self) -> Result<&Array> {
         let array = self.active()?;
         if !buffer::any_mapped() {

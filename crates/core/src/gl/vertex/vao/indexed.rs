@@ -4492,6 +4492,12 @@ pub(super) struct CachedQuadEbo {
     prefix_indices: Vec<u16>,
 }
 
+impl CachedIndexRemap {
+    pub(super) fn is_dead(&self) -> bool {
+        self.element.strong_count() == 0
+    }
+}
+
 pub(super) struct CachedIndexRemap {
     element: Weak<StoreCell>,
     element_version: u64,
@@ -4584,6 +4590,8 @@ pub(super) struct GeneralMeshCache {
     entries: Vec<CachedGeneralMesh>,
     buckets: Vec<u16>,
     evict_cursor: usize,
+    /// So many entries from the first one on may be of no use any more.
+    doubtful: usize,
 }
 
 impl GeneralMeshCache {
@@ -4610,16 +4618,59 @@ impl GeneralMeshCache {
             })
     }
 
+    /// Whether one of its buffers is gone or has other data now.
     fn is_dead(e: &CachedGeneralMesh) -> bool {
-        if e.element.as_ref().is_some_and(|w| w.strong_count() == 0) {
+        let changed = |store: &Weak<StoreCell>, version: u64| {
+            let store = store.upgrade();
+            store.is_none_or(|store| store.version.load(Ordering::Acquire) != version)
+        };
+        if let Some(element) = &e.element
+            && changed(element, e.element_version)
+        {
             return true;
         }
         match &e.vbos {
-            CachedVbos::Single(w, _) => w.strong_count() == 0,
-            CachedVbos::Multi(m) => m.0[..usize::from(e.attr_count)]
-                .iter()
-                .flatten()
-                .any(|w| w.strong_count() == 0),
+            CachedVbos::Single(store, version) => changed(store, *version),
+            CachedVbos::Multi(multi) => {
+                let (stores, versions) = multi.as_ref();
+                let mut all = stores.iter().zip(versions);
+                all.any(|(store, version)| store.as_ref().is_some_and(|s| changed(s, *version)))
+            }
+        }
+    }
+
+    /// Some buffers are gone, or have other data.
+    pub(super) fn doubt(&mut self) {
+        self.doubtful = self.entries.len();
+    }
+
+    /// Look at a few entries, and drop those that no draw can use again. What
+    /// they have can be much memory of the GPU. Returns whether there was
+    /// something to look at.
+    pub(super) fn sweep(&mut self, count: usize) -> bool {
+        let count = count.min(self.doubtful);
+        for _ in 0..count {
+            // The last entry takes the place of one that goes. It is behind
+            // this one, and has had its turn.
+            self.doubtful -= 1;
+            let slot = self.doubtful;
+            if self.entries.get(slot).is_some_and(Self::is_dead) {
+                self.remove(slot);
+            }
+        }
+        count != 0
+    }
+
+    fn remove(&mut self, slot: usize) {
+        let last = self.entries.len() - 1;
+        self.remove_bucket(slot as u16, self.hashes[slot]);
+        if slot != last {
+            self.remove_bucket(last as u16, self.hashes[last]);
+        }
+        self.hashes.swap_remove(slot);
+        self.entries.swap_remove(slot);
+        if slot != last {
+            self.insert_bucket(slot as u16, self.hashes[slot]);
         }
     }
 
@@ -4659,6 +4710,11 @@ impl GeneralMeshCache {
         if self.buckets.is_empty() {
             self.buckets = vec![u16::MAX; GENERAL_BUCKETS];
         }
+        // Not every change of a buffer is known here.
+        if self.doubtful == 0 {
+            self.doubt();
+        }
+        self.sweep(4);
         let mut pos = (entry.hash as usize) & GENERAL_BUCKET_MASK;
         while self.buckets[pos] != u16::MAX {
             let idx = usize::from(self.buckets[pos]);
@@ -4946,5 +5002,130 @@ mod format_matrix_tests {
         assert_eq!(mesh.read_vec4(1, 0, 0), [5.0, 3.0, -2.0, 1.0]);
         assert_eq!(mesh.read_vec4(1, 0, 1), [10.0, 20.0, 0.0, 1.0]);
         assert_eq!(mesh.read_vec4(1, 0, 2), [255.0, 40.0, 128.0, 200.0]);
+    }
+
+    #[test]
+    fn meshes_of_buffers_that_are_gone_or_changed_do_not_stay() {
+        let store = || {
+            Arc::new(StoreCell {
+                name: 1,
+                deleted: Default::default(),
+                version: Default::default(),
+                dirty: Default::default(),
+                is_static: true.into(),
+                has_gpu_overlay: Default::default(),
+                inner: Mutex::new(Bytes::for_tests(0x88e4)),
+            })
+        };
+        let mesh = Arc::new(
+            g31_linux::GeneralMesh::new_instanced(
+                g31_linux::Primitive::Points,
+                1,
+                1,
+                1,
+                0,
+                0,
+                vec![0; 16],
+                Default::default(),
+                true,
+            )
+            .unwrap(),
+        );
+        // Few hashes, so that most entries are not in the bucket of theirs.
+        let hash = |i: usize| [7, 8, GENERAL_BUCKETS as u64 - 1][i % 3];
+        let entry = |i: usize, vertices: &Store, colors: &Store, indices: &Store| {
+            let two = |a, b| std::array::from_fn(|slot| [a, b].get(slot).copied());
+            let buffers = two(vertices, colors).map(|b: Option<&Store>| b.map(Arc::downgrade));
+            CachedGeneralMesh::new(
+                hash(i),
+                2,
+                Default::default(),
+                Some((i, 2)),
+                0,
+                3,
+                1,
+                4,
+                None,
+                0,
+                Some(Arc::downgrade(indices)),
+                indices.version.load(Ordering::Relaxed),
+                [true; MAX_INPUTS],
+                Default::default(),
+                &std::array::from_fn(|_| AttrMeta::from(&Attribute::default())),
+                buffers,
+                two(vertices, colors)
+                    .map(|b: Option<&Store>| b.map_or(0, |b| b.version.load(Ordering::Relaxed))),
+                None,
+                None,
+                mesh.clone(),
+            )
+            .unwrap()
+        };
+        let found = |cache: &GeneralMeshCache, i: usize| {
+            let mut at = hash(i) as usize;
+            while cache.buckets[at] != u16::MAX {
+                let slot = usize::from(cache.buckets[at]);
+                if cache.hashes[slot] == hash(i) && cache.entries[slot].index.unwrap().0 == i as u32
+                {
+                    return true;
+                }
+                at = (at + 1) & GENERAL_BUCKET_MASK;
+            }
+            false
+        };
+        let mut cache = GeneralMeshCache::default();
+        let indices = store();
+        let mut stores: Vec<_> = (0..300).map(|_| Some((store(), store()))).collect();
+        for (i, stores) in stores.iter().enumerate() {
+            let (vertices, colors) = stores.as_ref().unwrap();
+            // Some have one buffer for all.
+            let colors = if i % 4 == 0 { vertices } else { colors };
+            cache.insert(entry(i, vertices, colors, &indices));
+        }
+        assert!((0..300).all(|i| found(&cache, i)));
+
+        // Some are deleted, and others have new data.
+        for i in (0..300).step_by(3) {
+            stores[i] = None;
+        }
+        for i in (0..300).step_by(5) {
+            if let Some((vertices, _)) = &stores[i] {
+                vertices.version.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        cache.doubt();
+        let mut frames = 0;
+        while cache.sweep(64) {
+            frames += 1;
+        }
+        assert_eq!(frames, 5);
+        let mut left = 0;
+        for i in 0..300 {
+            assert_eq!(found(&cache, i), i % 3 != 0 && i % 5 != 0, "{i}");
+            left += usize::from(i % 3 != 0 && i % 5 != 0);
+        }
+        assert_eq!((cache.entries.len(), cache.hashes.len()), (left, left));
+        assert_eq!(
+            cache.buckets.iter().filter(|&&b| b != u16::MAX).count(),
+            left
+        );
+        assert_eq!(Arc::strong_count(&mesh), left + 1);
+
+        // Nobody says that the others go too. New meshes find that out.
+        drop(stores);
+        let (vertices, colors) = (store(), store());
+        for i in 300..400 {
+            cache.insert(entry(i, &vertices, &colors, &indices));
+        }
+        assert!((300..400).all(|i| found(&cache, i)));
+        assert_eq!(cache.entries.len(), 100);
+        // Nor that the indices have changed.
+        indices.version.fetch_add(1, Ordering::Relaxed);
+        for i in 400..440 {
+            cache.insert(entry(i, &vertices, &colors, &indices));
+        }
+        assert!((400..440).all(|i| found(&cache, i)));
+        assert_eq!(Arc::strong_count(&mesh), cache.entries.len() + 1);
+        assert_eq!(cache.entries.len(), 40);
     }
 }
