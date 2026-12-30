@@ -125,6 +125,13 @@ unsafe fn write(dst: &Set, w: &vk::WriteDescriptorSet<'_>) -> Result {
                 sampler.settings(d)?;
                 *slot = Some(Value::Sampler(Arc::downgrade(sampler)));
             }
+        } else if s.ty == Ty::UNIFORM_TEXEL_BUFFER {
+            let views = items(w.p_texel_buffer_view, w.descriptor_count)?;
+            for (slot, view) in data.values[span].iter_mut().zip(views) {
+                let view = view.get()?;
+                view.resolve(d)?;
+                *slot = Some(Value::Texels(Arc::downgrade(view)));
+            }
         } else {
             let descriptors = items(w.p_buffer_info, w.descriptor_count)?;
             for (out, info) in data.values[span].iter_mut().zip(descriptors) {

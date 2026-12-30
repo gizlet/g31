@@ -2838,6 +2838,7 @@ impl<'a> GenEmitter<'a> {
             shadow: access.reference.is_some(),
             offset: access.offset.is_some(),
             lod: access.lod,
+            texels: access.texels,
         };
         self.emit(Op::Literal {
             dst: spare,
@@ -4576,7 +4577,7 @@ fn scalar_of(class: super::super::Class, line: usize) -> Result<blocks::Scalar> 
         Class::Sint => blocks::Scalar::Int,
         Class::Uint => blocks::Scalar::Uint,
         Class::Bool => blocks::Scalar::Bool,
-        Class::Sampler(_) => return Err(error(line, "sampler in place of a number")),
+        Class::Sampler(..) => return Err(error(line, "sampler in place of a number")),
     })
 }
 

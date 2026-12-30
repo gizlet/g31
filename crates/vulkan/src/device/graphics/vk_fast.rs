@@ -718,9 +718,13 @@ pub(super) unsafe fn try_compile(
                 {
                     return Err(INVALID);
                 }
-            } else if descriptor.is_some_and(|(ty, ..)| ty == vk::DescriptorType::INPUT_ATTACHMENT)
-            {
-                return Err(INVALID);
+            } else if let Some((ty, ..)) = descriptor {
+                let texels = ty == vk::DescriptorType::UNIFORM_TEXEL_BUFFER;
+                if ty == vk::DescriptorType::INPUT_ATTACHMENT
+                    || texels != (binding.kind == abi::KIND_TEXEL_BUFFER)
+                {
+                    return Err(INVALID);
+                }
             }
         }
         Ok(pipeline::Pipeline::VkGraphics(Arc::new(VkPipeline {
@@ -1150,11 +1154,23 @@ struct ResolvedUbo {
     range: u64,
 }
 
-struct ResolvedTex {
-    image: Arc<image::Binding>,
-    view: Arc<rendering::View>,
-    layout: vk::ImageLayout,
-    sampler: Option<sampling::Settings>,
+enum ResolvedTex {
+    Image {
+        image: Arc<image::Binding>,
+        view: Arc<rendering::View>,
+        layout: vk::ImageLayout,
+        sampler: Option<sampling::Settings>,
+    },
+    Buffer(texels::Resolved),
+}
+
+impl ResolvedTex {
+    fn memory(&self) -> &Arc<memory::Allocation> {
+        match self {
+            Self::Image { image, .. } => &image.backing.memory,
+            Self::Buffer(texels) => &texels.memory,
+        }
+    }
 }
 
 /// Inline-first small list storing up to `N` non-`Copy` values without heap
@@ -1473,9 +1489,14 @@ impl RecordedPass {
             let mut textures = SmallList::with_capacity(pinfo.sampler_count as usize);
             let mut last_smp: Option<(u32, u32, super::super::sampling::Settings)> = None;
             for s in &pinfo.samplers[..pinfo.sampler_count as usize] {
-                let (view, layout) = locked[s.img_set as usize]
-                    .as_ref()
-                    .unwrap()
+                let set = locked[s.img_set as usize].as_ref().unwrap();
+                if s.kind == abi::KIND_TEXEL_BUFFER {
+                    let texels = set.texels(s.img_binding, p.device);
+                    let texels = texels.map_err(|_| Error::StaleObject)?;
+                    textures.push(ResolvedTex::Buffer(texels));
+                    continue;
+                }
+                let (view, layout) = set
                     .image_view(s.img_binding)
                     .map_err(|_| Error::StaleObject)?;
                 let image = if s.kind == abi::KIND_INPUT_ATTACHMENT {
@@ -1527,7 +1548,7 @@ impl RecordedPass {
                 {
                     return Err(Error::InvalidRange);
                 }
-                textures.push(ResolvedTex {
+                textures.push(ResolvedTex::Image {
                     image,
                     view,
                     layout,
@@ -1685,12 +1706,14 @@ impl ResolvedPass {
                 ResolvedItem::Clear(_) => None,
             };
             slice.into_iter().flat_map(|textures| {
-                textures.iter().map(|t| {
-                    (
-                        &t.image,
-                        t.view.first..t.view.first + t.view.count,
-                        t.layout,
-                    )
+                textures.iter().filter_map(|t| match t {
+                    ResolvedTex::Image {
+                        image,
+                        view,
+                        layout,
+                        ..
+                    } => Some((image, view.first..view.first + view.count, *layout)),
+                    ResolvedTex::Buffer(_) => None,
                 })
             })
         })
@@ -1709,7 +1732,7 @@ impl ResolvedPass {
                 ResolvedItem::Draw(d) => {
                     d.ubos.iter().all(|u| ok(&u.memory))
                         && d.arguments.memories().all(ok)
-                        && d.textures.iter().all(|t| ok(&t.image.backing.memory))
+                        && d.textures.iter().all(|t| ok(t.memory()))
                         && d.vbs.iter().all(|(_, m, ..)| ok(m))
                         && d.index.as_ref().is_none_or(|(m, ..)| ok(m))
                 }
@@ -1745,7 +1768,7 @@ impl ResolvedPass {
             || self.draws.iter().any(|item| match item {
                 ResolvedItem::Clear(_) => false,
                 ResolvedItem::Draw(d) => {
-                    d.textures.iter().any(|t| aliases(&t.image.backing.memory))
+                    d.textures.iter().any(|t| aliases(t.memory()))
                         || d.ubos.iter().any(|u| aliases(&u.memory))
                         || d.vbs.iter().any(|(_, m, ..)| aliases(m))
                         || d.index.as_ref().is_some_and(|(m, ..)| aliases(m))
@@ -1901,27 +1924,35 @@ impl ResolvedPass {
             let u1 = all_ubos.len();
             let t0 = all_texs.len();
             for t in d.textures.iter() {
+                let (image, view, sampler) = match t {
+                    ResolvedTex::Image {
+                        image,
+                        view,
+                        sampler,
+                        ..
+                    } => (image, view, sampler),
+                    ResolvedTex::Buffer(texels) => {
+                        all_texs.push(texels.describe());
+                        continue;
+                    }
+                };
                 let mut mip_offsets = [0u64; abi::MAX_MIPS];
                 let mut mip_pitches = [0u32; abi::MAX_MIPS];
-                let cnt = (t.view.count as usize).min(abi::MAX_MIPS);
-                let base_lvl = t
-                    .image
-                    .level(t.view.first)
-                    .map_err(|_| Error::InvalidRange)?;
+                let cnt = (view.count as usize).min(abi::MAX_MIPS);
+                let base_lvl = image.level(view.first).map_err(|_| Error::InvalidRange)?;
                 let base_size = base_lvl.size;
                 if cnt > 0 {
-                    mip_offsets[0] = t.image.backing.offset + base_lvl.offset;
+                    mip_offsets[0] = image.backing.offset + base_lvl.offset;
                     mip_pitches[0] = base_lvl.stride as u32;
                 }
                 for i in 1..cnt {
-                    let lvl = t
-                        .image
-                        .level(t.view.first + i as u32)
+                    let lvl = image
+                        .level(view.first + i as u32)
                         .map_err(|_| Error::InvalidRange)?;
-                    mip_offsets[i] = t.image.backing.offset + lvl.offset;
+                    mip_offsets[i] = image.backing.offset + lvl.offset;
                     mip_pitches[i] = lvl.stride as u32;
                 }
-                let (has_sampler, sampler) = match t.sampler {
+                let (has_sampler, sampler) = match sampler {
                     Some(s) => (
                         1u32,
                         abi::SamplerDesc {
@@ -1930,7 +1961,7 @@ impl ResolvedPass {
                             mipmap_mode: s.mip.as_raw() as u32,
                             address_u: u32::from(s.wrap[0]),
                             address_v: s.wrap[1],
-                            address_w: if t.image.volume_depth.is_some() {
+                            address_w: if image.volume_depth.is_some() {
                                 s.wrap[2]
                             } else {
                                 0
@@ -1946,21 +1977,21 @@ impl ResolvedPass {
                     None => (0u32, abi::SamplerDesc::default()),
                 };
                 all_texs.push(abi::BoundTexture {
-                    bo: t.image.backing.memory.bo,
+                    bo: image.backing.memory.bo,
                     base_offset: mip_offsets[0],
-                    image_uid: t.image.uid,
-                    image_gen: t.image.generation.load(Ordering::Acquire),
+                    image_uid: image.uid,
+                    image_gen: image.generation.load(Ordering::Acquire),
                     width: base_size[0],
                     height: base_size[1],
                     mip_count: cnt as u32,
-                    base_layer: t.view.base_layer,
-                    layer_count: t.image.volume_depth.unwrap_or(t.view.layer_count),
-                    format: t.image.format.as_raw() as u32,
-                    view_type: t.view.view_type.as_raw() as u32,
-                    is_render_target: u32::from(t.image.sample_in_place()),
-                    swizzle: t.view.swizzle,
+                    base_layer: view.base_layer,
+                    layer_count: image.volume_depth.unwrap_or(view.layer_count),
+                    format: image.format.as_raw() as u32,
+                    view_type: view.view_type.as_raw() as u32,
+                    is_render_target: u32::from(image.sample_in_place()),
+                    swizzle: view.swizzle,
                     has_sampler,
-                    layer_stride: t.image.layer_stride,
+                    layer_stride: image.layer_stride,
                     mip_offsets,
                     mip_pitches,
                     sampler,

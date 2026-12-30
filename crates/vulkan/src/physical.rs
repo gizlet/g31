@@ -392,6 +392,7 @@ unsafe extern "system" fn properties(
                 l.max_per_stage_descriptor_input_attachments = g31_abi::vk::MAX_INPUT_ATTACHMENTS;
                 l.max_descriptor_set_input_attachments = g31_abi::vk::MAX_INPUT_ATTACHMENTS;
             }
+            l.max_texel_buffer_elements = crate::device::texels::MAX_TEXELS;
             l.max_per_stage_descriptor_samplers = 16;
             l.max_per_stage_descriptor_sampled_images = 16;
             l.max_descriptor_set_samplers = 16;
@@ -448,7 +449,7 @@ fn raster_limits(l: &mut vk::PhysicalDeviceLimits) {
     l.line_width_range = [1.; 2];
     l.discrete_queue_priorities = 2;
     // A cache line.
-    l.min_texel_buffer_offset_alignment = 64;
+    l.min_texel_buffer_offset_alignment = crate::device::texels::ALIGNMENT;
     l.optimal_buffer_copy_offset_alignment = 64;
     l.optimal_buffer_copy_row_pitch_alignment = 64;
 }

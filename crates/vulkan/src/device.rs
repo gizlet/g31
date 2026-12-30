@@ -31,6 +31,7 @@ pub(super) mod subgroup;
 pub(crate) mod swapchain;
 mod sync;
 mod template;
+pub(crate) mod texels;
 pub(crate) use sync::{event, query};
 #[cfg(test)]
 mod tests;
@@ -697,6 +698,7 @@ pub(super) fn lookup(command: &[u8]) -> vk::PFN_vkVoidFunction {
             .or_else(|| transfer::lookup(command))
             .or_else(|| binding::lookup(command))
             .or_else(|| template::lookup(command))
+            .or_else(|| texels::lookup(command))
             .or_else(|| sampling::lookup(command))
             .or_else(|| pipeline::lookup(command))
             .or_else(|| command::lookup(command))

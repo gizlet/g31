@@ -328,9 +328,14 @@ impl Buffer {
     }
 
     pub(super) fn requirements(&self) -> vk::MemoryRequirements {
+        let texels = vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER;
         vk::MemoryRequirements {
             size: self.size,
-            alignment: 4,
+            alignment: if self.usage.contains(texels) {
+                super::texels::ALIGNMENT
+            } else {
+                4
+            },
             memory_type_bits: 1,
         }
     }
@@ -413,12 +418,12 @@ impl Buffer {
             | vk::BufferUsageFlags::VERTEX_BUFFER
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST;
-        if info
-            .usage
-            .contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
-            && unsafe { device.get()? }.addresses.is_some()
-        {
+        let logical = unsafe { device.get()? };
+        if logical.addresses.is_some() {
             supported |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        }
+        if logical.vk_fast {
+            supported |= vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER;
         }
         if info.s_type != vk::StructureType::BUFFER_CREATE_INFO {
             return Err(INVALID);
@@ -430,7 +435,7 @@ impl Buffer {
             || !supported.contains(info.usage)
             || !info.flags.is_empty()
             || info.sharing_mode != vk::SharingMode::EXCLUSIVE
-            || info.size > unsafe { device.get()? }.max_buffer_size
+            || info.size > logical.max_buffer_size
         {
             return Err(UNSUPPORTED);
         }

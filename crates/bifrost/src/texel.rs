@@ -21,7 +21,7 @@ pub enum Class {
     Uint,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Format {
     R8Unorm,
     Rg8Unorm,
@@ -65,6 +65,12 @@ impl Format {
 
     pub const fn class(self) -> Class {
         self.encode().2
+    }
+
+    /// The number of the format and the order of its channels.
+    pub(crate) const fn pixel(self) -> (u32, u32) {
+        let word = self.encode().1;
+        (word >> 22, word >> 10 & 0xfff)
     }
 
     const fn encode(self) -> (u32, u32, Class) {

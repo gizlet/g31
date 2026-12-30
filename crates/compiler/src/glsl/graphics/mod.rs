@@ -53,15 +53,16 @@ enum Class {
     /// One of the floating-point numbers 0 and 1. Only the general front end
     /// tells booleans from other numbers.
     Bool,
-    /// The number of a sampler, which is always constant.
-    Sampler(SamplerKind),
+    /// The number of a sampler, which is always constant. Its texels are of the
+    /// class.
+    Sampler(SamplerKind, TexelClass),
 }
 impl Class {
     /// The type of the nodes of such a value.
     fn node(self) -> Type {
         match self {
             Self::Float | Self::Bool => Type::F32,
-            Self::Sint | Self::Uint | Self::Sampler(_) => Type::U32,
+            Self::Sint | Self::Uint | Self::Sampler(..) => Type::U32,
         }
     }
     fn is_integer(self) -> bool {
@@ -237,6 +238,8 @@ pub enum SamplerKind {
     /// Several samples for each texel. The driver has them as the layers of an
     /// array.
     Tex2DMS,
+    /// A row of texels in a buffer.
+    Buffer,
 }
 impl SamplerKind {
     /// Whether a lookup compares a depth with those in the texture.
@@ -249,6 +252,7 @@ impl SamplerKind {
     /// Numbers that say where a lookup is, without that depth.
     fn coordinates(self) -> usize {
         match self {
+            Self::Buffer => 1,
             Self::Tex2D | Self::Tex2DShadow | Self::Tex2DMS => 2,
             _ => 3,
         }

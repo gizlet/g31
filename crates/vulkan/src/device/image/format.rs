@@ -191,6 +191,9 @@ pub(crate) fn formats_vk(format: F, volume: bool, d16: bool) -> vk::FormatProper
     ) {
         result.buffer_features |= Feature::VERTEX_BUFFER;
     }
+    if super::texels::bytes(format).is_some() {
+        result.buffer_features |= Feature::UNIFORM_TEXEL_BUFFER;
+    }
     result
 }
 

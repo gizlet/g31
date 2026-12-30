@@ -336,7 +336,7 @@ impl Head {
             return Err(Error::InvalidSampler);
         }
         let [w, h] = self.size;
-        if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
+        if !self.format.fits(self.size) {
             return Err(Error::InvalidExtent);
         }
         if self.levels == 0 || self.levels > w.max(h).max(self.depth).ilog2() + 1 {

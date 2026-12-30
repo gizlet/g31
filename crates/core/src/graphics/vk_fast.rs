@@ -124,6 +124,9 @@ const VK_FMT_R8G8B8A8_SINT: u32 = 42;
 const VK_FMT_R8G8B8A8_SRGB: u32 = 43;
 const VK_FMT_B8G8R8A8_UNORM: u32 = 44;
 const VK_FMT_A8B8G8R8_UNORM_PACK32: u32 = 51;
+const VK_FMT_A8B8G8R8_SNORM_PACK32: u32 = 52;
+const VK_FMT_A8B8G8R8_UINT_PACK32: u32 = 55;
+const VK_FMT_A8B8G8R8_SINT_PACK32: u32 = 56;
 const VK_FMT_A2B10G10R10_UNORM_PACK32: u32 = 64;
 const VK_FMT_A2B10G10R10_SNORM_PACK32: u32 = 65;
 const VK_FMT_A2B10G10R10_USCALED_PACK32: u32 = 66;
@@ -171,6 +174,7 @@ const VK_FMT_R32G32B32_SFLOAT: u32 = 106;
 const VK_FMT_R32G32B32A32_UINT: u32 = 107;
 const VK_FMT_R32G32B32A32_SINT: u32 = 108;
 const VK_FMT_R32G32B32A32_SFLOAT: u32 = 109;
+const VK_FMT_B10G11R11_UFLOAT_PACK32: u32 = 122;
 const VK_FMT_D16_UNORM: u32 = 124;
 const VK_FMT_D24_UNORM_S8_UINT: u32 = 129;
 
@@ -1532,6 +1536,54 @@ fn target_tex_format(fmt: u32) -> io::Result<(TextureFormat, bool)> {
     }
 }
 
+/// How a buffer keeps texels of this format.
+fn buffer_format(fmt: u32) -> Option<TextureFormat> {
+    use TextureFormat as F;
+    use g31_linux::TexelFormat as T;
+    Some(match fmt {
+        VK_FMT_R8_UNORM => F::R8Unorm,
+        VK_FMT_R8_SNORM => F::R8Snorm,
+        VK_FMT_R8_UINT => F::Texel(T::R8Uint),
+        VK_FMT_R8_SINT => F::Texel(T::R8Sint),
+        VK_FMT_R8G8_UNORM => F::Rg8Unorm,
+        VK_FMT_R8G8_SNORM => F::Rg8Snorm,
+        VK_FMT_R8G8_UINT => F::Texel(T::Rg8Uint),
+        VK_FMT_R8G8_SINT => F::Texel(T::Rg8Sint),
+        VK_FMT_R8G8B8A8_UNORM | VK_FMT_A8B8G8R8_UNORM_PACK32 => F::Rgba8,
+        VK_FMT_R8G8B8A8_SNORM | VK_FMT_A8B8G8R8_SNORM_PACK32 => F::Rgba8Snorm,
+        VK_FMT_R8G8B8A8_UINT | VK_FMT_A8B8G8R8_UINT_PACK32 => F::Texel(T::Rgba8Uint),
+        VK_FMT_R8G8B8A8_SINT | VK_FMT_A8B8G8R8_SINT_PACK32 => F::Texel(T::Rgba8Sint),
+        VK_FMT_B8G8R8A8_UNORM => F::Bgra8,
+        VK_FMT_A2B10G10R10_UNORM_PACK32 => F::Rgb10A2Unorm,
+        VK_FMT_A2B10G10R10_UINT_PACK32 => F::Rgb10A2Uint,
+        VK_FMT_R16_UNORM => F::R16Unorm,
+        VK_FMT_R16_SNORM => F::R16Snorm,
+        VK_FMT_R16_UINT => F::Texel(T::R16Uint),
+        VK_FMT_R16_SINT => F::Texel(T::R16Sint),
+        VK_FMT_R16_SFLOAT => F::R16Float,
+        VK_FMT_R16G16_UNORM => F::Rg16Unorm,
+        VK_FMT_R16G16_SNORM => F::Rg16Snorm,
+        VK_FMT_R16G16_UINT => F::Texel(T::Rg16Uint),
+        VK_FMT_R16G16_SINT => F::Texel(T::Rg16Sint),
+        VK_FMT_R16G16_SFLOAT => F::Rg16Float,
+        VK_FMT_R16G16B16A16_UNORM => F::Texel(T::Rgba16Unorm),
+        VK_FMT_R16G16B16A16_UINT => F::Texel(T::Rgba16Uint),
+        VK_FMT_R16G16B16A16_SINT => F::Texel(T::Rgba16Sint),
+        VK_FMT_R16G16B16A16_SFLOAT => F::Rgba16Float,
+        VK_FMT_R32_UINT => F::Texel(T::R32Uint),
+        VK_FMT_R32_SINT => F::Texel(T::R32Sint),
+        VK_FMT_R32_SFLOAT => F::R32Float,
+        VK_FMT_R32G32_UINT => F::Texel(T::Rg32Uint),
+        VK_FMT_R32G32_SINT => F::Texel(T::Rg32Sint),
+        VK_FMT_R32G32_SFLOAT => F::Rg32Float,
+        VK_FMT_R32G32B32A32_UINT => F::Texel(T::Rgba32Uint),
+        VK_FMT_R32G32B32A32_SINT => F::Texel(T::Rgba32Sint),
+        VK_FMT_R32G32B32A32_SFLOAT => F::Rgba32Float,
+        VK_FMT_B10G11R11_UFLOAT_PACK32 => F::R11fG11fB10f,
+        _ => return None,
+    })
+}
+
 /// The Vulkan image already contains aligned block rows. Point the v7
 /// descriptor at those same rows, including a possible nonzero base layer.
 /// The image binding supplied the base mip offset but not the layer offset.
@@ -1582,6 +1634,42 @@ fn samples_blocks(tex: &abi::BoundTexture) -> bool {
     )
 }
 
+/// Texels in a buffer, which the GPU reads where they are.
+fn sample_row(
+    device: &Device,
+    st: &mut SessionState,
+    tex: &abi::BoundTexture,
+    bo: &Buffer,
+    format: TextureFormat,
+    (sampler, params, key): (Sampler, SamplerParams, SamplerKey),
+) -> io::Result<SampledImage> {
+    let offset = u32::try_from(tex.mip_offsets[0]).map_err(|_| refused!())?;
+    let key = RtViewKey {
+        bo_gen: bo.generation(),
+        offset,
+        width: tex.width,
+        height: tex.height,
+        stride: tex.mip_pitches[0],
+        mip_count: 1,
+        format: tex.format,
+        layout: bo.storage_layout(),
+        sampler: key,
+    };
+    st.cache_tick = st.cache_tick.wrapping_add(1);
+    if let Some(known) = st.rt_view_cache.get_mut(&key) {
+        known.last_used = st.cache_tick;
+        return Ok(known.view.clone());
+    }
+    let row = g31_linux::LinearMip {
+        offset,
+        row_pitch: tex.mip_pitches[0],
+    };
+    let size = [tex.width, tex.height];
+    let view = device.sample_mips(bo, size, &[row], format, false, sampler, params)?;
+    st.insert_rt_view(key, view.clone());
+    Ok(view)
+}
+
 fn resolve_single_texture(
     device: &Device,
     budget: &Arc<AtomicUsize>,
@@ -1610,6 +1698,11 @@ fn resolve_single_texture(
         image: ikey,
         sampler: skey,
     };
+    if tex.view_type == abi::VIEW_TYPE_BUFFER {
+        let format = buffer_format(tex.format).ok_or_else(|| unsupported!())?;
+        let view = sample_row(device, st, tex, bo, format, (sampler, params, skey))?;
+        return Ok((view, key, Some(bo.mapping().reservation)));
+    }
     let rt_direct = (tex.is_render_target != 0
         || matches!(tex.format, VK_FMT_D16_UNORM | VK_FMT_D24_UNORM_S8_UINT))
         && (tex.view_type == abi::VIEW_TYPE_2D
@@ -4567,6 +4660,9 @@ fn submit_pass_inner(
         }
         let (shader, sampler_map, new_len) = prog.inner.select_fragment_in_place(&mut uniforms);
         uniforms.truncate(new_len);
+        // The last ones are there for their size only.
+        let count = prog.inner.program.sampler_count().min(tex_slice.len());
+        let tex_slice = &tex_slice[..count];
         let texture = or_without!(resolve_draw_texture(
             &session.device,
             &session.budget,
@@ -6480,10 +6576,11 @@ pub(super) unsafe extern "C" fn program_vk_info(
                     SamplerKind::Cube => 2,
                     SamplerKind::Tex3D => 3,
                     SamplerKind::Tex2DShadow => 4,
-                    SamplerKind::Tex2DArrayShadow => 5,
-                    SamplerKind::CubeShadow => 6,
-                    // No Vulkan program can have one so far.
-                    SamplerKind::Tex2DMS => 7,
+                    SamplerKind::Tex2DArrayShadow => 6,
+                    SamplerKind::CubeShadow => 7,
+                    SamplerKind::Buffer => abi::KIND_TEXEL_BUFFER,
+                    // `compile_vk` gives no program with one.
+                    SamplerKind::Tex2DMS => u32::MAX,
                 }
             },
         };

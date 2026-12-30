@@ -17,7 +17,7 @@ impl<'a> Reader<'a> {
 
     /// The numbers of a value as numbers of another class.
     fn convert(&mut self, mut value: Value, class: Class, line: usize) -> Result<Value> {
-        if value.struct_id.is_some() || value.array > 0 || matches!(value.class, Class::Sampler(_))
+        if value.struct_id.is_some() || value.array > 0 || matches!(value.class, Class::Sampler(..))
         {
             return Err(error(line, "unsupported conversion"));
         }

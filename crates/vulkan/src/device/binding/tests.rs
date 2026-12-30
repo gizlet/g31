@@ -14,6 +14,7 @@ mod ledger;
 mod profile;
 mod sampled;
 mod templates;
+mod texels;
 
 const BLOCK: Ty = Ty::INLINE_UNIFORM_BLOCK;
 const UBO: Ty = Ty::UNIFORM_BUFFER;

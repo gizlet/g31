@@ -10,6 +10,9 @@ pub const MAX_COLOR_ATTACHMENTS: usize = 8;
 pub const MAX_INPUT_ATTACHMENTS: u32 = 8;
 /// GRAPHICS_VK_INPUT. No sampler, `smp_binding` holds InputAttachmentIndex.
 pub const KIND_INPUT_ATTACHMENT: u32 = 5;
+/// A row of texels in a buffer, `VIEW_TYPE_BUFFER`. No sampler. A core without
+/// them compiles no program that has any.
+pub const KIND_TEXEL_BUFFER: u32 = 8;
 pub const MAX_MIPS: usize = 15;
 
 /// The set of the push constants in `UboBinding` and `BoundUbo`, with the
@@ -30,6 +33,9 @@ pub const VIEW_TYPE_2D: u32 = 1;
 pub const VIEW_TYPE_3D: u32 = 2;
 pub const VIEW_TYPE_CUBE: u32 = 3;
 pub const VIEW_TYPE_2D_ARRAY: u32 = 5;
+/// No number of Vulkan. One level, whose width is the number of the texels.
+/// Its height and its layers are 1.
+pub const VIEW_TYPE_BUFFER: u32 = 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,7 +45,8 @@ pub struct SamplerBinding {
     pub smp_set: u32,
     pub smp_binding: u32,
     pub has_sampler: u32,
-    /// `0 = 2D, 1 = 2DArray, 2 = Cube, 3 = 3D, 4 = 2DShadow, 5 = input attachment`.
+    /// `0 = 2D, 1 = 2DArray, 2 = Cube, 3 = 3D, 4 = 2DShadow, 5 = input attachment,
+    /// 6 = 2DArrayShadow, 7 = CubeShadow, 8 = texel buffer`.
     pub kind: u32,
 }
 
@@ -106,7 +113,8 @@ pub struct BoundTexture {
     /// Slice count for a 3D view. `layer_stride` is the byte stride in Z.
     pub layer_count: u32,
     pub format: u32,
-    /// `VIEW_TYPE_2D`, `VIEW_TYPE_3D`, `VIEW_TYPE_CUBE`, or `VIEW_TYPE_2D_ARRAY`.
+    /// `VIEW_TYPE_2D`, `VIEW_TYPE_3D`, `VIEW_TYPE_CUBE`, `VIEW_TYPE_2D_ARRAY` or
+    /// `VIEW_TYPE_BUFFER`.
     pub view_type: u32,
     /// GPU-written attachment or storage plane. Sample the live BO when eligible.
     pub is_render_target: u32,

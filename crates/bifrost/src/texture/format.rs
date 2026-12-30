@@ -143,6 +143,7 @@ pub enum Format {
     Rgbx8,
     Bgrx8,
     Rgb10A2Unorm,
+    Rgb10A2Uint,
     R11fG11fB10f,
     R16Unorm,
     Rg16Unorm,
@@ -158,6 +159,8 @@ pub enum Format {
     Z16,
     Z24X8,
     Block(BlockFormat),
+    /// Integers and other texels that only buffers have. Fetches read them.
+    Texel(crate::texel::Format),
 }
 
 impl Format {
@@ -183,6 +186,7 @@ impl Format {
             Self::Rgba16Float | Self::Rg32Float => 8,
             Self::Rgb32Float => 12,
             Self::Rgba32Float => 16,
+            Self::Texel(format) => format.stride(),
             _ => 4,
         }
     }
@@ -199,12 +203,20 @@ impl Format {
             _ => 0,
         }
     }
+    /// Whether a texture can have this size. A single row of texels, which is
+    /// how a buffer looks like, can be longer than the side of a picture.
+    pub fn fits(self, [w, h]: [u32; 2]) -> bool {
+        let side = 1..=16384;
+        let row = 1..=crate::texel::MAX_TEXELS;
+        side.contains(&w) && side.contains(&h)
+            || h == 1 && row.contains(&w) && self.dimensions() == [1, 1]
+    }
     /// Tight payload before any alignment or hardware-specific tiling.
     pub fn level_bytes(self, size: [u32; 2]) -> Result<usize, Error> {
         if !self.valid(false) {
             return Err(Error::InvalidTarget);
         }
-        if size.iter().any(|x| !(1..=16384).contains(x)) {
+        if !self.fits(size) {
             return Err(Error::InvalidExtent);
         }
         let [w, h] = self.dimensions();
@@ -229,6 +241,7 @@ impl Format {
             Self::Rgbx8 => (187, 16),
             Self::Bgrx8 => (187, 20),
             Self::Rgb10A2Unorm => (67, 0),
+            Self::Rgb10A2Uint => (71, 0),
             Self::R11fG11fB10f => (89, 16),
             Self::R16Unorm => (164, 16),
             Self::Rg16Unorm => (172, 16),
@@ -245,6 +258,7 @@ impl Format {
             Self::Z24X8 => (77, 16),
             Self::Block(b) if b.supported(features) => (u32::from(b.feature_bit()), b.order()),
             Self::Block(_) => return Err(Error::InvalidTarget),
+            Self::Texel(format) => format.pixel(),
         };
         Ok(order | (index << 12) | (u32::from(srgb) << 20))
     }
@@ -300,6 +314,23 @@ mod tests {
             assert_eq!(encoded, order | (index << 12));
             assert!(!fmt.valid(true));
         }
+        // The same numbers as in the table of the attributes.
+        use crate::texel::Format as Texel;
+        for (texel, format) in [
+            (Texel::R8Unorm, Format::R8Unorm),
+            (Texel::Rgba8Unorm, Format::Rgba8),
+            (Texel::Rg32Float, Format::Rg32Float),
+            (Texel::Rgba32Float, Format::Rgba32Float),
+        ] {
+            let same = Format::Texel(texel);
+            assert_eq!(same.block_bytes(), format.block_bytes());
+            assert_eq!(
+                same.pixel_format(false, [0; 4]).unwrap(),
+                format.pixel_format(false, [0; 4]).unwrap()
+            );
+        }
+        let integers = Format::Texel(Texel::Rgba32Uint);
+        assert_eq!(integers.pixel_format(false, [0; 4]).unwrap(), 157 << 12);
         assert_eq!(
             Format::Rgba8.pixel_format(true, [0; 4]).unwrap(),
             (187 << 12) | (1 << 20)

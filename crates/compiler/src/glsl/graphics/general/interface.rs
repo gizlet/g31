@@ -27,8 +27,9 @@ struct Item<'a> {
     line: usize,
 }
 
-pub(super) fn sampler_kind(ty: &str) -> Option<SamplerKind> {
-    Some(match ty {
+/// The class of the values of a sampler type.
+pub(super) fn sampler(ty: &str, language: Language) -> Option<Class> {
+    let kind = match ty {
         "sampler2D" => SamplerKind::Tex2D,
         "sampler2DArray" => SamplerKind::Tex2DArray,
         "sampler3D" => SamplerKind::Tex3D,
@@ -37,8 +38,19 @@ pub(super) fn sampler_kind(ty: &str) -> Option<SamplerKind> {
         "sampler2DArrayShadow" => SamplerKind::Tex2DArrayShadow,
         "samplerCubeShadow" => SamplerKind::CubeShadow,
         "sampler2DMS" => SamplerKind::Tex2DMS,
+        // Buffers are the only textures with integers so far.
+        _ if matches!(language, Language::Es(320..)) => {
+            let texels = match ty {
+                "samplerBuffer" => TexelClass::Float,
+                "isamplerBuffer" => TexelClass::Sint,
+                "usamplerBuffer" => TexelClass::Uint,
+                _ => return None,
+            };
+            return Some(Class::Sampler(SamplerKind::Buffer, texels));
+        }
         _ => return None,
-    })
+    };
+    Some(Class::Sampler(kind, TexelClass::Float))
 }
 
 impl<'a> Reader<'a> {
@@ -202,7 +214,7 @@ impl<'a> Reader<'a> {
                 ty,
                 line,
             };
-            if q.binding.is_some() && !(q.uniform && matches!(ty.class, Class::Sampler(_))) {
+            if q.binding.is_some() && !(q.uniform && matches!(ty.class, Class::Sampler(..))) {
                 return Err(error(line, "only blocks and samplers have a binding"));
             }
             if q.uniform {
@@ -510,7 +522,7 @@ impl<'a> Reader<'a> {
 
     /// The words of the constant that a uniform starts with.
     fn start_of(&mut self, ty: Ty, line: usize) -> Result<Vec<u32>> {
-        if ty.struct_id.is_some() || matches!(ty.class, Class::Sampler(_)) {
+        if ty.struct_id.is_some() || matches!(ty.class, Class::Sampler(..)) {
             return Err(error(line, "unsupported value of a uniform"));
         }
         let element = ty.element().value(line)?;
@@ -543,7 +555,7 @@ impl<'a> Reader<'a> {
             return Err(error(line, "unsupported uniform array length"));
         }
         self.blocks.default_uniform(name, line)?;
-        let plain = ty.struct_id.is_none() && !matches!(ty.class, Class::Sampler(_));
+        let plain = ty.struct_id.is_none() && !matches!(ty.class, Class::Sampler(..));
         if plain && ty.array > 1 {
             // The buffer has its elements one after the other, so that any
             // subscript can select one.
@@ -574,7 +586,7 @@ impl<'a> Reader<'a> {
         line: usize,
         lanes: &mut Vec<usize>,
     ) -> Result<()> {
-        if ty.array > 0 && (ty.struct_id.is_some() || matches!(ty.class, Class::Sampler(_))) {
+        if ty.array > 0 && (ty.struct_id.is_some() || matches!(ty.class, Class::Sampler(..))) {
             for k in 0..ty.array {
                 let name = Cow::Owned(format!("{name}[{k}]"));
                 self.uniform_lanes(name, ty.element(), line, lanes)?;
@@ -588,7 +600,7 @@ impl<'a> Reader<'a> {
             }
             return Ok(());
         }
-        if let Class::Sampler(kind) = ty.class {
+        if let Class::Sampler(kind, _) = ty.class {
             // The program has room for `MAX_SAMPLERS` of those in use.
             if self.general_samplers.len() >= MAX_DECLARED_SAMPLERS {
                 return Err(error(line, "too many sampler uniforms"));
