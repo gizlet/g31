@@ -502,7 +502,7 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         if let Class::Sampler(kind) = ty.class {
-            if self.general_samplers.len() >= MAX_GENERAL_SAMPLERS {
+            if self.general_samplers.len() >= MAX_SAMPLERS {
                 return Err(error(line, "too many sampler uniforms"));
             }
             let unit = self.general_samplers.len() as u32;

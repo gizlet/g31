@@ -535,6 +535,13 @@ unsafe extern "C" fn integer64(name: u32, out: *mut i64) {
         })? {
             return Ok(());
         }
+        if let Some(answer) = super::super::queries::answer(c, name)? {
+            for (i, v) in answer.integers().enumerate() {
+                // SAFETY: GL supplies the destination size for this name.
+                unsafe { out.add(i).write_unaligned(v) }
+            }
+            return Ok(());
+        }
         if name == 0x8005 {
             let value = c
                 .raster
@@ -576,6 +583,15 @@ fn boolean(name: u32, index: Option<u32>, out: *mut u8) {
                 unsafe { out.add(i).write(u8::from(v != 0.)) }
             })?
         {
+            return Ok(());
+        }
+        if index.is_none()
+            && let Some(answer) = super::super::queries::answer(c, name)?
+        {
+            for (i, v) in answer.floats().enumerate() {
+                // SAFETY: GL supplies the destination size for this name.
+                unsafe { out.add(i).write(u8::from(v != 0.)) }
+            }
             return Ok(());
         }
         if name == crate::gl::legacy::alpha::REFERENCE && c.compatibility && index.is_none() {

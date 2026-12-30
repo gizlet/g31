@@ -131,9 +131,9 @@ impl<'a> Reader<'a> {
                 let mut out = Value::floats(2, 1);
                 for (i, dst) in out.idx.iter_mut().enumerate().take(2) {
                     *dst = if name == "unpackHalf2x16" {
-                        self.from_half(a.idx[0], i as u32 * 16, line)?
+                        self.unpack_half(a.idx[0], i as u32 * 16, line)?
                     } else {
-                        self.from_snorm(a.idx[0], i as u32 * 16, line)?
+                        self.unpack_snorm(a.idx[0], i as u32 * 16, line)?
                     };
                 }
                 return Ok(out);
@@ -151,9 +151,9 @@ impl<'a> Reader<'a> {
                 let mut halves = [0; 2];
                 for (dst, &v) in halves.iter_mut().zip(&a.idx) {
                     *dst = if name == "packHalf2x16" {
-                        self.to_half(v, line)?
+                        self.pack_half(v, line)?
                     } else {
-                        self.to_snorm(v, line)?
+                        self.pack_snorm(v, line)?
                     };
                 }
                 let shift = self.word(16, line)?;
@@ -455,7 +455,7 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    fn to_snorm(&mut self, x: usize, line: usize) -> Result<usize> {
+    fn pack_snorm(&mut self, x: usize, line: usize) -> Result<usize> {
         let (low, high) = (self.number(-1.0, line)?, self.number(1.0, line)?);
         let x = self.p.push(Expr::FMax(x, low), line)?;
         let x = self.p.push(Expr::FMin(x, high), line)?;
@@ -473,7 +473,7 @@ impl<'a> Reader<'a> {
         self.p.push(Expr::Bitwise(Bitwise::And, x, mask), line)
     }
 
-    fn from_snorm(&mut self, word: usize, shift: u32, line: usize) -> Result<usize> {
+    fn unpack_snorm(&mut self, word: usize, shift: u32, line: usize) -> Result<usize> {
         let up = self.word(16 - shift, line)?;
         let down = self.word(16, line)?;
         let v = self.p.push(Expr::Bitwise(Bitwise::Shl, word, up), line)?;
@@ -492,7 +492,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Moving the exponent by a multiplication leaves the rest to shifts.
-    fn to_half(&mut self, x: usize, line: usize) -> Result<usize> {
+    fn pack_half(&mut self, x: usize, line: usize) -> Result<usize> {
         let size = self.p.push(Expr::FAbs(x), line)?;
         let scale = self.p.push(Expr::Literal(Type::F32, 0x0780_0000), line)?;
         let scaled = self.p.push(Expr::FMul(size, scale), line)?;
@@ -542,7 +542,7 @@ impl<'a> Reader<'a> {
         self.p.push(Expr::Bitwise(Bitwise::Or, half, sign), line)
     }
 
-    fn from_half(&mut self, word: usize, shift: u32, line: usize) -> Result<usize> {
+    fn unpack_half(&mut self, word: usize, shift: u32, line: usize) -> Result<usize> {
         let shift = self.word(shift, line)?;
         let half = self
             .p

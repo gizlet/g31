@@ -1166,7 +1166,7 @@ pub(super) extern "C" fn storage_3d(
             return Err(INVALID_ENUM);
         }
         let volume = target == TEXTURE_3D;
-        if (volume && w.max(h).max(d) > MAX_3D) || (!volume && d > 15) {
+        if (volume && w.max(h).max(d) > MAX_3D) || (!volume && d > MAX_LAYERS) {
             return Err(INVALID_VALUE);
         }
         let size = extent(w, h)?;
@@ -1221,7 +1221,7 @@ pub(super) unsafe extern "C" fn image_3d(
             || border != 0
             || depth < 0
             || (volume && w.max(h).max(depth) > MAX_3D >> level)
-            || (!volume && depth > 15)
+            || (!volume && depth > MAX_LAYERS)
             || w > 16384 >> level
             || h > 16384 >> level
         {

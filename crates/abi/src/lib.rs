@@ -1454,6 +1454,19 @@ pub struct GlApi {
         unsafe extern "C" fn(pixel::Request, pixel::Source, Handle, pixel::Fetch) -> u32,
 }
 
+impl GlApi {
+    /// Tell the core about the clear color, which is in its queries.
+    pub fn clear_color(&self, [r, g, b, a]: [f32; 4]) {
+        // SAFETY: the name is NUL-terminated, and the table resident.
+        let f = unsafe { (self.get_proc)(c"glClearColor".as_ptr()) };
+        if !f.is_null() {
+            // SAFETY: the function of this name takes four floats.
+            let f: extern "C" fn(f32, f32, f32, f32) = unsafe { std::mem::transmute(f) };
+            f(r, g, b, a)
+        }
+    }
+}
+
 #[repr(C)]
 pub struct GlOcclusion {
     pub base: GlApi,

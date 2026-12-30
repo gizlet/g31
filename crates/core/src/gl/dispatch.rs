@@ -1224,6 +1224,14 @@ unsafe extern "C" fn get_integer(name: u32, out: *mut i32) {
         })? {
             return Ok(());
         }
+        if let Some(answer) = super::queries::answer(c, name)? {
+            for (i, v) in answer.integers().enumerate() {
+                let v = v.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+                // SAFETY: GL supplies the destination size for this name.
+                unsafe { out.add(i).write_unaligned(v) }
+            }
+            return Ok(());
+        }
         if name == 0x8005 {
             if c.legacy.in_begin() {
                 return Err(INVALID_OPERATION);
@@ -1286,6 +1294,10 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
     let texture = super::texture::lookup(name);
     if !texture.is_null() {
         return texture;
+    }
+    let query = super::queries::lookup(name);
+    if !query.is_null() {
+        return query;
     }
     let raster = super::raster::lookup(name);
     if !raster.is_null() {

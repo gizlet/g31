@@ -80,10 +80,10 @@ pub const NO_ATTRIBUTE: &str = "gl_";
 /// With the name of a sampler behind it, a uniform for width, height and depth
 /// of its texture.
 pub const TEXTURE_SIZE: &str = "gl_TextureSize.";
-pub(super) const MAX_GENERAL_SAMPLERS: usize = 8;
+pub const MAX_SAMPLERS: usize = 8;
 pub(super) const MAX_GENERAL_VS_ATTRS: usize = 8;
 /// Four-lane slots between the stages. Several varyings can share one.
-pub(super) const MAX_GENERAL_FS_VARYINGS: usize = 6;
+pub const MAX_VARYINGS: usize = 6;
 /// Names that a stage can declare for them.
 const MAX_GENERAL_INTERFACE: usize = 16;
 /// Tag bit in `Expr::UniformLoad::base_word` distinguishing UBO block members
@@ -952,13 +952,16 @@ impl<'a> Reader<'a> {
         let mut offset = 0usize;
         while !self.p.eat("}") {
             let mut interpolation = Interpolation::Implicit;
-            while block {
-                match self.p.current().text {
-                    "flat" | "smooth" => interpolation = Interpolation::parse(&mut self.p),
-                    "in" | "out" | "centroid" | "invariant" => {
-                        self.p.take()?;
-                    }
-                    _ => break,
+            while block
+                && matches!(
+                    self.p.current().text,
+                    "flat" | "smooth" | "in" | "out" | "centroid" | "invariant"
+                )
+            {
+                if matches!(self.p.current().text, "flat" | "smooth") {
+                    interpolation = Interpolation::parse(&mut self.p);
+                } else {
+                    self.p.take()?;
                 }
             }
             self.eat_precision();

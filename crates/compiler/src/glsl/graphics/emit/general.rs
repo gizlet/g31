@@ -16,8 +16,8 @@ use crate::glsl::graphics::{
         GENERAL_FACING, GENERAL_FRAG_COORD_W, GENERAL_FRAG_COORD_X, GENERAL_FRAG_COORD_Y,
         GENERAL_FRAG_COORD_Z, GENERAL_INSTANCE_ID, GENERAL_LOOKUP_BASE, GENERAL_LOOKUP_END,
         GENERAL_LOOP_VAR_BASE, GENERAL_POINT_COORD, GENERAL_TILE_BASE, GENERAL_UBO_TAG,
-        GENERAL_VARYING_BASE, GeneralUniform, MAX_GENERAL_FS_VARYINGS, MAX_GENERAL_LOOKUPS,
-        MAX_GENERAL_LOOPS, Varying,
+        GENERAL_VARYING_BASE, GeneralUniform, MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS, MAX_VARYINGS,
+        Varying,
     },
     lookups,
 };
@@ -154,7 +154,7 @@ struct GenEmitter<'a> {
     /// For FS: declared varying index -> (hardware varying slot 0..3, lane offset 0..4).
     var_loc: Vec<Option<(u8, u8)>>,
     /// For FS: whether hardware varying slot `s` is flat-interpolated.
-    var_slot_flat: [bool; MAX_GENERAL_FS_VARYINGS],
+    var_slot_flat: [bool; MAX_VARYINGS],
     /// For FS: lookup index -> compacted sampler unit (0..4).
     lookup_unit: Vec<Option<u8>>,
     live_nodes: Vec<bool>,
@@ -168,7 +168,7 @@ struct GenEmitter<'a> {
     /// Optional `VS_PUSH` word index holding base `gl_InstanceID` offset (`Push::InstanceId`).
     instance_id_slot: Option<u8>,
     attr_done: [bool; 8],
-    var_done: [bool; MAX_GENERAL_FS_VARYINGS],
+    var_done: [bool; MAX_VARYINGS],
     lookup_done: [bool; MAX_GENERAL_LOOKUPS],
     /// Dead-lane register bits for in-flight texture lookups (cleared when any
     /// live lane of lookup `k` is materialized, avoiding WAW scoreboard stalls).
@@ -3565,13 +3565,11 @@ impl<'a> GenEmitter<'a> {
             sr_count: count,
             implicit_lod: operation.implicit(),
         })?;
-        for source in sources {
-            if let Ok((reg, _, temporary, node)) = source {
-                if temporary {
-                    self.free_temp(reg);
-                } else {
-                    self.dec_use(node);
-                }
+        for (reg, _, temporary, node) in sources.into_iter().flatten() {
+            if temporary {
+                self.free_temp(reg);
+            } else {
+                self.dec_use(node);
             }
         }
         Ok(base)
@@ -5405,7 +5403,7 @@ struct StageBuilt {
 fn try_build_general_var_tex_fp16(
     shader: &Shader<'_>,
     fs_var_loc: &[Option<(u8, u8)>],
-    fs_var_slot_flat: [bool; MAX_GENERAL_FS_VARYINGS],
+    fs_var_slot_flat: [bool; MAX_VARYINGS],
     lookup_unit: &[Option<u8>],
     colors: Slots,
     code: &mut Vec<u8>,
@@ -5740,7 +5738,7 @@ fn build_general_stage(
     ubo_linked_word: Vec<u16>,
     packed_vs_varyings: &[PackedVarying],
     fs_var_loc: &[Option<(u8, u8)>],
-    fs_var_slot_flat: [bool; MAX_GENERAL_FS_VARYINGS],
+    fs_var_slot_flat: [bool; MAX_VARYINGS],
     vs_attr_hw_slot: &[Option<u8>],
     lookup_unit: &[Option<u8>],
     live_nodes: Vec<bool>,
@@ -6041,7 +6039,7 @@ fn build_general_stage(
             frag_coord_y_slot,
             instance_id_slot,
             attr_done: [false; 8],
-            var_done: [false; MAX_GENERAL_FS_VARYINGS],
+            var_done: [false; MAX_VARYINGS],
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
             pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
             loop_done: [false; MAX_GENERAL_LOOPS],
@@ -6479,7 +6477,7 @@ fn build_general_idvs(
             ubuf_slots,
             attr_hw_slot: vs_attr_hw_slot.to_vec(),
             var_loc: Vec::new(),
-            var_slot_flat: [false; MAX_GENERAL_FS_VARYINGS],
+            var_slot_flat: [false; MAX_VARYINGS],
             lookup_unit: Vec::new(),
             live_nodes: pos_live_base.clone(),
             rem_uses: pos_rem_base.clone(),
@@ -6490,7 +6488,7 @@ fn build_general_idvs(
             frag_coord_y_slot: None,
             instance_id_slot,
             attr_done: [false; 8],
-            var_done: [false; MAX_GENERAL_FS_VARYINGS],
+            var_done: [false; MAX_VARYINGS],
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
             pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
             loop_done: [false; MAX_GENERAL_LOOPS],
@@ -6610,7 +6608,7 @@ fn build_general_idvs(
             ubuf_slots,
             attr_hw_slot: vs_attr_hw_slot.to_vec(),
             var_loc: Vec::new(),
-            var_slot_flat: [false; MAX_GENERAL_FS_VARYINGS],
+            var_slot_flat: [false; MAX_VARYINGS],
             lookup_unit: Vec::new(),
             live_nodes: var_live_base.clone(),
             rem_uses: var_rem_base.clone(),
@@ -6621,7 +6619,7 @@ fn build_general_idvs(
             frag_coord_y_slot: None,
             instance_id_slot,
             attr_done: [false; 8],
-            var_done: [false; MAX_GENERAL_FS_VARYINGS],
+            var_done: [false; MAX_VARYINGS],
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
             pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
             loop_done: [false; MAX_GENERAL_LOOPS],
@@ -7357,7 +7355,7 @@ pub(super) fn link_general(
     // interpolation into shared 4-lane hardware slots (e.g. vec3 + float -> 1 vec4).
     let mut fs_var_loc: Vec<Option<(u8, u8)>> = vec![None; fragment.general_varyings_in.len()];
     let mut packed_vs_varyings: Vec<PackedVarying> = Vec::new();
-    let mut fs_var_slot_flat = [false; MAX_GENERAL_FS_VARYINGS];
+    let mut fs_var_slot_flat = [false; MAX_VARYINGS];
     let mut first_varying_name: Option<String> = None;
     let mut flat_mask: u8 = 0;
     for (k, input) in fragment.general_varyings_in.iter().enumerate() {
@@ -7397,7 +7395,7 @@ pub(super) fn link_general(
             fs_var_loc[k] = Some((slot_idx as u8, lane_off));
         } else {
             let hw_slot = packed_vs_varyings.len() as u8;
-            if usize::from(hw_slot) >= MAX_GENERAL_FS_VARYINGS {
+            if usize::from(hw_slot) >= MAX_VARYINGS {
                 return Err(error(decl.line, "more than 5 active varyings unsupported"));
             }
             if decl.interpolation == Interpolation::Flat {
@@ -7632,7 +7630,7 @@ pub(super) fn link_general(
         vs_ubo_linked_word,
         &packed_vs_varyings,
         &[],
-        [false; MAX_GENERAL_FS_VARYINGS],
+        [false; MAX_VARYINGS],
         &vs_attr_hw_slot,
         &[],
         vs_live,

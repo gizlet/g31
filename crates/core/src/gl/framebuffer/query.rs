@@ -80,6 +80,26 @@ impl Renderbuffer {
     }
 }
 
+impl Bindings {
+    /// Bits of red, green, blue, alpha, depth or stencil of the framebuffer
+    /// that draws go to.
+    pub(in crate::gl) fn bits(&self, component: u32) -> Result<u32> {
+        let i = component as usize;
+        if self.default_bound() {
+            let zs = if self.default_zs { [24, 8] } else { [0; 2] };
+            return Ok([8, 8, 8, 8, zs[0], zs[1]][i]);
+        }
+        let frame = self.frame(DRAW)?;
+        let point = match i {
+            0..=3 => (COLOR0..=COLOR7).find(|p| frame.colors[(p - COLOR0) as usize].is_some()),
+            4 => Some(DEPTH),
+            _ => Some(STENCIL),
+        };
+        let image = point.map(|p| Attached::at(frame, p)).transpose()?.flatten();
+        image.map_or(Ok(0), |image| Ok(bits(image.format)?[i]))
+    }
+}
+
 struct Attached {
     kind: u32,
     name: u32,

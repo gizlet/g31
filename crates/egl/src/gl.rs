@@ -23,7 +23,12 @@ fn color(bytes: [f32; 4]) -> [u8; 4] {
     bytes.map(|v| (v.clamp(0.0, 1.0) * 255.).round_ties_even() as u8)
 }
 extern "C" fn clear_color(r: f32, g: f32, b: f32, a: f32) {
-    current(false, (), |c, _| c.color = color([r, g, b, a]))
+    current(false, (), |c, _| {
+        c.color = color([r, g, b, a]);
+        if let Some(gl) = c.gl() {
+            gl.clear_color([r, g, b, a]);
+        }
+    })
 }
 extern "C" fn clear(mask: u32) {
     if current(false, false, |c, _| c.indirect_pending) && !submitted(state::flush_current()) {
@@ -391,6 +396,7 @@ pub(super) fn proc(name: &CStr) -> Proc {
         b"glBindFramebuffer" | b"glBindFramebufferEXT" => return bind_framebuffer as Proc,
         b"glDispatchCompute" => return dispatch_compute as Proc,
         b"glDispatchComputeIndirect" => return dispatch_indirect as Proc,
+        b"glClearColor" => return clear_color as Proc,
         _ => {}
     }
     if let Ok(api) = state::dispatch() {
@@ -403,7 +409,6 @@ pub(super) fn proc(name: &CStr) -> Proc {
         }
     }
     match name.to_bytes() {
-        b"glClearColor" => clear_color as Proc,
         b"glClear" => clear as Proc,
         b"glFlush" => flush as Proc,
         b"glFinish" => finish as Proc,

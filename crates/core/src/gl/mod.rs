@@ -35,6 +35,7 @@ mod legacy;
 mod legacy_draw;
 pub mod objects;
 mod pack;
+mod queries;
 mod raster;
 mod resources;
 mod texture;
