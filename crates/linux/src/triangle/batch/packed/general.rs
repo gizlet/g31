@@ -89,6 +89,8 @@ pub enum RawAttrFmt {
     U8N2,
     U8N3,
     U8N4,
+    /// Blue comes first.
+    Bgra8Unorm,
     I8N1,
     I8N2,
     I8N3,
@@ -310,6 +312,7 @@ const fn raw_fmt_hw(fmt: RawAttrFmt) -> (AttrFormat, usize) {
         RawAttrFmt::U8N2 => AttrFormat::Rg8Unorm,
         RawAttrFmt::U8N3 => AttrFormat::Rgb8Unorm,
         RawAttrFmt::U8N4 => AttrFormat::Rgba8Unorm,
+        RawAttrFmt::Bgra8Unorm => AttrFormat::Bgra8Unorm,
         RawAttrFmt::I8N1 => AttrFormat::R8Snorm,
         RawAttrFmt::I8N2 => AttrFormat::Rg8Snorm,
         RawAttrFmt::I8N3 => AttrFormat::Rgb8Snorm,
@@ -388,6 +391,10 @@ pub fn decode_raw_attr_bits(fmt: RawAttrFmt, src: &[u8]) -> [u32; 4] {
         RawAttrFmt::U8N2 => fill(&mut out, 2, |i| U8_NORM_BITS[src[i] as usize]),
         RawAttrFmt::U8N3 => fill(&mut out, 3, |i| U8_NORM_BITS[src[i] as usize]),
         RawAttrFmt::U8N4 => fill(&mut out, 4, |i| U8_NORM_BITS[src[i] as usize]),
+        RawAttrFmt::Bgra8Unorm => {
+            fill(&mut out, 4, |i| U8_NORM_BITS[src[i] as usize]);
+            out.swap(0, 2);
+        }
         RawAttrFmt::I8N1 => fill(&mut out, 1, |i| I8_NORM_BITS[src[i] as usize]),
         RawAttrFmt::I8N2 => fill(&mut out, 2, |i| I8_NORM_BITS[src[i] as usize]),
         RawAttrFmt::I8N3 => fill(&mut out, 3, |i| I8_NORM_BITS[src[i] as usize]),
@@ -508,6 +515,10 @@ fn decode_hw_attr_f32(fmt: AttrFormat, src: &[u8]) -> [f32; 4] {
         AttrFormat::Rg8Unorm => fill(&mut out, 2, u8n),
         AttrFormat::Rgb8Unorm => fill(&mut out, 3, u8n),
         AttrFormat::Rgba8Unorm => fill(&mut out, 4, u8n),
+        AttrFormat::Bgra8Unorm => {
+            fill(&mut out, 4, u8n);
+            out.swap(0, 2);
+        }
         AttrFormat::R8Snorm => fill(&mut out, 1, i8n),
         AttrFormat::Rg8Snorm => fill(&mut out, 2, i8n),
         AttrFormat::Rgb8Snorm => fill(&mut out, 3, i8n),
