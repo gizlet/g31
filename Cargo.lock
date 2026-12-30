@@ -146,6 +146,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "g31-cache"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "sha2",
+]
+
+[[package]]
 name = "g31-compiler"
 version = "0.1.0"
 dependencies = [
@@ -158,6 +166,7 @@ version = "0.1.0"
 dependencies = [
  "g31-abi",
  "g31-blocks",
+ "g31-cache",
  "g31-compiler",
  "g31-linux",
  "libc",
@@ -226,6 +235,7 @@ dependencies = [
  "g31-abi",
  "g31-bifrost",
  "g31-blocks",
+ "g31-cache",
  "g31-core",
  "g31-execution",
  "libc",

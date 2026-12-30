@@ -698,7 +698,7 @@ requires `G31_GRAPHICS_REVISION` before reading the new revision callback.
 
 With an existing private, absolute `XDG_CACHE_HOME`, a diagnostic device
 can prewarm its internal cache for pipelines created without a Vulkan
-cache handle. The [file layer](../crates/vulkan/src/device/cache/disk.rs)
+cache handle. The [file layer](../crates/cache/src/lib.rs)
 separates applications using executable path, user and group, Vulkan
 application and engine metadata, and available Flatpak or Steam IDs.
 The folder has to belong to the user and be closed to others. The way to it

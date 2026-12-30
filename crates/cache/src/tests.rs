@@ -4,12 +4,15 @@ use super::*;
 use std::{
     fs::{self, DirBuilder, Permissions},
     os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
-    path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
 const APP: [u8; 32] = [7; 32];
 const UUID: [u8; 16] = [0x31; 16];
+
+fn disk_at(path: &Path, uuid: [u8; 16], app: [u8; 32]) -> io::Result<Disk> {
+    Disk::at(path, c"g31-vulkan", b"g31-vulkan-v1\0", uuid, app)
+}
 
 struct Root(PathBuf);
 
@@ -33,7 +36,7 @@ impl Root {
     }
 
     fn disk(&self) -> Disk {
-        Disk::at(&self.0, UUID, APP).unwrap()
+        disk_at(&self.0, UUID, APP).unwrap()
     }
     fn folder(&self) -> PathBuf {
         self.0.join("g31-vulkan").join(
@@ -61,8 +64,8 @@ fn mode(path: &Path, mode: u32) {
 fn app_identity_uuid_and_private_permissions_survive_reopening() {
     let root = Root::new();
     let d = root.disk();
-    let other = Disk::at(&root.0, UUID, [9; 32]).unwrap();
-    let version = Disk::at(&root.0, [0x32; 16], APP).unwrap();
+    let other = disk_at(&root.0, UUID, [9; 32]).unwrap();
+    let version = disk_at(&root.0, [0x32; 16], APP).unwrap();
     assert_eq!(d.read(), None);
     d.write(b"hello").unwrap();
     assert_eq!(other.read(), None);
@@ -97,23 +100,23 @@ fn rejects_unsafe_components_and_keeps_open_directory_pinned() {
         &root.0.join(".."),
         &root.0.join("absent"),
     ] {
-        assert!(Disk::at(path, UUID, APP).is_err());
+        assert!(disk_at(path, UUID, APP).is_err());
     }
     mode(&root.0, 0o777);
-    assert!(Disk::at(&root.0, UUID, APP).is_err());
+    assert!(disk_at(&root.0, UUID, APP).is_err());
     mode(&root.0, 0o700);
     let linked = root.0.join("redirect");
     symlink(&other.0, &linked).unwrap();
-    assert!(Disk::at(&linked, UUID, APP).is_err());
-    assert!(Disk::at(&linked.join(""), UUID, APP).is_err());
+    assert!(disk_at(&linked, UUID, APP).is_err());
+    assert!(disk_at(&linked.join(""), UUID, APP).is_err());
     let driver = root.0.join("g31-vulkan");
     symlink(&other.0, &driver).unwrap();
-    assert!(Disk::at(&root.0, UUID, APP).is_err());
+    assert!(disk_at(&root.0, UUID, APP).is_err());
     fs::remove_file(&driver).unwrap();
     DirBuilder::new().mode(0o700).create(&driver).unwrap();
     let dir = root.folder();
     symlink(&other.0, &dir).unwrap();
-    assert!(Disk::at(&root.0, UUID, APP).is_err());
+    assert!(disk_at(&root.0, UUID, APP).is_err());
     fs::remove_file(&dir).unwrap();
     let disk = root.disk();
     let detached = root.0.join("detached");
@@ -137,7 +140,7 @@ fn folders_above_need_not_be_readable_and_may_be_links() {
     // Searching is all that the user may do here.
     mode(&system, 0o100);
     let results = [own, link.join("own"), link.join("own/")].map(|path| {
-        let disk = Disk::at(&path, UUID, APP)?;
+        let disk = disk_at(&path, UUID, APP)?;
         disk.write(b"kept")?;
         Ok::<_, io::Error>(disk.read())
     });
@@ -183,7 +186,7 @@ fn no_follow_special_files_multiple_links_or_read_only_endpoints() {
     assert!(d.write(b"new").is_err());
     mode(&root.folder(), 0o755);
     assert!(d.read().is_none());
-    assert!(Disk::at(&root.0, UUID, APP).is_err());
+    assert!(disk_at(&root.0, UUID, APP).is_err());
     mode(&root.folder(), 0o700);
     let stage = root.folder().join(STAGING.to_str().unwrap());
     symlink(&outside, &stage).unwrap();
@@ -263,10 +266,10 @@ fn eviction_keeps_other_applications_and_unrelated_files() {
     let _ = root.disk();
     let shared = root.folder().join("other.bin");
     fs::write(&shared, b"unrelated").unwrap();
-    let other = Disk::at(&root.0, UUID, [9; 32]).unwrap();
+    let other = disk_at(&root.0, UUID, [9; 32]).unwrap();
     other.write(b"keep").unwrap();
     for version in 0..10 {
-        let disk = Disk::at(&root.0, [version; 16], APP).unwrap();
+        let disk = disk_at(&root.0, [version; 16], APP).unwrap();
         disk.write(&[version; 32]).unwrap();
         assert_eq!(disk.read().unwrap(), [version; 32]);
         assert!(fs::read_dir(root.folder()).unwrap().count() <= VERSIONS + 1);
@@ -274,4 +277,30 @@ fn eviction_keeps_other_applications_and_unrelated_files() {
     assert_eq!(fs::read_dir(root.folder()).unwrap().count(), VERSIONS + 1);
     assert_eq!(other.read().unwrap(), b"keep");
     assert_eq!(fs::read(shared).unwrap(), b"unrelated");
+}
+
+#[test]
+fn a_program_behind_the_loader_is_known_by_its_own_name() {
+    let file = |exe: &str, first: Option<&str>| program(exe.into(), first.map(OsString::from));
+    let loader = "/system/lib/ld-linux-aarch64.so.1";
+    let game = Some("/apps/game/bin/game");
+    assert_eq!(file("/apps/other", game), Path::new("/apps/other"));
+    assert_eq!(file(loader, game), Path::new("/apps/game/bin/game"));
+    assert_eq!(file(loader, None), Path::new(loader));
+    assert_eq!(file(loader, Some("")), Path::new(loader));
+    let here = env::current_dir().unwrap();
+    assert_eq!(file(loader, Some(".")), here.canonicalize().unwrap());
+}
+
+#[test]
+fn a_digest_belongs_to_its_data() {
+    let mut data = b"programs".to_vec();
+    seal(&mut data);
+    assert_eq!(unseal(&data), Some(&b"programs"[..]));
+    for at in [0, 7, 8, data.len() - 1] {
+        let mut bad = data.clone();
+        bad[at] ^= 0x10;
+        assert_eq!(unseal(&bad), None);
+        assert_eq!(unseal(&data[..at]), None);
+    }
 }

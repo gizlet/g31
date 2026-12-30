@@ -3,6 +3,7 @@
 //! on a context. Uniform words are copied before recording work.
 use super::{Locations, MAX_INPUTS, MAX_SAMPLERS, SamplerUnits, compute::ComputeProgram};
 pub(super) mod blocks;
+pub(super) mod library;
 mod patches;
 pub(super) mod repeat;
 mod uniforms;
@@ -11,7 +12,7 @@ use g31_compiler::graphics::{self, Language, Program, Stage};
 pub(super) use patches::Patches;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{
-    Arc, Mutex, MutexGuard, Weak,
+    Arc, Mutex, MutexGuard, OnceLock, Weak,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 pub(super) use uniforms::lookup as uniform_lookup;
@@ -225,17 +226,15 @@ impl Shader {
             return;
         };
         let effective = effective_graphics_source(&self.source, client);
-        match compile_stage(
-            stage,
-            &effective,
-            compatibility && client == Client::Desktop,
-        ) {
-            Ok(shader)
-                if matches!(
-                    (client, shader.language()),
-                    (Client::Desktop, Language::Desktop(_)) | (Client::Es, Language::Es(_))
-                ) =>
-            {
+        let compatibility = compatibility && client == Client::Desktop;
+        let key = stage_key(client, compatibility, stage, &effective);
+        if lock(&STAGES).contains(&key) {
+            self.compiled = Some(effective);
+            return;
+        }
+        match compile_stage(stage, &effective, compatibility) {
+            Ok(shader) if speaks(client, shader.language()) => {
+                remember_stage(client, compatibility, stage, &effective);
                 self.compiled = Some(effective);
             }
             Ok(_) => self
@@ -355,41 +354,218 @@ fn program_memo_insert(key: ProgramKey, program: Arc<Program>) {
     memo.push((key, program));
 }
 
-#[inline]
-fn link_options_flags(options: &Binding) -> u32 {
-    u32::from(options.client == Client::Desktop)
-        | (u32::from(options.compatibility) << 1)
-        | (u32::from(options.staged_discard) << 2)
-        | (u32::from(options.staged_tint) << 3)
-        | (u32::from(options.mesh_alu) << 4)
-        | (u32::from(options.fast_opt) << 5)
-        | (u32::from(options.fragment_alu.dual_alu) << 6)
-        | (u32::from(options.fragment_alu.fau_pairs) << 7)
-        | (u32::from(options.fragment_alu.const_fold) << 8)
-        | (u32::from(options.sample_alu.reuse) << 9)
-        | (u32::from(options.sample_alu.direct_export) << 10)
+/// How a context compiles, besides the sources of a program.
+#[derive(Clone)]
+struct Options {
+    client: Client,
+    compatibility: bool,
+    staged_discard: bool,
+    staged_tint: bool,
+    mesh_alu: bool,
+    fast_opt: bool,
+    fragment_alu: graphics::FragmentAlu,
+    sample_alu: graphics::SampleAlu,
+    trig: Option<graphics::TrigTable>,
+    full_texel_extent: bool,
 }
 
-fn program_cache_key(
-    options: &Binding,
-    sources: [&str; 2],
-    outputs: &[(&str, u32, u32)],
-    feedback: &[&str],
-    separate: bool,
-    full_texel_extent: bool,
-) -> ProgramKey {
+impl Options {
+    fn of(c: &Binding) -> Self {
+        Self {
+            client: c.client,
+            compatibility: c.compatibility,
+            staged_discard: c.staged_discard,
+            staged_tint: c.staged_tint,
+            mesh_alu: c.mesh_alu,
+            fast_opt: c.fast_opt,
+            fragment_alu: c.fragment_alu,
+            sample_alu: c.sample_alu,
+            trig: c.trig.clone(),
+            full_texel_extent: std::env::var_os("G31_GL_TEXEL_EXTENT").as_deref()
+                == Some(std::ffi::OsStr::new("full")),
+        }
+    }
+
+    fn flags(&self) -> u32 {
+        [
+            self.client == Client::Desktop,
+            self.compatibility,
+            self.staged_discard,
+            self.staged_tint,
+            self.mesh_alu,
+            self.fast_opt,
+            self.fragment_alu.dual_alu,
+            self.fragment_alu.fau_pairs,
+            self.fragment_alu.const_fold,
+            self.sample_alu.reuse,
+            self.sample_alu.direct_export,
+            self.full_texel_extent,
+            self.trig.is_some(),
+        ]
+        .into_iter()
+        .rev()
+        .fold(0, |flags, on| flags << 1 | u32::from(on))
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.flags() == other.flags() && self.trig.is_none()
+    }
+
+    fn cache_key(
+        &self,
+        sources: [&str; 2],
+        outputs: &[(&str, u32, u32)],
+        feedback: &[&str],
+        separate: bool,
+    ) -> ProgramKey {
+        let mut outputs = outputs.to_vec();
+        outputs.sort_unstable();
+        hash_twice(&(self.flags(), separate, sources, outputs, feedback))
+    }
+
+    fn key(&self, source: &library::Source) -> ProgramKey {
+        let [vertex, fragment] = &source.stages;
+        self.cache_key([vertex, fragment], &source.requests(), &[], false)
+    }
+
+    fn stage<'a>(
+        &self,
+        stage: Stage,
+        source: &'a str,
+    ) -> std::result::Result<graphics::Shader<'a>, String> {
+        let shader = compile_stage(stage, source, self.compatibility);
+        let mut s = shader.map_err(|d| d.to_string())?;
+        if self.staged_discard && stage == Stage::Fragment {
+            s.require_staged_discard();
+        }
+        if self.staged_tint && stage == Stage::Fragment {
+            s.require_staged_tint();
+        }
+        s.set_fragment_alu(self.fragment_alu);
+        s.set_sample_alu(self.sample_alu);
+        s.set_trig_table(self.trig.clone());
+        if self.mesh_alu {
+            s.enable_mesh_alu();
+        }
+        if self.fast_opt {
+            s.enable_fast_opt();
+        }
+        if stage == Stage::Fragment {
+            s.allow_fixed_function_mrt();
+        }
+        if self.speaks(s.language()) {
+            remember_stage(self.client, self.compatibility, stage, source);
+        }
+        Ok(s)
+    }
+
+    fn speaks(&self, language: Language) -> bool {
+        speaks(self.client, language)
+    }
+
+    /// A program with a vertex stage and most often a fragment stage. An empty
+    /// source stands for one that is missing.
+    fn link(
+        &self,
+        [a, b]: [&str; 2],
+        outputs: &[(&str, u32, u32)],
+        feedback: &[&str],
+        separate: bool,
+    ) -> std::result::Result<Program, String> {
+        let vertex = self.stage(Stage::Vertex, a)?;
+        let fragment = (!b.is_empty())
+            .then(|| self.stage(Stage::Fragment, b))
+            .transpose()?;
+        let general = |fragment: &graphics::Shader<'_>| {
+            // A small front end leaves out what the general linker needs.
+            let compile = |stage, source| {
+                let mut shader = graphics::compile_general_shader(stage, source)?;
+                shader.allow_fixed_function_mrt();
+                Ok(shader)
+            };
+            let v = (!vertex.is_general())
+                .then(|| compile(Stage::Vertex, a))
+                .transpose()?;
+            let f = (!fragment.is_general())
+                .then(|| compile(Stage::Fragment, b))
+                .transpose()?;
+            let v = v.as_ref().unwrap_or(&vertex);
+            let f = f.as_ref().unwrap_or(fragment);
+            graphics::link_with_indexed_targets(v, f, 0, outputs, 1)
+        };
+        let linked = match &fragment {
+            Some(f) if feedback.is_empty() && (vertex.is_general() || f.is_general()) => general(f),
+            _ => {
+                let small = graphics::link_with_feedback(
+                    &vertex,
+                    fragment.as_ref(),
+                    0,
+                    outputs,
+                    1,
+                    feedback,
+                    !separate,
+                );
+                match &fragment {
+                    // Only a few of these programs can draw many triangles
+                    // with one job.
+                    Some(f)
+                        if feedback.is_empty()
+                            && small.as_ref().map_or(true, |p| {
+                                !super::vertex::audited() && !g31_linux::is_packable_program(p)
+                            }) =>
+                    {
+                        general(f).or(small)
+                    }
+                    _ => small,
+                }
+            }
+        };
+        let mut program = linked.map_err(|d| d.to_string())?;
+        if program.size_only() && self.full_texel_extent {
+            program.require_texel_storage();
+        }
+        Ok(program)
+    }
+}
+
+fn speaks(client: Client, language: Language) -> bool {
+    matches!(
+        (client, language),
+        (Client::Desktop, Language::Desktop(_)) | (Client::Es, Language::Es(_))
+    )
+}
+
+/// With secrets of this process.
+fn hash_twice(value: &impl std::hash::Hash) -> [u64; 2] {
     static HASHERS: std::sync::LazyLock<[RandomState; 2]> =
         std::sync::LazyLock::new(Default::default);
-    let flags = (
-        link_options_flags(options),
-        options.trig.is_some(),
-        separate,
-        full_texel_extent,
+    HASHERS.each_ref().map(|h| h.hash_one(value))
+}
+
+/// Stages that have been compiled without an error. Many programs have the
+/// same vertex stage, and those of the library are here before the application
+/// comes to them.
+static STAGES: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
+const MAX_STAGES: usize = 1024;
+
+fn stage_key(client: Client, compatibility: bool, stage: Stage, source: &str) -> [u64; 2] {
+    let kind = (
+        client == Client::Desktop,
+        compatibility,
+        stage == Stage::Vertex,
     );
-    let mut outputs = outputs.to_vec();
-    outputs.sort_unstable();
-    let inputs = (flags, sources, outputs, feedback);
-    HASHERS.each_ref().map(|h| h.hash_one(&inputs))
+    hash_twice(&(kind, source))
+}
+
+fn remember_stage(client: Client, compatibility: bool, stage: Stage, source: &str) {
+    let key = stage_key(client, compatibility, stage, source);
+    let mut stages = lock(&STAGES);
+    if !stages.contains(&key) {
+        if stages.len() == MAX_STAGES {
+            stages.clear();
+        }
+        stages.push(key);
+    }
 }
 
 #[inline]
@@ -1181,7 +1357,7 @@ impl Objects {
         }
     }
     fn link_stages(&self, p: u32, options: &Binding) -> std::result::Result<Stages, String> {
-        let compatibility = options.compatibility;
+        let options = Options::of(options);
         let ids = &self.programs[&p].attached;
         let feedback = &self.programs[&p].feedback;
         let gs = ids
@@ -1205,42 +1381,18 @@ impl Objects {
         if !patches && gs.is_none() && ids.len() != 2 && (ids.len() != 1 || feedback.empty()) {
             return Err("expected one vertex and one fragment shader".into());
         }
-        let stage = |stage| {
+        let source = |stage| {
             let shader = ids
                 .iter()
                 .map(|s| &self.shaders[s])
                 .find(|s| s.stage == ShaderKind::Graphics(stage))
                 .ok_or_else(|| format!("missing {stage:?} shader"))?;
-            let source = shader
-                .compiled
-                .as_ref()
-                .ok_or_else(|| format!("{stage:?} shader is not compiled"))?;
-            compile_stage(stage, source, compatibility)
-                .map(|mut s| {
-                    if options.staged_discard && stage == Stage::Fragment {
-                        s.require_staged_discard();
-                    }
-                    if options.staged_tint && stage == Stage::Fragment {
-                        s.require_staged_tint();
-                    }
-                    s.set_fragment_alu(options.fragment_alu);
-                    s.set_sample_alu(options.sample_alu);
-                    s.set_trig_table(options.trig.clone());
-                    if options.mesh_alu {
-                        s.enable_mesh_alu();
-                    }
-                    if options.fast_opt {
-                        s.enable_fast_opt();
-                    }
-                    if stage == Stage::Fragment {
-                        s.allow_fixed_function_mrt();
-                    }
-                    (s, source.clone())
-                })
-                .map_err(|d| d.to_string())
+            let source = shader.compiled.clone();
+            source.ok_or_else(|| format!("{stage:?} shader is not compiled"))
         };
-        let (vertex, a) = stage(Stage::Vertex)?;
+        let a = source(Stage::Vertex)?;
         if patches || gs.is_some() {
+            let vertex = options.stage(Stage::Vertex, &a)?;
             let shader = gs
                 .map(|g| {
                     g.geometry
@@ -1261,7 +1413,8 @@ impl Objects {
             } else {
                 None
             };
-            let (fragment, b) = stage(Stage::Fragment)?;
+            let b = source(Stage::Fragment)?;
+            let fragment = options.stage(Stage::Fragment, &b)?;
             let bindings = self.programs[&p].outputs.requests()?;
             let names = feedback.names()?;
             let (vertex, program) = if let Some(gs) = &shader {
@@ -1295,111 +1448,41 @@ impl Objects {
                 })),
             });
         }
-        let output_req = self.programs[&p].outputs.requests()?;
-        let fb_names = feedback.names()?;
-        let vs_src = ids
-            .iter()
-            .map(|s| &self.shaders[s])
-            .find(|s| s.stage == ShaderKind::Graphics(Stage::Vertex))
-            .and_then(|s| s.compiled.clone());
-        let fs_src = ids
-            .iter()
-            .map(|s| &self.shaders[s])
-            .find(|s| s.stage == ShaderKind::Graphics(Stage::Fragment))
-            .and_then(|s| s.compiled.clone());
-        let is_relink = self.programs[&p].executable.is_some();
-        let full_texel_extent = std::env::var_os("G31_GL_TEXEL_EXTENT").as_deref()
-            == Some(std::ffi::OsStr::new("full"));
-        let cache_key = if !is_relink
-            && let Some(ref va) = vs_src
-            && (ids.len() == 1 || fs_src.is_some())
-        {
-            let fs = fs_src.as_deref().unwrap_or("");
-            let key = program_cache_key(
-                options,
-                [va, fs],
-                &output_req,
-                &fb_names,
-                feedback.separate,
-                full_texel_extent,
-            );
-            if let Some(hit) = program_memo_get(key) {
-                return Ok(Stages {
-                    program: hit,
-                    sources: [va.clone(), fs_src.unwrap_or_else(|| Arc::from(""))],
-                    geometry: None,
+        let outputs = self.programs[&p].outputs.requests()?;
+        let names = feedback.names()?;
+        let b = match ids.len() {
+            2 => source(Stage::Fragment)?,
+            _ => Arc::from(""),
+        };
+        let link = || {
+            let program = options.link([&a, &b], &outputs, &names, feedback.separate)?;
+            Ok::<_, String>(Arc::new(program))
+        };
+        let program = if self.programs[&p].executable.is_some() {
+            link()?
+        } else {
+            let key = options.cache_key([&a, &b], &outputs, &names, feedback.separate);
+            let program = match library::Turn::take(key, library::PATIENCE) {
+                Some(turn) => {
+                    let program = link()?;
+                    turn.finish(program.clone());
+                    program
+                }
+                None => program_memo_get(key).map_or_else(link, Ok)?,
+            };
+            if names.is_empty() && !b.is_empty() {
+                let outputs = outputs.iter().map(|o| (o.0.to_owned(), o.1, o.2));
+                library::keep(&options, key, || library::Source {
+                    stages: [a.clone(), b.clone()],
+                    outputs: outputs.collect(),
                 });
             }
-            Some(key)
-        } else {
-            None
+            program
         };
-        let fragment = (ids.len() == 2)
-            .then(|| stage(Stage::Fragment))
-            .transpose()?;
-        let general = |fragment: &graphics::Shader<'_>, source: &str| {
-            // A small front end leaves out what the general linker needs.
-            let compile = |stage| {
-                let mut shader = match stage {
-                    Stage::Vertex => graphics::compile_general_shader(stage, &a)?,
-                    Stage::Fragment => graphics::compile_general_shader(stage, source)?,
-                };
-                shader.allow_fixed_function_mrt();
-                Ok(shader)
-            };
-            let v = (!vertex.is_general())
-                .then(|| compile(Stage::Vertex))
-                .transpose()?;
-            let f = (!fragment.is_general())
-                .then(|| compile(Stage::Fragment))
-                .transpose()?;
-            let v = v.as_ref().unwrap_or(&vertex);
-            let f = f.as_ref().unwrap_or(fragment);
-            graphics::link_with_indexed_targets(v, f, 0, &output_req, 1)
-        };
-        let linked = match &fragment {
-            Some((f, b)) if fb_names.is_empty() && (vertex.is_general() || f.is_general()) => {
-                general(f, b)
-            }
-            _ => {
-                let small = graphics::link_with_feedback(
-                    &vertex,
-                    fragment.as_ref().map(|(s, _)| s),
-                    0,
-                    &output_req,
-                    1,
-                    &fb_names,
-                    !feedback.separate,
-                );
-                match &fragment {
-                    // Only a few of these programs can draw many triangles
-                    // with one job.
-                    Some((f, b))
-                        if fb_names.is_empty()
-                            && small.as_ref().map_or(true, |p| {
-                                !super::vertex::audited() && !g31_linux::is_packable_program(p)
-                            }) =>
-                    {
-                        general(f, b).or(small)
-                    }
-                    _ => small,
-                }
-            }
-        }
-        .map_err(|d| d.to_string());
-        linked.map(|mut program| {
-            if program.size_only() && full_texel_extent {
-                program.require_texel_storage();
-            }
-            let program = Arc::new(program);
-            if let Some(key) = cache_key {
-                program_memo_insert(key, program.clone());
-            }
-            Stages {
-                program,
-                sources: [a, fragment.map_or_else(|| Arc::from(""), |(_, b)| b)],
-                geometry: None,
-            }
+        Ok(Stages {
+            program,
+            sources: [a, b],
+            geometry: None,
         })
     }
 }

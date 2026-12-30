@@ -1,28 +1,30 @@
-//! Optional cache for bounded compilation inputs. All names below the
-//! user's own XDG directory are generated here. Relative operations stay
-//! anchored to open directory handles, including replacement and eviction.
-use super::blob::MAX;
+//! Files with what an application had compiled in earlier runs, for the
+//! drivers of all APIs. They hold inputs of the compiler, never code. All names
+//! below the user's own XDG directory are generated here. Relative operations
+//! stay anchored to open directory handles, including replacement and eviction.
 #[cfg(test)]
 mod tests;
 use sha2::{Digest, Sha256};
 use std::{
     env,
-    ffi::{CStr, CString},
+    ffi::{CStr, CString, OsString},
     fs::File,
     io::{self, ErrorKind, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, IntoRawFd},
         unix::{ffi::OsStrExt, fs::MetadataExt},
     },
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
+/// The largest file: 8 MiB, and some room for what is around the inputs.
+pub const MAX: usize = (8 << 20) + (64 << 10);
 const VERSIONS: usize = 4;
-const DRIVER: &CStr = c"g31-vulkan";
 const STAGING: &CStr = c".programs.new";
 const DIR: i32 = libc::O_RDONLY | libc::O_DIRECTORY;
 
-pub(super) struct Disk {
+/// The file of an application.
+pub struct Disk {
     dir: File,
     name: CString,
 }
@@ -37,6 +39,18 @@ fn uid() -> libc::uid_t {
     unsafe { libc::geteuid() }
 }
 
+/// The file of the program that runs. A system can start programs through the
+/// dynamic loader, as Gizlet OS does. Then the loader is what the process
+/// executes, and its first argument is the program.
+fn program(exe: PathBuf, first: Option<OsString>) -> PathBuf {
+    let name = exe.file_name().unwrap_or_default().as_bytes();
+    if !name.starts_with(b"ld-linux") && !name.starts_with(b"ld-musl") {
+        return exe;
+    }
+    let first = first.filter(|name| !name.is_empty()).map(PathBuf::from);
+    first.map_or(exe, |path| path.canonicalize().unwrap_or(path))
+}
+
 fn namespace(salt: &[u8], app: [u8; 32]) -> io::Result<CString> {
     // Never accept an application-selected cache for elevated execution.
     // SAFETY: these queries have no arguments or side effects.
@@ -49,7 +63,8 @@ fn namespace(salt: &[u8], app: [u8; 32]) -> io::Result<CString> {
         .chain_update(app);
     let exe = env::current_exe()?;
     require(exe.is_absolute())?;
-    hash.update(exe.as_os_str().as_bytes());
+    let program = program(exe, env::args_os().next());
+    hash.update(program.as_os_str().as_bytes());
     for key in ["FLATPAK_ID", "SteamAppId"] {
         hash.update([0]);
         if let Some(s) = env::var_os(key) {
@@ -172,26 +187,15 @@ fn unlink(dir: &File, name: &CStr) -> io::Result<()> {
 }
 
 impl Disk {
-    pub(super) fn open(uuid: [u8; 16], app: [u8; 32]) -> Option<Self> {
-        Self::open_sub(DRIVER, b"g31-vulkan-v1\0", uuid, app)
-    }
-
-    pub(super) fn open_sub(
-        driver: &CStr,
-        salt: &[u8],
-        uuid: [u8; 16],
-        app: [u8; 32],
-    ) -> Option<Self> {
+    /// Below `XDG_CACHE_HOME`, in a folder for `driver` and one for the
+    /// program that runs. `uuid` names the file, `app` tells apart what the
+    /// same program calls different applications.
+    pub fn open(driver: &CStr, salt: &[u8], uuid: [u8; 16], app: [u8; 32]) -> Option<Self> {
         let path = env::var_os("XDG_CACHE_HOME")?;
-        Self::at_sub(Path::new(&path), driver, salt, uuid, app).ok()
+        Self::at(Path::new(&path), driver, salt, uuid, app).ok()
     }
 
-    #[cfg(test)]
-    fn at(path: &Path, uuid: [u8; 16], app: [u8; 32]) -> io::Result<Self> {
-        Self::at_sub(path, DRIVER, b"g31-vulkan-v1\0", uuid, app)
-    }
-
-    pub(super) fn at_sub(
+    pub fn at(
         path: &Path,
         driver: &CStr,
         salt: &[u8],
@@ -205,7 +209,7 @@ impl Disk {
         Ok(Self { dir, name })
     }
 
-    pub(super) fn read(&self) -> Option<Vec<u8>> {
+    pub fn read(&self) -> Option<Vec<u8>> {
         check_dir(&self.dir, false).ok()?;
         let stat = entry(&self.dir, &self.name, false).ok()??;
         let len = usize::try_from(stat.st_size).ok()?;
@@ -221,7 +225,8 @@ impl Disk {
         (file.read(&mut [0]).ok()? == 0).then_some(data)
     }
 
-    pub(super) fn write(&self, data: &[u8]) -> io::Result<()> {
+    /// Replaces the whole file, or fails if somebody else does so just now.
+    pub fn write(&self, data: &[u8]) -> io::Result<()> {
         self.publish(data.len(), |file| file.write_all(data))
     }
 
@@ -351,4 +356,18 @@ impl Drop for Entries {
         // SAFETY: sole owner of the directory stream and its fd.
         unsafe { libc::closedir(self.0) };
     }
+}
+
+const DIGEST: usize = 32;
+
+/// Adds a digest of `data` behind it.
+pub fn seal(data: &mut Vec<u8>) {
+    let digest = Sha256::digest(&*data);
+    data.extend_from_slice(&digest);
+}
+
+/// The data in front of their digest, if they are as they were sealed.
+pub fn unseal(data: &[u8]) -> Option<&[u8]> {
+    let (data, digest) = data.split_at_checked(data.len().checked_sub(DIGEST)?)?;
+    (Sha256::digest(data)[..] == *digest).then_some(data)
 }

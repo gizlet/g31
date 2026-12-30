@@ -182,6 +182,24 @@ functions like it show the names that the shader declares.
 The [tests](../crates/compiler/src/glsl/graphics/general/tests.rs) execute both
 the graph and the instructions of a program and compare the results.
 
+### Programs of earlier runs
+
+A program takes tens of milliseconds to compile on a Cortex-A35, and an
+application often wants dozens before its first picture. The
+[library](../crates/core/src/gl/objects/library.rs) keeps the sources of the
+programs that an application has linked, up to 256 of them, in a
+[file](../crates/cache/src/lib.rs) below `XDG_CACHE_HOME`. When the first
+context of the next run is made, up to three threads with a lower priority
+compile them in the order in which the application linked them. The application
+finds the result in memory, or waits for the thread that is at it. Another
+thread writes the file when no new program has come for three seconds, or
+fifteen seconds after the first new one.
+
+The file has sources and no code. So it stays useful after an update of the
+driver, and a file that somebody else has changed can do no more than the
+application could with `glShaderSource`. Without `XDG_CACHE_HOME`, or with
+`G31_GL_LIBRARY=0`, there is no file.
+
 ## Four vertex attributes and long fragment shaders
 
 The [four-input path](../crates/compiler/tests/four_attributes.rs)
@@ -1304,15 +1322,23 @@ surface entry at offset 128. A depth-only preload binds the second header
 as texture zero. The explicit two-view shader still uses sampler zero for
 both lookups.
 
-With diagnostics enabled, `G31_GL_UTILED=1` selects
 [16 × 16 U-interleaved uploads](../crates/linux/src/triangle/raster/utiled.rs)
-for complete multi-level RGBA or RGBA8 chains starting at level zero.
+serve normalized textures with a complete chain of levels from zero on, and
+single levels of at least 32 × 32 texels. `G31_GL_UTILED=0` turns them off.
 Every selected level must still be the original private host snapshot.
-Other formats, materialized external images, rendered planes and partial
-chains retain their ordinary paths. Recording captures the selection
+Materialized external images, rendered planes, partial chains and samplers
+with a border retain their ordinary paths. Recording captures the selection
 and retains the original CPU mip data for later reads and updates.
 A cached sampler view may only reuse the same generation, file, encoding
 and texel ordering.
+
+Host memory has four bytes for each texel, whatever the format is. The upload
+looks at the colors and takes the smallest form that has room for all of them:
+one channel for gray, or for one color with an alpha value such as the glyphs
+of a font, 16 bits for RGB565, RGBA4 and RGB5_A1, two channels for gray with
+alpha, and 32 bits otherwise. The swizzle of the descriptor puts the channels
+in their places. The GPU then reads a half or a quarter as much, and the
+picture stays the same. Textures in sRGB always have 32 bits.
 
 The GPU upload reserves the page-rounded bytes of the descriptor and all
 padded mip levels against the shared texture budget. Rebinding a sampler

@@ -1,11 +1,15 @@
 //! Optional per-application warmup for pipelines created without an
 //! application-provided cache. Disk failures leave memory caching intact.
 use super::*;
-use disk::Disk;
+use g31_cache::Disk;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 #[cfg(test)]
 mod tests;
+
+fn open(uuid: [u8; 16], app: [u8; 32]) -> Option<Disk> {
+    Disk::open(c"g31-vulkan", b"g31-vulkan-v1\0", uuid, app)
+}
 
 struct Persistent {
     file: Arc<Disk>,
@@ -28,7 +32,7 @@ impl Programs {
     }
     pub(in crate::device) fn with_disk(d: &Logical, app: [u8; 32]) -> Self {
         let (gpu, revision) = (d.gpu_id, d.revision);
-        let Some(file) = Disk::open(uuid(gpu, revision), app) else {
+        let Some(file) = open(uuid(gpu, revision), app) else {
             return Self::default();
         };
         let file = Arc::new(file);

@@ -2,14 +2,14 @@
 //! for Vulkan `vk_fast` graphics shaders.
 //!
 //! Matches `cache::implicit`: only validated SPIR-V + entry-point names are
-//! written to disk (never untrusted executable bytes). Writes reuse `disk::Disk`
+//! written to disk (never untrusted executable bytes). Writes reuse `Disk`
 //! for `O_NOFOLLOW`, `flock`, `sync_all`, atomic `renameat`, and eviction.
 //! Under `cfg(test)`, automatic disk access is disabled so tests stay isolated
 //! unless they explicitly call `with_disk_at`.
 
 use super::*;
 use crate::device::graphics::vk_fast::Program as VkFastProgram;
-use disk::Disk;
+use g31_cache::Disk;
 use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
@@ -261,7 +261,7 @@ impl VkFastCache {
             return Self::default();
         }
         let id = uuid(gpu, revision);
-        let Some(disk) = Disk::open_sub(VK_FAST_DRIVER, VK_FAST_SALT, id, app) else {
+        let Some(disk) = Disk::open(VK_FAST_DRIVER, VK_FAST_SALT, id, app) else {
             return Self::default();
         };
         Self::start(disk, id, move |k| {
@@ -412,7 +412,7 @@ mod tests {
     fn manifest_round_trip_and_corruption_fallback() {
         let root = TempRoot::new();
         let id = uuid(0x7003, 1);
-        let disk = Disk::at_sub(&root.0, VK_FAST_DRIVER, VK_FAST_SALT, id, [3; 32]).unwrap();
+        let disk = Disk::at(&root.0, VK_FAST_DRIVER, VK_FAST_SALT, id, [3; 32]).unwrap();
         let vs = spv(include_bytes!(
             "../../../../compiler/tests/shaders/vulkan.vert.spv"
         ));

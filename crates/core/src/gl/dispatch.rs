@@ -266,7 +266,7 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         reuse: enabled("G31_GL_SAMPLE_REUSE"),
         direct_export: enabled("G31_GL_SAMPLE_EXPORT"),
     };
-    binding.probe_trig = binding.fragment_alu.const_fold && enabled("G31_GL_TRIG_FOLD");
+    binding.probe_trig = binding.fragment_alu.const_fold && opt_in("G31_GL_TRIG_FOLD");
     binding.staged_tint =
         std::env::var_os("G31_GL_TINT").as_deref() == Some(std::ffi::OsStr::new("staged"));
     if threaded {
@@ -274,6 +274,9 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
             return null_mut();
         };
         binding.batch_encoder = Some(encoder);
+    }
+    if enabled("G31_GL_LIBRARY") {
+        super::objects::library::open(&binding);
     }
     allocate(Arc::new(Session {
         client,
