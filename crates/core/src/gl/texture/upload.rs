@@ -161,7 +161,11 @@ pub(super) unsafe extern "C" fn image(
         if !(0..=14).contains(&level) || border != 0 || w > 16384 >> level || h > 16384 >> level {
             return Err(INVALID_VALUE);
         }
-        let internal = internal as u32;
+        let asked = internal as u32;
+        let internal = kept_as(c.client, asked);
+        if internal != asked && format != BGRA {
+            return Err(INVALID_OPERATION);
+        }
         let rgtc = blocks::supported(c.client, internal).filter(|_| c.client == Client::Desktop);
         if (matches!(format, RED_INTEGER | RGBA_INTEGER) || word_type(internal).is_some())
             && (c.client != Client::Es
@@ -1158,6 +1162,7 @@ pub(super) extern "C" fn storage_3d(
         if levels != 1 {
             return Err(INVALID_OPERATION);
         }
+        let internal = kept_as(c.client, internal);
         if !matches!(
             internal,
             R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8 | RG16F | RGBA16F
@@ -1226,7 +1231,11 @@ pub(super) unsafe extern "C" fn image_3d(
         {
             return Err(INVALID_VALUE);
         }
-        let internal = internal as u32;
+        let asked = internal as u32;
+        let internal = kept_as(c.client, asked);
+        if internal != asked && format != BGRA {
+            return Err(INVALID_OPERATION);
+        }
         let is_half = half_float_bpp(internal).is_some();
         if is_half != matches!(ty, HALF_FLOAT | FLOAT) {
             return Err(INVALID_OPERATION);

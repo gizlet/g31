@@ -2002,6 +2002,7 @@ extern "C" fn renderbuffer_ms(target: u32, requested: i32, format: u32, w: i32, 
         return;
     }
     current(|c| {
+        let format = texture::kept_as(c.client, format);
         if target != RBO
             || !(is_color_renderbuffer(format)
                 || matches!(format, D24S8 | DEPTH24 | DEPTH16 | STENCIL8))

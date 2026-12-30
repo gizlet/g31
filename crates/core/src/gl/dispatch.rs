@@ -1029,6 +1029,8 @@ const EXTENSIONS_LIST: &[&std::ffi::CStr] = &[
     c"GL_OES_rgb8_rgba8",
     c"GL_OES_depth24",
     c"GL_OES_texture_npot",
+    c"GL_EXT_texture_format_BGRA8888",
+    c"GL_EXT_read_format_bgra",
     c"GL_KHR_texture_compression_astc_ldr",
 ];
 

@@ -77,6 +77,18 @@ const LUMINANCE: u32 = 0x1909;
 const LUMINANCE_ALPHA: u32 = 0x190a;
 pub(super) const RGB: u32 = 0x1907;
 const BGRA: u32 = 0x80e1;
+const BGRA8: u32 = 0x93a1;
+
+/// The format that stands for the one that an application asks for. Textures
+/// and renderbuffers keep red first. The order of `GL_EXT_texture_format_BGRA8888`
+/// matters only for pixels on their way in and out.
+pub(super) fn kept_as(client: Client, internal: u32) -> u32 {
+    match internal {
+        BGRA if client == Client::Es => RGBA,
+        BGRA8 if client == Client::Es => RGBA8,
+        _ => internal,
+    }
+}
 const RED: u32 = 0x1903;
 const RG: u32 = 0x8227;
 const U8: u32 = 0x1401;
@@ -3435,6 +3447,7 @@ pub(super) use upload::Upload;
 use upload::{image, image_3d, sub, sub_3d};
 extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
     current(|c| {
+        let format = kept_as(c.client, format);
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }

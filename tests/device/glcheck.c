@@ -457,6 +457,41 @@ static void renderbuffer(int i) { // the same from a renderbuffer
     compare(&t, got, 1, 0, "read back");
 }
 
+static void blue_first(int texture) { // a texture or a renderbuffer of GL_EXT_texture_format_BGRA8888
+    static struct target t;
+    static unsigned char got[H][W][4], turned[H][W][4];
+    static const struct format f = {"bgra8", GL_BGRA8_EXT, GL_BGRA_EXT, GL_UNSIGNED_BYTE, 4, 1, 0, 1};
+    if (!strstr((const char *)glGetString(GL_EXTENSIONS), "GL_EXT_texture_format_BGRA8888")) skip("no GL_EXT_texture_format_BGRA8888");
+    GLuint name;
+    t.f = &f;
+    glGenFramebuffers(1, &t.fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    if (texture) {
+        glGenTextures(1, &name);
+        glBindTexture(GL_TEXTURE_2D, name);
+        glTexStorage2D(GL_TEXTURE_2D, 1, f.internal, W, H);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, name, 0);
+    } else {
+        glGenRenderbuffers(1, &name);
+        glBindRenderbuffer(GL_RENDERBUFFER, name);
+        glRenderbufferStorage(GL_RENDERBUFFER, f.internal, W, H);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, name);
+    }
+    no_error("creating the image");
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) fail("cannot be rendered to");
+    clear(&t, A, -1);
+    rect(&t, 10, 10, 50, 40, 0, B);
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    no_error("glReadPixels");
+    compare(&t, got, 1, 0, "read back");
+    glReadPixels(0, 0, W, H, GL_BGRA_EXT, GL_UNSIGNED_BYTE, turned);
+    no_error("glReadPixels as BGRA");
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            for (int i = 0; i < 4; i++) got[y][x][i] = turned[y][x][i < 3 ? 2 - i : 3];
+    compare(&t, got, 1, 0, "read back with blue first");
+}
+
 static void copied(struct target *to, int x, int y, struct target *from, int sx, int sy, int w, int h) {
     for (int j = 0; j < h; j++) memcpy(to->want[y + j][x], from->want[sy + j][sx], w * sizeof(color));
 }
@@ -596,6 +631,7 @@ static const struct upload uploads[] = {
     {"rgb-ubyte", GL_RGB, GL_RGB, GL_UNSIGNED_BYTE, 3, 1, "rgb1"},
     {"rgb-565", GL_RGB, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, 3, 5, "rgb1"},
     {"rgba-ubyte", GL_RGBA, GL_RGBA, GL_UNSIGNED_BYTE, 4, 1, "rgba"},
+    {"bgra-ubyte", GL_BGRA_EXT, GL_BGRA_EXT, GL_UNSIGNED_BYTE, 4, 1, "rgba"},
     {"rgba-4444", GL_RGBA, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, 4, 9, "rgba"},
     {"rgba-5551", GL_RGBA, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1, 4, 5, "rgba"},
     {"luminance", GL_LUMINANCE, GL_LUMINANCE, GL_UNSIGNED_BYTE, 1, 1, "rrr1"},
@@ -657,6 +693,7 @@ static int encode(const struct upload *u, const color c, unsigned char *out) {
     }
     }
     int n = 0;
+    if (u->format == GL_BGRA_EXT) return encode(&(struct upload){.format = GL_RGBA, .type = u->type, .parts = 4}, (const color){c[2], c[1], c[0], c[3]}, out);
     for (int i = 0; i < u->parts; i++) {
         if (u->type == GL_FLOAT) memcpy(out + n, &c[i], 4), n += 4;
         else if (u->type == GL_HALF_FLOAT) v = half(c[i]), memcpy(out + n, &v, 2), n += 2;
@@ -3762,6 +3799,8 @@ int main(int argc, char **argv) {
         add(frames, i, "frames-%s", f);
     }
     for (int i = 0; i < UPLOADS; i++) add(types, i, "types-%s", uploads[i].name);
+    add(blue_first, 0, "bgra-renderbuffer");
+    add(blue_first, 1, "bgra-texture");
     add(cube_blocks, 0, "cube-etc2");
     add(cube_blocks, 1, "cube-etc2-part");
     for (int i = 0; i < 4; i++) add(cube_level, i, "cube-level%d", i);
