@@ -82,6 +82,7 @@ pub(super) struct Array {
     next_remap: std::cell::Cell<usize>,
     last_dyn_remap: std::cell::Cell<(usize, u64, usize, usize, usize, i32)>,
     quad_ebo_cache: std::cell::RefCell<Option<indexed::CachedQuadEbo>>,
+    last: std::cell::RefCell<direct::Last>,
 }
 
 #[derive(Clone, Copy)]
@@ -156,13 +157,17 @@ impl Arrays {
             .ok_or(INVALID_OPERATION)
     }
     pub fn active_mut(&mut self) -> Result<&mut Array> {
-        if self.bound == 0 {
-            return Ok(&mut self.zero);
-        }
-        self.named
-            .get_mut(&self.bound)
-            .and_then(Option::as_mut)
-            .ok_or(INVALID_OPERATION)
+        let array = if self.bound == 0 {
+            &mut self.zero
+        } else {
+            self.named
+                .get_mut(&self.bound)
+                .and_then(Option::as_mut)
+                .ok_or(INVALID_OPERATION)?
+        };
+        // Its attributes can change.
+        array.last.get_mut().forget();
+        Ok(array)
     }
     fn unmapped_attributes(&self) -> Result<&Array> {
         let array = self.active()?;

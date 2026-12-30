@@ -35,6 +35,49 @@ pub(super) struct Span {
     pub instances: usize,
 }
 
+/// The last mesh with indices of an array object, and what the next one can
+/// have in common with it. Programs fill their buffers once and then draw one
+/// part after the other, each with another texture.
+#[derive(Default)]
+pub(super) struct Last {
+    found: Option<Box<Shared>>,
+    /// Whether a mesh has come since the array object has changed.
+    settled: bool,
+    /// Meshes in a row that had nothing in common with the ones before.
+    changes: u8,
+}
+
+struct Shared {
+    mesh: Arc<GeneralMesh>,
+    device: u64,
+    /// The arrays of the shader's inputs.
+    locations: [u8; MAX_INPUTS],
+    inputs: usize,
+    /// Where the mesh starts in the arrays.
+    first: usize,
+    /// All of the vertices in one piece with those of the mesh.
+    vertices: std::ops::Range<usize>,
+    /// The handle of the buffer that the indices are in.
+    indices: u32,
+    width: IndexType,
+    /// An array for each buffer with vertices, and the version of its bytes.
+    stores: [(u8, u64); MAX_DIRECT_BUFFERS],
+    buffers: usize,
+    /// How many draws have read these buffers since then.
+    uses: u32,
+}
+
+impl Last {
+    /// The array object changes.
+    #[inline]
+    pub fn forget(&mut self) {
+        self.settled = false;
+        if self.found.is_some() {
+            self.found = None;
+        }
+    }
+}
+
 struct Indices {
     buffer: Buffer,
     offset: u64,
@@ -130,6 +173,8 @@ pub(super) struct Direct<'a> {
     array: &'a Array,
     /// Where the inputs of the shader come from.
     locations: &'a [u8],
+    /// The CPU has to see where two triangles are that a mesh consists of.
+    looks: bool,
 }
 
 impl<'a> Direct<'a> {
@@ -141,12 +186,14 @@ impl<'a> Direct<'a> {
         arrays: &'a Arrays,
         array: &'a Array,
         locations: &'a [u8],
+        looks: bool,
     ) -> Self {
         Self {
             uploads,
             arrays,
             array,
             locations,
+            looks,
         }
     }
 
@@ -372,11 +419,132 @@ impl<'a> Direct<'a> {
             count: vertices,
             instances,
         };
+        let place = (indices.buffer.handle(), indices.width);
+        if instances == 1 && (corners.is_none() || !self.looks) {
+            let part = (first, indices.offset, indices.count);
+            if let Some(mesh) = self.part_of_last(span, place, part) {
+                return Ok(Some(Found {
+                    mesh: Arc::new(mesh),
+                    corners: None,
+                    lasting: false,
+                }));
+            }
+        }
         let corners = corners.map(|of| Corners {
             of: of.map(|v| v.wrapping_sub(first)),
             needed: false,
         });
-        self.mesh(span, Some(Indices { first, ..indices }), corners)
+        let found = self.mesh(span, Some(Indices { first, ..indices }), corners)?;
+        if let Some(found) = found.as_ref().filter(|f| !f.lasting && instances == 1) {
+            self.remember(span, place, &found.mesh);
+        }
+        Ok(found)
+    }
+
+    /// The mesh for `span`, if the last one has read other vertices of the same
+    /// buffers. The other numbers are the index of its first vertex, and the
+    /// place and the count of the indices.
+    fn part_of_last(
+        &self,
+        span: Span,
+        (indices, width): (u32, IndexType),
+        (first, at, count): (usize, u64, usize),
+    ) -> Option<GeneralMesh> {
+        let mut last = self.array.last.borrow_mut();
+        let shared = last.found.as_mut()?;
+        let same = |&(location, version): &(u8, u64)| {
+            let store = self.array.attrs[usize::from(location)].buffer.as_ref();
+            store.is_some_and(|store| {
+                !store.dirty.load(Ordering::Acquire)
+                    && store.version.load(Ordering::Acquire) == version
+            })
+        };
+        let end = span.first + span.count;
+        if shared.locations[..shared.inputs] != *self.locations
+            || shared.device != self.uploads.device.id()
+            || (shared.indices, shared.width) != (indices, width)
+            || span.first < shared.vertices.start
+            || end > shared.vertices.end
+            || !shared.stores[..shared.buffers].iter().all(same)
+        {
+            return None;
+        }
+        let by = i32::try_from(span.first as i64 - shared.first as i64).ok()?;
+        let mesh = GeneralMesh::shifted(&shared.mesh, by, span.count, first as u32, at, count)?;
+        shared.uses += 1;
+        last.changes = 0;
+        Some(mesh)
+    }
+
+    /// Note what a mesh can have in common with the next one.
+    fn remember(&self, span: Span, (indices, width): (u32, IndexType), mesh: &Arc<GeneralMesh>) {
+        let mut last = self.array.last.borrow_mut();
+        if let Some(before) = last.found.take().filter(|b| b.uses != 0) {
+            // Those draws have not counted yet.
+            for &(location, _) in &before.stores[..before.buffers] {
+                if let Some(store) = &self.array.attrs[usize::from(location)].buffer {
+                    lock_raw(store).record_hits(before.uses);
+                }
+            }
+        }
+        // Do not spend time on it while a program fills its buffers or changes
+        // the array object for every draw, but find out when that ends.
+        if !std::mem::replace(&mut last.settled, true) {
+            return;
+        }
+        let changes = last.changes;
+        last.changes = changes.wrapping_add(1).max(8);
+        if changes >= 8 && !changes.is_multiple_of(8) {
+            return;
+        }
+        let mut vertices = 0..usize::MAX;
+        let mut stores = [(0, 0); MAX_DIRECT_BUFFERS];
+        let mut buffers = 0;
+        let mut locations = [0; MAX_INPUTS];
+        for (&location, known) in self.locations.iter().zip(&mut locations) {
+            *known = location;
+            let Some(attr) = self.array.attrs.get(usize::from(location)) else {
+                return;
+            };
+            let (Some(store), true, 0) = (&attr.buffer, attr.enabled, attr.divisor) else {
+                return;
+            };
+            let format = gl_attr_to_raw_fmt(attr.ty, attr.size, attr.normalized, false);
+            let Some((_, size)) = format else {
+                return;
+            };
+            let stride = if attr.stride == 0 { size } else { attr.stride };
+            let start = attr.offset + span.first * stride;
+            let data = lock_raw(store);
+            let piece = data.around(start..start + (span.count - 1) * stride + size);
+            let low = piece.start.saturating_sub(attr.offset).div_ceil(stride);
+            let high = piece.end.saturating_sub(attr.offset + size) / stride + 1;
+            vertices = vertices.start.max(low)..vertices.end.min(high);
+            let known = |&(other, _): &(u8, u64)| {
+                let other = self.array.attrs[usize::from(other)].buffer.as_ref();
+                other.is_some_and(|other| Arc::ptr_eq(other, store))
+            };
+            if !stores[..buffers].iter().any(known) {
+                let Some(free) = stores.get_mut(buffers) else {
+                    return;
+                };
+                *free = (location, data.version);
+                buffers += 1;
+            }
+        }
+        last.found = Some(Box::new(Shared {
+            mesh: mesh.clone(),
+            device: self.uploads.device.id(),
+            locations,
+            inputs: self.locations.len(),
+            first: span.first,
+            vertices,
+            indices,
+            width,
+            stores,
+            buffers,
+            uses: 0,
+        }));
     }
 
     /// Whether neither the indices nor the vertices are going to change with

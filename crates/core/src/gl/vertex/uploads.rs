@@ -357,10 +357,26 @@ impl Bytes {
     /// Notes that a draw reads the ring.
     #[inline]
     pub(super) fn record_hit(&self) {
+        self.record_hits(1);
+    }
+
+    #[inline]
+    pub(super) fn record_hits(&self, count: u32) {
         let hits = self.overlays.hits.load(Ordering::Relaxed);
         self.overlays
             .hits
-            .store(hits.saturating_add(1), Ordering::Relaxed);
+            .store(hits.saturating_add(count), Ordering::Relaxed);
+    }
+
+    /// The bytes that the GPU has in one piece with `range`, if a draw has just
+    /// found that there.
+    pub(super) fn around(&self, range: Range<usize>) -> Range<usize> {
+        let ring = |o: &&Overlay| matches!(o.place, Place::Ring { .. }) && o.covers(&range);
+        match self.overlays.list.iter().rev().find(ring) {
+            Some(overlay) => overlay.start..overlay.end(),
+            None if self.gpu_cache.is_some() => 0..self.data.len(),
+            None => range,
+        }
     }
 
     /// Reads `lo..hi` from the ring if nothing else has the newest bytes. The

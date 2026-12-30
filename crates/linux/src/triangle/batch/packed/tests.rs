@@ -1667,6 +1667,105 @@ fn u32_index_4vbo_soa_instanced_and_vulkan_direct_mesh() {
 }
 
 #[test]
+fn a_part_of_a_mesh_reads_what_a_mesh_of_its_own_would() {
+    let device = crate::submit::faults::fixture();
+    let buffers: [Buffer; 3] = std::array::from_fn(|i| {
+        Buffer::batch_fixture(&device, 10 + i as u32, crate::MemoryKind::Data, 8192)
+    });
+    // Places alone, two other attributes together, and room behind them.
+    let attr = |fmt, buf_idx, offset, stride| RawAttrSpec {
+        fmt,
+        buf_idx,
+        offset,
+        stride,
+    };
+    let attrs = [
+        attr(RawAttrFmt::F32_3, 0, 0, 12),
+        attr(RawAttrFmt::U8N4, 1, 0, 16),
+        attr(RawAttrFmt::F32_2, 1, 4, 16),
+    ];
+    const VERTICES: usize = 400;
+    // Vertices from `start` on with the number `first` in their indices.
+    let mesh = |start: usize, count: usize, first: u32, at: u64, indices: usize| {
+        let slot = |offset, stride: usize, size: usize| DirectBuf {
+            offset: offset + (start * stride) as u64,
+            stride: stride as u32,
+            bytes: ((count - 1) * stride + size) as u32,
+        };
+        let none = (0, slot(0, 0, 0));
+        let slots = [
+            (1, slot(48, 12, 12)),
+            (2, slot(192, 16, 12)),
+            none,
+            none,
+            none,
+            none,
+        ];
+        let mut bos: [Option<Buffer>; 8] = Default::default();
+        for (to, from) in bos.iter_mut().zip(&buffers) {
+            *to = Some(from.clone());
+        }
+        GeneralMesh::new_direct_dedup_ext(
+            &device,
+            bos,
+            3,
+            (indices > 0).then_some((0, at, indices, IndexType::U16)),
+            slots,
+            [0; MAX_DIRECT_BUFFERS],
+            2,
+            &attrs,
+            count,
+            1,
+            None,
+        )
+        .and_then(|mesh| mesh.starting_at(first))
+        .map(std::sync::Arc::new)
+    };
+    let whole = mesh(100, 40, 100, 600, 60).unwrap();
+    for (start, count, first, at, indices) in [
+        (100, 40, 100, 600, 60),
+        (140, 4, 140, 840, 6),
+        (0, 4, 0, 0, 6),
+        (30, 370, 12, 2, 600),
+        (99, 3, 99, 6000, 3),
+    ] {
+        let own = mesh(start, count, first, at, indices).unwrap();
+        let by = start as i32 - 100;
+        let part = GeneralMesh::shifted(&whole, by, count, first, at, indices).unwrap();
+        for streams in [0, 2] {
+            assert_eq!(part.layout(streams).unwrap(), own.layout(streams).unwrap());
+        }
+        assert!(part.is_direct() && !part.is_inline());
+        let numbers = |m: &GeneralMesh| (m.vertices(), m.indices_len(), m.triangles(), m.attrs());
+        assert_eq!(numbers(&part), numbers(&own));
+        assert_eq!(part.index_type(), own.index_type());
+        let handles = |m: &GeneralMesh| -> Vec<u32> {
+            m.extra_gpu_bos()
+                .iter()
+                .flatten()
+                .map(|b| b.handle())
+                .collect()
+        };
+        assert_eq!(handles(&part), handles(&own));
+        // A part is no whole for others.
+        assert!(GeneralMesh::shifted(&std::sync::Arc::new(part), 0, 3, 0, 0, 3).is_none());
+    }
+    let part = |by, count, first, at, indices| {
+        GeneralMesh::shifted(&whole, by, count, first, at, indices).is_some()
+    };
+    assert!(part(0, 3, 0, 0, 3));
+    assert!(!part(-105, 3, 0, 0, 3), "in front of the buffer");
+    assert!(part(VERTICES as i32 - 3, 3, 0, 0, 3));
+    assert!(!part(600, 3, 0, 0, 3), "behind the buffer");
+    assert!(!part(0, 700, 0, 0, 3), "more than the buffer has");
+    assert!(part(0, 3, 0, 8186, 3) && !part(0, 3, 0, 8188, 3));
+    assert!(!part(0, 3, 0, 1, 3), "half an index");
+    assert!(!part(0, 3, 0, 0, 4) && !part(0, 3, 0, 0, 0) && !part(0, 2, 0, 0, 3));
+    let bare = mesh(0, 30, 0, 0, 0).unwrap();
+    assert!(GeneralMesh::shifted(&bare, 0, 3, 0, 0, 3).is_none());
+}
+
+#[test]
 fn rustcraft_12byte_raw_mesh_zero_unpack_compact() {
     // Rustcraft vertex layout: GL_SHORT×3 @ 0, GL_UNSIGNED_BYTE×2 @ 6, GL_UNSIGNED_BYTE×4 @ 8, stride 12.
     let mut vbo = Vec::new();

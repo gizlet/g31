@@ -1468,6 +1468,17 @@ struct DirectMesh {
     first_head: Option<Box<FirstHead>>,
 }
 
+/// Other vertices in the buffers of a mesh that the GPU reads in place.
+#[derive(Debug)]
+struct ShiftedMesh {
+    /// A direct mesh with indices and without instances.
+    of: Arc<GeneralMesh>,
+    /// Vertices from the first one there to the first one here.
+    by: i32,
+    index_bias: i32,
+    index_off: u64,
+}
+
 #[derive(Debug)]
 struct StagedMesh {
     inline_staged: bool,
@@ -1489,6 +1500,8 @@ struct StagedMesh {
 enum MeshStorage {
     /// Client memory fetched in place across `1..=8` GPU BOs. No CPU copy.
     Direct(Box<DirectMesh>),
+    /// Many draws can share one of those.
+    Shifted(ShiftedMesh),
     Staged(Box<StagedMesh>),
 }
 
@@ -1988,6 +2001,75 @@ impl GeneralMesh {
         Ok(self)
     }
 
+    /// A part of the buffers of `of`, a direct mesh with indices: `indices` of
+    /// them at `index_off`, and `vertices` from the one that is `by` behind the
+    /// first of that mesh. This one has the number `first` in the indices.
+    pub fn shifted(
+        of: &Arc<Self>,
+        by: i32,
+        vertices: usize,
+        first: u32,
+        index_off: u64,
+        indices: usize,
+    ) -> Option<Self> {
+        let MeshStorage::Direct(dm) = &of.storage else {
+            return None;
+        };
+        if of.instances != 1 || of.indices_len == 0 || dm.first_head.is_some() {
+            return None;
+        }
+        let kind = dm.layout.index_type;
+        let layout =
+            GeneralMeshLayout::new_instanced_typed(vertices, indices, kind, 1, of.attrs, 0, 0);
+        let width = kind.byte_width() as u64;
+        let end = index_off.checked_add(indices as u64 * width)?;
+        let fits = layout.is_ok() && indices != 0 && index_off.is_multiple_of(width);
+        if !fits || end > dm.bos[0].as_ref()?.size() {
+            return None;
+        }
+        let inputs = dm.layout.direct.as_ref()?;
+        for i in 0..usize::from(inputs.count) {
+            let (_, stride, bytes) = inputs.buffers[i];
+            let from = dm.buf_offs[i].checked_add_signed(i64::from(by) * i64::from(stride))?;
+            let bytes = of.bytes_of(vertices, stride, bytes);
+            let buffer = dm.bos[usize::from(dm.buf_bo_idx[i])].as_ref()?;
+            if bytes > u64::from(u32::MAX - 64) || from.checked_add(bytes)? > buffer.size() {
+                return None;
+            }
+        }
+        Some(Self {
+            vertices,
+            instances: 1,
+            attrs: of.attrs,
+            inst_mask: 0,
+            indices_len: indices,
+            triangles: indices / 3,
+            input_bytes: 0,
+            storage: MeshStorage::Shifted(ShiftedMesh {
+                of: of.clone(),
+                by,
+                index_bias: i32::try_from(first).ok()?.checked_neg()?,
+                index_off,
+            }),
+        })
+    }
+
+    /// What `vertices` take in a buffer that has `bytes` for those of this mesh.
+    fn bytes_of(&self, vertices: usize, stride: u32, bytes: u32) -> u64 {
+        let last = u64::from(bytes) - (self.vertices as u64 - 1) * u64::from(stride);
+        (vertices as u64 - 1) * u64::from(stride) + last
+    }
+
+    /// The buffers that the GPU reads in place.
+    #[inline]
+    fn direct(&self) -> Option<&DirectMesh> {
+        match &self.storage {
+            MeshStorage::Direct(dm) => Some(dm),
+            MeshStorage::Shifted(shifted) => shifted.of.direct(),
+            MeshStorage::Staged(_) => None,
+        }
+    }
+
     /// Zero-clone variant of [`Self::new_direct_multi`] taking owned `Buffer`
     /// handles directly to avoid redundant `Arc` refcount traffic on the draw
     /// hot path.
@@ -2075,14 +2157,11 @@ impl GeneralMesh {
     }
 
     pub fn is_direct(&self) -> bool {
-        matches!(self.storage, MeshStorage::Direct(_))
+        !matches!(self.storage, MeshStorage::Staged(_))
     }
 
     pub(in crate::triangle::batch) fn extra_gpu_bos(&self) -> &[Option<Buffer>] {
-        match &self.storage {
-            MeshStorage::Direct(dm) => &dm.bos[1..],
-            MeshStorage::Staged(_) => &[],
-        }
+        self.direct().map_or(&[], |dm| &dm.bos[1..])
     }
 
     pub fn new_raw(raw: RawMesh, first: Corners) -> io::Result<Self> {
@@ -2172,11 +2251,13 @@ impl GeneralMesh {
 
     #[inline]
     pub(in crate::triangle::batch) fn first_head(&self) -> MeshHead<'_> {
+        const NONE: MeshHead<'static> = (DIRECT_DUMMY_POINTS, DIRECT_DUMMY_Z, &DIRECT_DUMMY_EXTRA);
         match &self.storage {
             MeshStorage::Direct(dm) => match &dm.first_head {
                 Some(h) => (h.points, h.z, &h.extra),
-                None => (DIRECT_DUMMY_POINTS, DIRECT_DUMMY_Z, &DIRECT_DUMMY_EXTRA),
+                None => NONE,
             },
+            MeshStorage::Shifted(_) => NONE,
             MeshStorage::Staged(st) => (st.first_points, st.first_z, &st.first_extra),
         }
     }
@@ -2185,6 +2266,7 @@ impl GeneralMesh {
     fn first_w(&self) -> [f32; 3] {
         match &self.storage {
             MeshStorage::Direct(dm) => dm.first_head.as_ref().map_or(DIRECT_DUMMY_W, |h| h.w),
+            MeshStorage::Shifted(_) => DIRECT_DUMMY_W,
             MeshStorage::Staged(st) => st.first_w,
         }
     }
@@ -2247,6 +2329,23 @@ impl GeneralMesh {
                 }
                 let mut layout = dm.layout;
                 layout.streams = streams;
+                Ok(layout)
+            }
+            MeshStorage::Shifted(shifted) => {
+                let (of, by) = (&shifted.of, i64::from(shifted.by));
+                let mut layout = of.layout(streams)?;
+                layout.vertices = self.vertices;
+                layout.padded = self.vertices;
+                layout.indices = self.indices_len;
+                if let (Some(inputs), Some(dm)) = (&mut layout.direct, of.direct()) {
+                    let count = usize::from(inputs.count);
+                    for (va, stride, bytes) in &mut inputs.buffers[..count] {
+                        *va = va.wrapping_add_signed(by * i64::from(*stride));
+                        *bytes = of.bytes_of(self.vertices, *stride, *bytes) as u32;
+                    }
+                    inputs.index_offset = inputs.index_offset - dm.index_off + shifted.index_off;
+                    inputs.index_bias = shifted.index_bias;
+                }
                 Ok(layout)
             }
             MeshStorage::Staged(st) => {
@@ -2435,15 +2534,15 @@ impl GeneralMesh {
     }
 
     pub fn index_type(&self) -> IndexType {
-        match &self.storage {
-            MeshStorage::Direct(dm) => dm.layout.index_type,
-            MeshStorage::Staged(_) if self.indices_len > 0 => IndexType::U16,
-            MeshStorage::Staged(_) => IndexType::None,
+        match self.direct() {
+            Some(dm) => dm.layout.index_type,
+            None if self.indices_len > 0 => IndexType::U16,
+            None => IndexType::None,
         }
     }
 
     pub fn read_index_u16(&self, pos: usize) -> u16 {
-        if matches!(self.storage, MeshStorage::Direct(_)) && self.indices_len > 0 {
+        if self.is_direct() && self.indices_len > 0 {
             return self.read_index_u32(pos) as u16;
         }
         let staged = self.staged();
@@ -2453,34 +2552,42 @@ impl GeneralMesh {
     }
 
     pub fn read_index_u32(&self, pos: usize) -> u32 {
-        if let MeshStorage::Direct(dm) = &self.storage
+        if let Some(dm) = self.direct()
             && self.indices_len > 0
             && let Some(bo) = &dm.bos[0]
         {
+            let (at, bias) = match &self.storage {
+                MeshStorage::Shifted(shifted) => (shifted.index_off, shifted.index_bias),
+                _ => (dm.index_off, dm.layout.index_bias()),
+            };
             let index = match dm.layout.index_type {
                 IndexType::U8 => {
                     let mut raw = [0u8; 1];
-                    let _ = bo.read(dm.index_off + pos as u64, &mut raw);
+                    let _ = bo.read(at + pos as u64, &mut raw);
                     u32::from(raw[0])
                 }
                 IndexType::U16 => {
                     let mut raw = [0u8; 2];
-                    let _ = bo.read(dm.index_off + (pos as u64) * 2, &mut raw);
+                    let _ = bo.read(at + (pos as u64) * 2, &mut raw);
                     u32::from(u16::from_le_bytes(raw))
                 }
                 IndexType::U32 => {
                     let mut raw = [0u8; 4];
-                    let _ = bo.read(dm.index_off + (pos as u64) * 4, &mut raw);
+                    let _ = bo.read(at + (pos as u64) * 4, &mut raw);
                     u32::from_le_bytes(raw)
                 }
                 IndexType::None => 0,
             };
-            return index.wrapping_add_signed(dm.layout.index_bias());
+            return index.wrapping_add_signed(bias);
         }
         u32::from(self.read_index_u16(pos))
     }
 
     pub fn read_vec4(&self, vertex: usize, inst: usize, slot: usize) -> [f32; 4] {
+        if let MeshStorage::Shifted(shifted) = &self.storage {
+            let vertex = vertex.wrapping_add_signed(shifted.by as isize);
+            return shifted.of.read_vec4(vertex, inst, slot);
+        }
         if let MeshStorage::Direct(dm) = &self.storage
             && let Some(compact) = dm.layout.compact
             && let Some(inputs) = dm.layout.direct
@@ -2542,6 +2649,7 @@ impl GeneralMesh {
     ) -> io::Result<(Buffer, u64)> {
         let dev_id = device.id();
         match &self.storage {
+            MeshStorage::Shifted(shifted) => shifted.of.gpu_slice(device),
             MeshStorage::Direct(dm) => {
                 let Some(primary) = &dm.bos[0] else {
                     return Err(invalid("missing direct primary buffer"));
@@ -3202,7 +3310,7 @@ mod raw_tests {
                 assert!(st.materialized.get().is_none());
                 *st.raw.take().unwrap()
             }
-            MeshStorage::Direct(_) => unreachable!(),
+            _ => unreachable!(),
         };
         let mesh2 = GeneralMesh::new_raw_with_mode(raw2, [[[0.0; 4]; 3]; 4], false).unwrap();
         assert!(mesh2.float_vertices(0).unwrap().eq(sparse));

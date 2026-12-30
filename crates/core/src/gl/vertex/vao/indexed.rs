@@ -760,8 +760,10 @@ impl Arrays {
             !cfg!(any(test, debug_assertions)) && !super::super::indexed::strict_audit()
         });
         // SAFETY: the caller has made the same promise.
-        let mut direct = uploads
-            .map(|u| unsafe { Direct::new(u, self, array, &loc[..usize::from(attr_count)]) });
+        let mut direct = uploads.map(|u| unsafe {
+            let loc = &loc[..usize::from(attr_count)];
+            Direct::new(u, self, array, loc, !allow_direct_quad)
+        });
         let hit = |found: Found| {
             if found.lasting {
                 self.keep_direct_mesh(

@@ -4070,6 +4070,171 @@ static void alike(int arg) { // 1: with indices, 2: with a uniform block
     check_blended(&t, 1, "after draws that are alike");
 }
 
+// ------------------------------------------------------- parts of a batch
+
+// Programs fill their buffers once and draw them in parts, each with another
+// texture. Now and then one of these things comes in between.
+enum { B_NOTHING, B_LINES, B_PLACES, B_TINTS, B_LIST, B_POINTER, B_OBJECT, B_CONSTANT, B_TEXELS, B_ALL, B_RESIZED, B_INSTANCES, B_WIDTH, B_EVENTS };
+static const char *const batch_events[] = {"nothing", "lines", "places", "tints", "list", "pointer", "object", "constant", "texels", "all", "resized", "instances", "width"};
+enum { B_SEPARATE, B_WOVEN, B_BEHIND, B_LAYOUTS };
+static const char *const batch_layouts[] = {"separate", "woven", "behind"};
+enum { SQUARES = 96, SHIFT = 5, LINES = 8, ALL_POINTS = 4 * SQUARES + 2 * LINES };
+
+static struct batch {
+    struct { float x, y; unsigned char tint[4]; } point[ALL_POINTS];
+    uint16_t list[6 * SQUARES];
+    int layout;
+    GLuint buffers[3];
+    unsigned seed;
+} batch;
+
+static int pick(int n) { return (batch.seed = batch.seed * 1103515245u + 12345) >> 16 & 0x7fff ? (int)((batch.seed >> 16 & 0x7fff) % n) : 0; }
+
+// Where the places and the tints start, and their stride.
+static size_t batch_at(int tint, int point) {
+    return batch.layout == B_WOVEN ? 12 * point + 8 * tint : (tint ? 4 : 8) * point + (tint && batch.layout == B_BEHIND ? 8 * ALL_POINTS : 0);
+}
+static void batch_aim(int shift) {
+    for (int j = 0; j < 2; j++) {
+        glBindBuffer(GL_ARRAY_BUFFER, batch.buffers[j && batch.layout == B_SEPARATE]);
+        glVertexAttribPointer(j, j ? 4 : 2, j ? GL_UNSIGNED_BYTE : GL_FLOAT, j, batch.layout == B_WOVEN ? 12 : 0, (void *)batch_at(j, shift));
+    }
+}
+static void batch_send(int first, int count, int parts) { // 1: places, 2: tints
+    static unsigned char bytes[12 * ALL_POINTS];
+    if (batch.layout == B_WOVEN) {
+        glBindBuffer(GL_ARRAY_BUFFER, batch.buffers[0]);
+        glBufferSubData(GL_ARRAY_BUFFER, 12 * first, 12 * count, &batch.point[first]);
+        return;
+    }
+    for (int j = 0; j < 2; j++) {
+        if (!(parts >> j & 1)) continue;
+        int size = j ? 4 : 8;
+        for (int i = 0; i < count; i++) memcpy(bytes + size * i, j ? (void *)batch.point[first + i].tint : (void *)&batch.point[first + i].x, size);
+        glBindBuffer(GL_ARRAY_BUFFER, batch.buffers[j && batch.layout == B_SEPARATE]);
+        glBufferSubData(GL_ARRAY_BUFFER, batch_at(j, first), size * count, bytes);
+    }
+}
+static void batch_fill(int first, int count, int parts) { // squares go to other places or get other tints
+    for (int i = first; i < first + count; i++) {
+        int x = pick(8), y = pick(8), tint[] = {51 * pick(6), 51 * pick(6), 51 * pick(6), 255};
+        for (int k = 0; k < 4; k++) {
+            if (parts & 1) batch.point[4 * i + k].x = (x + (k & 1)) / 4.f - 1, batch.point[4 * i + k].y = (y + (k >> 1)) / 4.f - 1;
+            for (int c = 0; c < 4 && parts & 2; c++) batch.point[4 * i + k].tint[c] = tint[c];
+        }
+    }
+}
+static void batch_order(int first, int count, int mixed) {
+    static const int corner[] = {0, 1, 2, 2, 1, 3};
+    uint32_t wide[6 * SQUARES];
+    for (int i = first; i < first + count; i++) {
+        int square = mixed ? pick(SQUARES - SHIFT) : i % (SQUARES - SHIFT);
+        for (int k = 0; k < 6; k++) batch.list[6 * i + k] = 4 * square + corner[k];
+    }
+    for (int i = 0; i < 6 * count; i++) wide[i] = batch.list[6 * first + i];
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 12 * first, 12 * count, &batch.list[6 * first]);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, sizeof batch.list + 24 * first, 24 * count, wide);
+}
+
+static void drawn_in_parts(int arg) {
+    static struct target t;
+    int event = arg % B_EVENTS, size = sizeof batch.point;
+    GLuint p = program("#version 300 es\nlayout(location = 0) in vec2 p;\nlayout(location = 1) in vec4 tint;\nout vec4 v;\n"
+                       "void main() { gl_Position = vec4(p, 0.0, 1.0); v = tint; }\n",
+                       "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nin vec4 v;\nout vec4 o;\nvoid main() { o = v * texture(t, vec2(0.5)); }\n");
+    GLuint tex[4], vao[2];
+    unsigned char texel[4][4];
+    if (!make(&t, RGBA8, 0)) return;
+    batch.layout = arg / B_EVENTS, batch.seed = arg + 1;
+    glGenTextures(4, tex);
+    for (int i = 0; i < 4; i++) {
+        for (int c = 0; c < 4; c++) texel[i][c] = c == 3 ? 255 : 85 * (1 + pick(3));
+        glBindTexture(GL_TEXTURE_2D, tex[i]);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1, 1);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, texel[i]);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    }
+    glGenBuffers(3, batch.buffers);
+    for (int i = 0; i < 2; i++) {
+        glBindBuffer(GL_ARRAY_BUFFER, batch.buffers[i]);
+        glBufferData(GL_ARRAY_BUFFER, size, NULL, GL_DYNAMIC_DRAW);
+    }
+    glGenVertexArrays(2, vao);
+    for (int i = 0; i < 2; i++) {
+        glBindVertexArray(vao[!i]);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, batch.buffers[2]);
+        batch_aim(i ? 0 : 4 * SHIFT);
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(1);
+    }
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, 3 * sizeof batch.list, NULL, event == B_LIST ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);
+    batch_order(0, SQUARES, 0);
+    batch_fill(0, SQUARES, 3);
+    for (int i = 0; i < 2 * LINES; i++) { // one across the whole picture each
+        batch.point[4 * SQUARES + i].x = i & 1 ? 1.5f : -1.5f;
+        batch.point[4 * SQUARES + i].y = (8 * (i / 2) + 3.5f) / 32 - 1;
+        for (int c = 0; c < 4; c++) batch.point[4 * SQUARES + i].tint[c] = c == 3 ? 255 : 51 * (1 + i / 2 % 5);
+    }
+    batch_send(0, ALL_POINTS, 3);
+    clear(&t, D, -1);
+    glUseProgram(p);
+    glBindVertexArray(vao[0]);
+    static const float constant[] = {.2f, .8f, .6f, 1};
+    int shift = 0, bare = 0;
+    for (int n = 0; n < 60; n++) {
+        int first = pick(SQUARES), count = 1 + pick(n & 4 ? 3 : 24), k = pick(4), wide = 0, twice = 0, some = pick(SQUARES - 8);
+        if (first + count > SQUARES) count = SQUARES - first;
+        glBindTexture(GL_TEXTURE_2D, tex[k]);
+        if (n % 3 == 2) switch (event) {
+            case B_LINES: {
+                int line = pick(LINES);
+                color c;
+                glDrawArrays(GL_LINES, 4 * SQUARES + 2 * line, 2);
+                for (int j = 0; j < 4; j++) c[j] = batch.point[4 * SQUARES + 2 * line].tint[j] / 255.f * texel[k][j] / 255.f;
+                put(&t, 0, 8 * line + 3, W, 8 * line + 4, c);
+                break;
+            }
+            case B_PLACES:
+            case B_TINTS:
+                batch_fill(some, 8, event == B_PLACES ? 1 : 2);
+                batch_send(4 * some, 32, event == B_PLACES ? 1 : 2);
+                break;
+            case B_LIST: batch_order(some, 8, 1); break;
+            case B_POINTER: batch_aim(4 * (shift = SHIFT - shift)); break;
+            case B_OBJECT: glBindVertexArray(vao[!!(shift = SHIFT - shift)]); break;
+            case B_CONSTANT:
+                (bare ? glEnableVertexAttribArray : glDisableVertexAttribArray)(1);
+                glVertexAttrib4fv(1, constant);
+                bare = !bare;
+                break;
+            case B_TEXELS:
+                for (int j = 0; j < 3; j++) texel[k][j] = 85 * (1 + pick(3));
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, texel[k]);
+                break;
+            case B_RESIZED:
+                glBindBuffer(GL_ARRAY_BUFFER, batch.buffers[0]);
+                glBufferData(GL_ARRAY_BUFFER, size += 1000, NULL, GL_DYNAMIC_DRAW); // fall through
+            case B_ALL:
+                batch_fill(0, SQUARES, 3);
+                batch_send(0, ALL_POINTS, 3);
+                break;
+            case B_INSTANCES: twice = 1; break;
+            case B_WIDTH: wide = 1; break;
+            }
+        const void *at = (void *)(wide ? sizeof batch.list + 24 * first : (size_t)12 * first);
+        if (twice) glDrawElementsInstanced(GL_TRIANGLES, 6 * count, GL_UNSIGNED_SHORT, at, 2);
+        else glDrawElements(GL_TRIANGLES, 6 * count, wide ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, at);
+        for (int i = first; i < first + count; i++) {
+            int v = batch.list[6 * i] + 4 * shift, x = lroundf((batch.point[v].x + 1) * 32), y = lroundf((batch.point[v].y + 1) * 32);
+            color c;
+            for (int j = 0; j < 4; j++) c[j] = (bare ? constant[j] : batch.point[v].tint[j] / 255.f) * texel[k][j] / 255.f;
+            put(&t, x, y, x + 8, y + 8, c);
+        }
+    }
+    no_error("drawing");
+    check(&t, "parts of a batch");
+}
+
 // ---------------------------------------------------------------------- main
 
 static void start(void) {
@@ -4194,6 +4359,7 @@ int main(int argc, char **argv) {
         add(large_mesh, i, "largemesh-%s-%s%s%s", large_hows[i / 4 % Y_HOWS], large_kinds[i / 4 / Y_HOWS], i & 1 ? "-culled" : "",
             i & 2 ? "-many" : "");
     for (int i = 0; i < J_WAYS; i++) add(attached, i, "attach-%s", attach_ways[i]);
+    for (int i = 0; i < B_EVENTS * B_LAYOUTS; i++) add(drawn_in_parts, i, "part-%s-%s", batch_events[i % B_EVENTS], batch_layouts[i / B_EVENTS]);
     for (int i = 0; i < K_SHAPES * K_PARTS; i++) add(skipped_part, i, "skip-%s-%s", skip_shapes[i / K_PARTS], skip_parts[i % K_PARTS]);
     for (int i = 0; i < 2 * WRITES; i++) add(stale, i, "stale-%s%s", writes[i % WRITES], i < WRITES ? "" : "-flush");
 

@@ -146,6 +146,13 @@ into a list for the draw. Lines and points are read by the CPU, vertex by
 vertex, as is everything in a strip or a fan when the first vertex decides
 about flat colors.
 
+Programs that draw many images, such as those with raylib, fill their buffers
+once and then draw one part after the other, each with another texture. The
+[mesh of the last part](../crates/core/src/gl/vertex/vao/direct.rs) knows where
+the GPU finds the buffers. As long as nobody writes to them or changes the
+array object, the next one only counts how many vertices it starts further on.
+The checks `part-*` of `glcheck` look for that.
+
 Other memory that is needed again and again is kept as well. The storage of a
 pass goes to [the next pass](../crates/linux/src/triangle/batch/pool.rs) of
 about the same size, up to 64 MiB for each thread that submits, or twice as
