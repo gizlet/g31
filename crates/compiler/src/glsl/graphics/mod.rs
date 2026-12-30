@@ -328,8 +328,10 @@ pub struct Shader<'a> {
     general_attrs: Vec<general::Attribute<'a>>,
     general_varyings_in: Vec<general::Varying<'a>>,
     general_varyings_out: Vec<general::Varying<'a>>,
-    general_samplers: Vec<(std::borrow::Cow<'a, str>, SamplerKind)>,
+    general_samplers: Vec<general::GeneralSampler<'a>>,
     general_uniforms: Vec<general::GeneralUniform<'a>>,
+    /// The shader names a location for some uniform.
+    uniform_locations: bool,
     general_ubo_slices: Vec<blocks::Slice>,
     general_loops: Vec<general::GeneralLoop>,
 }
@@ -550,8 +552,11 @@ struct Reader<'a> {
     general_outputs: Vec<general::OutputVariable>,
     undefined: [usize; 2],
     discards: Vec<Predicate>,
-    general_samplers: Vec<(std::borrow::Cow<'a, str>, SamplerKind)>,
+    general_samplers: Vec<general::GeneralSampler<'a>>,
     general_uniforms: Vec<general::GeneralUniform<'a>>,
+    uniform_locations: bool,
+    /// Location and texture unit of the next uniform, if the shader names them.
+    next_uniform: [Option<u32>; 2],
     general_ubo_slices: Vec<blocks::Slice>,
     general_loops: Vec<general::GeneralLoop>,
     helpers: Vec<general::HelperFunc<'a>>,
@@ -1711,6 +1716,7 @@ impl<'a> Reader<'a> {
             general_varyings_out: Vec::new(),
             general_samplers: Vec::new(),
             general_uniforms: Vec::new(),
+            uniform_locations: false,
             general_ubo_slices: Vec::new(),
             general_loops: Vec::new(),
         };
@@ -1910,6 +1916,8 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         discards: Vec::new(),
         general_samplers: Vec::new(),
         general_uniforms: Vec::new(),
+        uniform_locations: false,
+        next_uniform: [None; 2],
         general_ubo_slices: Vec::new(),
         general_loops: Vec::new(),
         helpers: Vec::new(),

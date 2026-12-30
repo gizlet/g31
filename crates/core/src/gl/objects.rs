@@ -301,6 +301,7 @@ struct Executable {
     geometry: Option<Arc<Geometry>>,
     program: Arc<Program>,
     uniform_fast: Box<[FastUniform]>,
+    places: uniforms::Places,
     texture_sizes: Box<[uniforms::TextureSize]>,
     sampler_count: usize,
     builtin_mvp: Option<usize>,
@@ -746,6 +747,7 @@ impl Executable {
             sample_alu: c.sample_alu,
             trig: c.trig.clone(),
             uniform_fast: uniform_fast.collect(),
+            places: uniforms::Places::new(&program),
             texture_sizes: uniforms::texture_sizes(&program),
             sampler_count: program.sampler_count(),
             locations: std::array::from_fn(|i| all_locations[i]),
@@ -757,7 +759,9 @@ impl Executable {
             values: Mutex::new(Values {
                 bindings,
                 numeric,
-                samplers: [0; MAX_SAMPLERS],
+                samplers: std::array::from_fn(|i| {
+                    i32::from(program.sampler_place(i).unit.unwrap_or(0))
+                }),
                 snapshot: None,
                 draws_since_change: 0,
                 changes: 0,
@@ -1252,6 +1256,7 @@ impl Link {
             return bin.value(location);
         }
         let bin = binary.graphics()?;
+        let location = bin.places.own(location).ok_or(INVALID_OPERATION)?;
         if location < 0 {
             return Err(INVALID_OPERATION);
         }
@@ -2380,6 +2385,9 @@ impl Binding {
             return program.set_float(location, &data[..width]);
         }
         let bin = bin.graphics()?;
+        let Some(location) = bin.places.own(location) else {
+            return Ok(());
+        };
         let elem = ((location as u32) >> 16) as usize;
         let idx = ((location as u32) & 0xffff) as usize;
         let u = bin.uniform_fast.get(idx).ok_or(INVALID_OPERATION)?;
@@ -2435,6 +2443,9 @@ impl Binding {
             return Err(INVALID_OPERATION);
         }
         let bin = bin.graphics()?;
+        let Some(location) = bin.places.own(location) else {
+            return Ok(());
+        };
         let elem = ((location as u32) >> 16) as usize;
         let idx = ((location as u32) & 0xffff) as usize;
         let u = bin.uniform_fast.get(idx).ok_or(INVALID_OPERATION)?;
@@ -2513,6 +2524,9 @@ impl Binding {
             return program.set_float(location, values);
         }
         let bin = bin.graphics()?;
+        let Some(location) = bin.places.own(location) else {
+            return Ok(());
+        };
         let elem = ((location as u32) >> 16) as usize;
         let idx = ((location as u32) & 0xffff) as usize;
         let u = bin.uniform_fast.get(idx).ok_or(INVALID_OPERATION)?;

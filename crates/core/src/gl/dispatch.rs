@@ -959,7 +959,7 @@ fn location(p: u32, name: *const c_char, uniform: bool) -> i32 {
         if uniform {
             let prog = link.binary()?;
             if let Some(var) = interface::find_uniform(prog, name) {
-                return Ok(Some(var));
+                return Ok(Some(link.public_location(var)));
             }
             if let Some(base) = name.strip_suffix(b"]")
                 && let Some(bracket) = base.iter().rposition(|&b| b == b'[')
@@ -972,7 +972,7 @@ fn location(p: u32, name: *const c_char, uniform: bool) -> i32 {
                     .iter()
                     .enumerate()
                     .find(|(_, u)| u.name.as_bytes() == stem && elem < usize::from(u.array_len))
-                    .map(|(idx, _)| (idx as i32) | ((elem as i32) << 16)));
+                    .map(|(idx, _)| link.public_location((idx as i32) | ((elem as i32) << 16))));
             }
             Ok(None)
         } else {

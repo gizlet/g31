@@ -29,9 +29,11 @@ impl Shader<'_> {
                 false => 0,
             };
             uniform.name.to_mut().insert_str(at, FRAGMENT);
+            uniform.location = None;
         }
-        for (name, _) in &mut self.general_samplers {
-            name.to_mut().insert_str(0, FRAGMENT);
+        for sampler in &mut self.general_samplers {
+            sampler.name.to_mut().insert_str(0, FRAGMENT);
+            sampler.location = None;
         }
         // The versions can differ, but nothing in them that matters for both.
         self.language = vertex.language;

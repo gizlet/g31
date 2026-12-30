@@ -116,7 +116,23 @@ pub(super) struct GeneralUniform<'a> {
     pub push_slot: Option<u8>,
     /// The words that it starts with if the shader names a value, else none.
     pub initial: Vec<u32>,
+    /// Where the shader wants it, or its first element.
+    pub location: Option<u16>,
 }
+
+/// A sampler, or an element of an array of them.
+#[derive(Clone, Debug)]
+pub(super) struct GeneralSampler<'a> {
+    pub name: Cow<'a, str>,
+    pub kind: SamplerKind,
+    pub location: Option<u16>,
+    /// The texture unit that it starts with.
+    pub unit: Option<u8>,
+}
+/// Locations of uniforms.
+pub const MAX_UNIFORM_LOCATIONS: u32 = 1024;
+/// Texture units that a shader can name.
+const MAX_UNITS: u32 = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ParamQual {
@@ -358,6 +374,8 @@ fn compile_tokens<'a>(
         discards: Vec::new(),
         general_samplers: Vec::new(),
         general_uniforms: Vec::new(),
+        uniform_locations: false,
+        next_uniform: [None; 2],
         general_ubo_slices: Vec::new(),
         general_loops: Vec::new(),
         helpers: Vec::new(),
@@ -920,6 +938,7 @@ impl<'a> Reader<'a> {
             general_varyings_out: self.general_varyings_out,
             general_samplers: self.general_samplers,
             general_uniforms: self.general_uniforms,
+            uniform_locations: self.uniform_locations,
             general_ubo_slices: self.general_ubo_slices,
             general_loops: self.general_loops,
         })

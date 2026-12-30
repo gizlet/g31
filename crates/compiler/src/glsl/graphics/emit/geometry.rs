@@ -176,6 +176,7 @@ fn combine_defaults(raw: &mut Program, api: &mut Program) -> Result<()> {
             word: u.word,
             scalar: u.scalar,
             initial: u.initial.clone(),
+            location: u.location,
         });
     }
     Ok(())

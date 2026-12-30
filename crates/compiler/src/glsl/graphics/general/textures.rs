@@ -408,7 +408,7 @@ impl<'a> Reader<'a> {
             }
             _ => return Err(error(line, "unknown sampler")),
         };
-        let sampler = &self.general_samplers[unit].0;
+        let sampler = &self.general_samplers[unit].name;
         let name = std::borrow::Cow::Owned(format!("{TEXTURE_SIZE}{sampler}"));
         self.driver_uniform(name, Ty::plain(Class::Sint, 3, 1), line)
     }

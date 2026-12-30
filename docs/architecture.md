@@ -252,7 +252,10 @@ shader once and makes a graph of scalar values of it.
 
 A shader beyond a limit is refused, and the info log names the reason.
 `glGetActiveUniform` and the functions like it show the names that the shader
-declares.
+declares. Uniforms that the shader gives a location have it, up to 1,024 of
+them, and the others get
+[numbers above](../crates/core/src/gl/objects/uniforms.rs) those. A sampler can
+name its texture unit.
 
 The [tests](../crates/compiler/src/glsl/graphics/general/tests.rs) execute both
 the graph and the instructions of a program and compare the results.

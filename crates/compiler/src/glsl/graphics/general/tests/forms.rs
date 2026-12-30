@@ -579,7 +579,7 @@ fn samplers_can_be_parameters_members_and_elements() {
             color = at(first, 1) + at(list[2], 2) + of(material) + at(list[one], 4);
         }";
     let shader = compile_general_shader(Stage::Fragment, source).unwrap();
-    let names: Vec<_> = shader.general_samplers.iter().map(|(n, _)| &**n).collect();
+    let names: Vec<_> = shader.general_samplers.iter().map(|s| &*s.name).collect();
     assert_eq!(
         names,
         ["first", "list[0]", "list[1]", "list[2]", "material.map"]
@@ -594,6 +594,80 @@ fn samplers_can_be_parameters_members_and_elements() {
     let found = outputs(Stage::Fragment, source, &[env])[0].clone().unwrap();
     let expected = red(1) + red(2) + 2.0 * red(3) + red(4);
     assert!((found[0] - expected).abs() < 1e-5, "{found:?} {expected}");
+}
+
+#[test]
+fn shaders_name_the_places_of_uniforms_and_the_units_of_samplers() {
+    let vertex = "#version 310 es
+        in vec4 at; struct S { vec4 a; float b[2]; }; layout(location = 7) uniform S s;
+        layout(location = 30) uniform vec4 both; uniform vec4 free;
+        void main() { gl_Position = at + s.a * s.b[1] + both + free; }";
+    let fragment = "#version 310 es
+        precision highp float; uniform vec4 both; layout(location = 3) uniform float list[4];
+        layout(location = 20, binding = 5) uniform sampler2D images[2];
+        layout(binding = 9) uniform sampler2D other; layout(location = 100) uniform float unused;
+        uniform int one; out vec4 color;
+        void main() {
+            color = both * list[one] + texture(images[1], vec2(0)) + texture(other, vec2(0));
+        }";
+    let link = |fragment: &str| {
+        let vertex = compile_general_shader(Stage::Vertex, vertex)?;
+        let fragment = compile_general_shader(Stage::Fragment, fragment)?;
+        link_with_indexed_targets(&vertex, &fragment, 0, &[], 1)
+    };
+    let program = link(fragment).unwrap();
+    assert!(program.uniform_locations());
+    let uniforms = program.uniforms().iter();
+    let mut places: Vec<_> = uniforms.map(|u| (&*u.name, u.location)).collect();
+    places.sort();
+    let expected = [
+        ("both", Some(30)),
+        ("free", None),
+        ("list", Some(3)),
+        ("one", None),
+        ("s.a", Some(7)),
+        ("s.b", Some(8)),
+    ];
+    assert_eq!(places, expected);
+    let samplers = (0..program.sampler_count()).map(|i| {
+        let place = program.sampler_place(i);
+        (program.sampler_at(i).unwrap(), place.location, place.unit)
+    });
+    let samplers: Vec<_> = samplers.collect();
+    let expected = [
+        ("images[0]", Some(20), Some(5)),
+        ("images[1]", Some(21), Some(6)),
+        ("other", None, Some(9)),
+    ];
+    assert_eq!(samplers, expected);
+
+    let change = |from: &str, to: &str| {
+        assert!(fragment.contains(from));
+        link(&fragment.replace(from, to))
+            .map(drop)
+            .unwrap_err()
+            .to_string()
+    };
+    for (from, to, why) in [
+        (
+            "uniform vec4 both",
+            "layout(location = 31) uniform vec4 both",
+            "differs",
+        ),
+        ("location = 3)", "location = 5)", "same location"),
+        ("location = 100", "location = 1024", "too large"),
+        ("location = 20", "location = 7", "same location"),
+        ("binding = 9", "binding = 48", "texture unit"),
+        (
+            "uniform vec4 both",
+            "layout(binding = 1) uniform vec4 both",
+            "binding",
+        ),
+        ("location = 100", "offset = 100", "unsupported layout"),
+    ] {
+        let error = change(from, to);
+        assert!(error.contains(why), "{to}: {error}");
+    }
 }
 
 #[test]
