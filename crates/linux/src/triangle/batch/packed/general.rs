@@ -1963,6 +1963,16 @@ impl GeneralMesh {
         })
     }
 
+    /// Whether indices name so few of the vertices in their range that a mesh
+    /// with copies of these is the better one. The GPU reserves room for the
+    /// results of the whole range, and does so for each instance. A mesh of
+    /// copies has 16-bit indices.
+    pub fn is_sparse(range: usize, indices: usize, instances: usize) -> bool {
+        const FEW: usize = 4096;
+        indices < usize::from(u16::MAX)
+            && range.saturating_mul(instances) > FEW + 8 * indices.saturating_mul(instances)
+    }
+
     /// Indices that start at `first`, which is the first vertex of the buffers.
     pub fn starting_at(mut self, first: u32) -> io::Result<Self> {
         if first != 0 {
@@ -2997,6 +3007,29 @@ mod raw_tests {
         assert_eq!(&out[33..45], &data[17..29]);
         assert_eq!(&out[45..57], &data[1..13]);
         assert_eq!(&out[57..65], &extra[1..9]);
+    }
+
+    #[test]
+    fn few_vertices_of_a_large_range_are_copied() {
+        let copied = [
+            (65_792, 768, 64),
+            (65_792, 768, 1),
+            (4_000, 36, 1_000),
+            (6 << 20, 65_534, 1),
+        ];
+        let in_place = [
+            (24, 36, 1_000_000),
+            (4_096, 3, 1),
+            (5_000, 60_000, 500),
+            // More than such a mesh can have.
+            (6 << 20, 65_535, 1),
+        ];
+        for (range, indices, instances) in copied {
+            assert!(GeneralMesh::is_sparse(range, indices, instances));
+        }
+        for (range, indices, instances) in in_place {
+            assert!(!GeneralMesh::is_sparse(range, indices, instances));
+        }
     }
 
     #[test]

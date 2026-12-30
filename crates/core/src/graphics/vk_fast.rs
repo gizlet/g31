@@ -3061,7 +3061,7 @@ fn direct_mesh(
         // Three vertices are the least that a draw can have.
         let first = lo.min(hi.saturating_sub(2));
         let vertices = (hi - first + 1).max(3);
-        if vertices > max_v {
+        if vertices > max_v || GeneralMesh::is_sparse(hi - lo + 1, count, instances) {
             return Ok(None);
         }
         let Some(ib_slot) = intern_bo(ib_bo) else {
@@ -3511,7 +3511,9 @@ fn build_or_get_mesh(
     // hardware `GeneralMesh` path (preserving `r62` `gl_InstanceIndex`)
     // instead of falling back to CPU `expand_draw_tris`.
     let mut unique: Vec<u32> = Vec::new();
-    let sparse = (max_v - min_v) as usize >= usize::from(u16::MAX);
+    let range = (max_v - min_v) as usize;
+    let sparse = range >= usize::from(u16::MAX)
+        || GeneralMesh::is_sparse(range + 1, tris.len(), draw.instances as usize);
     let tris = if sparse {
         let mut map: HashMap<u32, u32> = HashMap::with_capacity(tris.len().min(4096));
         let mut remapped: Vec<u32> = Vec::with_capacity(tris.len());

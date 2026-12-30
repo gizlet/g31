@@ -353,11 +353,11 @@ impl<'a> Direct<'a> {
         base_vertex: i32,
     ) -> Result<Option<Found>> {
         let [low, high] = [range.0 as usize, range.1 as usize];
-        if (self.array.element.is_none() || self.reads_client())
-            && (high < low + 2 || high - low > 4096 + 8 * indices.count)
-        {
-            // The application may not have three vertices there, or the draw
-            // reads few of those that would have to be copied.
+        if GeneralMesh::is_sparse(high.saturating_sub(low) + 1, indices.count, instances) {
+            return Ok(None);
+        }
+        if high < low + 2 && (self.array.element.is_none() || self.reads_client()) {
+            // The application may not have three vertices there.
             return Ok(None);
         }
         // Three vertices are the least that a draw can have.

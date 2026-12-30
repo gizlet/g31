@@ -2333,6 +2333,59 @@ static void rows(int arg) {
     }
 }
 
+// Two squares whose vertices are far apart in their buffer, once for each cell
+// of the picture.
+static void sparse(int how) {
+    enum { FAR = 65600, CELLS = 16 };
+    struct corner { float p[2]; unsigned char c[4]; } *all = calloc(FAR + 4, sizeof *all);
+    static struct target t;
+    int copies = how & 1 ? CELLS : 1, changes = how & 2;
+    GLuint vao, b[2], p = program(
+        "#version 300 es\nlayout(location = 0) in vec2 p;\nlayout(location = 1) in vec4 c;\nuniform int first;\nflat out vec4 tint;\n"
+        "void main() { int i = first + gl_InstanceID; tint = c; gl_Position = vec4((p + vec2(i % 4, i / 4) * 16.0) / 32.0 - 1.0, 0.0, 1.0); }\n",
+        "#version 300 es\nprecision highp float;\nflat in vec4 tint;\nout vec4 o;\nvoid main() { o = tint; }\n");
+    static const unsigned list[] = {0, 1, 2, 2, 1, 3, FAR, FAR + 1, FAR + 2, FAR + 2, FAR + 1, FAR + 3};
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(2, b);
+    glBindBuffer(GL_ARRAY_BUFFER, b[0]);
+    glBufferData(GL_ARRAY_BUFFER, (FAR + 4) * sizeof *all, all, changes ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, sizeof *all, 0);
+    glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, 1, sizeof *all, (void *)8);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b[1]);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof list, list, GL_STATIC_DRAW);
+    glUseProgram(p);
+    for (int round = 0; round < 3; round++) {
+        for (int side = 0; side < 2 && (changes || !round); side++) {
+            struct corner four[4];
+            const float *tint = palette[(side + round) % 4];
+            for (int k = 0; k < 4; k++) {
+                four[k].p[0] = 8 * side + k % 2 * 8;
+                four[k].p[1] = k / 2 * 16;
+                for (int m = 0; m < 4; m++) four[k].c[m] = lroundf(tint[m] * 255);
+            }
+            glBufferSubData(GL_ARRAY_BUFFER, side * FAR * sizeof *all, sizeof four, four);
+            for (int i = 0; i < CELLS; i++) put(&t, i % 4 * 16 + 8 * side, i / 4 * 16, i % 4 * 16 + 8 * side + 8, i / 4 * 16 + 16, tint);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        glViewport(0, 0, W, H);
+        glUseProgram(p);
+        glBindVertexArray(vao);
+        for (int i = 0; i < CELLS; i += copies) {
+            glUniform1i(glGetUniformLocation(p, "first"), i);
+            if (copies > 1) glDrawElementsInstanced(GL_TRIANGLES, 12, GL_UNSIGNED_INT, 0, copies);
+            else glDrawElements(GL_TRIANGLES, 12, GL_UNSIGNED_INT, 0);
+        }
+        no_error("drawing");
+        check(&t, round ? "in a later round" : "in the first round");
+        glBindBuffer(GL_ARRAY_BUFFER, b[0]);
+    }
+}
+
 // Textures that change, or go away, right after a draw that samples them.
 enum { G_UPDATE, G_PART, G_IMAGE, G_SIZE, G_NEW, G_STORAGE, G_DRAWN, G_COPY, G_MIPMAP, G_ATTACHED, G_WAYS };
 static const char *const change_ways[] = {"update", "part", "image", "size", "new", "storage", "drawn", "copy", "mipmap", "attached"};
@@ -3780,6 +3833,7 @@ int main(int argc, char **argv) {
 
     for (int i = 0; i < 8; i++)
         add(visible, i, "samples-%s%s%s", i & 4 ? "window" : "fbo", i & 1 ? "-polled" : "", i & 2 ? "-large" : "");
+    for (int i = 0; i < 4; i++) add(sparse, i, "sparse%s%s", i & 1 ? "-instances" : "", i & 2 ? "-changed" : "");
     for (int i = 0; i < KINDS; i++) add(uniforms, i, "uniforms-%s", kinds[i]);
     add(facing, 0, "sides");
     add(facing, 1, "sides-clockwise");
