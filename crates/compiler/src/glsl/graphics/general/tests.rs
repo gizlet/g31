@@ -1,6 +1,6 @@
 //! Shaders with known results, evaluated without a GPU.
 use super::*;
-use g31_bifrost::isa::GraphicsOp as Op;
+use g31_bifrost::{isa::GraphicsOp as Op, triangle::list::Integers};
 use interp::{Env, outputs};
 use std::collections::HashMap;
 
@@ -557,8 +557,38 @@ fn a_vertex_shader_needs_no_attributes() {
             panic!("{:?}", program.general_attributes());
         };
         assert_eq!((attribute.name.as_str(), attribute.components), (name, 1));
+        assert_eq!(program.integer_inputs(), Integers::default());
         assert_eq!((program.output_mask(), program.written_colors()), (1, 0));
     }
+}
+
+#[test]
+fn a_program_knows_which_inputs_are_integers() {
+    let vertex = "#version 300 es
+        layout(location = 0) in vec4 place;
+        layout(location = 1) in uvec4 unused;
+        layout(location = 2) in ivec2 moved;
+        layout(location = 3) in uint color;
+        flat out uint c;
+        void main() {
+            gl_Position = place + vec4(vec2(moved), float(gl_VertexID), 0.0);
+            c = color;
+        }";
+    let fragment = "#version 300 es
+        precision highp float; flat in uint c; out vec4 color;
+        void main() { color = vec4(uvec4(c >> 24, c >> 16, c >> 8, c) & 255u) / 255.0; }";
+    let vertex = compile_general_shader(Stage::Vertex, vertex).unwrap();
+    let fragment = compile_general_shader(Stage::Fragment, fragment).unwrap();
+    let program = super::super::link(&vertex, &fragment).unwrap();
+    let names = program.general_attributes().iter().map(|a| a.name.as_str());
+    let names: Vec<_> = names.collect();
+    let bit = |name| 1 << names.iter().position(|n| *n == name).unwrap();
+    assert_eq!(names.len(), 4, "{names:?}");
+    let expected = Integers {
+        signed: bit("moved"),
+        unsigned: bit("color"),
+    };
+    assert_eq!(program.integer_inputs(), expected, "{names:?}");
 }
 
 #[test]

@@ -161,6 +161,7 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         attribute_active: false,
         attributes: Vec::new(),
         general_attributes: Vec::new(),
+        integer_inputs: Default::default(),
         general_streams: 0,
         samplers: Vec::new(),
         sampler_kinds: Vec::new(),

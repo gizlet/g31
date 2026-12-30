@@ -122,6 +122,24 @@ impl Value {
             Self::Unsigned(v) => v.map(|x| x as i32),
         }
     }
+    /// The words that an attribute of integers has.
+    fn words(self) -> [u32; 4] {
+        match self {
+            Self::Initial => [0, 0, 0, 1],
+            Self::Float(v) => v.map(f32::to_bits),
+            Self::Signed(v) => v.map(|x| x as u32),
+            Self::Unsigned(v) => v,
+        }
+    }
+    /// The same bits in the lanes of floats, for a mesh that does not depend
+    /// on the types of a shader. None if a float is not finite.
+    fn lanes(self) -> Option<[f32; 4]> {
+        match self {
+            Self::Initial => Some(self.floats()),
+            Self::Float(v) => v.iter().all(|v| v.is_finite()).then_some(v),
+            Self::Signed(_) | Self::Unsigned(_) => Some(self.words().map(f32::from_bits)),
+        }
+    }
 }
 
 pub(super) struct Arrays {

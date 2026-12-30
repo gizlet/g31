@@ -157,6 +157,13 @@ into a list for the draw. Lines and points are read by the CPU, vertex by
 vertex, as is everything in a strip or a fan when the first vertex decides
 about flat colors.
 
+The shader decides whether an attribute is an integer. It has an instruction of
+its own to load one, and the
+[descriptor](../crates/bifrost/src/triangle/list.rs) has a format with integers.
+Loaded as a float, some integers would change: the GPU sets a bit in those that
+look like a signaling NaN, such as many packed colors. The checks `integers-*`
+of `glcheck` look for that.
+
 Programs that draw many images, such as those with raylib, fill their buffers
 once and then draw one part after the other, each with another texture. The
 [mesh of the last part](../crates/core/src/gl/vertex/vao/direct.rs) knows where

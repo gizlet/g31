@@ -17,6 +17,8 @@ const REACH: usize = u16::MAX as usize - 64;
 pub(in crate::gl::vertex) struct Uploads<'a> {
     pub device: &'a g31_linux::Device,
     pub ring: &'a mut g31_linux::UploadRing,
+    /// The inputs that the shader reads as integers, if this is for a draw.
+    pub integers: g31_linux::Integers,
 }
 
 pub(super) struct Found {
@@ -210,7 +212,7 @@ impl<'a> Direct<'a> {
     pub fn row(&mut self, span: Span, fan: bool, needs_corners: bool) -> Result<Option<Found>> {
         let triangles = span.count.saturating_sub(2);
         let whole = triangles.saturating_mul(span.instances);
-        let Uploads { device, ring } = &mut self.uploads;
+        let Uploads { device, ring, .. } = &mut self.uploads;
         if !(1..=g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&whole) {
             return Ok(None);
         }
@@ -278,7 +280,7 @@ impl<'a> Direct<'a> {
         if !(1..=g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&whole) {
             return Ok(None);
         }
-        let Uploads { device, ring } = &mut self.uploads;
+        let Uploads { device, ring, .. } = &mut self.uploads;
         let place = if lasting {
             Buffer::with_bytes(device, &list).map(|buffer| (buffer, 0))
         } else {
@@ -324,7 +326,7 @@ impl<'a> Direct<'a> {
             let range = known.unwrap_or_else(|| index_range(kind, slice));
             (range, quad.then(|| first_indices(kind, slice)).flatten())
         };
-        let Uploads { device, ring } = &mut self.uploads;
+        let Uploads { device, ring, .. } = &mut self.uploads;
         let (buffer, at, lasting, (range, corners)) = if let Some(store) = &self.array.element {
             let mut data = lock_raw(store);
             if data.mapping.is_some()
@@ -580,7 +582,7 @@ impl<'a> Direct<'a> {
         let mut constant_count = 0;
         // The format, the group and the first byte of each input.
         let mut inputs = [(RawAttrFmt::F32_4, 0, 0); MAX_INPUTS];
-        for (input, &location) in inputs.iter_mut().zip(self.locations) {
+        for (slot, (input, &location)) in inputs.iter_mut().zip(self.locations).enumerate() {
             let location = usize::from(location);
             let attr = self.array.attrs.get(location);
             let (format, group) = if location == VERTEX_NUMBER {
@@ -593,10 +595,11 @@ impl<'a> Direct<'a> {
                 };
                 (RawAttrFmt::F32_1, group)
             } else if let Some(attr) = attr.filter(|a| a.enabled) {
-                if attr.integer || span.instances == 1 && attr.divisor != 0 {
+                if span.instances == 1 && attr.divisor != 0 {
                     return Ok(None);
                 }
-                let format = gl_attr_to_raw_fmt(attr.ty, attr.size, attr.normalized, false);
+                let Attribute { ty, size, .. } = *attr;
+                let format = gl_attr_to_raw_fmt(ty, size, attr.normalized, attr.integer);
                 let Some((format, bytes)) = format else {
                     return Ok(None);
                 };
@@ -624,13 +627,18 @@ impl<'a> Direct<'a> {
                 (format, group)
             } else {
                 let value = self.arrays.values.get(location).ok_or(INVALID_VALUE)?;
-                let value = value.floats();
-                if value.iter().any(|v| !v.is_finite()) {
-                    return Ok(None);
-                }
+                let words = if self.uploads.integers.contains(slot) {
+                    value.words()
+                } else {
+                    let value = value.floats();
+                    if value.iter().any(|v| !v.is_finite()) {
+                        return Ok(None);
+                    }
+                    value.map(f32::to_bits)
+                };
                 let start = 16 * constant_count;
-                constants[constant_count] = value
-                    .map(f32::to_le_bytes)
+                constants[constant_count] = words
+                    .map(u32::to_le_bytes)
                     .as_flattened()
                     .try_into()
                     .unwrap();
@@ -713,7 +721,7 @@ impl<'a> Direct<'a> {
                 let offset = inputs[0].2 - group.start;
                 xy_pair(slice, inputs[0].0, offset, group.stride, c.of)
             };
-            let Uploads { device, ring } = &mut self.uploads;
+            let Uploads { device, ring, .. } = &mut self.uploads;
             let (buffer, at, xy) = match group.source {
                 Source::Store(store) => {
                     let mut data = lock_raw(store);

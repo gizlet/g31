@@ -1139,17 +1139,16 @@ fn append(
     flat_integer: Option<FlatWords>,
     extra: Option<ExtraStreams>,
 ) -> Result<()> {
+    let integers = state.program.integer_inputs();
     let expects_extra = state.program.four_attributes().is_some()
         || (state.program.is_general() && state.program.general_attributes().len() > 1);
     if extra.is_some() != expects_extra
         || extra.as_ref().is_some_and(|arrays| {
             arrays.len() != vertices.len()
-                || arrays
-                    .iter()
-                    .flatten()
-                    .flatten()
-                    .flatten()
-                    .any(|x| !x.is_finite())
+                || (0..3).filter(|i| !integers.contains(i + 1)).any(|i| {
+                    let mut numbers = arrays.iter().flat_map(|slots| slots[i].as_flattened());
+                    numbers.any(|x| !x.is_finite())
+                })
         })
     {
         return Err(INVALID_OPERATION);
@@ -1179,16 +1178,15 @@ fn append(
         return Ok(());
     }
     admit(c, vertices.len())?;
-    if vertices
+    let mut numbers = vertices
         .iter()
         .chain(uv.iter().flatten())
         .flatten()
         .flatten()
         .chain(position_z.iter().flatten().flatten())
         .chain(position_w.iter().flatten().flatten())
-        .chain(colors.iter().flatten().flatten().flatten())
-        .any(|v| !v.is_finite())
-    {
+        .chain(colors.iter().flatten().flatten().flatten());
+    if !integers.contains(0) && numbers.any(|v| !v.is_finite()) {
         return Err(INVALID_OPERATION);
     }
     let active = c.frames.draw_slots() & state.program.written_colors();
@@ -2302,6 +2300,8 @@ impl Draw {
         }
         let [position, texture, color, integer] = state.locations.map(usize::from);
         let has_position = state.program.active_attribute().is_some();
+        // The first attribute of a general program is not always a position.
+        let integers = state.program.integer_inputs();
         let mut flat_integer = None;
         let (vertices, position_z, position_w) = match state.program.position_components() {
             2 if flat && has_position => {
@@ -2315,7 +2315,13 @@ impl Draw {
                 flat_integer = Some(unsafe { arrays.gather_integer::<1>(integer, &order, true)? });
                 (zeros(n)?, None, None)
             }
-            1 | 2 if has_position => (unsafe { arrays.gather(position, &order)? }, None, None),
+            1 | 2 if has_position => {
+                let xy = |triangle: [[f32; 4]; 3]| triangle.map(|[x, y, ..]| [x, y]);
+                // SAFETY: the draw retains the source arrays until capture completes.
+                let xy =
+                    unsafe { arrays.gather_lanes(position, integers.contains(0), &order, xy)? };
+                (xy, None, None)
+            }
             1 | 2 => (zeros(n)?, None, None),
             width @ (3 | 4) if has_position => {
                 // Keep XY packed for the existing triangle encoding. Capture
@@ -2326,20 +2332,22 @@ impl Draw {
                 if let Some(w) = &mut w {
                     w.try_reserve_exact(n).map_err(|_| OUT_OF_MEMORY)?;
                 }
+                let split = |triangle: [[f32; 4]; 3]| {
+                    z.push(triangle.map(|[_, _, z, _]| z));
+                    if let Some(w) = &mut w {
+                        w.push(triangle.map(|[_, _, _, w]| w));
+                    }
+                    triangle.map(|[x, y, _, _]| [x, y])
+                };
+                let compat =
+                    state.program.active_attribute() == Some(g31_compiler::graphics::COMPAT_VERTEX);
+                // SAFETY: the draw retains the source arrays until capture completes.
                 let xy = unsafe {
-                    arrays.gather_with(
-                        position,
-                        state.program.active_attribute()
-                            == Some(g31_compiler::graphics::COMPAT_VERTEX),
-                        &order,
-                        |triangle| {
-                            z.push(triangle.map(|[_, _, z, _]| z));
-                            if let Some(w) = &mut w {
-                                w.push(triangle.map(|[_, _, _, w]| w));
-                            }
-                            triangle.map(|[x, y, _, _]| [x, y])
-                        },
-                    )?
+                    if compat {
+                        arrays.gather_with(position, true, &order, split)?
+                    } else {
+                        arrays.gather_lanes(position, integers.contains(0), &order, split)?
+                    }
                 };
                 (xy, Some(z), w)
             }
@@ -2394,7 +2402,7 @@ impl Draw {
                 let mut dst = data.iter_mut();
                 // SAFETY: the VAO is pinned through the draw.
                 unsafe {
-                    arrays.gather_with(loc, false, &order, |rows| {
+                    arrays.gather_lanes(loc, integers.contains(slot + 1), &order, |rows| {
                         dst.next().expect("identical vertex order")[slot] = rows;
                     })?
                 };

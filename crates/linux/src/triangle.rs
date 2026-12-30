@@ -223,9 +223,12 @@ fn vertex_layout(
     if (ptr(g, 456) >> 32) & 0xffff != count as u64 || g[784..800].iter().any(|&b| b != 0) {
         return Err(invalid("invalid vertex attribute buffer"));
     }
-    let wide_fmt = xyz || program.is_some_and(|p| p.is_general());
+    let general = program.filter(|p| p.is_general());
     for i in 0..count {
-        let format = (191 << 22) | (u64::from(wide_fmt) << 9);
+        let format = match general {
+            Some(p) => u64::from(p.integer_inputs().vector(i)),
+            None => (191 << 22) | (u64::from(xyz) << 9),
+        };
         if ptr(g, table + i * 8) != (format | ((i as u64 * 16) << 32)) {
             return Err(invalid("invalid vertex attribute format or offset"));
         }

@@ -50,8 +50,10 @@ impl<'a> Vertices<'a> {
             }
             ListDraw::Arrays(a) => {
                 let vertices = a.points.len() * state.primitive.vertices();
-                let layout = GeneralMeshLayout::rows(vertices, inputs.count() as u8);
-                Ok((Self::Arrays(a, inputs), layout.map_err(io::Error::other)?))
+                let layout = GeneralMeshLayout::rows(vertices, inputs.count() as u8)
+                    .map_err(io::Error::other)?
+                    .reading(inputs.integers());
+                Ok((Self::Arrays(a, inputs), layout))
             }
             ListDraw::Indexed { mesh, .. } => {
                 Ok((Self::Pairs(mesh), GeneralMeshLayout::pairs(mesh.layout())))

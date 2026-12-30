@@ -311,6 +311,7 @@ pub(super) unsafe fn cached_general(
     let uploads = direct_dev.map(|device| vao::Uploads {
         device,
         ring: &mut c.inputs.upload_ring,
+        integers: state.program.integer_inputs(),
     });
     // SAFETY: the caller has made the same promise.
     let found = unsafe {

@@ -162,7 +162,8 @@ impl<'a> Group<'_, 'a> {
             if t.size != size
                 || t.stride != stride
                 || item.draw.uniforms.len() != item.draw.program.uniform_words()
-                || t.points.iter().flatten().any(|x| !x.is_finite())
+                || !inputs.integers().contains(0)
+                    && t.points.iter().flatten().any(|x| !x.is_finite())
             {
                 return Err(invalid("invalid packed vertex or draw bindings"));
             }
@@ -242,7 +243,10 @@ impl<'a> Group<'_, 'a> {
         };
         let fast_stage = !super::super::strict_audit();
         let position = |j: usize| [points[j][0], points[j][1], z.map_or(0., |v| v[j]), 1.];
-        if let Inputs::General { attrs, .. } = inputs {
+        if let Inputs::General {
+            attrs, integers, ..
+        } = inputs
+        {
             let mut rows = [[[0.0f32; 4]; 3]; 4];
             for (j, slot) in rows[0].iter_mut().enumerate().take(vpp) {
                 *slot = position(j);
@@ -253,9 +257,15 @@ impl<'a> Group<'_, 'a> {
             }
             if fast_stage {
                 if matches!(self, Self::Rows(_))
-                    && rows[..usize::from(attrs)]
-                        .iter()
-                        .any(|r| r.iter().take(vpp).flatten().any(|v| !v.is_finite()))
+                    && (0..usize::from(attrs))
+                        .filter(|&slot| !integers.contains(slot))
+                        .any(|slot| {
+                            rows[slot]
+                                .iter()
+                                .take(vpp)
+                                .flatten()
+                                .any(|v| !v.is_finite())
+                        })
                 {
                     return Err(invalid("nonfinite general triangle vertex"));
                 }

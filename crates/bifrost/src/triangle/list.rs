@@ -42,7 +42,11 @@ pub enum Inputs {
     XyzUv,
     PositionUvColor,
     Four,
-    General { attrs: u8, streams: u8 },
+    General {
+        attrs: u8,
+        streams: u8,
+        integers: Integers,
+    },
 }
 
 type Record = [u8; GEOMETRY_BYTES];
@@ -90,7 +94,12 @@ impl Layout {
         if !(1..=8).contains(&attrs) || streams > 6 {
             return Err(Error::InvalidTarget);
         }
-        Self::with_inputs(vertices, Inputs::General { attrs, streams })
+        let inputs = Inputs::General {
+            attrs,
+            streams,
+            integers: Integers::default(),
+        };
+        Self::with_inputs(vertices, inputs)
     }
 
     /// Construct a packed list layout for non-triangle primitives (`verts_per_prim`
@@ -516,7 +525,10 @@ impl Layout {
             return Err(Error::InvalidStride);
         }
         for i in 0..attrs {
-            let fmt = (191 << 22) | if ext { 1 << 9 } else { 0 };
+            let fmt = match self.inputs {
+                Inputs::General { integers, .. } => integers.vector(i),
+                _ => (191 << 22) | if ext { 1 << 9 } else { 0 },
+            };
             if get(b, table + 8 * i) != fmt || get(b, table + 8 * i + 4) != (16 * i) as u32 {
                 return Err(Error::InvalidStride);
             }
@@ -874,6 +886,55 @@ impl AttrFormat {
         let (_, fmt, order, _) = self.encode();
         (fmt << 22) | (order << 10) | (1 << 9) | buf_idx
     }
+
+    /// How many lanes of 32 bits it has, if it has any.
+    const fn words(self) -> Option<usize> {
+        match self {
+            Self::R32F | Self::R32Uint | Self::R32Sint => Some(1),
+            Self::Rg32F | Self::Rg32Uint | Self::Rg32Sint => Some(2),
+            Self::Rgb32F | Self::Rgb32Uint | Self::Rgb32Sint => Some(3),
+            Self::Rgba32F | Self::Rgba32Uint | Self::Rgba32Sint => Some(4),
+            _ => None,
+        }
+    }
+}
+
+/// The inputs that a vertex shader reads as integers, a bit for each. All
+/// others are floats.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Integers {
+    pub signed: u16,
+    pub unsigned: u16,
+}
+
+impl Integers {
+    pub const fn contains(self, slot: usize) -> bool {
+        (self.signed | self.unsigned) >> slot & 1 != 0
+    }
+
+    /// The format for an input. Vectors of 32 bits come as floats when the CPU
+    /// has collected them, and an application can have the sign wrong. Neither
+    /// may change their bits, as a conversion would.
+    pub const fn format(self, slot: usize, format: AttrFormat) -> AttrFormat {
+        use AttrFormat as F;
+        let formats = if self.signed >> slot & 1 != 0 {
+            [F::R32Sint, F::Rg32Sint, F::Rgb32Sint, F::Rgba32Sint]
+        } else if self.unsigned >> slot & 1 != 0 {
+            [F::R32Uint, F::Rg32Uint, F::Rgb32Uint, F::Rgba32Uint]
+        } else {
+            return format;
+        };
+        match format.words() {
+            Some(lanes) => formats[lanes - 1],
+            None => format,
+        }
+    }
+
+    /// The first word of the descriptor for a vector of four lanes in the
+    /// first buffer.
+    pub const fn vector(self, slot: usize) -> u32 {
+        self.format(slot, AttrFormat::Rgba32F).word0(0)
+    }
 }
 
 /// Native compact vertex attribute layout (single- or multi-instance).
@@ -951,11 +1012,17 @@ pub struct GeneralMeshLayout {
     pub attrs: u8,
     pub inst_mask: u16,
     pub streams: u8,
+    pub integers: Integers,
     pub compact: Option<CompactAttrs>,
     pub direct: Option<DirectInputs>,
 }
 
 impl GeneralMeshLayout {
+    /// The same vertices for a shader that reads some inputs as integers.
+    pub fn reading(self, integers: Integers) -> Self {
+        Self { integers, ..self }
+    }
+
     pub fn new(vertices: usize, indices: usize, attrs: u8, streams: u8) -> Result<Self, Error> {
         Self::new_instanced(vertices, indices, 1, attrs, 0, streams)
     }
@@ -1000,6 +1067,7 @@ impl GeneralMeshLayout {
             attrs,
             inst_mask: 0,
             streams: 0,
+            integers: Integers::default(),
             compact: None,
             direct: None,
         })
@@ -1017,6 +1085,7 @@ impl GeneralMeshLayout {
             attrs: 4,
             inst_mask: 0b1100,
             streams: 1,
+            integers: Integers::default(),
             compact: None,
             direct: None,
         }
@@ -1086,6 +1155,7 @@ impl GeneralMeshLayout {
             attrs,
             inst_mask,
             streams,
+            integers: Integers::default(),
             compact: None,
             direct: None,
         })
@@ -1328,6 +1398,7 @@ impl GeneralMeshLayout {
             rest as u32
         };
         let mut input = |slot: usize, format: AttrFormat, buffer: usize, offset: u32| {
+            let format = self.integers.format(slot, format);
             word(
                 attributes,
                 8 * slot,
@@ -1448,7 +1519,8 @@ impl GeneralMeshLayout {
                 double(b, 136, gpu + table as u64);
                 for s in 0..usize::from(self.attrs) {
                     let buffer = self.direct.map_or(0, |d| d.buffer_of[s]);
-                    word(b, table + 8 * s, c.formats[s].word0(u32::from(buffer)));
+                    let format = self.integers.format(s, c.formats[s]);
+                    word(b, table + 8 * s, format.word0(u32::from(buffer)));
                     word(
                         b,
                         table + 8 * s + 4,
@@ -1520,11 +1592,8 @@ impl GeneralMeshLayout {
                 for s in 0..usize::from(self.attrs) {
                     let buffer = d.buffer_of[s];
                     // Hardware indexes 32-byte Attribute Buffer slots in 16-byte units.
-                    word(
-                        b,
-                        attr_table + 8 * s,
-                        c.formats[s].word0(u32::from(buffer) * 2),
-                    );
+                    let format = self.integers.format(s, c.formats[s]);
+                    word(b, attr_table + 8 * s, format.word0(u32::from(buffer) * 2));
                     word(
                         b,
                         attr_table + 8 * s + 4,
@@ -1575,6 +1644,7 @@ impl GeneralMeshLayout {
                         v_slot += 1;
                         (0u32, o, AttrFormat::Rgba32F)
                     };
+                    let fmt = self.integers.format(usize::from(s), fmt);
                     word(b, attr_table + 8 * usize::from(s), fmt.word0(buf_idx));
                     word(b, attr_table + 8 * usize::from(s) + 4, off);
                 }
@@ -1849,6 +1919,73 @@ mod compact_tests {
             u32::from_le_bytes(idvs_rec[VS + 16..VS + 20].try_into().unwrap()),
             2 << 12
         );
+    }
+
+    #[test]
+    fn integers_keep_their_bits_on_the_way_to_the_shader() {
+        use AttrFormat as F;
+        let integers = Integers {
+            signed: 0b0010,
+            unsigned: 0b1100,
+        };
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(|slot| integers.contains(slot)),
+            [false, true, true, true, false]
+        );
+        for (slot, stored, read) in [
+            // The CPU puts all numbers into vectors of four floats.
+            (0, F::Rgba32F, F::Rgba32F),
+            (1, F::Rgba32F, F::Rgba32Sint),
+            (2, F::Rgba32F, F::Rgba32Uint),
+            // The shader decides about the sign, not the array.
+            (1, F::R32Uint, F::R32Sint),
+            (2, F::Rgb32Sint, F::Rgb32Uint),
+            (3, F::Rg32Uint, F::Rg32Uint),
+            // Smaller ones are extended by the sign that they have.
+            (1, F::Rgba8Uint, F::Rgba8Uint),
+            (2, F::Rg16Sint, F::Rg16Sint),
+            (3, F::Rgb10A2Uint, F::Rgb10A2Uint),
+            // Floats of a buffer with integers.
+            (0, F::R32Uint, F::R32Uint),
+        ] {
+            assert_eq!(integers.format(slot, stored), read, "input {slot}");
+        }
+
+        // Every way of describing the inputs of a draw.
+        let expected = [191, 221, 157, 157].map(|id: u32| id << 22 | 1 << 9);
+        let word =
+            |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let gpu = 0x0200_0000;
+        let mut record: Record = [0; GEOMETRY_BYTES];
+        crate::triangle::bind_general_input_table(&mut record, gpu, 4, integers).unwrap();
+        for (slot, expected) in expected.into_iter().enumerate() {
+            assert_eq!(word(&record, EXTENDED_INPUT + 8 * slot), expected);
+        }
+        let mut record: Record = [0; GEOMETRY_BYTES];
+        let rows = [[[f32::NAN; 4]; 3]; 4];
+        crate::triangle::bind_general_inputs(&mut record, gpu, &rows, integers).unwrap();
+        for (slot, expected) in expected.into_iter().enumerate() {
+            assert_eq!(word(&record, EXTENDED_INPUT + 8 * slot), expected);
+        }
+        for instances in [1, 5] {
+            let layout = GeneralMeshLayout::new_instanced(3, 0, instances, 4, 0, 1)
+                .unwrap()
+                .reading(integers);
+            let mut buffers = [0; MAX_INPUT_BUFFERS_BYTES];
+            let mut inputs = [0; 8 * MAX_ATTRIBUTES];
+            layout.write_inputs(gpu, &mut buffers, &mut inputs);
+            for (slot, expected) in expected.into_iter().enumerate() {
+                assert_eq!(word(&inputs, 8 * slot), expected);
+            }
+        }
+        let layout = GeneralMeshLayout::new_instanced(3, 0, 5, 4, 0, 1).unwrap();
+        let mut record: Record = [0; GEOMETRY_BYTES];
+        layout
+            .reading(integers)
+            .bind_split_fast(&mut record, gpu, 2 * gpu, 3 * gpu);
+        for (slot, expected) in expected.into_iter().enumerate() {
+            assert_eq!(word(&record, EXTENDED_INPUT + 8 * slot), expected);
+        }
     }
 
     #[test]

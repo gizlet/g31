@@ -97,6 +97,37 @@ impl Arrays {
         }
     }
 
+    /// What a shader reads from an array, integers as the bits of floats. A
+    /// sign that does not match is up to the application.
+    ///
+    /// # Safety
+    /// The same as for `gather_with`.
+    pub(in crate::gl::vertex) unsafe fn gather_lanes<T>(
+        &self,
+        location: usize,
+        integers: bool,
+        order: &VertexOrder,
+        mut convert: impl FnMut([[f32; 4]; 3]) -> T,
+    ) -> Result<Vec<T>> {
+        if !integers {
+            // SAFETY: the caller has made the same promise.
+            return unsafe { self.gather_with(location, false, order, convert) };
+        }
+        let attr = self.active()?.attrs.get(location).ok_or(INVALID_VALUE)?;
+        if attr.enabled && !attr.integer {
+            return Err(INVALID_OPERATION);
+        }
+        let current = || Ok(self.values[location].words());
+        let read = |a: &Attribute, data: Option<&[u8]>, index| {
+            let bytes = scalar_bytes(a.ty)? * a.size as usize;
+            // SAFETY: shared gather checks the source kind and holds its pin.
+            words(a.ty, unsafe { a.row(data, index, bytes)? })
+        };
+        self.gather_rows_with_attr(attr, order, current, read, |rows| {
+            convert(rows.map(|v| v.map(f32::from_bits)))
+        })
+    }
+
     /// # Safety
     /// Each enabled client attribute must remain live through the gather.
     pub(in crate::gl::vertex) unsafe fn gather_integer<const N: usize>(

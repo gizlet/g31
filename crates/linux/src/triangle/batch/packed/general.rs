@@ -2518,7 +2518,8 @@ impl GeneralMesh {
         inputs: Inputs,
     ) -> io::Result<GeneralMeshLayout> {
         if inputs != Inputs::Quad {
-            return self.layout(inputs.streams() as u8);
+            let layout = self.layout(inputs.streams() as u8)?;
+            return Ok(layout.reading(inputs.integers()));
         }
         self.xyuv_bounds()
             .ok_or_else(|| invalid("invalid packed XYUV mesh"))?;

@@ -508,7 +508,11 @@ pub(super) fn place<'a>(
     let device = c.frames.device.as_ref()?;
     let ring = &mut c.inputs.upload_ring;
     Some(Upload {
-        to: vao::Uploads { device, ring },
+        to: vao::Uploads {
+            device,
+            ring,
+            integers: Default::default(),
+        },
         mirrored,
     })
 }

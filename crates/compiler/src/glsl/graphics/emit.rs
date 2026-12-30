@@ -21,6 +21,7 @@ mod polygon;
 mod samples;
 pub use feedback::{FeedbackOutput, FeedbackProgram, FeedbackVarying, link_with_feedback};
 use g31_bifrost::isa::{Alu, GraphicsOp as Op, PREFETCH_PADDING};
+use g31_bifrost::triangle::list::Integers;
 pub use polygon::PolygonProgram;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -651,6 +652,7 @@ pub struct Program {
     attribute_active: bool,
     attributes: Vec<(String, Option<u8>)>,
     general_attributes: Vec<Attribute>,
+    integer_inputs: Integers,
     general_streams: u8,
     samplers: Vec<String>,
     sampler_kinds: Vec<SamplerKind>,
@@ -866,6 +868,10 @@ impl Program {
     /// General-profile active attributes in hardware slot order.
     pub fn general_attributes(&self) -> &[Attribute] {
         &self.general_attributes
+    }
+    /// Which of these the shader reads as integers.
+    pub fn integer_inputs(&self) -> Integers {
+        self.integer_inputs
     }
     /// Whether this program was linked via the general 28-register backend.
     pub fn is_general(&self) -> bool {
@@ -3528,6 +3534,7 @@ fn link_bound(
             || live_inputs(vertex, interpolant.value) & ((1 << position.width) - 1) != 0,
         attributes,
         general_attributes: Vec::new(),
+        integer_inputs: Integers::default(),
         general_streams: 0,
         samplers: Vec::new(),
         sampler_kinds: Vec::new(),

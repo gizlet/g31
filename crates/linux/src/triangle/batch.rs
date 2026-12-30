@@ -15,8 +15,8 @@ mod indirect;
 pub(super) mod packed;
 pub use fast_pass::PreparedFastSubmit;
 pub use packed::{
-    Corners, DirectBuf, DrawState, GeneralMesh, IndexType, IndexedMesh, ListDraw, ListSubmitOpts,
-    MAX_ATTRIBUTES, MAX_DIRECT_BUFFERS, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS,
+    Corners, DirectBuf, DrawState, GeneralMesh, IndexType, IndexedMesh, Integers, ListDraw,
+    ListSubmitOpts, MAX_ATTRIBUTES, MAX_DIRECT_BUFFERS, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS,
     MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, PreparedLists, RawAttrFmt, RawAttrSpec,
     RawBuf, RawMesh, SharedBuf, TriangleArrays, clear_quad_program, color_preload_program,
     decode_raw_attr_bits, depth_only_restore_program, depth_restore_program, f16_to_f32,
@@ -1600,6 +1600,7 @@ impl<'a> Plan<'a> {
                     .map_err(io::Error::other)?;
             }
             if program.is_general() {
+                let integers = program.integer_inputs();
                 let attr_count = program.general_attributes().len();
                 if self.stream.is_some() || polygon.is_some() {
                     return Err(invalid("conflicting general attribute fetches"));
@@ -1609,7 +1610,7 @@ impl<'a> Plan<'a> {
                         .packed
                         .is_some_and(|lists| lists.blocks[i].general_mesh.is_some())
                 {
-                    triangle::bind_general_input_table(geom, geometry, attr_count)
+                    triangle::bind_general_input_table(geom, geometry, attr_count, integers)
                         .map_err(io::Error::other)?;
                 } else {
                     if attr_count > 4 {
@@ -1633,7 +1634,7 @@ impl<'a> Plan<'a> {
                             .ok_or_else(|| invalid("unbound general attributes"))?;
                         rows[1..attr_count].copy_from_slice(&attrs[..(attr_count - 1)]);
                     }
-                    triangle::bind_general_inputs(geom, geometry, &rows[..attr_count])
+                    triangle::bind_general_inputs(geom, geometry, &rows[..attr_count], integers)
                         .map_err(io::Error::other)?;
                 }
             } else if program.four_attributes().is_some() {
@@ -3166,9 +3167,10 @@ impl<'a> Plan<'a> {
                     .map_err(io::Error::other)?;
             }
             if program.is_general() {
+                let integers = program.integer_inputs();
                 let attr_count = program.general_attributes().len();
                 if lists.blocks[i].general_mesh.is_some() {
-                    triangle::bind_general_input_table(geom, geometry, attr_count)
+                    triangle::bind_general_input_table(geom, geometry, attr_count, integers)
                         .map_err(io::Error::other)?;
                 } else {
                     if attr_count > 4 {
@@ -3192,7 +3194,7 @@ impl<'a> Plan<'a> {
                             .ok_or_else(|| invalid("unbound general attributes"))?;
                         rows[1..attr_count].copy_from_slice(&attrs[..(attr_count - 1)]);
                     }
-                    triangle::bind_general_inputs(geom, geometry, &rows[..attr_count])
+                    triangle::bind_general_inputs(geom, geometry, &rows[..attr_count], integers)
                         .map_err(io::Error::other)?;
                 }
             } else if program.four_attributes().is_some() {

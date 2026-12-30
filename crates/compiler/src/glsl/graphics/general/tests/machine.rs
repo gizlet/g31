@@ -4,6 +4,7 @@
 use super::interp::{TEXELS, split, table, texel};
 use crate::glsl::graphics::emit::Push;
 use g31_bifrost::isa::{Alu, Bitwise, DiscardComparison, FloatCmp, GraphicsOp as Op};
+use g31_bifrost::triangle::list::Integers;
 use std::collections::HashMap;
 
 const DESCRIPTOR: u32 = !0xff;
@@ -18,6 +19,8 @@ const ADDRESS: [(usize, u32); 2] = [(58, 0xadd4_e550), (59, 0xadd4_e551)];
 pub(super) struct Start {
     pub pixel: [u32; 2],
     pub attributes: Vec<[f32; 4]>,
+    /// Those that the descriptors have integers for.
+    pub integers: Integers,
     /// What a vertex shader stores behind the position.
     pub varyings: Vec<[f32; 4]>,
     pub uniforms: Vec<u32>,
@@ -276,6 +279,14 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
             | Op::AttributeIntoTyped {
                 index, dst_base, ..
             } => {
+                // Anything else would be converted.
+                let Integers { signed, unsigned } = start.integers;
+                let bits = [signed, unsigned].map(|mask| mask >> index & 1 != 0);
+                let wanted = match op {
+                    Op::AttributeIntoTyped { signed, .. } => [signed, !signed],
+                    _ => [false; 2],
+                };
+                assert_eq!(bits, wanted, "format of attribute {index}");
                 for (lane, value) in (0..).zip(start.attributes[usize::from(index)]) {
                     m.set(dst_base + lane, value.to_bits());
                 }

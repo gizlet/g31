@@ -1069,6 +1069,7 @@ pub fn bind_general_inputs(
     b: &mut [u8; GEOMETRY_BYTES],
     gpu: u64,
     attrs: &[[[f32; 4]; 3]],
+    integers: list::Integers,
 ) -> Result<(), Error> {
     let count = attrs.len();
     if !(1..=4).contains(&count) {
@@ -1088,7 +1089,7 @@ pub fn bind_general_inputs(
         }
     }
     for slot in 0..count {
-        word(b, EXTENDED_INPUT + 8 * slot, (191 << 22) | (1 << 9));
+        word(b, EXTENDED_INPUT + 8 * slot, integers.vector(slot));
         word(b, EXTENDED_INPUT + 8 * slot + 4, (16 * slot) as u32);
     }
     double(b, INPUT_BUFFER, (gpu + base_off as u64) | 1);
@@ -1108,6 +1109,7 @@ pub fn bind_general_input_table(
     b: &mut [u8; GEOMETRY_BYTES],
     gpu: u64,
     count: usize,
+    integers: list::Integers,
 ) -> Result<(), Error> {
     if !(1..=8).contains(&count) {
         return Err(Error::InvalidTarget);
@@ -1119,7 +1121,7 @@ pub fn bind_general_input_table(
         EXTENDED_INPUT
     };
     for slot in 0..count {
-        word(b, table + 8 * slot, (191 << 22) | (1 << 9));
+        word(b, table + 8 * slot, integers.vector(slot));
         word(b, table + 8 * slot + 4, (16 * slot) as u32);
     }
     double(b, 136, gpu + table as u64);

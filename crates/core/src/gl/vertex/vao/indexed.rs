@@ -607,8 +607,10 @@ impl Arrays {
                                     let Some(consts) = entry.constants.as_deref() else {
                                         return Ok(None);
                                     };
-                                    let cur = self.values[idx].floats();
-                                    if cur.map(f32::to_bits) != consts[slot].map(f32::to_bits) {
+                                    let cur = self.values[idx].lanes();
+                                    if cur.map(|v| v.map(f32::to_bits))
+                                        != Some(consts[slot].map(f32::to_bits))
+                                    {
                                         return Ok(None);
                                     }
                                     continue;
@@ -659,8 +661,10 @@ impl Arrays {
                                     let Some(consts) = entry.constants.as_deref() else {
                                         return Ok(None);
                                     };
-                                    let cur = self.values[idx].floats();
-                                    if cur.map(f32::to_bits) != consts[slot].map(f32::to_bits) {
+                                    let cur = self.values[idx].lanes();
+                                    if cur.map(|v| v.map(f32::to_bits))
+                                        != Some(consts[slot].map(f32::to_bits))
+                                    {
                                         return Ok(None);
                                     }
                                     continue;
@@ -1964,11 +1968,10 @@ impl Arrays {
             let idx = usize::from(loc[slot]);
             let attr = array.attrs.get(idx).ok_or(INVALID_VALUE)?;
             if !attr.enabled {
-                let c = self.values[idx].floats();
-                if c.iter().any(|v| !v.is_finite()) {
+                let Some(lanes) = self.values[idx].lanes() else {
                     return Ok(None);
-                }
-                constants[slot] = c;
+                };
+                constants[slot] = lanes;
                 continue;
             }
             let Some(buffer) = attr.buffer.as_ref() else {

@@ -516,7 +516,8 @@ fn preload_programs_match_packed_quad_inputs() {
         Inputs::for_program(clear),
         Some(Inputs::General {
             attrs: 1,
-            streams: 0
+            streams: 0,
+            integers: Integers::default(),
         })
     );
     assert_eq!(clear.uniform_words(), 4);

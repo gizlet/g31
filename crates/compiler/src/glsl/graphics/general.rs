@@ -191,6 +191,19 @@ pub(super) struct Attribute<'a> {
     pub location: Option<u8>,
 }
 
+impl Attribute<'_> {
+    /// Whether integers come in this vector, and if so, whether they have a
+    /// sign. The number of a vertex comes as a float.
+    pub fn sign(&self) -> Option<bool> {
+        match self.class {
+            _ if matches!(self.decl.name, VERTEX_ID | NO_ATTRIBUTE) => None,
+            Class::Sint => Some(true),
+            Class::Uint => Some(false),
+            Class::Float | Class::Bool | Class::Sampler(_) => None,
+        }
+    }
+}
+
 /// A vector that one stage gives to the next. A variable of another type is
 /// taken apart, and its vectors follow each other.
 #[derive(Clone, Copy, Debug)]

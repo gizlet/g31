@@ -202,6 +202,7 @@ fn check(vertex: &str, fragment: &str, seeds: u32) -> std::result::Result<Lookup
             for (noise, company) in [(0x3f51_7cc1, 0), (0xc2b2_ae35, !0)] {
                 let start = machine::Start {
                     attributes: inputs.attributes.clone(),
+                    integers: program.integer_inputs(),
                     uniforms: inputs.uniforms.clone(),
                     noise,
                     jumps: version.jumps.clone(),

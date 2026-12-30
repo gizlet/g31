@@ -62,7 +62,7 @@
     X(glViewport, VIEWPORT) X(glWaitSync, WAITSYNC) X(glClientWaitSync, CLIENTWAITSYNC) X(glGetSynciv, GETSYNCIV) X(glIsSync, ISSYNC) \
     X(glBindVertexBuffer, BINDVERTEXBUFFER) X(glVertexAttribBinding, VERTEXATTRIBBINDING) X(glVertexAttribFormat, VERTEXATTRIBFORMAT) \
     X(glVertexAttribIFormat, VERTEXATTRIBIFORMAT) X(glVertexBindingDivisor, VERTEXBINDINGDIVISOR) \
-    X(glProgramUniform1i, PROGRAMUNIFORM1I) X(glProgramUniform4f, PROGRAMUNIFORM4F) X(glProgramUniformMatrix4fv, PROGRAMUNIFORMMATRIX4FV)
+    X(glVertexAttribIPointer, VERTEXATTRIBIPOINTER) X(glVertexAttribI4ui, VERTEXATTRIBI4UI) X(glProgramUniform1i, PROGRAMUNIFORM1I) X(glProgramUniform4f, PROGRAMUNIFORM4F) X(glProgramUniformMatrix4fv, PROGRAMUNIFORMMATRIX4FV)
 #define DECLARE_EGL(name, NAME) static PFNEGL##NAME##PROC name;
 #define DECLARE_GL(name, NAME) static PFNGL##NAME##PROC name;
 EGL_CALLS(DECLARE_EGL)
@@ -2658,6 +2658,166 @@ static void bindings(int way) {
     check(&t, "with bindings for the buffers");
 }
 
+// Integers for the vertices, in types of all sizes. The shader puts together a color from their bits.
+static const struct { const char *name; GLenum type; int bytes, parts; } integer_types[] = {
+    {"u8", GL_UNSIGNED_BYTE, 1, 4}, {"i8", GL_BYTE, 1, 4}, {"u16", GL_UNSIGNED_SHORT, 2, 2}, {"i16", GL_SHORT, 2, 3},
+    {"u32", GL_UNSIGNED_INT, 4, 1}, {"i32", GL_INT, 4, 4}, {"u32x3", GL_UNSIGNED_INT, 4, 3},
+};
+enum { INTEGER_TYPES = sizeof integer_types / sizeof *integer_types };
+static void integer_vertices(int arg) {
+    int kind = arg / 2, indexed = arg % 2, bytes = integer_types[kind].bytes, parts = integer_types[kind].parts;
+    int is_signed = integer_types[kind].name[0] == 'i', stride = 8 + 16;
+    static struct target t;
+    unsigned char data[64 * 6 * 24];
+    unsigned short order[64 * 6];
+    char vs[700];
+    GLuint vao, b[2];
+    memset(data, 0x5a, sizeof data);
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    for (int i = 0; i < 64 * 6; i++) {
+        static const float corner[6][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 0}, {1, 1}, {0, 1}};
+        int cell = i / 6, x = cell % 8, y = cell / 8, at = i * stride;
+        float place[2] = {(x + corner[i % 6][0]) / 4 - 1, (y + corner[i % 6][1]) / 4 - 1};
+        color want = {0, 0, 0, 1};
+        memcpy(data + at, place, 8);
+        for (int k = 0; k < parts; k++) { // numbers with the top bit set in half of the cells
+            long long v = (cell * 37 + k * 11) % 100 + (cell % 2 ? is_signed ? -128 : 1ll << (bytes * 8 - 1) : 0);
+            memcpy(data + at + 8 + k * bytes, &v, bytes);
+            if (k < 3) want[k] = ((cell * 37 + k * 11) % 100 + (cell % 2 ? 128 : 0)) / 255.f;
+        }
+        put(&t, x * 8, y * 8, x * 8 + 8, y * 8 + 8, want);
+        order[i] = i;
+    }
+    // The small number and whether there was a large part, for each component.
+    snprintf(vs, sizeof vs, "#version 300 es\nlayout(location = 0) in vec2 p;\nlayout(location = 3) in highp %svec4 n;\nflat out vec4 v;\n"
+             "void main() {\n    %svec4 low = n & %s;\n    bvec4 top = %s;\n    vec4 all = vec4(low) + mix(vec4(0.0), vec4(128.0), top);\n"
+             "    v = vec4(all.xyz / 255.0 * vec3(1.0, %d.0, %d.0), 1.0);\n    gl_Position = vec4(p, 0.0, 1.0);\n}\n",
+             is_signed ? "i" : "u", is_signed ? "i" : "u", is_signed ? "127" : "127u",
+             is_signed ? "lessThan(n, ivec4(0))" : bytes == 1 ? "greaterThan(n, uvec4(127u))" : bytes == 2 ? "greaterThan(n, uvec4(32767u))" : "greaterThan(n, uvec4(2147483647u))",
+             parts > 1, parts > 2);
+    GLuint p = program(vs, "#version 300 es\nprecision highp float;\nflat in vec4 v;\nout vec4 o;\nvoid main() { o = v; }\n");
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(2, b);
+    glBindBuffer(GL_ARRAY_BUFFER, b[0]), glBufferData(GL_ARRAY_BUFFER, sizeof data, data, GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b[1]), glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof order, order, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0), glEnableVertexAttribArray(3);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, stride, 0);
+    glVertexAttribIPointer(3, parts, integer_types[kind].type, stride, (void *)8);
+    glUseProgram(p);
+    for (int half = 0; half < 2; half++) {
+        if (indexed) glDrawElements(GL_TRIANGLES, 32 * 6, GL_UNSIGNED_SHORT, (void *)(intptr_t)(half * 32 * 6 * 2));
+        else glDrawArrays(GL_TRIANGLES, half * 32 * 6, 32 * 6);
+    }
+    no_error("drawing");
+    check(&t, "with integers for the vertices");
+}
+
+// Colors that are integers. Many of these look like floats that are no numbers.
+enum { I_POINTS, I_LINES, I_SQUARES, I_INDEXED, I_STREAMED, I_SHAPES };
+static const char *const integer_shapes_names[] = {"points", "lines", "squares", "squares-indexed", "squares-streamed"};
+static void integer_shapes(int shape) {
+    int lines = shape == I_LINES, squares = shape >= I_SQUARES;
+    static struct target t;
+    static const unsigned colors[8] = {0xffffffff, 0xff00ff00, 0x7f8000ff, 0xffc00000, 0x800000ff, 0xff7f80ff, 0x000000ff, 0xffffff00};
+    struct { float at[2]; float unused; unsigned color; } data[48];
+    unsigned short order[48];
+    GLuint vao, b, p = program("#version 300 es\nlayout(location = 0) in vec2 p;\nlayout(location = 1) in highp uint c;\nlayout(location = 2) in float unused;\n"
+                               "flat out vec4 v;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); gl_PointSize = 8.0 + unused; v = vec4(uvec4(c, c >> 8, c >> 16, c >> 24) & 255u) / 255.0; }\n",
+                               "#version 300 es\nprecision highp float;\nflat in vec4 v;\nout vec4 o;\nvoid main() { o = v; }\n");
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    for (int i = 0; i < 8; i++) {
+        color c;
+        for (int k = 0; k < 4; k++) c[k] = (colors[i] >> 8 * k & 255) / 255.f;
+        for (int end = 0; end < (squares ? 6 : 1 + lines); end++) {
+            int at = squares ? i * 6 + end : lines ? i * 2 + end : i;
+            data[at].at[0] = lines ? end ? 1.2f : -1.2f : (i * 8 + 4) / 32.f - 1;
+            data[at].at[1] = (i * 8 + (lines ? 4.5f : 4)) / 32.f - 1;
+            if (squares) data[at].at[0] += end == 1 || end == 3 || end == 4 ? .125f : -.125f, data[at].at[1] += end == 2 || end > 3 ? .125f : -.125f;
+            order[at] = at;
+            data[at].unused = 0, data[at].color = colors[i];
+        }
+        if (lines) put(&t, 0, i * 8 + 4, W, i * 8 + 5, c); // one pixel high
+        else put(&t, i * 8, i * 8, i * 8 + 8, i * 8 + 8, c);
+    }
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &b);
+    glBindBuffer(GL_ARRAY_BUFFER, b);
+    glBufferData(GL_ARRAY_BUFFER, sizeof data, data, shape == I_STREAMED ? GL_STREAM_DRAW : GL_STATIC_DRAW);
+    for (int i = 0; i < 3; i++) glEnableVertexAttribArray(i);
+    if (shape == I_INDEXED) glGenBuffers(1, &b), glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b), glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof order, order, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, sizeof *data, 0);
+    glVertexAttribIPointer(1, 1, GL_UNSIGNED_INT, sizeof *data, (void *)12);
+    glVertexAttribPointer(2, 1, GL_FLOAT, 0, sizeof *data, (void *)8);
+    glUseProgram(p);
+    if (shape == I_INDEXED) glDrawElements(GL_TRIANGLES, 48, GL_UNSIGNED_SHORT, 0);
+    else glDrawArrays(squares ? GL_TRIANGLES : lines ? GL_LINES : GL_POINTS, 0, squares ? 48 : lines ? 16 : 8);
+    no_error("drawing");
+    check(&t, "with integers for the colors");
+}
+
+// Integers in the first attribute, with fewer parts than the shader reads, and in attributes without an array.
+enum { N_POINTS, N_LINES, N_SQUARES, N_INDEXED, N_CONSTANT, N_NUMBERED };
+static const struct { const char *name; int shape, parts, streamed; } integer_inputs[] = {
+    {"first-points", N_POINTS, 4, 0}, {"first-points-pair", N_POINTS, 2, 0}, {"first-lines", N_LINES, 4, 0}, {"first-lines-pair", N_LINES, 2, 0},
+    {"first-squares", N_SQUARES, 4, 0}, {"first-squares-indexed", N_INDEXED, 4, 0}, {"first-squares-streamed", N_SQUARES, 3, 1},
+    {"constant", N_CONSTANT, 4, 0}, {"constant-streamed", N_CONSTANT, 4, 1}, {"numbered", N_NUMBERED, 4, 0},
+};
+enum { INTEGER_INPUTS = sizeof integer_inputs / sizeof *integer_inputs };
+static void integer_input(int arg) {
+    int shape = integer_inputs[arg].shape, parts = integer_inputs[arg].parts, streamed = integer_inputs[arg].streamed;
+    int lines = shape == N_LINES, squares = shape == N_SQUARES || shape == N_INDEXED || shape == N_CONSTANT, corners = squares ? 6 : 1 + lines;
+    static struct target t;
+    static const unsigned colors[8] = {0xffffffff, 0xff00ff00, 0x7f8000ff, 0xffc00000, 0x800000ff, 0xff7f80ff, 0x000000ff, 0xffffff00};
+    struct { short at[2]; unsigned color; } data[48]; // half pixels
+    unsigned short order[48];
+    char vs[700];
+    GLuint vao, b;
+    snprintf(vs, sizeof vs, "#version 300 es\nlayout(location = 0) in highp ivec%d at;\nlayout(location = 1) in highp uint c;\nflat out vec4 v;\nvoid main() {\n"
+             "    vec2 p = vec2(at.xy);\n%s%s    gl_Position = vec4(p / 64.0 - 1.0, 0.0, 1.0);\n    gl_PointSize = 8.0;\n"
+             "    v = vec4(uvec4(c, c >> 8, c >> 16, c >> 24) & 255u) / 255.0;\n}\n",
+             parts, parts > 2 ? parts > 3 ? "    p = (p + float(at.z)) * float(at.w);\n" : "    p += float(at.z);\n" : "",
+             shape == N_NUMBERED ? "    p.x += float(gl_VertexID * 16);\n" : "");
+    GLuint p = program(vs, "#version 300 es\nprecision highp float;\nflat in vec4 v;\nout vec4 o;\nvoid main() { o = v; }\n");
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    for (int i = 0; i < 8; i++) {
+        color c;
+        for (int k = 0; k < 4; k++) c[k] = (colors[i] >> 8 * k & 255) / 255.f;
+        for (int end = 0; end < corners; end++) {
+            int at = i * corners + end, right = end == 1 || end == 3 || end == 4, up = end == 2 || end > 3;
+            data[at].at[0] = lines ? end ? 141 : -13 : squares ? (i + right) * 16 : (shape == N_NUMBERED ? 0 : i * 16) + 8;
+            data[at].at[1] = i * 16 + (lines ? 9 : squares ? up * 16 : 8);
+            data[at].color = colors[i];
+            order[at] = at;
+        }
+        if (lines) put(&t, 0, i * 8 + 4, W, i * 8 + 5, c);
+        else put(&t, i * 8, i * 8, i * 8 + 8, i * 8 + 8, c);
+    }
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &b);
+    glBindBuffer(GL_ARRAY_BUFFER, b);
+    glBufferData(GL_ARRAY_BUFFER, sizeof data, data, streamed ? GL_STREAM_DRAW : GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribIPointer(0, 2, GL_SHORT, sizeof *data, 0);
+    glVertexAttribIPointer(1, 1, GL_UNSIGNED_INT, sizeof *data, (void *)4);
+    if (shape != N_CONSTANT) glEnableVertexAttribArray(1);
+    if (shape == N_INDEXED) glGenBuffers(1, &b), glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b), glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof order, order, GL_STATIC_DRAW);
+    glUseProgram(p);
+    if (shape == N_INDEXED) glDrawElements(GL_TRIANGLES, 48, GL_UNSIGNED_SHORT, 0);
+    else if (shape == N_CONSTANT) for (int i = 0; i < 8; i++) {
+        glVertexAttribI4ui(1, colors[i], 0, 0, 0);
+        glDrawArrays(GL_TRIANGLES, i * 6, 6);
+    } else glDrawArrays(squares ? GL_TRIANGLES : lines ? GL_LINES : GL_POINTS, 0, 8 * corners);
+    glVertexAttribI4ui(1, 0, 0, 0, 1);
+    no_error("drawing");
+    check(&t, "with integers as inputs");
+}
+
 // Uniforms of a program change while another one is in use.
 static void program_uniforms(int arg) {
     (void)arg;
@@ -4651,6 +4811,9 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 7 * G_WAYS; i++) add(changed_texture, change_formats[i / G_WAYS] * G_WAYS + i % G_WAYS, "change-%s-%s", formats[change_formats[i / G_WAYS]].name, change_ways[i % G_WAYS]);
     for (int i = 0; i < T_FORMATS * T_WAYS; i++) add(atlas_changed, i, "atlas-%s-%s", atlas_formats[i / T_WAYS].name, atlas_ways[i % T_WAYS]);
     for (int i = 0; i < BIND_WAYS; i++) add(bindings, i, "bindings-%s", binding_ways[i]);
+    for (int i = 0; i < INTEGER_TYPES * 2; i++) add(integer_vertices, i, "integers-%s-%s", integer_types[i / 2].name, i % 2 ? "indexed" : "plain");
+    for (int i = 0; i < I_SHAPES; i++) add(integer_shapes, i, "integers-%s", integer_shapes_names[i]);
+    for (int i = 0; i < INTEGER_INPUTS; i++) add(integer_input, i, "integers-%s", integer_inputs[i].name);
     add(program_uniforms, 0, "program-uniforms");
     add(fence_state, 0, "fence-poll");
     add(fence_state, 1, "fence-wait");

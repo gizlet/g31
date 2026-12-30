@@ -171,7 +171,7 @@ pub(super) fn validate_depth_attachment(
 fn parse_general_arrays<'a>(
     a: &packed::TriangleArrays<'a>,
     attrs: u8,
-    streams: u8,
+    inputs: list::Inputs,
 ) -> io::Result<Option<ParsedDraw<'a>>> {
     let expects_extra = attrs > 1;
     if a.uv.is_some()
@@ -188,12 +188,7 @@ fn parse_general_arrays<'a>(
     {
         return Ok(None);
     }
-    let layout = Layout::with_primitive(
-        a.points.len() * 3,
-        list::Inputs::General { attrs, streams },
-        3,
-    )
-    .map_err(io::Error::other)?;
+    let layout = Layout::with_primitive(a.points.len() * 3, inputs, 3).map_err(io::Error::other)?;
     let bytes = layout.bytes();
     Ok(Some((
         a.program,
@@ -304,8 +299,17 @@ pub(super) fn parse_draw<'a>(
                         bytes,
                     )
                 }
-                Some(packed::Inputs::General { attrs, streams }) if attrs <= 4 => {
-                    let Some(parsed_draw) = parse_general_arrays(a, attrs, streams)? else {
+                Some(packed::Inputs::General {
+                    attrs,
+                    streams,
+                    integers,
+                }) if attrs <= 4 => {
+                    let inputs = list::Inputs::General {
+                        attrs,
+                        streams,
+                        integers,
+                    };
+                    let Some(parsed_draw) = parse_general_arrays(a, attrs, inputs)? else {
                         return Ok(None);
                     };
                     parsed_draw
@@ -1036,8 +1040,13 @@ impl RecordPass {
             )
             .map_err(io::Error::other)?;
         if program.is_general() {
-            triangle::bind_general_input_table(rec, geometry, program.general_attributes().len())
-                .map_err(io::Error::other)?;
+            triangle::bind_general_input_table(
+                rec,
+                geometry,
+                program.general_attributes().len(),
+                program.integer_inputs(),
+            )
+            .map_err(io::Error::other)?;
         }
         if let Some(tex) = d.texture {
             if tex.view_count() > 1 {

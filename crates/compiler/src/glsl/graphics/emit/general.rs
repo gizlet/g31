@@ -330,6 +330,7 @@ impl<'a> GenEmitter<'a> {
                 }
             }
             Op::AttributeInto { dst_base, .. }
+            | Op::AttributeIntoTyped { dst_base, .. }
             | Op::InterpolateInto { dst_base, .. }
             | Op::Sample2DInto { dst_base, .. }
             | Op::Texc { dst_base, .. }
@@ -971,9 +972,14 @@ impl<'a> GenEmitter<'a> {
             }
         }
         let dst_base = self.alloc_quad(pinned, line)?;
-        self.emit(Op::AttributeInto {
-            index: hw_idx,
-            dst_base,
+        let index = hw_idx;
+        self.emit(match self.shader.general_attrs[decl_idx].sign() {
+            Some(signed) => Op::AttributeIntoTyped {
+                index,
+                dst_base,
+                signed,
+            },
+            None => Op::AttributeInto { index, dst_base },
         })?;
         for (l, node_opt) in lanes.into_iter().enumerate() {
             if let Some(n) = node_opt {
@@ -6916,6 +6922,7 @@ pub(super) fn link_general(
     }
     let mut vs_attr_hw_slot = vec![None; vertex.general_attrs.len()];
     let mut general_attributes: Vec<super::Attribute> = Vec::new();
+    let mut integer_inputs = super::Integers::default();
     for (k, attribute) in vertex.general_attrs.iter().enumerate() {
         let decl = attribute.decl;
         if !vs_attr_live[k] {
@@ -6926,6 +6933,11 @@ pub(super) fn link_general(
             return Err(error(decl.line, "too many vertex attributes"));
         }
         vs_attr_hw_slot[k] = Some(hw);
+        match attribute.sign() {
+            Some(true) => integer_inputs.signed |= 1 << hw,
+            Some(false) => integer_inputs.unsigned |= 1 << hw,
+            None => {}
+        }
         general_attributes.push(super::Attribute {
             name: owned(decl.name)?,
             location: attribute.location,
@@ -7171,6 +7183,7 @@ pub(super) fn link_general(
         attribute_active: true,
         attributes: Vec::new(),
         general_attributes,
+        integer_inputs,
         general_streams,
         samplers,
         sampler_kinds,

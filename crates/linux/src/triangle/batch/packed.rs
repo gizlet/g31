@@ -497,7 +497,7 @@ pub use general::{
     Corners, DirectBuf, GeneralMesh, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf,
     decode_raw_attr_bits, f16_to_f32,
 };
-pub use triangle::list::{IndexType, MAX_ATTRIBUTES, MAX_DIRECT_BUFFERS};
+pub use triangle::list::{IndexType, Integers, MAX_ATTRIBUTES, MAX_DIRECT_BUFFERS};
 mod heap;
 mod indexed;
 pub(super) mod trace;
@@ -539,7 +539,11 @@ pub(in crate::triangle::batch) enum Inputs {
     Color,
     Four,
     Position,
-    General { attrs: u8, streams: u8 },
+    General {
+        attrs: u8,
+        streams: u8,
+        integers: Integers,
+    },
 }
 
 impl Inputs {
@@ -548,7 +552,7 @@ impl Inputs {
     pub(in crate::triangle::batch) fn for_program(p: &Program) -> Option<Self> {
         let inputs = Self::of(p).filter(|_| !p.samples_in_vertices());
         inputs.filter(|inputs| match *inputs {
-            Self::General { attrs, streams } => attrs <= 8 && streams <= 6,
+            Self::General { attrs, streams, .. } => attrs <= 8 && streams <= 6,
             _ => true,
         })
     }
@@ -563,6 +567,7 @@ impl Inputs {
             return fits.then_some(Self::General {
                 attrs: attrs as u8,
                 streams,
+                integers: p.integer_inputs(),
             });
         }
         if p.four_attributes().is_some() {
@@ -605,13 +610,29 @@ impl Inputs {
         }
     }
 
+    /// Those that the vertex shader reads as integers.
+    pub(in crate::triangle::batch) fn integers(self) -> Integers {
+        match self {
+            Self::General { integers, .. } => integers,
+            _ => Integers::default(),
+        }
+    }
+
     fn layout_prim(self, vertices: usize, vpp: usize) -> io::Result<Layout> {
         let inputs = match self {
             Self::Four => triangle::list::Inputs::Four,
             Self::Position => triangle::list::Inputs::Xyz,
             Self::Quad => triangle::list::Inputs::XyUv,
             Self::Color => triangle::list::Inputs::PositionUvColor,
-            Self::General { attrs, streams } => triangle::list::Inputs::General { attrs, streams },
+            Self::General {
+                attrs,
+                streams,
+                integers,
+            } => triangle::list::Inputs::General {
+                attrs,
+                streams,
+                integers,
+            },
         };
         Layout::with_primitive(vertices, inputs, vpp).map_err(io::Error::other)
     }

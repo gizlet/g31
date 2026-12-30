@@ -2874,8 +2874,7 @@ fn direct_mesh(
         let align = hw.comp_align() as u32;
         let end = attr.offset as usize + elem_bytes;
         let div = if vb.rate == 0 { 0 } else { vb.divisor.max(1) };
-        if is_int
-            || (div > 0 && instances == 1)
+        if (div > 0 && instances == 1)
             || (div > 1 && draw.first_instance != 0)
             || vb.bo.is_null()
             || !vb.bo.cast::<Buffer>().is_aligned()
