@@ -11,7 +11,8 @@ profile was made are compiled as without one, so there is no need for a new
 profile with every change. Make one after larger changes to the paths of a
 draw, and with every new compiler: the names of all functions depend on its
 version, which `rustc.txt` records. A build with another compiler stops with
-a message instead of ignoring the profile.
+a message instead of ignoring the profile. The names do not depend on the
+machine that builds the driver, although Cargo would make them so.
 
 ## Making a new one
 
