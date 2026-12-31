@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 mod arrays;
 mod capture;
+mod counters;
 mod forms;
 mod integers;
 pub(in crate::glsl::graphics) mod interp;

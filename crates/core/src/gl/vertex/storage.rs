@@ -14,7 +14,7 @@ pub(in crate::gl) use kernel::{dispatch_kernel, find_images};
 pub(super) use kernel::{sampled_images, write_resident};
 mod texels;
 pub(super) mod uniform;
-use g31_compiler::ScalarKernel;
+use g31_compiler::{ScalarKernel, graphics::COUNTER_BUFFERS};
 use g31_linux::{Buffer, Device, Fence, MemoryKind, Spares, Status};
 pub(super) use geometry::{GeometryJob, preflight_geometry, publish_geometry};
 pub(in crate::gl) use indirect::dispatch_indirect;
@@ -25,11 +25,16 @@ use std::{
 };
 
 pub(super) const SHADER: u32 = 0x90d2;
+/// Buffers with atomic counters.
+pub(super) const COUNTERS: u32 = 0x92c0;
 pub(super) const INDIRECT: u32 = 0x90ee;
 pub(super) const DRAW: u32 = 0x8f3f;
 const BINDING: u32 = 0x90d3;
 const START: u32 = 0x90d4;
 const SIZE: u32 = 0x90d5;
+const COUNTER_BINDING: u32 = 0x92c1;
+const COUNTER_START: u32 = 0x92c2;
+const COUNTER_SIZE: u32 = 0x92c3;
 pub(in crate::gl) const MAX_BINDINGS: usize = 16;
 const ALIGN: usize = 4;
 const COUNTS: [u32; 3] = [65535, 1, 1];
@@ -69,6 +74,9 @@ pub(super) struct Bindings {
     pub indirect: Option<Store>,
     pub draw: Option<Store>,
     slots: [Option<Indexed>; MAX_BINDINGS],
+    /// The same for the buffers of atomic counters.
+    pub counter: Option<Store>,
+    counters: [Option<Indexed>; COUNTER_BUFFERS],
     pending: VecDeque<Submission>,
     images: image::Queue,
     // A discarded raster packet and an unobserved output have no Write
@@ -89,12 +97,18 @@ impl Bindings {
         });
     }
     pub fn forget(&mut self, store: &Store) {
-        for slot in [&mut self.generic, &mut self.indirect, &mut self.draw] {
+        let points = [
+            &mut self.generic,
+            &mut self.indirect,
+            &mut self.draw,
+            &mut self.counter,
+        ];
+        for slot in points {
             if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, store)) {
                 *slot = None;
             }
         }
-        for slot in &mut self.slots {
+        for slot in self.slots.iter_mut().chain(&mut self.counters) {
             if slot.as_ref().is_some_and(|s| Arc::ptr_eq(&s.store, store)) {
                 *slot = None;
             }
@@ -494,11 +508,16 @@ fn bind(target: u32, index: u32, name: u32, range: Option<(isize, isize)>) {
         if target == feedback::BUFFER {
             return feedback::bind_buffer(c, index, name, range);
         }
-        if c.client != Client::Es || target != SHADER {
+        if c.client != Client::Es {
             return Err(INVALID_ENUM);
         }
-        let slots = &mut c.inputs.storage;
-        let slot = slots.slots.get_mut(index as usize).ok_or(INVALID_VALUE)?;
+        let storage = &mut c.inputs.storage;
+        let (generic, slots) = match target {
+            SHADER => (&mut storage.generic, &mut storage.slots[..]),
+            COUNTERS => (&mut storage.counter, &mut storage.counters[..]),
+            _ => return Err(INVALID_ENUM),
+        };
+        let slot = slots.get_mut(index as usize).ok_or(INVALID_VALUE)?;
         let span = match range {
             Some((offset, size)) if name != 0 => {
                 let start = usize::try_from(offset).map_err(|_| INVALID_VALUE)?;
@@ -510,7 +529,7 @@ fn bind(target: u32, index: u32, name: u32, range: Option<(isize, isize)>) {
             _ => None,
         };
         let buffer = lock(&c.objects).buffers.bind(name, true)?;
-        slots.generic = buffer.clone();
+        *generic = buffer.clone();
         *slot = buffer.map(|store| Indexed { store, span });
         Ok(())
     })
@@ -525,6 +544,7 @@ extern "C" fn range(target: u32, index: u32, name: u32, offset: isize, size: isi
 pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
     match name {
         BINDING => Ok(number(&c.inputs.storage.generic)),
+        COUNTER_BINDING => Ok(number(&c.inputs.storage.counter)),
         0x90ef => Ok(number(&c.inputs.storage.indirect)),
         0x8f43 => Ok(number(&c.inputs.storage.draw)),
         0x90d6 | 0x90da => Ok(0),
@@ -570,15 +590,19 @@ fn indexed(c: &Binding, name: u32, index: u32) -> Result<i64> {
             };
             Ok(i64::from(*dims.get(i).ok_or(INVALID_VALUE)?))
         }
-        BINDING | START | SIZE => {
-            let Some(b) = c.inputs.storage.slots.get(i).ok_or(INVALID_VALUE)? else {
+        BINDING | START | SIZE | COUNTER_BINDING | COUNTER_START | COUNTER_SIZE => {
+            let slots = match name {
+                BINDING | START | SIZE => &c.inputs.storage.slots[..],
+                _ => &c.inputs.storage.counters[..],
+            };
+            let Some(b) = slots.get(i).ok_or(INVALID_VALUE)? else {
                 return Ok(0);
             };
             // GLES 3.1 §6.7 returns zero for unspecified start/size
             // (BindBufferBase), independent of the current allocation.
             Ok(match name {
-                BINDING => i64::from(lock(&b.store).name),
-                START => b.span.as_ref().map_or(0, |r| r.start as i64),
+                BINDING | COUNTER_BINDING => i64::from(lock(&b.store).name),
+                START | COUNTER_START => b.span.as_ref().map_or(0, |r| r.start as i64),
                 _ => b.span.as_ref().map_or(0, |r| r.len() as i64),
             })
         }
@@ -597,7 +621,7 @@ unsafe extern "C" fn query(name: u32, index: u32, out: *mut i32) {
             return Ok(());
         }
         let v = indexed(c, name, index)?;
-        let value = if matches!(name, BINDING | uniform::BINDING | 0x8f3a) {
+        let value = if matches!(name, BINDING | COUNTER_BINDING | uniform::BINDING | 0x8f3a) {
             v as i32
         } else {
             i32::try_from(v).unwrap_or(i32::MAX)

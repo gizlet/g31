@@ -4,6 +4,7 @@ use super::{
     dispatch::current,
     objects::{Binding, Client, INVALID_OPERATION, INVALID_VALUE, Result, blocks},
 };
+use g31_compiler::graphics::{COUNTER_BUFFERS, COUNTER_BYTES, MAX_COUNTERS};
 use std::{ffi::c_void, ptr::null};
 
 const INVALID_ENUM: u32 = 0x500;
@@ -152,8 +153,12 @@ fn limit(c: &Binding, name: u32) -> Option<Answer> {
             0x9126 => one(if c.compatibility { 2 } else { 1 }),
             _ => None,
         },
-        // Counters live in ordinary storage buffers here.
-        0x92c1 | 0x92cc | 0x92d0..=0x92d2 | 0x92d6..=0x92d8 | 0x92dc => one(0),
+        // Only compute shaders have atomic counters: buffers and counters of a
+        // vertex and of a fragment shader, those of a program, and binding points.
+        0x92cc | 0x92d0 | 0x92d2 | 0x92d6 => one(0),
+        0x92d1 | 0x92dc => one(COUNTER_BUFFERS as u32),
+        0x92d7 => one(MAX_COUNTERS),
+        0x92d8 => one(COUNTER_BYTES),
         0x826e => one(1024),
         0x82d9 => one(2047),
         0x82da => one(super::MAX_ATTRIBS as u32),

@@ -2427,9 +2427,9 @@ interfaces remain unsupported. There is no Vulkan tessellation claim.
 ## GLES compute
 
 A compute shader goes to the [general compiler](#general-shaders) first. It
-takes storage blocks, shared variables, images, atomic functions, barriers,
-textures and uniform blocks, with any control flow. It refuses atomic counters.
-What it refuses can still have one of a
+takes storage blocks, shared variables, images, atomic counters and functions,
+barriers, textures and uniform blocks, with any control flow. What it refuses can
+still have one of a
 [few forms](#compute-shaders-of-a-few-forms).
 
 ### General compute shaders
@@ -2460,6 +2460,11 @@ zeros. An index into the memory of a workgroup is limited to its array.
   [job](../crates/bifrost/src/draw.rs) of a dispatch has six numbers for the
   grid, which need 32 bits together at most.
 
+- An [atomic counter](../crates/compiler/src/glsl/graphics/general/counters.rs)
+  is a word of a buffer. Each of the eight binding points for them has an address
+  and a size among the uniforms, as storage blocks have. The checks
+  `compute-counters*` of `glcheck` look at that.
+
 | At most | |
 | --- | ---: |
 | threads of a workgroup | 128 |
@@ -2467,6 +2472,7 @@ zeros. An index into the memory of a workgroup is limited to its array.
 | workgroups along each axis | 65,535 |
 | bytes that a workgroup shares | 32,768 |
 | storage blocks | 16 |
+| buffers with counters, and counters | 8, 1,024 |
 | accesses in a shader, with those in copies of loops | 2,048 |
 
 The [tests](../crates/compiler/src/glsl/graphics/general/tests/kernels.rs) run

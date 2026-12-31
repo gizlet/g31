@@ -5,7 +5,7 @@ mod program;
 mod teardown;
 use super::{compute, interface, objects::*};
 use g31_abi::{GlApi, Handle, allocate, release};
-use g31_compiler::graphics::Stage;
+use g31_compiler::graphics::{COUNTER_BUFFERS, MAX_COUNTERS, Stage};
 use std::{
     cell::{Cell, RefCell},
     ffi::{CStr, c_char, c_void},
@@ -756,6 +756,7 @@ fn parameter(t: &Objects, name: u32, pname: u32, is_shader: bool) -> Result<i32>
                 .max()
                 .unwrap_or(0),
             0x8a36 => program.blocks().len() as i32,
+            0x92d9 => program.kernel().map_or(0, |k| k.counters.len()) as i32,
             0x8b86 => interface::linked_uniforms(program).count() as i32,
             0x8b87 => interface::max_name(interface::linked_uniforms(program)),
             0x8b89 => program
@@ -1190,7 +1191,8 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         0x90db | 0x90dc if c.client == Client::Es => super::vertex::MAX_BINDINGS as i32,
         0x90eb if c.client == Client::Es => compute::MAX_THREADS as i32,
         0x8262 if c.client == Client::Es => compute::MAX_SHARED as i32,
-        0x8264 | 0x8265 if c.client == Client::Es => 0,
+        0x8264 if c.client == Client::Es => COUNTER_BUFFERS as i32,
+        0x8265 if c.client == Client::Es => MAX_COUNTERS as i32,
         0x91bb if c.client == Client::Es => super::objects::blocks::PER_STAGE as i32,
         0x91bc if c.client == Client::Es => super::MAX_SAMPLERS as i32,
         // An image has a unit that nothing else can change, so that there is no

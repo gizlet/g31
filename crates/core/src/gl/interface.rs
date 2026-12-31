@@ -2,7 +2,7 @@
 //! dense attribute indices used in the GPU descriptor table.
 use super::{Locations, MAX_ATTRIBS, MAX_INPUTS, VERTEX_NUMBER, objects::*};
 use g31_compiler::graphics::{
-    Image, ImageShape, NO_ATTRIBUTE, Program, SamplerKind, VERTEX_ID,
+    Counter, Image, ImageShape, NO_ATTRIBUTE, Program, SamplerKind, VERTEX_ID,
     blocks::{Scalar, Shape},
 };
 use std::{borrow::Cow, collections::HashMap};
@@ -324,8 +324,28 @@ pub(super) fn block_type(shape: g31_compiler::graphics::blocks::Shape) -> u32 {
     }
 }
 
+/// The atomic counters of a program with the numbers of their buffers.
+pub(super) fn counters(link: &Link) -> impl Iterator<Item = (usize, &Counter)> {
+    let buffers = link.kernel().map_or(&[][..], |kernel| &kernel.counters);
+    let buffers = buffers.iter().enumerate();
+    buffers.flat_map(|(k, buffer)| buffer.counters.iter().map(move |c| (k, c)))
+}
+
+/// The number of the first counter among the uniforms.
+fn counter_base(link: &Link) -> usize {
+    let members = link.binary().map_or(0, |p| p.blocks().uniforms.len());
+    link.member_base() + members
+}
+
+/// The counter that a uniform is, with the number of its buffer.
+pub(super) fn counter_at<'a>(link: &'a Link, var: &Variable<'_>) -> Option<(usize, &'a Counter)> {
+    let index = var.index.checked_sub(counter_base(link));
+    index.and_then(|index| counters(link).nth(index))
+}
+
 /// The public active index space also contains named block members, behind all
-/// others. Default-block locations above and compute locations may be sparse.
+/// others, and atomic counters behind those. Default-block locations above and
+/// compute locations may be sparse.
 pub(super) fn linked_uniforms(link: &Link) -> impl Iterator<Item = Variable<'_>> {
     let first = link.member_base();
     let members = link
@@ -338,10 +358,21 @@ pub(super) fn linked_uniforms(link: &Link) -> impl Iterator<Item = Variable<'_>>
             ty: block_type(u.shape),
             index: first + i,
         });
+    let first = counter_base(link);
+    let counters = counters(link).enumerate();
+    let counters = counters.map(move |(i, (_, counter))| Variable {
+        name: match counter.array {
+            Some(_) => Cow::from(format!("{}[0]", counter.name)),
+            None => Cow::from(&counter.name),
+        },
+        ty: 0x92db,
+        index: first + i,
+    });
     link.binary()
         .into_iter()
         .flat_map(uniforms)
         .chain(members)
+        .chain(counters)
         .chain(
             link.special()
                 .into_iter()
@@ -357,6 +388,15 @@ pub(super) fn linked_uniforms(link: &Link) -> impl Iterator<Item = Variable<'_>>
 /// The active index of the first member of a block.
 pub(super) fn first_member(link: &Link) -> usize {
     link.binary().map_or(0, |p| uniforms(p).count())
+}
+
+/// The active indices of the counters in a buffer.
+pub(super) fn counters_of(link: &Link, buffer: usize) -> std::ops::Range<usize> {
+    let members = link.binary().map_or(0, |p| p.blocks().uniforms.len());
+    let before = counters(link).take_while(|(k, _)| *k < buffer).count();
+    let own = counters(link).filter(|(k, _)| *k == buffer).count();
+    let start = first_member(link) + members + before;
+    start..start + own
 }
 
 pub(super) fn uniform_at(link: &Link, index: u32) -> Result<Variable<'_>> {

@@ -568,6 +568,12 @@ impl<'a> Reader<'a> {
         line: usize,
         depth: usize,
     ) -> Result<()> {
+        if self.has_opaque(ty) {
+            return Err(error(
+                line,
+                "only uniforms and parameters can have this type",
+            ));
+        }
         let shared = self.lengths()?;
         loop {
             let name = self.language.identifier(&mut self.p)?;

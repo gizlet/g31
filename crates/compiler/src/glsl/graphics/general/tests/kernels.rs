@@ -15,19 +15,21 @@ fn address(buffer: usize) -> u32 {
 
 /// What a dispatch finds.
 #[derive(Clone, Default)]
-struct Scene {
-    groups: [u32; 3],
-    buffers: Vec<Vec<u32>>,
+pub(super) struct Scene {
+    pub groups: [u32; 3],
+    pub buffers: Vec<Vec<u32>>,
     /// The buffers of the blocks, if not each has the one with its number.
-    blocks: Vec<usize>,
-    uniforms: Vec<(&'static str, Vec<u32>)>,
+    pub blocks: Vec<usize>,
+    /// The buffers at the binding points for counters.
+    pub counters: Vec<usize>,
+    pub uniforms: Vec<(&'static str, Vec<u32>)>,
     /// Those that have their texels in one of the buffers.
-    images: Vec<Picture>,
+    pub images: Vec<Picture>,
 }
 
 /// An image of so many texels.
 #[derive(Clone, Default)]
-struct Picture {
+pub(super) struct Picture {
     buffer: usize,
     size: [u32; 3],
     /// Bytes between rows and between layers.
@@ -36,7 +38,10 @@ struct Picture {
 
 impl Scene {
     fn driver(&self, word: emit::DriverWord) -> u32 {
-        let buffer = |k: u8| self.blocks.get(usize::from(k)).copied().unwrap_or(k.into());
+        let buffer = |k: u8| match usize::from(k).checked_sub(FIRST_COUNTERS) {
+            Some(binding) => self.counters[binding],
+            None => self.blocks.get(usize::from(k)).copied().unwrap_or(k.into()),
+        };
         let size = |k: u8| 4 * self.buffers[buffer(k)].len() as u32;
         match word {
             emit::DriverWord::Address(k) => address(buffer(k)),
@@ -158,8 +163,17 @@ fn run_shader(
                 uniforms[usize::from(u.word)..][..words.len()].copy_from_slice(words);
             }
         }
+        // Here the buffers with counters have the next numbers.
+        let blocks = 0..kernel.buffers.len();
+        let blocks = blocks.map(|k| scene.blocks.get(k).copied().unwrap_or(k));
+        let counters = kernel.counters.iter();
+        let counters = counters.map(|c| scene.counters[c.binding as usize]);
+        let numbered = Scene {
+            blocks: blocks.chain(counters).collect(),
+            ..scene.clone()
+        };
         for &(at, word) in &kernel.driver {
-            uniforms[usize::from(at)] = scene.driver(word);
+            uniforms[usize::from(at)] = numbered.driver(word);
         }
         for version in emit::VERSIONS.take() {
             let push = machine::constants(&version.slots, &uniforms);
@@ -183,7 +197,7 @@ fn run_shader(
 
 /// The same for a shader that has to work, with many and with few registers.
 #[track_caller]
-fn dispatched(source: &str, scene: &Scene) -> Vec<Vec<u32>> {
+pub(super) fn dispatched(source: &str, scene: &Scene) -> Vec<Vec<u32>> {
     let source = format!("{START}{source}");
     dispatch(&source, scene, &[0, 10]).unwrap_or_else(|e| panic!("{e:?}\n{source}"))
 }

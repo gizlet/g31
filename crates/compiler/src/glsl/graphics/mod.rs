@@ -29,9 +29,9 @@ pub use emit::{
     link_with_clip_distances, link_with_feedback, link_with_indexed_targets, link_with_targets,
 };
 pub use general::{
-    Image, ImageFormat, ImageShape, ImageWord, MAX_ATTRIBUTES, MAX_IMAGES, MAX_LOCAL, MAX_SAMPLERS,
-    MAX_SHARED, MAX_THREADS, MAX_VARYINGS, NO_ATTRIBUTE, TEXTURE_SIZE, VERTEX_ID,
-    compile_general_shader,
+    COUNTER_BUFFERS, COUNTER_BYTES, Counter, CounterBuffer, Image, ImageFormat, ImageShape,
+    ImageWord, MAX_ATTRIBUTES, MAX_COUNTERS, MAX_IMAGES, MAX_LOCAL, MAX_SAMPLERS, MAX_SHARED,
+    MAX_THREADS, MAX_VARYINGS, NO_ATTRIBUTE, TEXTURE_SIZE, VERTEX_ID, compile_general_shader,
 };
 pub use separate::{link_alone, stage_and_name};
 pub use spirv::{link_spirv, link_spirv_with_draw_parameters};
@@ -58,14 +58,21 @@ enum Class {
     /// The number of a sampler, which is always constant. Its texels are of the
     /// class.
     Sampler(SamplerKind, TexelClass),
+    /// The number of a buffer, which is always constant, and the offset of an
+    /// atomic counter there.
+    Counter,
 }
 impl Class {
     /// The type of the nodes of such a value.
     fn node(self) -> Type {
         match self {
             Self::Float | Self::Bool => Type::F32,
-            Self::Sint | Self::Uint | Self::Sampler(..) => Type::U32,
+            Self::Sint | Self::Uint | Self::Sampler(..) | Self::Counter => Type::U32,
         }
+    }
+    /// Whether it stands for something outside of the shader.
+    fn is_opaque(self) -> bool {
+        matches!(self, Self::Sampler(..) | Self::Counter)
     }
     fn is_integer(self) -> bool {
         matches!(self, Self::Sint | Self::Uint)

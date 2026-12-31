@@ -17,6 +17,8 @@ struct Qualifiers {
     uniform: bool,
     /// The texture unit of a sampler, or the unit of an image.
     binding: Option<u32>,
+    /// Of an atomic counter in its buffer.
+    offset: Option<u32>,
     image: images::ImageQualifiers,
 }
 
@@ -151,12 +153,13 @@ impl<'a> Reader<'a> {
             let t = self.p.take()?;
             match t.text {
                 "noncoherent" if fragment && es => {}
-                "location" | "index" | "binding" => {
+                "location" | "index" | "binding" | "offset" => {
                     self.p.expect("=")?;
                     let value = Some(self.p.decimal()?);
                     match t.text {
                         "location" => q.location = value,
                         "binding" => q.binding = value,
+                        "offset" => q.offset = value,
                         _ => index = value,
                     }
                 }
@@ -206,6 +209,12 @@ impl<'a> Reader<'a> {
         }
         if q.uniform && self.image_follows() {
             return self.image_declaration(q.image, [q.location, q.binding]);
+        }
+        if q.uniform && self.counter_follows() && q.location.is_none() {
+            return self.counter_declaration(q.binding, q.offset, q.precision);
+        }
+        if q.offset.is_some() {
+            return Err(error(line, "only atomic counters have an offset"));
         }
         let t = self.p.take()?;
         let ty = self
@@ -266,6 +275,12 @@ impl<'a> Reader<'a> {
         let mut classes = Vec::new();
         self.classes(ty, &mut classes);
         classes.contains(&Class::Float)
+    }
+
+    pub(super) fn has_opaque(&self, ty: Ty) -> bool {
+        let mut classes = Vec::new();
+        self.classes(ty, &mut classes);
+        classes.iter().any(|class| class.is_opaque())
     }
 
     /// `out Name { vec2 uv; } instance;` Its members are variables of their own.
@@ -437,7 +452,7 @@ impl<'a> Reader<'a> {
                 .map(|_| ());
         }
         let lanes = self.input_lanes(GENERAL_VARYING_BASE, first, &parts, item.line)?;
-        self.define_lanes(item, &lanes)
+        self.define_lanes(item.name, item.ty, &lanes, item.line)
     }
 
     /// Nodes for the scalars of `parts`, of which each has four slots.
@@ -459,8 +474,14 @@ impl<'a> Reader<'a> {
     }
 
     /// Define an input or uniform whose scalars are `lanes`.
-    fn define_lanes(&mut self, item: &Item<'a>, lanes: &[usize]) -> Result<()> {
-        let element = item.ty.element().value(item.line)?;
+    pub(super) fn define_lanes(
+        &mut self,
+        name: &'a str,
+        ty: Ty,
+        lanes: &[usize],
+        line: usize,
+    ) -> Result<()> {
+        let element = ty.element().value(line)?;
         let mut elems = Vec::new();
         for lanes in lanes.chunks(element.lanes()) {
             let mut value = Value::of(element);
@@ -470,11 +491,11 @@ impl<'a> Reader<'a> {
             }
             elems.push(value);
         }
-        if !item.ty.is_array() {
-            return self.define_variable(item.name, elems.remove(0), false, item.line);
+        if !ty.is_array() {
+            return self.define_variable(name, elems.remove(0), false, line);
         }
         self.local_arrays.push(LocalArray {
-            name: item.name,
+            name,
             elems,
             after: self.names.len(),
             constant: true,
@@ -522,7 +543,7 @@ impl<'a> Reader<'a> {
                 .map(|_| ());
         }
         let lanes = self.input_lanes(ATTRIBUTE_BASE, first, &parts, item.line)?;
-        self.define_lanes(&item, &lanes)
+        self.define_lanes(item.name, item.ty, &lanes, item.line)
     }
 
     fn color(&mut self, q: &Qualifiers, item: Item<'a>) -> Result<()> {
@@ -608,7 +629,7 @@ impl<'a> Reader<'a> {
         }
         let mut lanes = Vec::new();
         self.uniform_lanes(Cow::Borrowed(name), ty, line, &mut lanes)?;
-        self.define_lanes(&item, &lanes)
+        self.define_lanes(item.name, item.ty, &lanes, item.line)
     }
 
     /// Create the uniforms that a type consists of, and nodes for their scalars.
