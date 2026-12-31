@@ -237,7 +237,7 @@ impl Attribute<'_> {
 
 /// A vector that one stage gives to the next. A variable of another type is
 /// taken apart, and its vectors follow each other.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Varying<'a> {
     /// The variable, but with the width of the vector.
     pub decl: Decl<'a>,
@@ -550,7 +550,7 @@ impl<'a> Reader<'a> {
                 .p
                 .push(Expr::Input(class.node(), (base + i) as u16), d.line)?;
         }
-        self.define(d, v)?;
+        self.define(d, v.clone())?;
         Ok(v)
     }
 
@@ -816,7 +816,7 @@ impl<'a> Reader<'a> {
 
     /// `cond ? yes : no`, for values of one type.
     fn merge_value(&mut self, cond: usize, yes: Value, no: Value, line: usize) -> Result<Value> {
-        let mut merged = yes;
+        let mut merged = yes.clone();
         for lane in 0..yes.len {
             let (yes, no) = (yes.idx[lane], no.idx[lane]);
             if yes == no || self.is_undefined(no) {
@@ -910,7 +910,10 @@ impl<'a> Reader<'a> {
             black.idx[..4].fill(zero);
             self.outputs.without_color(black, tail.line)?;
         }
-        let main = match finished.position.or_else(|| self.outputs.values().next()) {
+        let main = match finished
+            .position
+            .or_else(|| self.outputs.values().next().cloned())
+        {
             Some(value) => value,
             None if self.stage == Stage::Compute => Value::floats(0, 1),
             // Such vertices are somewhere, and nothing useful can be drawn.
@@ -1380,7 +1383,7 @@ impl<'a> Reader<'a> {
                 let v = self.general_expr(0, depth + 1)?;
                 let v = self.coerce_value(v, ty, t.line)?;
                 self.p.expect(";")?;
-                *ret = Some(match *ret {
+                *ret = Some(match ret.take() {
                     None => v,
                     Some(prev) => self.predicate_value(prev, v, t.line)?,
                 });
@@ -1492,7 +1495,9 @@ impl<'a> Reader<'a> {
             if self.p.eat("case") {
                 let value = self.general_expr(0, depth + 1)?;
                 self.p.expect(":")?;
-                let hit = self.general_compare("==", selector, value, t.line)?.idx[0];
+                let hit = self
+                    .general_compare("==", selector.clone(), value, t.line)?
+                    .idx[0];
                 matched = self.or_pred(matched, hit, t.line)?;
                 labels.push((self.p.at, Some(hit)));
             } else if self.p.eat("default") {
@@ -1749,7 +1754,7 @@ impl<'a> Reader<'a> {
             let (yes, no) = if yes.ty() == no.ty() {
                 (yes, no)
             } else if yes.class == Class::Float {
-                (yes, self.coerce_value(no, yes.ty(), line)?)
+                (yes.clone(), self.coerce_value(no, yes.ty(), line)?)
             } else {
                 (self.coerce_value(yes, no.ty(), line)?, no)
             };
@@ -1804,7 +1809,7 @@ impl<'a> Reader<'a> {
                 zero.class = v.class;
                 self.integer_binary("-", zero, v, t.line)?
             } else {
-                let mut result = v;
+                let mut result = v.clone();
                 let minus_one = self
                     .p
                     .push(Expr::Literal(Type::F32, (-1.0f32).to_bits()), t.line)?;
@@ -1968,7 +1973,7 @@ impl<'a> Reader<'a> {
             }
             let count = self.local_arrays[k].elems.len();
             return match self.subscript(count, depth)? {
-                Subscript::Constant(i) => Ok(self.local_arrays[k].elems[i]),
+                Subscript::Constant(i) => Ok(self.local_arrays[k].elems[i].clone()),
                 Subscript::Node(node) => {
                     let elems = self.local_arrays[k].elems.clone();
                     self.element(elems, node, t.line)
@@ -2287,12 +2292,13 @@ impl<'a> Reader<'a> {
             .filter(|&i| self.general_locals[i])
             .collect::<Vec<_>>()
         {
-            self.names[i].1 = self.predicate_value(self.names[i].1, names[i].1, line)?;
+            let old = self.names[i].1.clone();
+            self.names[i].1 = self.predicate_value(old, names[i].1.clone(), line)?;
         }
         for (k, array) in arrays[..globals.1].iter().enumerate() {
-            for (e, &new) in array.elems.iter().enumerate() {
-                let old = self.local_arrays[k].elems[e];
-                self.local_arrays[k].elems[e] = self.predicate_value(old, new, line)?;
+            for (e, new) in array.elems.iter().enumerate() {
+                let old = self.local_arrays[k].elems[e].clone();
+                self.local_arrays[k].elems[e] = self.predicate_value(old, new.clone(), line)?;
             }
         }
         for (target, place) in targets.iter().zip(places) {
@@ -2300,7 +2306,7 @@ impl<'a> Reader<'a> {
                 continue;
             };
             let value = match place {
-                places::Root::Name(i) => names[i].1,
+                places::Root::Name(i) => names[i].1.clone(),
                 places::Root::Array(k) => {
                     let array = &arrays[k];
                     self.join(array.ty().element(), &array.elems, line)?
@@ -2437,7 +2443,7 @@ impl<'a> Reader<'a> {
             if a.class != b.class || !matches!(op, "==" | "!=") {
                 return Err(error(line, "unsupported comparison of a boolean"));
             }
-            for (known, other) in [(a, b), (b, a)] {
+            for (known, other) in [(a.clone(), b.clone()), (b.clone(), a.clone())] {
                 if let Some(known) = self.const_bool(known.idx[0]) {
                     return Ok(if known == (op == "==") {
                         other
@@ -2547,7 +2553,7 @@ impl<'a> Reader<'a> {
         mut rhs: Value,
         line: usize,
     ) -> Result<Value> {
-        if [lhs, rhs]
+        if [lhs.clone(), rhs.clone()]
             .iter()
             .any(|v| v.struct_id.is_some() || v.array > 0)
         {
@@ -2570,7 +2576,7 @@ impl<'a> Reader<'a> {
         if lhs.len != 1 && rhs.len != 1 && (lhs.len, lhs.columns) != (rhs.len, rhs.columns) {
             return Err(error(line, "incompatible vector widths"));
         }
-        let left = lhs;
+        let left = lhs.clone();
         lhs.len = left.len.max(rhs.len);
         lhs.columns = left.columns.max(rhs.columns);
         for i in 0..lhs.len {

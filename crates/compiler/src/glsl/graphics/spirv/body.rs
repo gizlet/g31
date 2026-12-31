@@ -94,11 +94,11 @@ impl Module<'_> {
         let value = match place {
             Place::Sampler => return self.define(id, Def::SampledImage),
             Place::Draw(n) => return self.define(id, Def::Draw(n)),
-            Place::Input => self.input?,
-            Place::Lane(i) => Value::single(self.input?.idx[i]),
+            Place::Input => self.input.clone()?,
+            Place::Lane(i) => Value::single(self.input.clone()?.idx[i]),
             Place::Local(v) => v?,
-            Place::Output => self.output?,
-            Place::Position => self.position?,
+            Place::Output => self.output.clone()?,
+            Place::Position => self.position.clone()?,
             Place::Block(_) => return None,
         };
         self.result(id, ty, value)
@@ -106,7 +106,7 @@ impl Module<'_> {
 
     fn sample(&mut self, ty: u32, id: u32, image: u32, coordinates: u32) -> Option<()> {
         let (_, uv) = self.data(coordinates)?;
-        let varying = self.input?;
+        let varying = self.input.clone()?;
         if self.stage != Stage::Fragment
             || self.sampled_binding.is_none()
             || self.texel.is_some()
@@ -122,15 +122,15 @@ impl Module<'_> {
         for (i, slot) in result.idx[..4].iter_mut().enumerate() {
             *slot = self.push(Expr::Input(Type::F32, i as u16))?;
         }
-        self.texel = Some(result);
+        self.texel = Some(result.clone());
         self.result(id, ty, result)
     }
 
     pub(super) fn valid_sampling(&self) -> bool {
-        let Some(texel) = self.texel else {
+        let Some(texel) = &self.texel else {
             return self.sampled_binding.is_none();
         };
-        let (Some(uv), Some(out)) = (self.input, self.output) else {
+        let (Some(uv), Some(out)) = (self.input.clone(), self.output.clone()) else {
             return false;
         };
         // The current v7 sampler consumes the two interpolated lanes and

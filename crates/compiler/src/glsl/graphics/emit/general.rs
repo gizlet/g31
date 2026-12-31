@@ -4949,7 +4949,7 @@ fn try_build_general_var_tex_fp16(
         return None;
     }
     let root = colors.primary[0]
-        .and_then(|id| shader.outputs.entries[id].value)
+        .and_then(|id| shader.outputs.entries[id].value.clone())
         .filter(|v| v.len == 4)?;
 
     let nodes = &shader.nodes;
@@ -5659,7 +5659,7 @@ fn build_general_stage(
                 }
                 // Export gl_Position into slot 0 (use inline literals for perspective bounds
                 // so push bank stays full-capacity for uniforms).
-                let pos = shader.main;
+                let pos = shader.main.clone();
                 emitter.place_outputs(&pos.idx[..4], false, 0x7f, 1)?;
                 let perspective =
                     shader.nodes[pos.idx[3]] != Expr::Literal(crate::Type::F32, 1f32.to_bits());
@@ -5824,17 +5824,19 @@ fn build_general_stage(
                 if let Some(sec_i) = colors.secondary {
                     let sec_val = shader.outputs.entries[sec_i]
                         .value
+                        .clone()
                         .ok_or(error(1, "unassigned secondary fragment output"))?;
                     let prim_val = colors.primary[0]
                         .map(|ei| {
                             shader.outputs.entries[ei]
                                 .value
+                                .clone()
                                 .ok_or(error(1, "unassigned fragment output"))
                         })
                         .transpose()?;
                     let mut src_nodes = Vec::with_capacity(8);
                     let mut dst_regs = Vec::with_capacity(8);
-                    if let Some(pv) = prim_val {
+                    if let Some(pv) = &prim_val {
                         for (lane, &node) in pv.idx[..pv.len.min(4)].iter().enumerate() {
                             src_nodes.push(node);
                             dst_regs.push(lane as u8);
@@ -5879,6 +5881,7 @@ fn build_general_stage(
                     for (idx, (slot, entry_i)) in targets.iter().enumerate() {
                         let val = shader.outputs.entries[*entry_i]
                             .value
+                            .clone()
                             .ok_or(error(1, "unassigned fragment output"))?;
                         emitter.place_outputs_opts(
                             &val.idx[..val.len],
@@ -6159,7 +6162,7 @@ fn build_general_idvs(
         if matches!(spilling, Spilling::Always { .. }) {
             pos_em.start_spilling();
         }
-        let pos = vertex.main;
+        let pos = vertex.main.clone();
         if pos_em.place_outputs(&pos.idx[..4], false, 0x1f, 1).is_err() {
             continue;
         }

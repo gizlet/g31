@@ -9,7 +9,7 @@ fn check(
     inputs: &[u32],
     expected: impl Fn(u32) -> [u32; 2],
 ) {
-    let outputs = shader.outputs.entries[0].value.unwrap().idx;
+    let outputs = &shader.outputs.entries[0].value.as_ref().unwrap().idx;
     // The final FP32 color conversion could hide differences in low bits.
     let roots = [outputs[0], outputs[1]].map(|id| match shader.nodes[id] {
         Expr::IntegerToFloat { input, signed: s } if s == signed => input,

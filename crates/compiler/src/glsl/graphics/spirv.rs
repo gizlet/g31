@@ -28,7 +28,7 @@ enum Ty {
     Pointer(u32, u32),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 #[allow(clippy::large_enum_variant)]
 enum Place {
     Input,
@@ -41,7 +41,7 @@ enum Place {
     Local(Option<Value>),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Def {
     Empty,
     Glsl450,
@@ -82,7 +82,7 @@ struct Metadata {
     named: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Id {
     def: Def,
     metadata: Metadata,
@@ -147,7 +147,7 @@ impl<'a> Module<'a> {
     }
 
     fn def(&self, id: u32) -> Option<Def> {
-        Some(self.ids.get(id as usize)?.def)
+        Some(self.ids.get(id as usize)?.def.clone())
     }
 
     fn ty(&self, id: u32) -> Option<Ty> {
@@ -532,9 +532,8 @@ impl<'a> Module<'a> {
             ));
         }
         let main = if vertex {
-            let mut position = self
-                .position
-                .ok_or(error(self.at, "SPIR-V missing Position"))?;
+            let position = self.position.clone();
+            let mut position = position.ok_or(error(self.at, "SPIR-V missing Position"))?;
             // Vulkan clip Z is [0,W]. The existing viewport maps [-W,W].
             // Preserve both Y and W, including non-unit homogeneous W.
             let z = position.idx[2];
@@ -546,8 +545,8 @@ impl<'a> Module<'a> {
                 .ok_or(error(self.at, "SPIR-V node limit"))?;
             position
         } else {
-            self.output
-                .ok_or(error(self.at, "SPIR-V missing fragment output"))?
+            let color = self.output.clone();
+            color.ok_or(error(self.at, "SPIR-V missing fragment output"))?
         };
         // Location 0 is the sole supported interface on each boundary.
         // OpName is debug information and does not participate in linking.
@@ -560,7 +559,7 @@ impl<'a> Module<'a> {
         let mut outputs = super::Outputs::default();
         if !vertex {
             outputs.declare(decl(4), Some(0), 0)?;
-            outputs.assign("location0", main, 1)?;
+            outputs.assign("location0", main.clone(), 1)?;
         }
         Ok(Shader {
             stage: self.stage,
@@ -572,7 +571,7 @@ impl<'a> Module<'a> {
             tables: Vec::new(),
             integer: Default::default(),
             input: self.input.map(|v| decl(v.len)),
-            output: self.output.map(|v| decl(v.len)),
+            output: self.output.clone().map(|v| decl(v.len)),
             extra: Vec::new(),
             clip_count: 0,
             point_size: None,

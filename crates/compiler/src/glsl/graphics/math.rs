@@ -67,7 +67,7 @@ impl Reader<'_> {
         else {
             return Ok(false);
         };
-        let lhs = self.names[index].1;
+        let lhs = self.names[index].1.clone();
         self.p.take()?;
         let op = self.p.take()?;
         if !matches!(
@@ -150,7 +150,7 @@ impl Reader<'_> {
         if !matches!(op, "=" | "+=" | "-=" | "*=" | "/=") {
             return Err(error(line, "unsupported float assignment operator"));
         }
-        let mut next = lhs;
+        let mut next = lhs.clone();
         for i in 0..target_len {
             let dst_lane = if swizzle.is_empty() { i } else { swizzle[i] };
             let (a, b) = (lhs.idx[dst_lane], rhs.component(i));
@@ -217,7 +217,7 @@ impl Reader<'_> {
         // allowing `dot(a, b)` to overlap `rsqrt` latency.
         let mut factors = [None; 2];
         if self.profile == Profile::General && x.len >= 2 {
-            let common_rsqrt = |v: Value, exprs: &[Expr]| -> Option<(Value, usize)> {
+            let common_rsqrt = |v: &Value, exprs: &[Expr]| -> Option<(Value, usize)> {
                 let cands = match *exprs.get(v.idx[0])? {
                     Expr::FMul(a, b) => [a, b],
                     _ => return None,
@@ -226,7 +226,7 @@ impl Reader<'_> {
                     if !matches!(exprs.get(s), Some(Expr::ReciprocalSqrt(_))) {
                         continue;
                     }
-                    let mut stripped = v;
+                    let mut stripped = v.clone();
                     let mut ok = true;
                     for i in 0..v.len {
                         match exprs.get(v.idx[i]) {
@@ -244,11 +244,11 @@ impl Reader<'_> {
                 }
                 None
             };
-            if let Some((sx, s)) = common_rsqrt(x, &self.p.nodes) {
+            if let Some((sx, s)) = common_rsqrt(&x, &self.p.nodes) {
                 x = sx;
                 factors[0] = Some(s);
             }
-            if let Some((sy, s)) = common_rsqrt(y, &self.p.nodes) {
+            if let Some((sy, s)) = common_rsqrt(&y, &self.p.nodes) {
                 y = sy;
                 factors[1] = Some(s);
             }
@@ -476,7 +476,7 @@ impl Reader<'_> {
     }
 
     pub(super) fn unary(&mut self, name: &str, x: Value, line: usize) -> Result<Value> {
-        let mut result = x;
+        let mut result = x.clone();
         if self.profile == Profile::General
             && let Some(known) = self.known_result(name, &x)
         {
@@ -500,7 +500,7 @@ impl Reader<'_> {
                     self.divide(v, magnitude, line)?
                 }));
             }
-            let norm = self.dot(x, x, line)?;
+            let norm = self.dot(x.clone(), x.clone(), line)?;
             let inv = self.p.push(Expr::ReciprocalSqrt(norm), line)?;
             if name == "length" {
                 // sqrt(0) must not turn into 0 * infinity.
@@ -768,7 +768,7 @@ impl Reader<'_> {
             "mix" | "clamp" | "smoothstep" => (3, 3),
             _ => (1, 1),
         };
-        let mut args = [Value::floats(0, 1); 3];
+        let mut args = [const { Value::NONE }; 3];
         let mut arity = 0usize;
         for (i, slot) in args.iter_mut().enumerate().take(max_arity) {
             if i != 0 {
@@ -802,7 +802,7 @@ impl Reader<'_> {
                 | "all"
                 | "not"
         ) {
-            let arg = args[0];
+            let arg = args[0].clone();
             if arg.columns != 1 {
                 return Err(error(line, "expected scalar or vector argument"));
             }
@@ -946,7 +946,7 @@ impl Reader<'_> {
                 | "equal"
                 | "notEqual"
         ) {
-            let (a, b) = (args[0], args[1]);
+            let (a, b) = (args[0].clone(), args[1].clone());
             if a.columns != 1 || b.columns != 1 || a.len != b.len || a.class != b.class || a.len < 2
             {
                 return Err(error(line, "relational builtin expects matching vectors"));
@@ -971,14 +971,13 @@ impl Reader<'_> {
             return Ok(out);
         }
 
-        let mut converted = [Value::floats(0, 1); 3];
+        let mut converted = [const { Value::NONE }; 3];
         let args = if self.converts(name, args) {
-            for (out, &arg) in converted.iter_mut().zip(args) {
-                *out = if arg.class.is_integer() {
-                    self.cast_float(arg, line)?
-                } else {
-                    arg
-                };
+            for (out, arg) in converted.iter_mut().zip(args) {
+                *out = arg.clone();
+                if arg.class.is_integer() {
+                    *out = self.cast_float(arg.clone(), line)?;
+                }
             }
             &converted[..args.len()]
         } else {
@@ -987,16 +986,16 @@ impl Reader<'_> {
 
         // `atan` accepts 1 or 2 arguments.
         if name == "atan" {
-            let a = args[0];
+            let a = args[0].clone();
             if a.columns != 1 || a.class != Class::Float || !(1..=4).contains(&a.len) {
                 return Err(error(line, "expected floating-point scalar or vector"));
             }
             if args.len() == 2 {
-                let b = args[1];
+                let b = args[1].clone();
                 if b.columns != 1 || b.class != Class::Float || b.len != a.len {
                     return Err(error(line, "incompatible atan argument widths"));
                 }
-                let mut out = a;
+                let mut out = a.clone();
                 for i in 0..a.len {
                     out.idx[i] = self.atan2_scalar(a.idx[i], b.idx[i], line)?;
                 }
@@ -1011,16 +1010,16 @@ impl Reader<'_> {
             }
         }
         let arity = args.len();
-        let a = args[0];
-        let b = args.get(1).copied().unwrap_or(Value::floats(0, 1));
-        let c = args.get(2).copied().unwrap_or(Value::floats(0, 1));
+        let a = args[0].clone();
+        let b = args.get(1).cloned().unwrap_or(Value::NONE);
+        let c = args.get(2).cloned().unwrap_or(Value::NONE);
 
         // Every component of the result is that of one of the operands.
         if name == "mix" && c.class == Class::Bool {
             if a.ty() != b.ty() || c.len != a.len {
                 return Err(error(line, "incompatible builtin argument widths"));
             }
-            let mut out = a;
+            let mut out = a.clone();
             for i in 0..a.len {
                 let (cond, yes, no) = (c.idx[i], b.idx[i], a.idx[i]);
                 out.idx[i] = self.p.push(Expr::FSelect { cond, yes, no }, line)?;
@@ -1088,7 +1087,7 @@ impl Reader<'_> {
                     if b.class != class || (b.len != 1 && b.len != a.len) {
                         return Err(error(line, "incompatible integer min/max arguments"));
                     }
-                    let mut out = a;
+                    let mut out = a.clone();
                     for i in 0..out.len {
                         out.idx[i] =
                             self.int_minmax(class, name == "max", a.idx[i], b.component(i), line)?;
@@ -1103,7 +1102,7 @@ impl Reader<'_> {
                     {
                         return Err(error(line, "incompatible integer clamp arguments"));
                     }
-                    let mut out = a;
+                    let mut out = a.clone();
                     for i in 0..out.len {
                         let hi = self.int_minmax(class, true, a.idx[i], b.component(i), line)?;
                         out.idx[i] = self.int_minmax(class, false, hi, c.component(i), line)?;
@@ -1136,7 +1135,7 @@ impl Reader<'_> {
             return Ok(Value::single(self.dot(a, b, line)?));
         }
         if name == "distance" {
-            let mut diff = a;
+            let mut diff = a.clone();
             for i in 0..a.len {
                 diff.idx[i] = self.p.push(Expr::FSub(a.idx[i], b.idx[i]), line)?;
             }
@@ -1154,11 +1153,11 @@ impl Reader<'_> {
             return Ok(out);
         }
         let mut result = if name == "smoothstep" {
-            c
+            c.clone()
         } else if name == "step" {
-            b
+            b.clone()
         } else {
-            a
+            a.clone()
         };
         for i in 0..result.len {
             let (x, y) = (a.component(i), b.component(i));

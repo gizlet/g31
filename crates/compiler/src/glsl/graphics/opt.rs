@@ -2698,7 +2698,7 @@ fn compact_live(
 fn exports(shader: &Shader<'_>) -> Vec<usize> {
     let mut roots = Vec::new();
     roots.extend_from_slice(&shader.main.idx[..shader.main.len]);
-    if let Some(v) = shader.varying {
+    if let Some(v) = &shader.varying {
         roots.extend_from_slice(&v.idx[..v.len]);
     }
     for (_, val) in &shader.extra {
@@ -2707,7 +2707,7 @@ fn exports(shader: &Shader<'_>) -> Vec<usize> {
         }
     }
     for entry in &shader.outputs.entries {
-        if let Some(v) = entry.value {
+        if let Some(v) = &entry.value {
             roots.extend_from_slice(&v.idx[..v.len]);
         }
     }
@@ -2725,7 +2725,7 @@ fn exports(shader: &Shader<'_>) -> Vec<usize> {
         roots.push(c);
     }
     for varying in &shader.general_varyings_out {
-        if let Some(v) = varying.value {
+        if let Some(v) = &varying.value {
             roots.extend_from_slice(&v.idx[..v.len]);
         }
     }
@@ -2969,7 +2969,7 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         outputs: shader.outputs.clone(),
         nodes,
         lines,
-        main: shader.main,
+        main: shader.main.clone(),
         discards: shader.discards.clone(),
         staged_discard: shader.staged_discard,
         staged_tint: shader.staged_tint,
@@ -2987,7 +2987,7 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         point_size: shader.point_size,
         frag_depth: shader.frag_depth,
         sample_point: shader.sample_point,
-        varying: shader.varying,
+        varying: shader.varying.clone(),
         sampler: shader.sampler,
         second_sampler: shader.second_sampler,
         lookups: shader.lookups.clone(),

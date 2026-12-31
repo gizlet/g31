@@ -181,7 +181,7 @@ fn check(vertex: &str, fragment: &str, seeds: u32) -> std::result::Result<Lookup
         let outputs = interp::run(vertex_graph, &inputs.env).values.unwrap();
         let mut rest = &outputs[4..];
         for out in &vertex_graph.general_varyings_out {
-            let Some(value) = out.value else { continue };
+            let Some(value) = &out.value else { continue };
             let (words, behind) = rest.split_at(value.len);
             rest = behind;
             let all = inputs.env.named.entry(leak(out.decl.name)).or_default();

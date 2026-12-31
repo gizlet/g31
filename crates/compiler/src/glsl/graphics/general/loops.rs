@@ -295,7 +295,7 @@ impl<'a> Snapshot<'a> {
         r.general_locals.clone_from(&self.locals);
         r.local_arrays.clone_from(&self.arrays);
         r.discards.truncate(self.discards);
-        *ret = self.ret;
+        *ret = self.ret.clone();
         *iterations = self.iterations;
         r.cf = self.cf;
         r.path_conds.clone_from(&self.path_conds);
@@ -404,7 +404,7 @@ impl<'a> Reader<'a> {
             self.p.expect("=")?;
             let value = self.general_expr(0, depth + 1)?;
             let value = self.coerce_value(value, ty, line)?;
-            self.define_variable(name, value, true, line)?;
+            self.define_variable(name, value.clone(), true, line)?;
             value
         } else {
             self.general_exprs(depth)?
@@ -717,7 +717,7 @@ impl<'a> Reader<'a> {
                 Some(_) => {}
             }
         }
-        let saved = Snapshot::take(self, *ret, *iterations);
+        let saved = Snapshot::take(self, ret.clone(), *iterations);
         let mut failure = error(source.line, TOO_MANY_COPIES);
         for plan in plans {
             let mut kept = false;
@@ -848,7 +848,7 @@ impl<'a> Reader<'a> {
     /// constant math on the variables fold as well.
     fn fold_scalars(&mut self, variables: &[usize], line: usize) -> Result<()> {
         for &i in variables {
-            let value = self.names[i].1;
+            let value = self.names[i].1.clone();
             let node = value.idx[0];
             if matches!(self.p.nodes[node], Expr::Literal(..)) {
                 continue;
@@ -1004,10 +1004,10 @@ impl<'a> Reader<'a> {
     fn written_places(&self, tokens: std::ops::Range<usize>) -> Vec<Place> {
         let written = self.written_in(tokens);
         let mut places = Vec::new();
-        for (i, &(name, value)) in self.names.iter().enumerate() {
+        for (i, (name, value)) in self.names.iter().enumerate() {
             if self.general_locals[i]
-                && written.contains(name)
-                && !self.names[i + 1..].iter().any(|(n, _)| *n == name)
+                && written.contains(*name)
+                && !self.names[i + 1..].iter().any(|(n, _)| n == name)
             {
                 places.extend((0..value.len).map(|lane| Place::Local(i, lane)));
             }
@@ -1095,7 +1095,7 @@ impl<'a> Reader<'a> {
                 .push(Expr::Literal(Type::U32, c.start as u32), line)?,
             None => zero,
         };
-        let before = Snapshot::take(self, *ret, *iterations);
+        let before = Snapshot::take(self, ret.clone(), *iterations);
 
         // From here on, nodes belong to the loop.
         let body_start = self.p.nodes.len();
@@ -1230,12 +1230,12 @@ impl<'a> Reader<'a> {
             broken = self.or_pred(broken, left, line)?;
             returned = Some(self.exit_flag(&mut lanes, zero, left, line)?);
             if !same_option(ret.as_ref(), before.ret.as_ref())
-                && let Some(value) = *ret
+                && let Some(value) = &*ret
             {
                 let first = lanes.len();
                 for (i, &next) in value.idx[..value.len].iter().enumerate() {
                     let ty = self.p.nodes[next].ty();
-                    let init = match before.ret {
+                    let init = match &before.ret {
                         Some(old) => old.idx[i],
                         None => zero,
                     };
@@ -1250,7 +1250,7 @@ impl<'a> Reader<'a> {
                         next,
                     });
                 }
-                result = Some((value, first));
+                result = Some((value.clone(), first));
             }
         }
         let mut killed = None;

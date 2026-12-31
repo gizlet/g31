@@ -60,7 +60,7 @@ impl<'a> Reader<'a> {
         }
         value.class = class;
         if value.len == 1 {
-            value.idx = [value.idx[0]; MAX_LANES];
+            value.idx = Lanes::all(value.idx[0]);
         }
         Ok(value)
     }
@@ -76,7 +76,8 @@ impl<'a> Reader<'a> {
         let args = self.arguments(depth)?;
         let mut out = Value::of(Ty::plain(class, width, 1));
         let mut filled = 0;
-        for &arg in &args {
+        let single = args.len() == 1;
+        for arg in args {
             if filled == width {
                 return Err(error(line, "extra constructor argument"));
             }
@@ -85,8 +86,8 @@ impl<'a> Reader<'a> {
             out.idx[filled..filled + count].copy_from_slice(&arg.idx[..count]);
             filled += count;
         }
-        if filled == 1 && args.len() == 1 {
-            out.idx = [out.idx[0]; MAX_LANES];
+        if filled == 1 && single {
+            out.idx = Lanes::all(out.idx[0]);
         } else if filled != width {
             return Err(error(line, "not enough constructor components"));
         }
@@ -104,10 +105,10 @@ impl<'a> Reader<'a> {
         let mut out = Value::floats(total, columns);
         // From a matrix, take the part that both have. A scalar becomes the
         // diagonal. Everything else comes from the identity matrix.
-        if let [arg] = args[..]
+        if let [arg] = &args[..]
             && (arg.columns > 1 || arg.len == 1)
         {
-            let source = self.convert(arg, Class::Float, line)?;
+            let source = self.convert(arg.clone(), Class::Float, line)?;
             let source_rows = source.len / source.columns;
             let zero = self.p.push(Expr::Literal(Type::F32, 0), line)?;
             let one = if source.columns > 1 {

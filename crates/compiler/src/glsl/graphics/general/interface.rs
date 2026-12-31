@@ -472,12 +472,12 @@ impl<'a> Reader<'a> {
             let mut value = Value::of(element);
             value.idx[..lanes.len()].copy_from_slice(lanes);
             if value.len == 1 {
-                value.idx = [lanes[0]; MAX_LANES];
+                value.idx = Lanes::all(lanes[0]);
             }
             elems.push(value);
         }
         if item.ty.array == 0 {
-            return self.define_variable(item.name, elems[0], false, item.line);
+            return self.define_variable(item.name, elems.remove(0), false, item.line);
         }
         self.local_arrays.push(LocalArray {
             name: item.name,

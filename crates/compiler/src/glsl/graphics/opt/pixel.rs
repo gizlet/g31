@@ -254,8 +254,8 @@ mod tests {
                 _ => panic!("unexpected operand {e:?}"),
             };
         }
-        let [x, y, ..] = shader.outputs.entries[0].value.unwrap().idx;
-        [x, y].map(|id| match shader.nodes[id] {
+        let color = shader.outputs.entries[0].value.as_ref().unwrap();
+        [color.idx[0], color.idx[1]].map(|id| match shader.nodes[id] {
             Expr::IntegerToFloat {
                 input,
                 signed: true,

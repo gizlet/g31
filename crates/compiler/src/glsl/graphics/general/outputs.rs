@@ -144,7 +144,7 @@ impl<'a> Reader<'a> {
         let mut finished = Finished::default();
         for OutputVariable { root, kind } in std::mem::take(&mut self.general_outputs) {
             let values = match root {
-                Root::Name(i) => vec![self.names[i].1],
+                Root::Name(i) => vec![self.names[i].1.clone()],
                 Root::Array(k) => self.local_arrays[k].elems.clone(),
             };
             for (element, value) in values.into_iter().enumerate() {

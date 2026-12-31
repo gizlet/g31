@@ -7,8 +7,9 @@ use places::Subscript;
 /// Part of a block that starts at a position known only at run time.
 #[derive(Clone, Copy)]
 struct Moving {
-    /// Number of the element, already multiplied to units of `stride`.
-    index: Value,
+    /// A node with the number of the element, already multiplied to units of
+    /// `stride`.
+    index: usize,
     /// Words from one unit to the next.
     stride: u32,
     /// Units up to the last element, and one more.
@@ -97,7 +98,7 @@ impl<'a> Reader<'a> {
                         *dst = self.block_word(&place, moving, at, shape.scalar, name.line)?;
                     }
                     if value.len == 1 {
-                        value.idx = [value.idx[0]; MAX_LANES];
+                        value.idx = Lanes::all(value.idx[0]);
                     }
                     return Ok(Some(value));
                 }
@@ -132,8 +133,11 @@ impl<'a> Reader<'a> {
             Subscript::Node(node) => node,
         };
         debug_assert!(self.p.at > at);
-        let mut index = Value::single(node);
-        index.class = Class::Uint;
+        let number = |node| Value {
+            class: Class::Uint,
+            ..Value::single(node)
+        };
+        let index = number(node);
         let stride = stride / 4;
         let (outer, inner) = match *moving {
             None => (None, stride),
@@ -145,11 +149,11 @@ impl<'a> Reader<'a> {
         let mut index = self.scaled(index, stride / unit, line)?;
         if let Some(m) = outer {
             units += (m.count - 1) * (m.stride / unit);
-            let before = self.scaled(m.index, m.stride / unit, line)?;
+            let before = self.scaled(number(m.index), m.stride / unit, line)?;
             index = self.integer_binary("+", before, index, line)?;
         }
         *moving = Some(Moving {
-            index,
+            index: index.idx[0],
             stride: unit,
             count: units + 1,
         });
@@ -189,7 +193,7 @@ impl<'a> Reader<'a> {
         let word = self.p.push(
             Expr::UniformLoad {
                 base_word: GENERAL_UBO_TAG + slice as u16,
-                dynamic_index: moving.map(|m| m.index.idx[0]),
+                dynamic_index: moving.map(|m| m.index),
                 stride_words: moving.map_or(0, |m| m.stride as u8),
                 lane: (at / 4) as u8,
                 array_len: moving.map_or(1, |m| m.count as u16),

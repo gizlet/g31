@@ -544,7 +544,7 @@ impl Reader<'_> {
         if a.len != b.len && b.len != 1 && (a.len != 1 || shift) {
             return Err(error(line, "invalid integer vector dimensions"));
         }
-        let left = a;
+        let left = a.clone();
         a.len = a.len.max(b.len);
         for i in 0..a.len {
             let (x, y) = (left.component(i), b.component(i));
@@ -1041,7 +1041,7 @@ mod tests {
                 let mut shader = compile_general_shader(Stage::Fragment, &src).unwrap();
                 shader.enable_fast_opt();
                 let shader = super::super::opt::optimize(&shader).unwrap();
-                let roots = shader.outputs.entries[0].value.unwrap().idx;
+                let roots = &shader.outputs.entries[0].value.as_ref().unwrap().idx;
                 for a in [
                     i32::MIN,
                     i32::MIN + 1,

@@ -47,7 +47,9 @@ pub(super) fn detect(
     if vertex.main.len != 4 {
         return None;
     }
-    let [x, y, _, w, ..] = vertex.main.idx;
+    let [x, y, _, w, ..] = vertex.main.idx[..] else {
+        return None;
+    };
     let factor = |id| match nodes[id] {
         Expr::FMul(a, b) if a == w => Some(b),
         Expr::FMul(a, b) if b == w => Some(a),

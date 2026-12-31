@@ -453,7 +453,7 @@ impl Shader<'_> {
         let mut result = [false; MAX_NODES];
         // Validate the result graph separately. Coordinates may depend
         // on UV and numeric uniforms, never another texture result.
-        for val in self.outputs.values().chain([self.main]) {
+        for val in self.outputs.values().chain([&self.main]) {
             for &i in &val.idx[..val.len] {
                 result[i] = true
             }

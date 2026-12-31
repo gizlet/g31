@@ -86,7 +86,7 @@ impl<'a> Shader<'a> {
         };
         // It is not an output of the program.
         color.name = None;
-        let Some(mut sum) = color.value else {
+        let Some(mut sum) = color.value.take() else {
             return;
         };
         for varying in varyings.iter().filter(|v| v.value.is_some()) {

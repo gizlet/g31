@@ -298,7 +298,7 @@ impl<'a> Reader<'a> {
             *dst = elems[at / lanes].idx[at % lanes];
         }
         if part.len == 1 {
-            part.idx = [part.idx[0]; MAX_LANES];
+            part.idx = Lanes::all(part.idx[0]);
         }
         part
     }
@@ -313,7 +313,7 @@ impl<'a> Reader<'a> {
             let element = &mut elems[at / lanes];
             if lanes == 1 {
                 // The scalar of a variable is repeated.
-                element.idx = [src; MAX_LANES];
+                element.idx = Lanes::all(src);
             } else {
                 element.idx[at % lanes] = src;
             }
@@ -357,7 +357,7 @@ impl<'a> Reader<'a> {
                     true => self.load(reference, line)?,
                     false => self.undefined_value(target.ty),
                 };
-                let new = update(self, old)?;
+                let new = update(self, old.clone())?;
                 self.store_changes(reference, &old, &new, line)?;
                 return Ok(Some(new));
             }
@@ -366,10 +366,10 @@ impl<'a> Reader<'a> {
         let mut only = None;
         for &(cond, first) in &target.parts {
             let old = self.part(root, target, first);
-            let new = update(self, old)?;
+            let new = update(self, old.clone())?;
             let active = self.cf.active;
             self.cf.active = self.and_pred(active, cond, line)?;
-            let kept = self.predicate_value(old, new, line);
+            let kept = self.predicate_value(old, new.clone(), line);
             self.cf.active = active;
             self.set_part(root, target, first, kept?);
             only = (target.parts.len() == 1).then_some(new);
@@ -395,12 +395,12 @@ impl<'a> Reader<'a> {
                 if operator != "=" {
                     return Err(error(line, "unsupported operator for this type"));
                 }
-                return r.coerce_value(value, old.ty(), line);
+                return r.coerce_value(value.clone(), old.ty(), line);
             }
-            let now = swizzle.map_or(old, |s| s.of(&old));
+            let now = swizzle.map_or(old.clone(), |s| s.of(&old));
             let new = match operator.strip_suffix('=') {
-                Some("") | None => value,
-                Some(operator) => r.general_arith(operator, now, value, line)?,
+                Some("") | None => value.clone(),
+                Some(operator) => r.general_arith(operator, now.clone(), value.clone(), line)?,
             };
             let new = r.coerce_value(new, now.ty(), line)?;
             let Some(swizzle) = swizzle else {
@@ -448,7 +448,7 @@ impl<'a> Reader<'a> {
             return Ok(Some(Value::floats(0, 1)));
         }
         let value = self.general_expr(0, depth + 1)?;
-        let new = self.operate(&target, operator.text, value, line)?;
+        let new = self.operate(&target, operator.text, value.clone(), line)?;
         Ok(Some(match (new, target.swizzle) {
             (Some(new), Some(swizzle)) => swizzle.of(&new),
             (Some(new), None) => new,
@@ -636,7 +636,7 @@ impl<'a> Reader<'a> {
                         width: ty.width,
                         line,
                     },
-                    value,
+                    value.clone(),
                 )?;
                 self.general_locals[self.names.len() - 1] = !constant;
                 if constant && value.len == 1 && value.class.is_integer() {

@@ -159,7 +159,7 @@ impl FeedbackProgram {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 #[allow(clippy::large_enum_variant)]
 enum Source {
     Vector(Value),
@@ -187,13 +187,17 @@ fn capture(v: &Shader<'_>, name: &str) -> Result<(Source, u8, u8)> {
         if v.main.len != 4 {
             return Err(error(1, "unassigned gl_Position"));
         }
-        return Ok((Source::Vector(v.main), 4, 1));
+        return Ok((Source::Vector(v.main.clone()), 4, 1));
     }
     if let Some(d) = v.output.filter(|d| d.name == name) {
         let source = if v.color.is_some() {
             Source::Attribute(1)
         } else {
-            Source::Vector(v.varying.ok_or(error(d.line, "unassigned vertex output"))?)
+            Source::Vector(
+                v.varying
+                    .clone()
+                    .ok_or(error(d.line, "unassigned vertex output"))?,
+            )
         };
         return Ok((source, d.width as u8, 1));
     }
@@ -202,7 +206,11 @@ fn capture(v: &Shader<'_>, name: &str) -> Result<(Source, u8, u8)> {
     }
     if let Some((decl, value)) = v.extra.iter().find(|(d, _)| d.name == name) {
         return Ok((
-            Source::Vector(value.ok_or(error(decl.line, "unassigned vertex output"))?),
+            Source::Vector(
+                value
+                    .clone()
+                    .ok_or(error(decl.line, "unassigned vertex output"))?,
+            ),
             decl.width as u8,
             1,
         ));
@@ -332,7 +340,7 @@ pub(super) fn unbound(
                 buffer: buffer as u8,
                 offset,
             });
-            let part = match source {
+            let part = match &source {
                 Source::Vector(v) => {
                     let mut part = Value::floats(width as usize, 1);
                     for lane in 0..part.len {
@@ -341,7 +349,7 @@ pub(super) fn unbound(
                     }
                     Source::Vector(part)
                 }
-                other => other,
+                other => other.clone(),
             };
             sources.push(part);
         }

@@ -67,6 +67,7 @@ impl Packed {
             }
             let value = output
                 .value
+                .clone()
                 .ok_or(error(decl.line, "vertex varying was never assigned"))?;
             let flat = decl.interpolation == Interpolation::Flat;
             passed.push(Passed {

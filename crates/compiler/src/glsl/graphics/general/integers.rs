@@ -57,23 +57,21 @@ impl<'a> Reader<'a> {
         if args.iter().any(|v| v.columns != 1 || v.array > 0) {
             return Err(wrong);
         }
-        let a = args[0];
-        let numbers = |v: Value, class: Class| v.class == class && v.len == a.len;
-        let scalar = |v: Value| v.class == Class::Sint && v.len == 1;
+        let a = args[0].clone();
+        let numbers = |v: &Value, class: Class| v.class == class && v.len == a.len;
+        let scalar = |v: &Value| v.class == Class::Sint && v.len == 1;
         let fits = match name {
-            "bitfieldExtract" => a.class.is_integer() && args[1..].iter().all(|&v| scalar(v)),
+            "bitfieldExtract" => a.class.is_integer() && args[1..].iter().all(scalar),
             "bitfieldInsert" => {
-                a.class.is_integer()
-                    && numbers(args[1], a.class)
-                    && args[2..].iter().all(|&v| scalar(v))
+                a.class.is_integer() && numbers(&args[1], a.class) && args[2..].iter().all(scalar)
             }
             "bitfieldReverse" | "bitCount" | "findLSB" | "findMSB" => a.class.is_integer(),
             "packUnorm4x8" | "packSnorm4x8" => a.class == Class::Float && a.len == 4,
             "unpackUnorm4x8" | "unpackSnorm4x8" => a.class == Class::Uint && a.len == 1,
             "frexp" => a.class == Class::Float,
-            "ldexp" => a.class == Class::Float && numbers(args[1], Class::Sint),
-            "imulExtended" => args.iter().all(|&v| numbers(v, Class::Sint)),
-            _ => args.iter().all(|&v| numbers(v, Class::Uint)),
+            "ldexp" => a.class == Class::Float && numbers(&args[1], Class::Sint),
+            "imulExtended" => args.iter().all(|v| numbers(v, Class::Sint)),
+            _ => args.iter().all(|v| numbers(v, Class::Uint)),
         };
         if !fits {
             return Err(wrong);
@@ -112,7 +110,7 @@ impl<'a> Reader<'a> {
             "umulExtended" | "imulExtended" => (a.class, Some(a.class)),
             _ => (a.class, None),
         };
-        let of = |class| Value { class, ..a };
+        let of = |class| Value { class, ..a.clone() };
         let mut value = of(first);
         let mut other = of(further.unwrap_or(first));
         for i in 0..a.len {
@@ -152,8 +150,8 @@ impl<'a> Reader<'a> {
             };
         }
         if a.len == 1 {
-            value.idx = [value.idx[0]; MAX_LANES];
-            other.idx = [other.idx[0]; MAX_LANES];
+            value.idx = Lanes::all(value.idx[0]);
+            other.idx = Lanes::all(other.idx[0]);
         }
         Ok(match name {
             // Without a value. The high half comes first.

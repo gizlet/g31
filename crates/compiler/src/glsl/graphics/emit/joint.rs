@@ -288,7 +288,14 @@ impl Emitter<'_> {
 
         // Position VS: compute only gl_Position; never touch r56..r59 (r58..r59 hold pos addr).
         let pos_ok = self
-            .schedule_inner(s.main, map.as_deref(), None, true, &[], Some(&[48, 52, 8]))
+            .schedule_inner(
+                s.main.clone(),
+                map.as_deref(),
+                None,
+                true,
+                &[],
+                Some(&[48, 52, 8]),
+            )
             .is_ok();
         let mut pos_ops = std::mem::take(&mut self.instructions);
         if !pos_ok {
@@ -365,7 +372,7 @@ impl Emitter<'_> {
             let map = representatives(&s.nodes);
             let embedded = s.stage == Stage::Fragment;
             if self
-                .schedule_with_aliases(value, map.as_deref(), None, embedded, &[])
+                .schedule_with_aliases(value.clone(), map.as_deref(), None, embedded, &[])
                 .is_ok()
             {
                 return Ok(());
@@ -374,7 +381,7 @@ impl Emitter<'_> {
             self.slots.truncate(words);
         }
         let start = self.instructions.len();
-        self.pack_baseline(value)?;
+        self.pack_baseline(value.clone())?;
         let s = self.shader;
         if s.stage != Stage::Fragment
             || !s.fragment_alu.const_fold
@@ -398,7 +405,7 @@ impl Emitter<'_> {
         let mut old = std::mem::replace(&mut self.instructions, candidate);
         let words = self.slots.len();
         if self
-            .schedule(value, map.as_deref(), Some(&cuts), true)
+            .schedule(value.clone(), map.as_deref(), Some(&cuts), true)
             .is_err()
             || self.slots.len() != words
             || self.instructions.len()
@@ -449,13 +456,15 @@ impl Emitter<'_> {
             {
                 // Keep the baseline's error boundary. Different literal
                 // pairings can also undo forwarding, so require a net win.
-                let baseline = self.schedule(value, map.as_deref(), None, false).is_ok();
+                let baseline = self
+                    .schedule(value.clone(), map.as_deref(), None, false)
+                    .is_ok();
                 let limit = self.instructions.len();
                 self.instructions.truncate(start);
                 self.slots.truncate(words);
                 if baseline
                     && self
-                        .schedule(value, map.as_deref(), Some(&cuts), false)
+                        .schedule(value.clone(), map.as_deref(), Some(&cuts), false)
                         .is_ok()
                     && self.instructions.len() < limit
                 {
@@ -465,7 +474,10 @@ impl Emitter<'_> {
                 self.slots.truncate(words);
             }
             if let Some(map) = map {
-                if self.schedule(value, Some(&map), None, false).is_ok() {
+                if self
+                    .schedule(value.clone(), Some(&map), None, false)
+                    .is_ok()
+                {
                     return Ok(());
                 }
                 self.instructions.truncate(start);

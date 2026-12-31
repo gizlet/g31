@@ -84,14 +84,14 @@ impl<'a> Reader<'a> {
         let (mut args, targets) = self.call_arguments(inputs, outputs, depth, line)?;
         if !name.text.starts_with("unpack") && self.converts(name.text, &args) {
             for arg in args.iter_mut().filter(|a| a.class.is_integer()) {
-                *arg = self.cast_float(*arg, line)?;
+                *arg = self.cast_float(arg.clone(), line)?;
             }
         }
         let value = self.combined(name.text, &args, line)?;
         if let [target] = &targets[..] {
             // `modf` returns the fraction and stores the rest.
-            let mut fraction = args[0];
-            for (dst, whole) in fraction.idx.iter_mut().zip(value.idx).take(value.len) {
+            let mut fraction = args[0].clone();
+            for (dst, &whole) in fraction.idx.iter_mut().zip(&value.idx).take(value.len) {
                 *dst = self.p.push(Expr::FSub(*dst, whole), line)?;
             }
             self.store(target, value, line)?;
@@ -102,11 +102,11 @@ impl<'a> Reader<'a> {
 
     fn combined(&mut self, name: &str, args: &[Value], line: usize) -> Result<Value> {
         let wrong = error(line, "wrong argument type of a builtin function");
-        let a = args[0];
+        let a = args[0].clone();
         if a.struct_id.is_some() || a.array > 0 {
             return Err(wrong);
         }
-        let vector = |v: Value| v.class == Class::Float && v.columns == 1 && v.array == 0;
+        let vector = |v: &Value| v.class == Class::Float && v.columns == 1 && v.array == 0;
         match name {
             "transpose" | "determinant" | "inverse" | "matrixCompMult" => {
                 if a.columns == 1 {
@@ -115,11 +115,11 @@ impl<'a> Reader<'a> {
                 return match name {
                     "transpose" => Ok(transposed(a)),
                     "matrixCompMult" => {
-                        let b = args[1];
+                        let b = args[1].clone();
                         if b.ty() != a.ty() {
                             return Err(wrong);
                         }
-                        let mut out = a;
+                        let mut out = a.clone();
                         for i in 0..a.len {
                             out.idx[i] = self.p.push(Expr::FMul(a.idx[i], b.idx[i]), line)?;
                         }
@@ -131,8 +131,8 @@ impl<'a> Reader<'a> {
                 };
             }
             "outerProduct" => {
-                let b = args[1];
-                if !vector(a) || !vector(b) {
+                let b = args[1].clone();
+                if !vector(&a) || !vector(&b) {
                     return Err(wrong);
                 }
                 let mut out = Value::floats(a.len * b.len, b.len);
@@ -160,7 +160,7 @@ impl<'a> Reader<'a> {
             }
             _ => {}
         }
-        if args.iter().any(|&v| !vector(v)) {
+        if !args.iter().all(vector) {
             return Err(wrong);
         }
         match name {
@@ -188,26 +188,26 @@ impl<'a> Reader<'a> {
                 Ok(out)
             }
             "reflect" | "faceforward" | "refract" => {
-                let b = args[1];
+                let b = args[1].clone();
                 if b.len != a.len {
                     return Err(wrong);
                 }
                 match name {
                     "reflect" => {
                         // I - 2 dot(N, I) N
-                        let dot = self.dot(b, a, line)?;
+                        let dot = self.dot(b.clone(), a.clone(), line)?;
                         let twice = self.p.push(Expr::FAdd(dot, dot), line)?;
                         self.along(a, b, twice, line)
                     }
                     "faceforward" => {
-                        let c = args[2];
+                        let c = args[2].clone();
                         if c.len != a.len {
                             return Err(wrong);
                         }
                         let dot = self.dot(c, b, line)?;
                         let zero = self.number(0.0, line)?;
                         let keeps = self.p.push(Expr::FCompare(FloatCmp::Gt, zero, dot), line)?;
-                        let mut out = a;
+                        let mut out = a.clone();
                         for v in &mut out.idx[..a.len] {
                             let other = self.p.push(Expr::FSub(zero, *v), line)?;
                             *v = self.p.push(
@@ -221,16 +221,16 @@ impl<'a> Reader<'a> {
                         }
                         Ok(out)
                     }
-                    _ => self.refract(a, b, args[2], line),
+                    _ => self.refract(a, b, args[2].clone(), line),
                 }
             }
             _ => {
-                let mut out = a;
+                let mut out = a.clone();
                 for v in &mut out.idx[..a.len] {
                     *v = self.combined_scalar(name, *v, line)?;
                 }
                 if out.len == 1 {
-                    out.idx = [out.idx[0]; MAX_LANES];
+                    out.idx = Lanes::all(out.idx[0]);
                 }
                 if matches!(name, "isnan" | "isinf") {
                     out.class = Class::Bool;
@@ -254,7 +254,7 @@ impl<'a> Reader<'a> {
             }
             "tan" => {
                 let x = Value::single(x);
-                let sin = self.unary("sin", x, line)?.idx[0];
+                let sin = self.unary("sin", x.clone(), line)?.idx[0];
                 let cos = self.unary("cos", x, line)?.idx[0];
                 let inverse = self.p.push(Expr::Reciprocal(cos), line)?;
                 self.p.push(Expr::FMul(sin, inverse), line)
@@ -368,7 +368,7 @@ impl<'a> Reader<'a> {
 
     /// `a - factor * b`
     fn along(&mut self, a: Value, b: Value, factor: usize, line: usize) -> Result<Value> {
-        let mut out = a;
+        let mut out = a.clone();
         for i in 0..a.len {
             out.idx[i] = self.p.push(Expr::FNma(factor, b.idx[i], a.idx[i]), line)?;
         }
@@ -382,7 +382,7 @@ impl<'a> Reader<'a> {
         let eta = eta.idx[0];
         let one = self.number(1.0, line)?;
         let zero = self.number(0.0, line)?;
-        let dot = self.dot(n, i, line)?;
+        let dot = self.dot(n.clone(), i.clone(), line)?;
         // k = 1 - eta * eta * (1 - dot * dot)
         let rest = self.p.push(Expr::FNma(dot, dot, one), line)?;
         let square = self.p.push(Expr::FMul(eta, eta), line)?;
@@ -390,7 +390,7 @@ impl<'a> Reader<'a> {
         let inside = self.p.push(Expr::FCompare(FloatCmp::Gt, zero, k), line)?;
         let root = self.root(k, line)?;
         let factor = self.p.push(Expr::Fma(eta, dot, root), line)?;
-        let mut scaled = i;
+        let mut scaled = i.clone();
         for v in &mut scaled.idx[..i.len] {
             *v = self.p.push(Expr::FMul(eta, *v), line)?;
         }
@@ -443,7 +443,7 @@ impl<'a> Reader<'a> {
     fn inverse(&mut self, m: Value, line: usize) -> Result<Value> {
         let n = m.columns;
         let without = |k: usize| (0..n).filter(|&i| i != k).collect::<Vec<_>>();
-        let mut out = m;
+        let mut out = m.clone();
         let zero = self.number(0.0, line)?;
         for c in 0..n {
             for r in 0..n {
@@ -641,7 +641,7 @@ impl<'a> Reader<'a> {
 
 fn transposed(m: Value) -> Value {
     let rows = m.len / m.columns;
-    let mut out = m;
+    let mut out = m.clone();
     out.columns = rows;
     for c in 0..m.columns {
         for r in 0..rows {

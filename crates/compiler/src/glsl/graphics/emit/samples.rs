@@ -220,7 +220,7 @@ impl Emitter<'_> {
             return Ok(false);
         }
         let Some(root) = colors.primary[0]
-            .and_then(|id| s.outputs.entries[id].value)
+            .and_then(|id| s.outputs.entries[id].value.clone())
             .filter(|v| v.len == 4 && colors.mask() == 1 && colors.secondary.is_none())
         else {
             return Ok(false);
@@ -473,7 +473,7 @@ impl Emitter<'_> {
     fn sample_phases(&mut self, colors: Slots, keep_uv: bool) -> Result<()> {
         let s = self.shader;
         let root = colors.primary[0]
-            .and_then(|id| s.outputs.entries[id].value)
+            .and_then(|id| s.outputs.entries[id].value.clone())
             .filter(|v| v.len == 4 && colors.mask() == 1 && colors.secondary.is_none())
             .ok_or(error(
                 1,
