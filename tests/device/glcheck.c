@@ -78,6 +78,11 @@
     X(glGetMultisamplefv, GETMULTISAMPLEFV) X(glGetTexLevelParameteriv, GETTEXLEVELPARAMETERIV) \
     X(glRenderbufferStorageMultisample, RENDERBUFFERSTORAGEMULTISAMPLE) X(glSampleMaski, SAMPLEMASKI) \
     X(glTexStorage2DMultisample, TEXSTORAGE2DMULTISAMPLE) \
+    X(glBeginTransformFeedback, BEGINTRANSFORMFEEDBACK) X(glBindAttribLocation, BINDATTRIBLOCATION) X(glBindTransformFeedback, BINDTRANSFORMFEEDBACK) \
+    X(glDeleteTransformFeedbacks, DELETETRANSFORMFEEDBACKS) X(glEndTransformFeedback, ENDTRANSFORMFEEDBACK) \
+    X(glGenTransformFeedbacks, GENTRANSFORMFEEDBACKS) X(glGetTransformFeedbackVarying, GETTRANSFORMFEEDBACKVARYING) \
+    X(glPauseTransformFeedback, PAUSETRANSFORMFEEDBACK) X(glResumeTransformFeedback, RESUMETRANSFORMFEEDBACK) \
+    X(glTransformFeedbackVaryings, TRANSFORMFEEDBACKVARYINGS) \
     X(glTexImage3D, TEXIMAGE3D) X(glTexStorage3D, TEXSTORAGE3D) X(glTexSubImage3D, TEXSUBIMAGE3D)
 #define DECLARE_EGL(name, NAME) static PFNEGL##NAME##PROC name;
 #define DECLARE_GL(name, NAME) static PFNGL##NAME##PROC name;
@@ -5800,6 +5805,350 @@ static void bit_function(int k) { // in the pixels of a square, or in the vertic
     }
 }
 
+// ------------------------------------------- vertices that go to a buffer
+
+// The number k of the words that a vertex writes is a float or an integer, as
+// the letter k of `words` says. Both are other ones for each vertex and instance.
+static const struct capture {
+    const char *name, *declarations, *body, *words, *names[4];
+} captures[] = {
+    {"floats", "out float a; out vec2 b; out vec3 c; out vec4 d;",
+     "a = f(0); b = vec2(f(1), f(2)); c = vec3(f(3), f(4), f(5)); d = vec4(f(6), f(7), f(8), f(9));", "ffffffffff", {"a", "b", "c", "d"}},
+    {"integers", "flat out int a; flat out uvec2 b; flat out ivec3 c; flat out uvec4 d;",
+     "a = int(w(0)); b = uvec2(w(1), w(2)); c = ivec3(w(3), w(4), w(5)); d = uvec4(w(6), w(7), w(8), w(9));", "wwwwwwwwww", {"a", "b", "c", "d"}},
+    {"order", "out float a; out vec2 b; out vec3 c;", "a = f(5); b = vec2(f(3), f(4)); c = vec3(f(0), f(1), f(2));", "ffffff", {"c", "b", "a"}},
+    {"position", "out vec2 a;", "gl_Position = vec4(f(0), f(1), f(2), f(3)); gl_PointSize = f(4); a = vec2(f(5), f(6));", "fffffff", {"gl_Position", "gl_PointSize", "a"}},
+    {"matrix", "out mat3 m; out vec2 r[3];",
+     "for (int k = 0; k < 3; k++) { m[k] = vec3(f(3 * k), f(3 * k + 1), f(3 * k + 2)); r[k] = vec2(f(9 + 2 * k), f(10 + 2 * k)); }", "fffffffffffffff", {"m", "r"}},
+    {"element", "out vec4 r[3]; out float s[4];",
+     "for (int k = 0; k < 3; k++) r[k] = vec4(k == 1 ? f(0) : 0.0, f(1), f(2), f(3)); for (int k = 0; k < 4; k++) s[k] = f(k + 1);", "fffff", {"r[1]", "s[3]"}},
+    {"structure", "struct S { vec4 a; vec2 b; }; out S s;", "s.a = vec4(f(0), f(1), f(2), f(3)); s.b = vec2(f(4), f(5));", "ffffff", {"s.a", "s.b"}},
+    {"uniforms", "out vec4 a; uniform vec4 many[80]; layout(std140) uniform Numbers { vec4 block[64]; };",
+     "a = many[n % 80] - block[n % 64] + vec4(f(0), f(1), f(2), f(3));", "ffff", {"a"}},
+    {"texture", "out vec4 a; uniform sampler2D t;", "a = round(texelFetch(t, ivec2(n % 64, 3), 0) * 255.0) - float(n % 64) + vec4(f(0), f(1), f(2), f(3));", "ffff", {"a"}},
+    {"attributes", "in vec4 p0; in vec4 p1; in uvec2 p2; in vec3 p3; in float p4; out vec4 a; flat out uvec2 b; out vec4 c;",
+     "a = vec4(p0.x + f(0), p1.w * 255.0 + f(1), f(2), f(3)); b = p2 ^ uvec2(w(4), w(5)); c = vec4(p3 + vec3(f(6), f(7), f(8)), p4 + f(9));", "ffffwwffff", {"a", "b", "c"}},
+    {"unread", "out vec4 seen; out vec4 a;", "seen = vec4(1.0); a = vec4(f(0), f(1), f(2), f(3));", "ffff", {"a"}},
+    {"branches", "out vec4 a;", "a = vec4(0.0); for (int k = 0; k < 4; k++) { if (n % 3 == 1 && k == 2) { a[k] = f(2); continue; } a[k] = f(k); }", "ffff", {"a"}},
+};
+enum { CAPTURES = sizeof captures / sizeof *captures, CAP_FLOATS = 0, CAP_INTEGERS = 1, CAP_TEXTURE = 8, CAP_ATTRIBUTES = 9 };
+enum { CAP_JOINT, CAP_APART, CAP_LINES, CAP_TRIANGLES, CAP_INSTANCES, CAP_FIRST, CAP_RANGE, CAP_FULL, CAP_PAUSED, CAP_TWICE, CAP_OBJECTS, CAP_VISIBLE, CAP_LARGE, CAP_WAYS };
+static const char *const capture_ways[] = {"", "apart", "lines", "triangles", "instances", "first", "range", "full", "paused", "twice", "objects", "visible", "large"};
+#define CAPTURE_NUMBERS "float f(int k) { return float(gl_VertexID * 16 + k + gl_InstanceID * 4096) + 0.25; }\n" \
+    "uint w(int k) { return 0x7f800001u + uint(gl_VertexID * 16 + k + gl_InstanceID * 4096) * 8191u; }\n"
+static uint32_t captured_word(char type, int vertex, int instance, int k) {
+    uint32_t number = (uint32_t)(vertex * 16 + k + instance * 4096);
+    float f = (float)number + 0.25f;
+    if (type == 'w') return 0x7f800001 + number * 8191;
+    memcpy(&number, &f, 4);
+    return number;
+}
+
+static GLuint capture_program(const char *vs, const char *fs, const char *const *names, int count, GLenum mode) {
+    GLuint p = glCreateProgram();
+    const char *src[2] = {vs, fs};
+    for (int i = 0; i < 2; i++) {
+        GLuint s = glCreateShader(i ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
+        glShaderSource(s, 1, &src[i], 0);
+        glCompileShader(s);
+        GLint ok;
+        glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+        char log[200] = "";
+        if (!ok) glGetShaderInfoLog(s, sizeof log, 0, log), fail("shader rejected: %s", log);
+        glAttachShader(p, s);
+    }
+    for (int i = 0; i < 8; i++) glBindAttribLocation(p, i, (const char *[]){"p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"}[i]);
+    glTransformFeedbackVaryings(p, count, names, mode);
+    no_error("glTransformFeedbackVaryings");
+    glLinkProgram(p);
+    GLint ok;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) fail("program does not link, GL error 0x%x", glGetError());
+    return p;
+}
+
+enum { CAP_BUFFERS = 4, CAP_GUARD = 0x5a5a5a5a };
+static void capture_buffer(GLuint buffer, size_t bytes) {
+    uint32_t *fill = malloc(bytes);
+    for (size_t i = 0; i < bytes / 4; i++) fill[i] = CAP_GUARD;
+    glBindBuffer(GL_ARRAY_BUFFER, buffer);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, fill, GL_DYNAMIC_COPY);
+    free(fill);
+}
+
+static void capture(int which) {
+    static struct target t;
+    int kind = which < CAPTURES ? which : which < CAPTURES + CAP_WAYS ? CAP_FLOATS : CAP_INTEGERS;
+    int way = which < CAPTURES ? CAP_JOINT : (which - CAPTURES) % CAP_WAYS;
+    const struct capture *c = &captures[kind];
+    int names = 0, per[CAP_BUFFERS] = {0}, words = (int)strlen(c->words);
+    while (names < 4 && c->names[names]) names++;
+    char vs[2500];
+    const char *fs = "#version 300 es\nprecision highp float;\nout vec4 o;\nvoid main() { o = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+    int seen = strstr(c->declarations, " seen;") != 0, visible = way == CAP_VISIBLE;
+    if (seen) fs = "#version 300 es\nprecision highp float;\nin vec4 seen;\nout vec4 o;\nvoid main() { o = seen; }\n";
+    snprintf(vs, sizeof vs, "#version 300 es\n%s\n" CAPTURE_NUMBERS "void main() { int n = gl_VertexID; gl_Position = %s; gl_PointSize = 1.0;\n%s }\n", c->declarations,
+             visible ? "vec4((vec2(n & 63, n >> 6) + 0.5) / 32.0 - 1.0, 0.0, 1.0)" : "vec4(0.0)", c->body);
+    GLuint p = capture_program(vs, fs, c->names, names, way == CAP_APART ? GL_SEPARATE_ATTRIBS : GL_INTERLEAVED_ATTRIBS);
+    GLenum mode = way == CAP_LINES ? GL_LINES : way == CAP_TRIANGLES || way == CAP_FULL ? GL_TRIANGLES : GL_POINTS;
+    int vertices = way == CAP_LARGE ? 200000 : visible ? W * H : 300, instances = way == CAP_INSTANCES ? 5 : 1, first = way == CAP_FIRST ? 77 : 0;
+    int all = vertices * instances, buffers = way == CAP_APART ? names : 1, corners = mode == GL_LINES ? 2 : mode == GL_TRIANGLES ? 3 : 1;
+    if (way == CAP_APART) for (int i = 0; i < names; i++) per[i] = i + 1; // floats and integers have a, b, c, d
+    else per[0] = words;
+    size_t before = way == CAP_RANGE ? 256 : 0, room[CAP_BUFFERS];
+    // With `full`, there is room for some of the triangles only. ES without
+    // geometry shaders does not draw then.
+    int fit = way == CAP_FULL ? 100 : all, whole = way == CAP_FULL ? 0 : all;
+    GLuint b[CAP_BUFFERS], query, objects[2] = {0, 0};
+    glGenBuffers(CAP_BUFFERS, b);
+    glGenQueries(1, &query);
+    if (way == CAP_OBJECTS) glGenTransformFeedbacks(2, objects), glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, objects[0]);
+    for (int i = 0; i < buffers; i++) {
+        room[i] = (size_t)fit * per[i] * 4;
+        capture_buffer(b[i], before + room[i] + 64);
+        glBindBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, i, b[i], (GLintptr)before, (GLsizeiptr)room[i]);
+    }
+    no_error("binding the buffers");
+    glUseProgram(p);
+    // Inputs that take part in the numbers without changing them.
+    GLint many = glGetUniformLocation(p, "many");
+    if (many >= 0) {
+        float v[80][4];
+        for (int i = 0; i < 80; i++) for (int k = 0; k < 4; k++) v[i][k] = 3;
+        glUniform4fv(many, 80, v[0]);
+        GLuint block;
+        glGenBuffers(1, &block);
+        glBindBufferBase(GL_UNIFORM_BUFFER, 0, block);
+        glBufferData(GL_UNIFORM_BUFFER, 64 * 16, v, GL_STATIC_DRAW);
+        glUniformBlockBinding(p, glGetUniformBlockIndex(p, "Numbers"), 0);
+    }
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    if (kind == CAP_TEXTURE) {
+        static unsigned char texels[64][64][4];
+        for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) memset(texels[y][x], x, 4);
+        GLuint tex;
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    }
+    glDisableVertexAttribArray(0);
+    if (kind == CAP_ATTRIBUTES) {
+        static struct { float a; unsigned char b[4]; unsigned short c[2]; float d[3]; } in[300]; // zeros
+        GLuint buffer;
+        glGenBuffers(1, &buffer);
+        glBindBuffer(GL_ARRAY_BUFFER, buffer);
+        glBufferData(GL_ARRAY_BUFFER, sizeof in, in, GL_STATIC_DRAW);
+        for (int i = 0; i < 4; i++) glEnableVertexAttribArray(i);
+        glVertexAttribPointer(0, 1, GL_FLOAT, 0, sizeof *in, 0);
+        glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, 1, sizeof *in, (void *)4);
+        glVertexAttribIPointer(2, 2, GL_UNSIGNED_SHORT, sizeof *in, (void *)8);
+        glVertexAttribPointer(3, 3, GL_FLOAT, 0, sizeof *in, (void *)12);
+        glVertexAttrib4f(4, 0, 0, 0, 1);
+    }
+    if (!visible) glEnable(GL_RASTERIZER_DISCARD);
+    glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, query);
+    glBeginTransformFeedback(mode);
+    no_error("glBeginTransformFeedback");
+    if (way == CAP_INSTANCES) {
+        glDrawArraysInstanced(mode, first, vertices, instances);
+    } else if (way == CAP_PAUSED) {
+        glDrawArrays(mode, 0, 100);
+        glPauseTransformFeedback();
+        glDrawArrays(mode, 0, 50);
+        glResumeTransformFeedback();
+        glDrawArrays(mode, 100, 200);
+    } else if (way == CAP_TWICE) {
+        glDrawArrays(mode, 0, 100);
+        glDrawArrays(mode, 100, 200);
+    } else if (way == CAP_OBJECTS) { // another one in between, which has a buffer of its own
+        glDrawArrays(mode, 0, 100);
+        glPauseTransformFeedback();
+        glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, objects[1]);
+        capture_buffer(b[1], 100 * words * 4);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, b[1]);
+        glBeginTransformFeedback(mode);
+        glDrawArrays(mode, 200, 100);
+        glEndTransformFeedback();
+        glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, objects[0]);
+        glResumeTransformFeedback();
+        glDrawArrays(mode, 100, 200);
+    } else {
+        glDrawArrays(mode, first, vertices);
+    }
+    if (way != CAP_FULL) no_error("drawing");
+    else if (glGetError() != GL_INVALID_OPERATION) fail("no error for buffers without enough room");
+    glEndTransformFeedback();
+    glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+    if (!visible) glDisable(GL_RASTERIZER_DISCARD);
+    no_error("glEndTransformFeedback");
+    GLuint written = 0;
+    glGetQueryObjectuiv(query, GL_QUERY_RESULT, &written);
+    int counted = whole / corners + (way == CAP_OBJECTS ? 100 : 0);
+    if ((int)written != counted) fail("%u primitives were counted instead of %d", written, counted);
+    if (way == CAP_OBJECTS) glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, 0);
+    for (int i = 0, k = 0; i < buffers && !failures; k += per[i++]) {
+        size_t bytes = before + room[i] + 64;
+        glBindBuffer(GL_COPY_READ_BUFFER, b[i]);
+        const uint32_t *got = glMapBufferRange(GL_COPY_READ_BUFFER, 0, (GLsizeiptr)bytes, GL_MAP_READ_BIT);
+        if (!got) { fail("no mapping, GL error 0x%x", glGetError()); break; }
+        for (size_t j = 0; j < bytes / 4; j++) {
+            long at = (long)j - (long)before / 4, vertex = at / per[i];
+            int word = (int)(at % per[i]) + k;
+            uint32_t want = at >= 0 && vertex < whole ? captured_word(c->words[word], (int)(vertex % vertices) + first, (int)(vertex / vertices), word) : CAP_GUARD;
+            if (got[j] != want) { fail("buffer %d, vertex %ld, word %d is %#x instead of %#x", i, vertex, word, got[j], want); break; }
+        }
+        glUnmapBuffer(GL_COPY_READ_BUFFER);
+    }
+    if (visible) { // each vertex is a pixel as well
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) memcpy(t.want[y][x], (color){0, 1, 0, 1}, sizeof(color));
+        check(&t, "from the points");
+    }
+}
+
+// Points that move: what one draw writes is what the next one reads.
+static void capture_chain(int drawn) {
+    static struct target t;
+    const char *fs = "#version 300 es\nprecision highp float;\nout vec4 o;\nvoid main() { o = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+    const char *const names[] = {"place", "speed"};
+    GLuint move = capture_program("#version 300 es\nin vec2 p0; in vec2 p1; uniform float dt; out vec2 place; out vec2 speed;\n"
+                                  "void main() { place = p0 + p1 * dt; speed = p1; gl_Position = vec4(0.0); }\n", fs, names, 2, GL_INTERLEAVED_ATTRIBS);
+    GLuint show = capture_program("#version 300 es\nin vec2 p0; void main() { gl_PointSize = 1.0; gl_Position = vec4((p0 + 0.5) / 32.0 - 1.0, 0.0, 1.0); }\n", fs, names, 0, GL_INTERLEAVED_ATTRIBS);
+    enum { POINTS = 64, STEPS = 40 };
+    float start[POINTS][4];
+    for (int i = 0; i < POINTS; i++) { start[i][0] = (float)i; start[i][1] = 0; start[i][2] = 0; start[i][3] = (float)(i % 4); }
+    GLuint b[2];
+    glGenBuffers(2, b);
+    for (int i = 0; i < 2; i++) glBindBuffer(GL_ARRAY_BUFFER, b[i]), glBufferData(GL_ARRAY_BUFFER, sizeof start, i ? 0 : start, GL_DYNAMIC_COPY);
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    for (int i = 0; i < STEPS; i++) {
+        glUseProgram(move);
+        glUniform1f(glGetUniformLocation(move, "dt"), 0.25f);
+        glBindBuffer(GL_ARRAY_BUFFER, b[i & 1]);
+        glEnableVertexAttribArray(0), glEnableVertexAttribArray(1);
+        glVertexAttribPointer(0, 2, GL_FLOAT, 0, 16, 0), glVertexAttribPointer(1, 2, GL_FLOAT, 0, 16, (void *)8);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, b[~i & 1]);
+        glEnable(GL_RASTERIZER_DISCARD);
+        glBeginTransformFeedback(GL_POINTS);
+        glDrawArrays(GL_POINTS, 0, POINTS);
+        glEndTransformFeedback();
+        glDisable(GL_RASTERIZER_DISCARD);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+        if (drawn && i % 4 == 3) { // whole steps
+            glUseProgram(show);
+            glBindBuffer(GL_ARRAY_BUFFER, b[~i & 1]);
+            glVertexAttribPointer(0, 2, GL_FLOAT, 0, 16, 0);
+            glDisableVertexAttribArray(1);
+            glDrawArrays(GL_POINTS, 0, POINTS);
+            for (int k = 0; k < POINTS; k++) memcpy(t.want[(i + 1) / 4 * (k % 4)][k], (color){0, 1, 0, 1}, sizeof(color));
+        }
+    }
+    no_error("moving the points");
+    if (drawn) { glDisableVertexAttribArray(1); check(&t, "after the points"); return; }
+    glBindBuffer(GL_COPY_READ_BUFFER, b[STEPS & 1]);
+    const float (*got)[4] = glMapBufferRange(GL_COPY_READ_BUFFER, 0, sizeof start, GL_MAP_READ_BIT);
+    if (!got) { fail("no mapping, GL error 0x%x", glGetError()); return; }
+    for (int i = 0; i < POINTS; i++)
+        if (got[i][0] != (float)i || got[i][1] != (float)(i % 4) * STEPS / 4) { fail("point %d is at %g, %g", i, got[i][0], got[i][1]); break; }
+    glUnmapBuffer(GL_COPY_READ_BUFFER);
+}
+
+// Vertices in buffers of any kind. The shader adds up what it reads for each
+// vertex and each instance.
+enum { FROM_MAPPED, FROM_OFTEN, FROM_FIXED, FROM_BUFFERS, FROM_WAYS };
+static void capture_from(int way) {
+    static struct target t; // nothing is drawn, but the draws need one
+    if (!make(&t, RGBA8, 0)) return;
+    enum { POINTS = 1009, SOURCES = 8, INSTANCES = 7 };
+    int moves = way < FROM_FIXED, sources = way == FROM_BUFFERS ? SOURCES : 2, instances = moves ? 1 : INSTANCES;
+    char vs[600];
+    int n = snprintf(vs, sizeof vs, "#version 300 es\n");
+    for (int i = 0; i < sources; i++) n += snprintf(vs + n, sizeof vs - (size_t)n, "in vec4 p%d;\n", i);
+    n += snprintf(vs + n, sizeof vs - (size_t)n, "out vec4 sum;\nvoid main() { gl_Position = vec4(0.0); sum = vec4(0.0)");
+    for (int i = 0; i < sources; i++) n += snprintf(vs + n, sizeof vs - (size_t)n, " + p%d * %d.0", i, i + 1);
+    snprintf(vs + n, sizeof vs - (size_t)n, "; }\n");
+    const char *const names[] = {"sum"};
+    GLuint p = capture_program(vs, "#version 300 es\nprecision highp float;\nout vec4 o;\nvoid main() { o = vec4(1.0); }\n", names, 1, GL_INTERLEAVED_ATTRIBS);
+    static GLint value[SOURCES][POINTS][4];
+    GLuint b[SOURCES], out[2];
+    glGenBuffers(SOURCES, b);
+    glGenBuffers(2, out);
+    for (int i = 0; i < sources; i++) {
+        int per_instance = !moves && i % 2, fixed = way == FROM_FIXED;
+        float (*floats)[4] = (void *)value[i];
+        for (int v = 0; v < POINTS; v++) for (int k = 0; k < 4; k++) {
+            int number = (v * 7 + i * 13 + k) % 1000;
+            if (fixed) value[i][v][k] = number * 65536 + 16384; else floats[v][k] = (float)number + 0.25f;
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, b[i]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof *value, value[i], GL_DYNAMIC_COPY);
+        glEnableVertexAttribArray((GLuint)i);
+        glVertexAttribPointer((GLuint)i, 4, fixed ? GL_FIXED : GL_FLOAT, 0, 0, 0);
+        glVertexAttribDivisor((GLuint)i, (GLuint)per_instance);
+    }
+    for (int i = 0; i < 2; i++) capture_buffer(out[i], (size_t)POINTS * INSTANCES * 16);
+    glUseProgram(p);
+    glEnable(GL_RASTERIZER_DISCARD);
+    // The result is the first input of the next step.
+    int steps = way == FROM_OFTEN ? 3000 : way == FROM_MAPPED ? 40 : 1;
+    for (int s = 0; s < steps && !failures; s++) {
+        if (s) {
+            glBindBuffer(GL_ARRAY_BUFFER, out[~s & 1]);
+            glVertexAttribPointer(0, 4, GL_FLOAT, 0, 0, 0);
+            // Sums that stay exact.
+            glDisableVertexAttribArray(1);
+            glVertexAttrib4f(1, 0, 0, 0, 0);
+        }
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, out[s & 1]);
+        glBeginTransformFeedback(GL_POINTS);
+        glDrawArraysInstanced(GL_POINTS, 0, POINTS, instances);
+        glEndTransformFeedback();
+        no_error("drawing");
+        if (s != steps - 1 && way != FROM_MAPPED) continue;
+        glBindBuffer(GL_COPY_READ_BUFFER, out[s & 1]);
+        const float (*got)[4] = glMapBufferRange(GL_COPY_READ_BUFFER, 0, (GLsizeiptr)POINTS * instances * 16, GL_MAP_READ_BIT);
+        if (!got) { fail("step %d: no mapping, GL error 0x%x", s, glGetError()); break; }
+        for (int v = 0; v < POINTS * instances && !failures; v++) for (int k = 0; k < 4; k++) {
+            float want = 0;
+            for (int i = 0; i < sources; i++) {
+                int at = !moves && i % 2 ? v / POINTS : v % POINTS;
+                want += (float)(i + 1) * ((float)((at * 7 + i * 13 + k) % 1000) + 0.25f);
+            }
+            if (got[v][k] != want) { fail("step %d: vertex %d, number %d is %g instead of %g", s, v, k, got[v][k], want); break; }
+        }
+        glUnmapBuffer(GL_COPY_READ_BUFFER);
+    }
+    glDisable(GL_RASTERIZER_DISCARD);
+    no_error("reading the sums");
+}
+
+static void capture_names(int none) {
+    (void)none;
+    const char *const names[] = {"a", "b", "m", "r", "gl_Position"};
+    const struct { const char *name; GLenum type; int size; } want[] = {
+        {"a", GL_FLOAT, 1}, {"b", GL_UNSIGNED_INT_VEC2, 1}, {"m", GL_FLOAT_MAT3, 1}, {"r", GL_FLOAT_VEC2, 3}, {"gl_Position", GL_FLOAT_VEC4, 1},
+    };
+    GLuint p = capture_program("#version 300 es\nout float a; flat out uvec2 b; out mat3 m; out vec2 r[3];\n"
+                               "void main() { a = 1.0; b = uvec2(1u); m = mat3(1.0); r[0] = r[1] = r[2] = vec2(1.0); gl_Position = vec4(1.0); }\n",
+                               "#version 300 es\nprecision highp float;\nout vec4 o;\nvoid main() { o = vec4(1.0); }\n", names, 5, GL_INTERLEAVED_ATTRIBS);
+    GLint count = 0, mode = 0, longest = 0;
+    glGetProgramiv(p, GL_TRANSFORM_FEEDBACK_VARYINGS, &count);
+    glGetProgramiv(p, GL_TRANSFORM_FEEDBACK_BUFFER_MODE, &mode);
+    glGetProgramiv(p, GL_TRANSFORM_FEEDBACK_VARYING_MAX_LENGTH, &longest);
+    if (count != 5 || mode != GL_INTERLEAVED_ATTRIBS || longest != 12) fail("%d varyings, mode %#x, longest name %d", count, (unsigned)mode, longest);
+    for (int i = 0; i < 5; i++) {
+        char name[40] = "";
+        GLsizei length = 0, size = 0;
+        GLenum type = 0;
+        glGetTransformFeedbackVarying(p, (GLuint)i, sizeof name, &length, &size, &type, name);
+        if (strcmp(name, want[i].name) || length != (GLsizei)strlen(name) || type != want[i].type || size != want[i].size)
+            fail("varying %d is %s, length %d, type %#x, size %d", i, name, length, type, size);
+    }
+    no_error("asking for the varyings");
+}
+
 static void facing(int how) { // which side of a triangle is seen, and where in a point a pixel is
     static struct target t;
     int dot = how == 2;
@@ -6709,6 +7058,13 @@ int main(int argc, char **argv) {
     for (int i = 0; i < W_KINDS; i++) add(flat_words, i, "words-%s", word_kinds[i]);
     for (int i = 0; i < 3 * HALF_KINDS; i++) add(coarse, i, "coarse-%s%s", coarse_kinds[i / 3], (const char *[]){"", "-instances", "-indexed"}[i % 3]);
     for (int i = 0; i < 2 * BIT_FUNCTIONS; i++) add(bit_function, i, "bits-%s%s", bit_functions[i % BIT_FUNCTIONS].name, i < BIT_FUNCTIONS ? "" : "-vertex");
+    for (int i = 0; i < CAPTURES; i++) add(capture, i, "capture-%s", captures[i].name);
+    for (int i = 1; i < 2 * CAP_WAYS; i++)
+        if (i % CAP_WAYS) add(capture, CAPTURES + i, "capture-%s-%s", capture_ways[i % CAP_WAYS], i < CAP_WAYS ? "floats" : "integers");
+    add(capture_chain, 0, "capture-chain");
+    add(capture_chain, 1, "capture-chain-drawn");
+    add(capture_names, 0, "capture-names");
+    for (int i = 0; i < FROM_WAYS; i++) add(capture_from, i, "capture-from-%s", (const char *[]){"mapped", "often", "fixed", "buffers"}[i]);
     add(facing, 0, "sides");
     add(facing, 1, "sides-clockwise");
     add(facing, 2, "sides-point");

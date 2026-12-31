@@ -15,6 +15,7 @@ use std::borrow::Cow;
 
 mod builtins;
 mod constructors;
+mod exports;
 mod integers;
 mod interface;
 mod loops;
@@ -22,6 +23,7 @@ mod members;
 mod outputs;
 mod places;
 mod textures;
+pub(super) use exports::Exports;
 pub(super) use loops::Tried;
 pub(super) use outputs::OutputVariable;
 use places::{Subscript, Swizzle, Target, assigns, path_end, split};
@@ -379,6 +381,7 @@ fn compile_tokens<'a>(
         general_attrs: Vec::new(),
         general_varyings_in: Vec::new(),
         general_varyings_out: Vec::new(),
+        exports: Default::default(),
         general_outputs: Vec::new(),
         undefined: [usize::MAX; 2],
         discards: Vec::new(),
@@ -946,6 +949,7 @@ impl<'a> Reader<'a> {
             general_attrs: self.general_attrs,
             general_varyings_in: self.general_varyings_in,
             general_varyings_out: self.general_varyings_out,
+            exports: self.exports.finish(self.structs),
             general_samplers: self.general_samplers,
             general_uniforms: self.general_uniforms,
             uniform_locations: self.uniform_locations,

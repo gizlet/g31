@@ -155,8 +155,7 @@ impl Device {
 
         let fence = self.submit_compute_batch_fast(
             job.gpu_va(),
-            &job,
-            &code,
+            &[&job, &code],
             &writers,
             &readers,
             owned_writes,

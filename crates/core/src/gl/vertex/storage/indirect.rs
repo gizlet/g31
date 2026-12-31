@@ -244,6 +244,7 @@ fn issue(
         fence,
         failed: buffers.failed.clone(),
         _charge: Arc::new(charge),
+        heir: None,
     });
     if !write.target.is_empty() {
         bytes

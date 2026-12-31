@@ -95,7 +95,7 @@ pub(super) fn forward_pixels_single(
         || p.reads_point_coord()
         || p.polygon_input()
         || p.buffer_sampler()
-        || p.feedback().is_some()
+        || !p.draws_apart()
     {
         return ForwardPixels::Disabled;
     }

@@ -4,7 +4,7 @@ use super::{
     dispatch::{current, string_output},
     objects::*,
 };
-use g31_compiler::graphics::FeedbackVarying;
+use g31_compiler::graphics::{FeedbackVarying, blocks::Shape};
 use std::ffi::{CStr, c_char, c_void};
 
 const INTERLEAVED: u32 = 0x8c8c;
@@ -36,13 +36,11 @@ pub(super) fn varyings(link: &Link) -> &[FeedbackVarying] {
         .map_or(&[], |f| f.varyings())
 }
 pub(super) fn ty(v: &FeedbackVarying) -> u32 {
-    match v.components {
-        1 => 0x1406,
-        2 => 0x8b50,
-        3 => 0x8b51,
-        4 => 0x8b52,
-        _ => unreachable!("invalid feedback shape"),
-    }
+    super::interface::block_type(Shape {
+        scalar: v.scalar,
+        rows: v.components,
+        columns: v.columns,
+    })
 }
 pub(super) fn parameter(link: &Link, pname: u32) -> Result<i32> {
     let outputs = varyings(link);

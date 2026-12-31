@@ -533,7 +533,7 @@ impl Options {
                 .transpose()?;
             let v = v.as_ref().unwrap_or(&vertex);
             let f = f.as_ref().unwrap_or(fragment);
-            graphics::link_with_indexed_targets(v, f, 0, outputs, 1)
+            graphics::link_with_feedback(v, Some(f), 0, outputs, 1, feedback, !separate)
         };
         let linked = match &fragment {
             Some(f) if feedback.is_empty() && (vertex.is_general() || f.is_general()) => general(f),
@@ -549,9 +549,10 @@ impl Options {
                 );
                 match &fragment {
                     // Only a few of these programs can draw many triangles
-                    // with one job.
+                    // with one job. Desktop GL captures strips and indices,
+                    // which only the small ones can do.
                     Some(f)
-                        if feedback.is_empty()
+                        if (feedback.is_empty() || self.client == Client::Es || small.is_err())
                             && small.as_ref().map_or(true, |p| {
                                 !super::vertex::audited() && !g31_linux::is_packable_program(p)
                             }) =>
@@ -2927,7 +2928,15 @@ impl Binding {
                 .ok_or(INVALID_OPERATION)?
                 .copy_from_slice(&self.legacy.model_view_projection());
         }
-        let (texture, texel_extent) = if discard || program.sampler().is_none() {
+        // What is not drawn needs no textures, unless vertices for transform
+        // feedback read them.
+        let sampled = !discard
+            || self.inputs.feedback_running()
+                && program
+                    .feedback()
+                    .and_then(|form| form.stage())
+                    .is_some_and(|stage| stage.samples);
+        let (texture, texel_extent) = if !sampled || program.sampler().is_none() {
             (None, None)
         } else if program.size_only() {
             let class = program.buffer_sampler_class().ok_or(INVALID_OPERATION)?;
@@ -2948,13 +2957,13 @@ impl Binding {
         };
         // Capture both levels and sampler parameters at the same draw
         // boundary. Later active-unit and uniform changes cannot redirect it.
-        let second_texture = if !discard && program.sampler_count() >= 2 {
+        let second_texture = if sampled && program.sampler_count() >= 2 {
             Some(Box::new(self.capture_unit(other, program.sampler_kind(1))?))
         } else {
             None
         };
         let mut extra_textures = Vec::new();
-        if !discard && program.sampler_count() > 2 {
+        if sampled && program.sampler_count() > 2 {
             for (offset, &unit) in samplers[2..program.sampler_count()].iter().enumerate() {
                 extra_textures.push(self.capture_unit(unit, program.sampler_kind(2 + offset))?);
             }

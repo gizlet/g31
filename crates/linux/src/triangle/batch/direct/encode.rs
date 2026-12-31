@@ -28,7 +28,19 @@ pub(super) struct Memory<'m> {
     at: usize,
 }
 
-impl Memory<'_> {
+impl<'m> Memory<'m> {
+    pub fn new(bytes: &'m mut [u8], gpu: u64) -> Self {
+        Self { bytes, gpu, at: 0 }
+    }
+    /// Like `put`, with the offset as well.
+    pub fn place(&mut self, data: &[u8], align: usize) -> (usize, u64) {
+        let gpu = self.put(data, align);
+        (self.at - data.len(), gpu)
+    }
+    /// Change an address that is already there.
+    pub fn link(&mut self, at: usize, address: u64) {
+        put_address(self.bytes, at, address);
+    }
     fn take(&mut self, bytes: usize, align: usize) -> (usize, u64) {
         let at = self.at.next_multiple_of(align);
         self.at = at + bytes;

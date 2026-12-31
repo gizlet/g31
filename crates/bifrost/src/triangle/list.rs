@@ -1028,6 +1028,70 @@ pub struct GeneralMeshLayout {
 }
 
 impl GeneralMeshLayout {
+    /// The same bytes, described as a buffer with vertices and one with
+    /// instances.
+    fn in_buffers(self) -> Self {
+        if self.direct.is_some() {
+            return self;
+        }
+        let instanced = self.inst_attrs() > 0;
+        let mut direct = DirectInputs {
+            buffers: [(0, 0, 0); MAX_DIRECT_BUFFERS],
+            divisors: [0; MAX_DIRECT_BUFFERS],
+            count: 1 + u8::from(instanced),
+            buffer_of: [0; MAX_ATTRIBUTES],
+            index_offset: self.index_offset() as u64,
+            index_bias: 0,
+            absolute_va: false,
+        };
+        direct.buffers[0] = (0, self.stride() as u32, self.vertex_bytes() as u32);
+        if instanced {
+            let (at, stride) = (self.instance_offset(), self.inst_stride());
+            direct.buffers[1] = (at as u64, stride as u32, self.instance_bytes() as u32);
+            direct.divisors[1] = 1;
+        }
+        let mut compact = self.compact.unwrap_or(CompactAttrs {
+            stride: self.stride() as u16,
+            formats: [AttrFormat::Rgba32F; MAX_ATTRIBUTES],
+            offsets: [0; MAX_ATTRIBUTES],
+        });
+        let mut next = [0; 2];
+        for slot in 0..usize::from(self.attrs) {
+            let from = usize::from(self.inst_mask >> slot & 1 != 0);
+            direct.buffer_of[slot] = from as u8;
+            if from != 0 || self.compact.is_none() {
+                compact.formats[slot] = AttrFormat::Rgba32F;
+                compact.offsets[slot] = 16 * next[from];
+            }
+            next[from] += 1;
+        }
+        Self {
+            compact: Some(compact),
+            direct: Some(direct),
+            ..self
+        }
+    }
+
+    /// The vertices of one instance alone.
+    pub fn instance(self, number: usize) -> Option<Self> {
+        let mut part = self.in_buffers();
+        let inputs = part.direct.as_mut()?;
+        for i in 0..usize::from(inputs.count) {
+            let divisor = std::mem::take(&mut inputs.divisors[i]);
+            // All vertices read the same one.
+            if let Some(element) = (number as u32).checked_div(divisor) {
+                let (at, stride, bytes) = &mut inputs.buffers[i];
+                let before = element.checked_mul(*stride)?;
+                *at += u64::from(before);
+                *bytes = bytes.checked_sub(before)?;
+                *stride = 0;
+            }
+        }
+        part.instances = 1;
+        part.padded = part.vertices;
+        Some(part)
+    }
+
     /// The same vertices for a shader that reads some inputs as integers.
     pub fn reading(self, integers: Integers) -> Self {
         Self { integers, ..self }
@@ -1963,6 +2027,45 @@ mod compact_tests {
             u32::from_le_bytes(idvs_rec[VS + 16..VS + 20].try_into().unwrap()),
             2 << 12
         );
+    }
+
+    #[test]
+    fn an_instance_alone_reads_what_it_reads_among_others() {
+        let word =
+            |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let address = |bytes: &[u8], at: usize| {
+            u64::from(word(bytes, at)) | u64::from(word(bytes, at + 4)) << 32
+        };
+        // Vectors 0 and 3 belong to the vertices, 1 and 2 to the instances.
+        let (points, none) = (Primitive::Points, IndexType::None);
+        let all = GeneralMeshLayout::new_instanced_typed(points, 101, 0, none, 7, 4, 0b0110, 0);
+        let all = all.unwrap();
+        const GPU: u64 = 0x0200_0000;
+        for number in [0, 1, 6] {
+            let one = all.instance(number).unwrap();
+            assert_eq!((one.instances, one.vertices, one.padded), (1, 101, 101));
+            let mut buffers = [0; MAX_INPUT_BUFFERS_BYTES];
+            let mut inputs = [0; 8 * MAX_ATTRIBUTES];
+            one.write_inputs(GPU, &mut buffers, &mut inputs);
+            let instances = GPU + (101 * 32u64).next_multiple_of(64);
+            for (slot, start, stride) in [
+                (0, GPU, 32),
+                (1, instances + 32 * number as u64, 0),
+                (2, instances + 32 * number as u64 + 16, 0),
+                (3, GPU + 16, 32),
+            ] {
+                let input = word(&inputs, 8 * slot);
+                assert_eq!(input >> 10, AttrFormat::Rgba32F.word0(0) >> 10);
+                let at = 16 * (input & 0x1ff) as usize;
+                let pointer = address(&buffers, at);
+                assert_eq!((pointer & 63, word(&buffers, at + 8)), (1, stride));
+                let offset = u64::from(word(&inputs, 8 * slot + 4));
+                assert_eq!((pointer & !63) + offset, start, "input {slot}");
+                let end = (pointer & !63) + u64::from(word(&buffers, at + 12));
+                assert!(end >= start + 100 * u64::from(stride) + 16);
+            }
+        }
+        assert!(all.instance(8).is_none(), "behind the last one");
     }
 
     #[test]

@@ -304,6 +304,9 @@ impl<'a> Reader<'a> {
         let (fields, interpolations): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
         let ty = self.add_struct("", fields);
         let first = self.varyings(q).len();
+        if q.output {
+            self.exports.add(t.text, ty, first);
+        }
         let item = Item {
             name,
             block: t.text,
@@ -342,6 +345,9 @@ impl<'a> Reader<'a> {
             (Stage::Vertex, true, _) => self.attribute(q, item),
             (Stage::Vertex, ..) | (Stage::Fragment, true, false) => {
                 let first = self.varyings(q).len();
+                if q.output {
+                    self.exports.add(item.name, item.ty, first);
+                }
                 self.varying(q, &item)?;
                 self.check_varyings(q, first, item.line)
             }

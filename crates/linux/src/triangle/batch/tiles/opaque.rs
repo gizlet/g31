@@ -72,7 +72,7 @@ pub struct OpaqueBudget {
 
 fn shader(p: &Program) -> bool {
     p.direct_clip_xy()
-        && p.feedback().is_none()
+        && p.draws_apart()
         && !p.reads_instance_id()
         && p.draw_slots() == [None; 3]
         && !p.vertex_only()

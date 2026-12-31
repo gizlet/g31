@@ -4,6 +4,7 @@
 use super::*;
 use g31_compiler::graphics::Program;
 use std::ops::Range;
+mod general;
 pub(super) const BUFFER: u32 = 0x8c8e;
 const OBJECT: u32 = 0x8e22;
 const BINDING: u32 = 0x8c8f;
@@ -30,6 +31,7 @@ pub(super) struct Bindings {
     pub discard: bool,
     restart: bool,
     index: u32,
+    codes: general::Codes,
 }
 #[derive(Default)]
 struct Object {
@@ -419,6 +421,17 @@ fn complete(
     }
     Ok(count / width * width)
 }
+impl Capture {
+    /// For a draw that is only a draw.
+    pub fn none() -> Self {
+        Self {
+            targets: Vec::new(),
+            vertices: 0,
+            generated: 0,
+            written: 0,
+        }
+    }
+}
 impl Bindings {
     pub fn advance_geometry(&mut self, vertices: usize) -> Result<()> {
         if vertices > 0 {
@@ -518,14 +531,20 @@ impl Inputs {
                 (&packet.state, packed.as_slice())
             };
             match device {
-                Some(d) => storage::capture(
-                    &mut self.storage,
-                    d,
-                    &plan.targets,
-                    &record.program,
-                    &record.values,
-                    vertices,
-                )?,
+                Some(d) => {
+                    let (program, values) = (&record.program, &record.values);
+                    let feedback = program.feedback().ok_or(INVALID_OPERATION)?;
+                    storage::capture(
+                        &mut self.storage,
+                        d,
+                        &plan.targets,
+                        feedback.strides(),
+                        [vertices.len(); 2],
+                        |targets, before| {
+                            d.transform_feedback(program, values, vertices, targets, before)
+                        },
+                    )?;
+                }
                 #[cfg(test)]
                 None if self.feedback.trace.is_some() => {
                     self.feedback.trace.as_mut().unwrap().push((

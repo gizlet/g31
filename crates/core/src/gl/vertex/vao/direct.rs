@@ -6,9 +6,6 @@ use g31_linux::{
     RawAttrSpec, Strip,
 };
 
-const STATIC_DRAW: u32 = 0x88e4;
-const DYNAMIC_DRAW: u32 = 0x88e8;
-const STREAM_DRAW: u32 = 0x88e0;
 /// Buffer objects that a mesh can refer to.
 const OBJECTS: usize = 8;
 /// Offsets of attributes stay below this.
@@ -398,9 +395,7 @@ impl<'a> Direct<'a> {
                 let found = (buffer.clone(), at, false, seen);
                 data.record_hit();
                 found
-            } else if matches!(data.usage, STATIC_DRAW | DYNAMIC_DRAW | STREAM_DRAW)
-                && let Some((buffer, at)) = data.on_gpu(device, ring, offset..offset + bytes)
-            {
+            } else if let Some((buffer, at)) = data.on_gpu(device, ring, offset..offset + bytes) {
                 let seen = look(&data.data[offset..offset + bytes], known);
                 (buffer, at, data.gpu_cache.is_some(), seen)
             } else {
@@ -777,10 +772,15 @@ impl<'a> Direct<'a> {
             let (buffer, at, xy) = match group.source {
                 Source::Store(store) => {
                     let mut data = lock_raw(store);
-                    if data.mapping.is_some() || !data.writes.is_empty() || to > data.data.len() {
+                    if data.mapping.is_some() || to > data.data.len() {
                         return Ok(None);
                     }
-                    if let Some((buffer, at, cpu)) = data.find_in_ring(from, to) {
+                    if let Some((buffer, at)) = data.written_on(device, from..to) {
+                        lasting = false;
+                        (buffer, at, None)
+                    } else if !data.writes.is_empty() {
+                        return Ok(None);
+                    } else if let Some((buffer, at, cpu)) = data.find_in_ring(from, to) {
                         if buffer.file_id() != device.id() {
                             return Ok(None);
                         }
@@ -796,9 +796,7 @@ impl<'a> Direct<'a> {
                         data.record_hit();
                         lasting = false;
                         found
-                    } else if matches!(data.usage, STATIC_DRAW | DYNAMIC_DRAW | STREAM_DRAW)
-                        && let Some((buffer, at)) = data.on_gpu(device, ring, from..to)
-                    {
+                    } else if let Some((buffer, at)) = data.on_gpu(device, ring, from..to) {
                         lasting &= data.gpu_cache.is_some();
                         (buffer, at, look(&data.data[from..to]))
                     } else {

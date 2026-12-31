@@ -549,6 +549,7 @@ pub(super) fn issue(
             fence: fence.clone(),
             failed: buffers.failed.clone(),
             _charge: prepared.charge,
+            heir: None,
         });
         if !write.target.is_empty() {
             supersede(&mut b, write.clone());

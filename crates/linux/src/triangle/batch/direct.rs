@@ -19,6 +19,7 @@ use packed::ListDraw;
 use shaders::Shaders;
 use vertices::Vertices;
 
+mod capture;
 mod encode;
 mod frame;
 mod ops;
@@ -29,6 +30,7 @@ mod tests;
 pub(super) use tests::LIKE_BEFORE;
 mod vertices;
 
+pub use capture::Captured;
 pub use ops::{DrawTargets, PassOp};
 
 pub(super) const MAX_DRAWS: usize = 4096;
@@ -141,7 +143,7 @@ pub(super) fn supports(p: &Program) -> bool {
         && !p.reads_primitive_id()
         && p.flat_integer_attribute().is_none()
         && p.draw_slots() == [None; 3]
-        && p.feedback().is_none()
+        && p.draws_apart()
         && p.has_fast_push()
 }
 
