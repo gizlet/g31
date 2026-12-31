@@ -2729,6 +2729,9 @@ fn exports(shader: &Shader<'_>) -> Vec<usize> {
             roots.extend_from_slice(&v.idx[..v.len]);
         }
     }
+    for act in &shader.compute.acts {
+        roots.extend(act.sources());
+    }
     roots
 }
 
@@ -2824,6 +2827,9 @@ fn write_roots(shader: &mut Shader<'_>, roots: &[usize]) {
                 *lane = next();
             }
         }
+    }
+    for act in &mut shader.compute.acts {
+        act.map_sources(|_| next());
     }
     for l in &mut shader.lookups {
         l.map_sources(|_| next());
@@ -3005,6 +3011,7 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         uniform_locations: shader.uniform_locations,
         general_ubo_slices: shader.general_ubo_slices.clone(),
         general_loops: shader.general_loops.clone(),
+        compute: shader.compute.clone(),
     };
     write_roots(&mut out, &roots);
     let mut changed = !out.general_loops.is_empty() && optimize_general_loops(&mut out, max_nodes);
@@ -3554,7 +3561,8 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
         let Some(b) = b else {
             continue;
         };
-        if early {
+        // What such a loop does to memory comes before the end of an iteration.
+        if early || shader.has_effects(shader.general_loops[lid].acts.clone()) {
             continue;
         }
         let all_preserved = (0..phis.len()).all(|j| {
@@ -3621,7 +3629,7 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
         if !early || shader.nodes.len() + 32 > max_nodes {
             continue;
         }
-        let in_loop = shader.changes_with(&phis);
+        let in_loop = shader.changes_with(&phis, lid);
         let is_lit_f32 = |nodes: &[Expr], id: usize, v: f32| matches!(nodes.get(id), Some(&Expr::Literal(Type::F32, bits)) if f32::from_bits(bits) == v);
         let is_lit_u32 = |nodes: &[Expr], id: usize, v: u32| matches!(nodes.get(id), Some(&Expr::Literal(Type::U32 | Type::I32, bits)) if bits == v);
         // Match `phi < lim` (signed int or float, including `float(int_phi) < lim` handled via disjuncts).

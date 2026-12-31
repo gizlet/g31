@@ -85,7 +85,11 @@
     X(glGenTransformFeedbacks, GENTRANSFORMFEEDBACKS) X(glGetTransformFeedbackVarying, GETTRANSFORMFEEDBACKVARYING) \
     X(glPauseTransformFeedback, PAUSETRANSFORMFEEDBACK) X(glResumeTransformFeedback, RESUMETRANSFORMFEEDBACK) \
     X(glTransformFeedbackVaryings, TRANSFORMFEEDBACKVARYINGS) \
-    X(glTexImage3D, TEXIMAGE3D) X(glTexStorage3D, TEXSTORAGE3D) X(glTexSubImage3D, TEXSUBIMAGE3D)
+    X(glTexImage3D, TEXIMAGE3D) X(glTexStorage3D, TEXSTORAGE3D) X(glTexSubImage3D, TEXSUBIMAGE3D) \
+    X(glCopyBufferSubData, COPYBUFFERSUBDATA) X(glDispatchComputeIndirect, DISPATCHCOMPUTEINDIRECT) \
+    X(glFlushMappedBufferRange, FLUSHMAPPEDBUFFERRANGE) \
+    X(glGetProgramInterfaceiv, GETPROGRAMINTERFACEIV) X(glGetProgramResourceIndex, GETPROGRAMRESOURCEINDEX) \
+    X(glGetProgramResourceName, GETPROGRAMRESOURCENAME) X(glGetProgramResourceiv, GETPROGRAMRESOURCEIV)
 #define DECLARE_EGL(name, NAME) static PFNEGL##NAME##PROC name;
 #define DECLARE_GL(name, NAME) static PFNGL##NAME##PROC name;
 EGL_CALLS(DECLARE_EGL)
@@ -7572,6 +7576,10 @@ static void drawn_in_parts(int arg) {
     check(&t, "parts of a batch");
 }
 
+// ------------------------------------------------------------ compute shaders
+
+#include "compute.h"
+
 // ---------------------------------------------------------------------- main
 
 static void start(void) {
@@ -7761,6 +7769,7 @@ int main(int argc, char **argv) {
     add(capture_chain, 1, "capture-chain-drawn");
     add(capture_names, 0, "capture-names");
     for (int i = 0; i < FROM_WAYS; i++) add(capture_from, i, "capture-from-%s", (const char *[]){"mapped", "often", "fixed", "buffers"}[i]);
+    add_compute();
     add(facing, 0, "sides");
     add(facing, 1, "sides-clockwise");
     add(facing, 2, "sides-point");

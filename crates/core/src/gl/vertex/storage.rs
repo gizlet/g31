@@ -9,6 +9,9 @@ mod geometry;
 mod image;
 pub(in crate::gl) use image::{dispatch_image, dispatch_vector, dispatch_word};
 mod indirect;
+mod kernel;
+pub(in crate::gl) use kernel::dispatch_kernel;
+pub(super) use kernel::write_resident;
 mod texels;
 pub(super) mod uniform;
 use g31_compiler::ScalarKernel;
@@ -27,7 +30,7 @@ pub(super) const DRAW: u32 = 0x8f3f;
 const BINDING: u32 = 0x90d3;
 const START: u32 = 0x90d4;
 const SIZE: u32 = 0x90d5;
-const MAX_BINDINGS: usize = 8;
+pub(in crate::gl) const MAX_BINDINGS: usize = 16;
 const ALIGN: usize = 4;
 const COUNTS: [u32; 3] = [65535, 1, 1];
 const LOCAL: [u32; 3] = [64, 1, 1];
@@ -71,8 +74,9 @@ pub(super) struct Bindings {
     // A discarded raster packet and an unobserved output have no Write
     // to retain their submission. Track each final JS1 fence separately.
     generated: VecDeque<Fence>,
-    /// Outputs of earlier captures.
+    /// Outputs of earlier captures and dispatches.
     spares: Arc<Spares>,
+    codes: codes::Codes,
     issued: u64,
     last_feedback: u64,
     failed: Arc<AtomicBool>,
@@ -203,19 +207,48 @@ pub(super) struct Write {
     // loss latch independent of queue membership and client buffer names.
     failed: Arc<AtomicBool>,
     _charge: Arc<Charge>,
-    /// Who takes the buffer once nothing needs the bytes any more.
-    heir: Option<Arc<Spares>>,
+    heir: Option<Arc<Heir>>,
+    /// The part of the buffer object that has been read back already.
+    known: Mutex<Range<usize>>,
 }
-impl Drop for Write {
+/// Hands a buffer on once nothing needs its bytes any more. Writes that follow
+/// each other in the same memory share it.
+struct Heir {
+    buffer: Buffer,
+    to: Arc<Spares>,
+    failed: Arc<AtomicBool>,
+}
+impl Heir {
+    fn new(storage: &Bindings, buffer: &Buffer) -> Arc<Self> {
+        Arc::new(Self {
+            buffer: buffer.clone(),
+            to: storage.spares.clone(),
+            failed: storage.failed.clone(),
+        })
+    }
+}
+impl Drop for Heir {
     fn drop(&mut self) {
-        if let Some(heir) = &self.heir
-            && !self.failed.load(Ordering::Acquire)
-        {
-            heir.give(self.buffer.clone());
+        if !self.failed.load(Ordering::Acquire) {
+            self.to.give(self.buffer.clone());
         }
     }
 }
 impl Write {
+    /// Bytes from `from` on, of the target.
+    fn read(&self, from: u64, dst: &mut [u8]) -> Result<()> {
+        let copy = match &self.projection {
+            Some(projection) => projection.read(&self.buffer, dst),
+            None => self.buffer.read(from, dst),
+        };
+        copy.map_err(|err| {
+            if err.kind() == std::io::ErrorKind::OutOfMemory {
+                return OUT_OF_MEMORY;
+            }
+            self.failed.store(true, Ordering::Release);
+            CONTEXT_LOST
+        })
+    }
     fn wait(&self, timeout: Duration) -> Result<()> {
         if self.failed.load(Ordering::Acquire) || self.fence.wait(timeout).is_err() {
             self.failed.store(true, Ordering::Release);
@@ -243,6 +276,44 @@ impl Bytes {
         })
     }
 
+    /// The write that has left the newest of all bytes in one buffer object.
+    pub(super) fn resident(&self) -> Option<&Arc<Write>> {
+        let whole = |w: &&Arc<Write>| {
+            self.writes.len() == 1 && w.projection.is_none() && w.target == (0..self.data.len())
+        };
+        self.writes.back().filter(whole)
+    }
+
+    /// Makes the data right in `range` for somebody who only reads them. A
+    /// buffer object that has the newest bytes keeps them.
+    pub(super) fn read_range(&mut self, range: Range<usize>) -> Result<()> {
+        let Some(write) = self.resident().cloned() else {
+            return self.sync_range(range);
+        };
+        let mut known = write.known.lock().unwrap_or_else(|e| e.into_inner());
+        if range.is_empty() || covered(&range, &known) {
+            return Ok(());
+        }
+        write.wait(TIMEOUT)?;
+        let bytes = &mut self.data[range.clone()];
+        write.read(range.start as u64, bytes)?;
+        let apart = known.is_empty() || range.start > known.end || known.start > range.end;
+        *known = match apart {
+            true => range,
+            false => known.start.min(range.start)..known.end.max(range.end),
+        };
+        Ok(())
+    }
+
+    /// The bytes in `range` are about to change, and nobody needs the old ones.
+    /// Those around them can still be with the GPU.
+    pub(super) fn overwrite(&mut self, range: Range<usize>) -> Result<()> {
+        if self.writes.iter().all(|w| covered(&w.target, &range)) {
+            self.writes.clear();
+        }
+        self.sync_range(range)
+    }
+
     pub(super) fn sync_range(&mut self, range: Range<usize>) -> Result<()> {
         if self.writes.is_empty() {
             return Ok(());
@@ -262,17 +333,7 @@ impl Bytes {
                 .ok_or(INVALID_OPERATION)?;
             // The shader cannot read old bytes and writes a tightly packed
             // prefix. The CPU copy preserves both neighbors of that prefix.
-            let copy = match &write.projection {
-                Some(projection) => projection.read(&write.buffer, dst),
-                None => write.buffer.read(0, dst),
-            };
-            if let Err(err) = copy {
-                if err.kind() == std::io::ErrorKind::OutOfMemory {
-                    return Err(OUT_OF_MEMORY);
-                }
-                write.failed.store(true, Ordering::Release);
-                return Err(CONTEXT_LOST);
-            }
+            write.read(0, dst)?;
             self.writes.pop_front();
             self.bump();
         }
@@ -449,7 +510,8 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         0x8f43 => Ok(number(&c.inputs.storage.draw)),
         0x90d6 | 0x90da => Ok(0),
         0x90dd => Ok(MAX_BINDINGS as i32),
-        0x90de => Ok(LIMIT as i32),
+        // Bytes of a storage block, as many as ES 3.1 asks for.
+        0x90de => Ok(1 << 27),
         0x90df => Ok(ALIGN as i32),
         _ => Err(INVALID_ENUM),
     }
@@ -706,6 +768,16 @@ fn arguments(c: &Binding, offset: isize) -> Result<(Store, Range<usize>)> {
     Ok((store.clone(), offset..end))
 }
 
+/// The numbers of workgroups that are in a buffer, once the GPU has written
+/// them.
+pub(in crate::gl) fn indirect_groups(c: &Binding, offset: isize) -> Result<[u32; 3]> {
+    let (store, range) = arguments(c, offset)?;
+    let mut bytes = lock(&store);
+    bytes.read_range(range.clone())?;
+    let words = bytes.data[range].as_chunks::<4>().0;
+    Ok(std::array::from_fn(|i| u32::from_le_bytes(words[i])))
+}
+
 /// Only the CPU fixture can inspect command words. Even in a shared
 /// context it must not map a GPU-produced argument to emulate a dispatch.
 pub(in crate::gl) fn indirect(c: &Binding, offset: isize) -> Result<[u32; 3]> {
@@ -867,6 +939,7 @@ pub(in crate::gl) fn dispatch(
         failed: buffers.failed.clone(),
         _charge: Arc::new(charge),
         heir: None,
+        known: Mutex::default(),
     });
     // Discard a superseded readback only after the replacement has been
     // accepted. The dispatching context still observes every fence.
@@ -996,7 +1069,7 @@ pub(super) fn capture(
                 Charge::reserve(&locked[which(t)].gpu_budget, size)?
             }
         };
-        let bo = match buffers.spares.take(device, len as u32) {
+        let bo = match buffers.spares.take(device, len as u32, MemoryKind::Data) {
             Some(bo) => bo,
             None => device
                 .allocate(len as u32, MemoryKind::Data)
@@ -1022,6 +1095,7 @@ pub(super) fn capture(
     let fence = run(&dst, &deps).map_err(|e| classify(device, e))?;
     for (t, (buffer, charge)) in targets.iter().zip(outputs) {
         let bytes = &mut locked[which(t)];
+        let heir = Heir::new(buffers, &buffer);
         let w = Arc::new(Write {
             projection: None,
             buffer,
@@ -1029,7 +1103,8 @@ pub(super) fn capture(
             fence: fence.clone(),
             failed: buffers.failed.clone(),
             _charge: Arc::new(charge),
-            heir: Some(buffers.spares.clone()),
+            heir: Some(heir),
+            known: Mutex::default(),
         });
         bytes.writes.retain(|old| !covered(&old.target, &t.range));
         bytes.writes.push_back(w.clone());
@@ -1166,7 +1241,7 @@ mod tests {
                     Ok(())
                 });
             }
-            for (slot, offset, len) in [(8, 0, 8), (2, 2, 12), (2, -4, 1), (2, 0, 0), (2, 4, -1)] {
+            for (slot, offset, len) in [(16, 0, 8), (2, 2, 12), (2, -4, 1), (2, 0, 0), (2, 4, -1)] {
                 bind(SHADER, slot, names[0], offset, len);
                 assert_eq!(error(), INVALID_VALUE);
                 assert_eq!([get(START, 2), get(SIZE, 2)], [4, 12]);
@@ -1181,7 +1256,7 @@ mod tests {
             assert_eq!(get(0x91be, 0), 65535);
             assert_eq!(
                 [get(0x91bf, 0), get(0x91bf, 1), get(0x91bf, 2)],
-                [64, 64, 1]
+                [128, 128, 64]
             );
             assert_eq!(get(0x91be, 3), -1);
             assert_eq!(error(), INVALID_VALUE);
@@ -1372,7 +1447,7 @@ mod tests {
                     memory(0x10);
                     assert_eq!(error(), INVALID_VALUE);
                     wide(0x90de, &mut max);
-                    assert_eq!(max, LIMIT as i64);
+                    assert_eq!(max, 1 << 27);
                     assert_eq!(finish(), 0);
                 }
                 assert!((api.unbind)(c));

@@ -314,7 +314,7 @@ impl GenEmitter<'_> {
         self.recompute(node, Some(dst), pinned).map(|_| ())
     }
 
-    fn free_count(&self) -> usize {
+    pub(super) fn free_count(&self) -> usize {
         let free = |&&r: &&u8| {
             self.owner[usize::from(r)].is_none() && self.reserved_mask & (1u64 << r) == 0
         };

@@ -378,6 +378,7 @@ pub(in crate::gl::vertex) fn publish_geometry(
             failed: storage.failed.clone(),
             _charge: charge,
             heir: None,
+            known: Mutex::default(),
         });
         bytes.writes.retain(|old| !covered(&old.target, &w.target));
         bytes.writes.push_back(w.clone());

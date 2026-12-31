@@ -3,7 +3,9 @@
 //! enough. The limits are in `general.rs` of the front end.
 use super::*;
 use crate::Type;
+mod acts;
 pub(super) mod capture;
+mod kernel;
 mod offset;
 mod skips;
 mod spill;
@@ -12,16 +14,18 @@ mod varyings;
 use crate::glsl::graphics::{
     ATTRIBUTE_BASE, SamplerKind,
     general::{
-        ATTRIBUTE_END, GENERAL_FACING, GENERAL_FRAG_COORD_W, GENERAL_FRAG_COORD_X,
-        GENERAL_FRAG_COORD_Y, GENERAL_FRAG_COORD_Z, GENERAL_INSTANCE_ID, GENERAL_LOOKUP_BASE,
-        GENERAL_LOOKUP_END, GENERAL_LOOP_VAR_BASE, GENERAL_POINT_COORD, GENERAL_TILE_BASE,
-        GENERAL_UBO_TAG, GENERAL_VARYING_BASE, GeneralUniform, Lookups, MAX_ATTRIBUTES,
-        MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS, MAX_SAMPLERS, MAX_VARYINGS, Varying,
+        ATTRIBUTE_END, Act, GENERAL_ACT_BASE, GENERAL_FACING, GENERAL_FRAG_COORD_W,
+        GENERAL_FRAG_COORD_X, GENERAL_FRAG_COORD_Y, GENERAL_FRAG_COORD_Z, GENERAL_INSTANCE_ID,
+        GENERAL_LOOKUP_BASE, GENERAL_LOOKUP_END, GENERAL_LOOP_VAR_BASE, GENERAL_POINT_COORD,
+        GENERAL_THREAD_BASE, GENERAL_TILE_BASE, GENERAL_UBO_TAG, GENERAL_VARYING_BASE,
+        GeneralUniform, Lookups, MAX_ATTRIBUTES, MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS,
+        MAX_SAMPLERS, MAX_VARYINGS, Varying,
     },
     lookups,
     terms::Terms,
 };
 use g31_bifrost::isa::schedule::general as sched;
+pub use kernel::{DriverWord, Kernel, link_compute};
 use spill::Spilling;
 pub use tiles::TilePosition;
 use varyings::PackedVarying;
@@ -182,6 +186,12 @@ struct GenEmitter<'a> {
     /// live lane of lookup `k` is materialized, avoiding WAW scoreboard stalls).
     pending_tex_dead: [u64; MAX_GENERAL_LOOKUPS],
     loop_done: [bool; MAX_GENERAL_LOOPS],
+    /// Which acts have been emitted, or are part of a loop that has.
+    act_done: Vec<bool>,
+    /// The nodes with the results of each of them.
+    act_results: &'a [[Option<usize>; 4]],
+    /// The nodes that a block of acts has for itself. Empty outside of them.
+    own: Vec<bool>,
     next_label: u16,
     in_loop: bool,
     point_coord_loaded: bool,
@@ -227,6 +237,7 @@ struct LoopHead {
     lookup_done: [bool; MAX_GENERAL_LOOKUPS],
     pending_tex_dead: [u64; MAX_GENERAL_LOOKUPS],
     loop_done: [bool; MAX_GENERAL_LOOPS],
+    act_done: Vec<bool>,
     spills: Option<spill::Spills>,
 }
 
@@ -331,6 +342,11 @@ impl<'a> GenEmitter<'a> {
             | Op::InterpolateInto { dst_base, .. }
             | Op::Sample2DInto { dst_base, .. }
             | Op::Texc { dst_base, .. }
+            | Op::Memory {
+                store: false,
+                reg: dst_base,
+                ..
+            }
             | Op::LoadTile { dst_base, .. } => {
                 for k in 0..4u8 {
                     let r = dst_base.saturating_add(k);
@@ -480,7 +496,7 @@ impl<'a> GenEmitter<'a> {
         let live_outs: Vec<usize> = live_idx.iter().map(|&j| lp.outs[j]).collect();
 
         // Mark every SSA node that transitively depends on `live_phis` (`in_loop`).
-        let in_loop = self.shader.changes_with(&live_phis);
+        let in_loop = self.shader.changes_with(&live_phis, lid);
 
         // Collect all loop-body roots and hoist every loop-invariant operand before `L_head`.
         let mut body_roots = Vec::with_capacity(live_next.len() + 2);
@@ -495,6 +511,14 @@ impl<'a> GenEmitter<'a> {
                 body_need[r] = true;
             }
         }
+        // What the body does to memory needs its operands, and so do the loads
+        // whose results somebody in here reads.
+        let mut acts: Vec<usize> = lp.acts.clone().collect();
+        acts.retain(|&k| self.shader.compute.acts[k].has_effect());
+        for &k in &acts {
+            let sources = self.shader.compute.acts[k].sources();
+            sources.for_each(|s| body_need[s] = true);
+        }
         let mut nested = Vec::new();
         loop {
             // Coordinates always precede the results of their lookup.
@@ -506,6 +530,13 @@ impl<'a> GenEmitter<'a> {
                     if let Some(lookup) = self.shader.lookup_of(self.shader.nodes[i]) {
                         lookup.for_each_source(|s| body_need[s] = true);
                     }
+                    if let Some(k) = self.shader.act_of(self.shader.nodes[i])
+                        && !acts.contains(&k)
+                    {
+                        acts.push(k);
+                        let sources = self.shader.compute.acts[k].sources();
+                        sources.for_each(|s| body_need[s] = true);
+                    }
                 }
             }
             // The body of a nested loop is a part of this one.
@@ -513,7 +544,8 @@ impl<'a> GenEmitter<'a> {
             for (id, l) in self.shader.general_loops.iter().enumerate() {
                 if id != lid
                     && !nested.contains(&id)
-                    && l.outs.iter().any(|&o| in_loop[o] && body_need[o])
+                    && (self.shader.acts_within(id, lid)
+                        || l.outs.iter().any(|&o| in_loop[o] && body_need[o]))
                 {
                     nested.push(id);
                     for node in l.reads(|j| self.live_nodes[l.phis[j]]) {
@@ -569,6 +601,14 @@ impl<'a> GenEmitter<'a> {
                 });
             }
         }
+        for &k in &acts {
+            for s in self.shader.compute.acts[k].sources() {
+                if !in_loop[s] {
+                    pre_targets.push(s);
+                    inv_uses[s] += 1;
+                }
+            }
+        }
         let tests = self.loop_tests(&live_outs);
         pre_targets.extend(tests.iter().map(|&(cond, _)| cond));
         self.eval_phase(&pre_targets)?;
@@ -607,6 +647,7 @@ impl<'a> GenEmitter<'a> {
             lookup_done: self.lookup_done,
             pending_tex_dead: self.pending_tex_dead,
             loop_done: self.loop_done,
+            act_done: self.act_done.clone(),
             spills: self.spills.clone(),
         };
         self.reserved_mask |= inv_live_mask;
@@ -646,6 +687,8 @@ impl<'a> GenEmitter<'a> {
                 self.dec_use(b);
             }
         }
+
+        self.emit_acts(lp.acts.clone(), Some(lid))?;
 
         // Evaluate `live_next` + optional `lp.broken` inside the loop body.
         let mut iter_targets = live_next.clone();
@@ -716,6 +759,7 @@ impl<'a> GenEmitter<'a> {
 
         // Restore pre-loop allocator state, retire loop-only invariants, and bind `lp.outs`.
         self.return_to(&head);
+        self.act_done[lp.acts.clone()].fill(true);
         for &r in &loop_regs {
             self.free_temp(r);
         }
@@ -743,6 +787,7 @@ impl<'a> GenEmitter<'a> {
         self.lookup_done = head.lookup_done;
         self.pending_tex_dead = head.pending_tex_dead;
         self.loop_done = head.loop_done;
+        self.act_done.clone_from(&head.act_done);
         if let (Some(spills), Some(before)) = (&mut self.spills, &head.spills) {
             spills.return_to(before);
         }
@@ -1257,6 +1302,7 @@ impl<'a> GenEmitter<'a> {
             }
             let mut need_lookup = [false; MAX_GENERAL_LOOKUPS];
             let mut need_loop = [false; MAX_GENERAL_LOOPS];
+            let mut need_acts = Vec::new();
             loop {
                 for i in (0..n).rev() {
                     if need[i] && !self.is_known(i) {
@@ -1293,6 +1339,17 @@ impl<'a> GenEmitter<'a> {
                         {
                             need_loop[lid] = true;
                             added = true;
+                        } else if let Some(k) = self.shader.act_of(e)
+                            && !self.act_done[k]
+                            && !need_acts.contains(&k)
+                        {
+                            need_acts.push(k);
+                            for s in self.shader.compute.acts[k].sources() {
+                                if !self.is_known(s) {
+                                    need[s] = true;
+                                }
+                            }
+                            added = true;
                         }
                     }
                 }
@@ -1307,6 +1364,7 @@ impl<'a> GenEmitter<'a> {
                     continue 'restart;
                 }
             }
+            self.load_early(need_acts, &need)?;
             // Pre-issue concurrent vertex attribute loads when register pressure is low
             // so Bifrost hardware overlaps all LD_ATTR messages across scoreboard slots.
             if self.shader.stage == Stage::Vertex {
@@ -2055,6 +2113,19 @@ impl<'a> GenEmitter<'a> {
                 let r = self.node_reg[node]
                     .ok_or(error(line, "texture lookup lane missing after sample"))?;
                 Ok((r, false))
+            }
+            Expr::Input(_, slot @ GENERAL_ACT_BASE..) => {
+                if let Some(k) = self.shader.act_of(expr) {
+                    self.emit_act(k, pinned)?;
+                    let r = self.node_reg[node].ok_or(error(line, "loaded lane missing"))?;
+                    return Ok((r, false));
+                }
+                // The hardware fills these registers before the shader starts.
+                let src = 55 + (slot - GENERAL_THREAD_BASE) as u8;
+                let dst = self.alloc_reg(pinned, line)?;
+                self.emit(Op::Move { dst, src })?;
+                self.bind_node(node, dst);
+                Ok((dst, false))
             }
             Expr::Input(_, GENERAL_LOOP_VAR_BASE..) => {
                 Err(error(line, "loop value missing register"))
@@ -4480,6 +4551,8 @@ fn general_roots(
         if include_point_size && let Some(ps) = shader.point_size {
             roots.push(ps);
         }
+    } else if shader.stage == Stage::Compute {
+        // It has nothing but what it does to memory.
     } else {
         for v in shader.outputs.values() {
             roots.extend_from_slice(&v.idx[..v.len]);
@@ -4512,6 +4585,20 @@ fn mark_general_live_roots(
     let mut live_lookups = vec![false; shader.lookups.len()];
     let mut live_loops = vec![false; shader.general_loops.len()];
     let mut live_phi_bits = vec![0u64; shader.general_loops.len()];
+    let acts = &shader.compute.acts;
+    let mut live_acts: Vec<bool> = acts.iter().map(Act::has_effect).collect();
+    for (act, _) in acts.iter().zip(&live_acts).filter(|&(_, &active)| active) {
+        act.sources().for_each(|s| live[s] = true);
+    }
+    for (lp, active) in shader.general_loops.iter().zip(&mut live_loops) {
+        if shader.has_effects(lp.acts.clone()) {
+            *active = true;
+            live[lp.cond] = true;
+            if let Some(b) = lp.broken {
+                live[b] = true;
+            }
+        }
+    }
     loop {
         for i in (0..n).rev() {
             if live[i] {
@@ -4532,6 +4619,12 @@ fn mark_general_live_roots(
                     if k < live_lookups.len() && !live_lookups[k] {
                         live_lookups[k] = true;
                         shader.lookups[k].for_each_source(|s| live[s] = true);
+                        added = true;
+                    }
+                } else if let Some(k) = shader.act_of(e) {
+                    if !live_acts[k] {
+                        live_acts[k] = true;
+                        acts[k].sources().for_each(|s| live[s] = true);
                         added = true;
                     }
                 } else if let Some(lid) = shader.loop_of(e) {
@@ -4593,6 +4686,9 @@ fn mark_general_live_roots(
         if active {
             shader.lookups[k].for_each_source(|s| rem_uses[s] += 1);
         }
+    }
+    for (act, _) in acts.iter().zip(&live_acts).filter(|&(_, &active)| active) {
+        act.sources().for_each(|s| rem_uses[s] += 1);
     }
     for (lid, &active) in live_loops.iter().enumerate() {
         if active {
@@ -4720,6 +4816,8 @@ struct StageUniformPlan {
     needs_frag_y: bool,
     needs_facing: bool,
     reads_instance_id: bool,
+    /// The registers from r55 on that a compute shader reads, one bit for each.
+    thread_words: u8,
 }
 
 fn plan_stage_uniforms(
@@ -4736,11 +4834,15 @@ fn plan_stage_uniforms(
     let mut needs_frag_y = false;
     let mut needs_facing = false;
     let mut reads_instance_id = false;
+    let mut thread_words = 0;
     for (i, &e) in shader.nodes.iter().enumerate() {
         if !live_nodes[i] {
             continue;
         }
         match e {
+            Expr::Input(_, slot @ GENERAL_THREAD_BASE..) if shader.stage == Stage::Compute => {
+                thread_words |= 1 << (slot - GENERAL_THREAD_BASE);
+            }
             Expr::Input(_, slot @ 4..=59) => {
                 live_push_slots[usize::from(slot - 4)] = true;
             }
@@ -4795,6 +4897,7 @@ fn plan_stage_uniforms(
         needs_frag_y,
         needs_facing,
         reads_instance_id,
+        thread_words,
     })
 }
 
@@ -5417,7 +5520,11 @@ fn build_general_stage(
     // spill traffic and only runs after saving a working wide program.
     let Exports { vectors, drawn } = exports;
     let roots = general_roots(shader, drawn, vectors, drawn);
-    let demand = skips::Demand::new(shader, &live_nodes, &roots, fs_var_loc);
+    // What compute shaders do to memory cannot be a part of a block yet.
+    let act_results = shader.act_results();
+    let demand = (shader.stage != Stage::Compute)
+        .then(|| skips::Demand::new(shader, &live_nodes, &roots, fs_var_loc))
+        .flatten();
     let first = [
         (true, false, false, false),
         (true, true, false, false),
@@ -5475,7 +5582,8 @@ fn build_general_stage(
             now: 0,
             // The hardware loads these registers before the shader starts.
             reserved_mask: u64::from(plan.needs_frag_pos) << 59
-                | u64::from(plan.needs_facing) << 58,
+                | u64::from(plan.needs_facing) << 58
+                | u64::from(plan.thread_words) << 55,
             frag_coord_y_slot,
             instance_id_slot,
             attr_done: [false; MAX_ATTRIBUTES],
@@ -5483,6 +5591,9 @@ fn build_general_stage(
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
             pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
             loop_done: [false; MAX_GENERAL_LOOPS],
+            act_done: vec![false; shader.compute.acts.len()],
+            act_results: &act_results,
+            own: Vec::new(),
             next_label: 0,
             in_loop: false,
             point_coord_loaded: false,
@@ -5581,6 +5692,9 @@ fn build_general_stage(
                 }
                 emitter.emit(Op::VaryingAddress(0))?;
                 emitter.emit(Op::StoreVarying)?;
+            } else if shader.stage == Stage::Compute {
+                emitter.emit_acts(0..shader.compute.acts.len(), None)?;
+                emitter.emit(Op::End)?;
             } else {
                 // Fragment stage: pre-issue smooth varying slot 0 into r0..r3 while ops
                 // are empty so `general::encode` promotes it to hardware `Message Preload 1`.
@@ -6010,6 +6124,9 @@ fn build_general_idvs(
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
             pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
             loop_done: [false; MAX_GENERAL_LOOPS],
+            act_done: Vec::new(),
+            act_results: &[],
+            own: Vec::new(),
             next_label: 0,
             in_loop: false,
             point_coord_loaded: false,
@@ -6163,6 +6280,9 @@ fn build_general_idvs(
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
             pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
             loop_done: [false; MAX_GENERAL_LOOPS],
+            act_done: Vec::new(),
+            act_results: &[],
+            own: Vec::new(),
             next_label: 0,
             in_loop: false,
             point_coord_loaded: false,
@@ -6693,6 +6813,86 @@ fn detect_spec_uniform(
     })
 }
 
+/// Put uniforms that only the driver knows behind the others. The `lists` have
+/// numbers of uniforms.
+fn hide_last(uniforms: &mut [Uniform], lists: &mut [&mut Vec<usize>]) {
+    let mut order: Vec<usize> = (0..uniforms.len()).collect();
+    order.sort_by_key(|&i| super::is_hidden(&uniforms[i].name));
+    let mut place = vec![0; order.len()];
+    for (new, &old) in order.iter().enumerate() {
+        place[old] = new;
+    }
+    for index in lists.iter_mut().flat_map(|list| list.iter_mut()) {
+        *index = place[*index];
+    }
+    uniforms.sort_by_key(|u| super::is_hidden(&u.name));
+}
+
+fn check_locations(uniforms: &[Uniform], samplers: &[SamplerPlace]) -> Result<()> {
+    let uniforms = uniforms.iter();
+    let mut taken: Vec<_> = uniforms
+        .filter_map(|u| Some((u.location?, u.array_len)))
+        .chain(samplers.iter().filter_map(|s| Some((s.location?, 1))))
+        .collect();
+    taken.sort_unstable();
+    if taken.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
+        return Err(error(1, "two uniforms have the same location"));
+    }
+    Ok(())
+}
+
+/// Give the words of all uniform blocks in use a place behind the other
+/// uniforms. Each stage comes with the nodes that it needs. Returns where the
+/// parts of blocks start that it loads from.
+fn place_blocks<const N: usize>(
+    blocks: &mut blocks::Interface,
+    stages: [(&Shader<'_>, &[bool]); N],
+    words: &mut usize,
+) -> Result<[Vec<u16>; N]> {
+    let mut places = stages.map(|(shader, _)| vec![0; shader.general_ubo_slices.len()]);
+    // The number of the block of each part in the program.
+    let linked = stages.map(|(shader, _)| -> Vec<Option<usize>> {
+        let slices = shader.general_ubo_slices.iter();
+        let find = |slice: &blocks::Slice| {
+            let name = shader.blocks.block_name(slice.block)?;
+            blocks.blocks.iter().position(|b| b.name == name)
+        };
+        slices.map(find).collect()
+    });
+    let mut active = vec![[false; 2]; blocks.blocks.len()];
+    for (stage, (shader, live)) in stages.iter().enumerate() {
+        for (node, _) in shader.nodes.iter().zip(*live).filter(|&(_, &live)| live) {
+            if let Expr::UniformLoad { base_word, .. } = *node
+                && let Some(slice) = base_word.checked_sub(GENERAL_UBO_TAG)
+                && let Some(block) = linked[stage][usize::from(slice)]
+            {
+                active[block][stage] = true;
+            }
+        }
+    }
+    if active.iter().flatten().all(|&active| !active) {
+        return Ok(places);
+    }
+    *words = words.next_multiple_of(4);
+    let base = *words;
+    let starts = blocks.register_general_block_words(&active);
+    *words = base
+        .checked_add(blocks.words.len())
+        .ok_or(error(1, "linked UBO word limit"))?;
+    if *words > usize::from(u16::MAX) {
+        return Err(error(1, "linked uniform buffer word limit"));
+    }
+    for (stage, (shader, _)) in stages.iter().enumerate() {
+        let parts = shader.general_ubo_slices.iter().zip(&linked[stage]);
+        for (place, (slice, block)) in places[stage].iter_mut().zip(parts) {
+            if let Some(start) = block.and_then(|block| starts[block]) {
+                *place = base as u16 + start + slice.word;
+            }
+        }
+    }
+    Ok(places)
+}
+
 pub(super) fn link_general(
     vertex: &Shader<'_>,
     fragment: &Shader<'_>,
@@ -7019,78 +7219,17 @@ pub(super) fn link_general(
     });
     let form_plan = form_plan.transpose()?;
 
-    let mut taken: Vec<_> = uniforms
-        .iter()
-        .filter_map(|u| Some((u.location?, u.array_len)))
-        .chain(sampler_places.iter().filter_map(|s| Some((s.location?, 1))))
-        .collect();
-    taken.sort_unstable();
-    if taken.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
-        return Err(error(1, "two uniforms have the same location"));
-    }
+    check_locations(&uniforms, &sampler_places)?;
+    let lists = &mut [&mut ubuf_vertex_uniforms, &mut ubuf_fragment_uniforms];
+    hide_last(&mut uniforms, lists);
 
     let mut blocks = if vertex.blocks.has_blocks() || fragment.blocks.has_blocks() {
         blocks::Interface::link(&vertex.blocks, &fragment.blocks)?
     } else {
         blocks::Interface::default()
     };
-    let mut vs_ubo_linked_word = vec![0u16; vertex.general_ubo_slices.len()];
-    let mut fs_ubo_linked_word = vec![0u16; fragment.general_ubo_slices.len()];
-    if !blocks.blocks.is_empty() {
-        let mut block_active = vec![(false, false); blocks.blocks.len()];
-        let find_linked_block =
-            |linked: &[blocks::Block], stage: &Shader<'_>, local_block: usize| -> Option<usize> {
-                let name = stage.blocks.block_name(local_block)?;
-                linked.iter().position(|b| b.name == name)
-            };
-        for (i, &e) in vertex.nodes.iter().enumerate() {
-            if vs_used[i]
-                && let Expr::UniformLoad { base_word, .. } = e
-                && base_word >= GENERAL_UBO_TAG
-            {
-                let m = &vertex.general_ubo_slices[usize::from(base_word - GENERAL_UBO_TAG)];
-                if let Some(bi) = find_linked_block(&blocks.blocks, vertex, m.block) {
-                    block_active[bi].0 = true;
-                }
-            }
-        }
-        for (i, &e) in fragment.nodes.iter().enumerate() {
-            if fs_live[i]
-                && let Expr::UniformLoad { base_word, .. } = e
-                && base_word >= GENERAL_UBO_TAG
-            {
-                let m = &fragment.general_ubo_slices[usize::from(base_word - GENERAL_UBO_TAG)];
-                if let Some(bi) = find_linked_block(&blocks.blocks, fragment, m.block) {
-                    block_active[bi].1 = true;
-                }
-            }
-        }
-        if block_active.iter().any(|&(v, f)| v || f) {
-            words = words.next_multiple_of(4);
-            let ubo_base_word = words;
-            let block_starts = blocks.register_general_block_words(&block_active);
-            words = words
-                .checked_add(blocks.words.len())
-                .ok_or(error(1, "linked UBO word limit"))?;
-            if words > usize::from(u16::MAX) {
-                return Err(error(1, "linked uniform buffer word limit"));
-            }
-            for (m_idx, m) in vertex.general_ubo_slices.iter().enumerate() {
-                if let Some(bi) = find_linked_block(&blocks.blocks, vertex, m.block)
-                    && let Some(start) = block_starts[bi]
-                {
-                    vs_ubo_linked_word[m_idx] = (ubo_base_word as u16) + start + m.word;
-                }
-            }
-            for (m_idx, m) in fragment.general_ubo_slices.iter().enumerate() {
-                if let Some(bi) = find_linked_block(&blocks.blocks, fragment, m.block)
-                    && let Some(start) = block_starts[bi]
-                {
-                    fs_ubo_linked_word[m_idx] = (ubo_base_word as u16) + start + m.word;
-                }
-            }
-        }
-    }
+    let stages = [(vertex, &vs_used[..]), (fragment, &fs_live[..])];
+    let [vs_ubo_linked_word, fs_ubo_linked_word] = place_blocks(&mut blocks, stages, &mut words)?;
 
     let uniform_guards = if fragment.fast_opt
         && !is_specialized
@@ -7312,6 +7451,7 @@ pub(super) fn link_general(
         mrt_preserves_regs: fs_built.mrt_reused_lit,
         vertex_samples,
         push_flags,
+        kernel: None,
         id: next_program_id(),
     })
 }

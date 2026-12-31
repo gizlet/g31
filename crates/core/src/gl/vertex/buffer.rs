@@ -114,11 +114,19 @@ impl Mapping {
 }
 
 impl Bytes {
+    /// What `unmap` is going to write, and where, if it does not have to look
+    /// at the rest of the buffer.
+    fn written_by_unmap(&self) -> Option<(usize, &[u8])> {
+        let map = self.mapping.as_ref()?;
+        let bytes = &map.staging[map.start..map.start + map.len];
+        (map.access & (WRITE | EXPLICIT) == WRITE).then_some((map.offset, bytes))
+    }
     pub(super) fn unmap(&mut self, upload: Option<uploads::Upload<'_>>) -> Result<()> {
         const MAX_CACHED_STAGING: usize = 8 << 20;
         const STATIC_DRAW: u32 = 0x88e4;
         let mut map = self.mapping.take().ok_or(INVALID_OPERATION)?;
         if map.access & (WRITE | EXPLICIT) == WRITE {
+            self.overwrite(map.offset..map.offset + map.len)?;
             let whole = map.offset == 0 && map.len == self.data.len() && map.start == 0;
             if whole && upload.is_none() {
                 self.clear_overlays();
@@ -153,7 +161,12 @@ impl Bytes {
         Ok(r)
     }
     fn map(&mut self, r: Range<usize>, flags: u32) -> Result<Handle> {
-        self.sync_range(r.clone())?;
+        // What the program writes comes back in one piece, or never.
+        if flags & EXPLICIT != 0 {
+            self.sync_range(r.clone())?;
+        } else if flags & (INVALIDATE_RANGE | INVALIDATE_BUFFER) == 0 {
+            self.read_range(r.clone())?;
+        }
         let mapping = Mapping::new(self, r, flags)?;
         Ok(self.mapping.insert(mapping).pointer())
     }
@@ -201,6 +214,16 @@ extern "C" fn unmap(target: u32) -> u8 {
         uploads::make_room(c);
         let store = bound(c, target)?;
         let mut data = lock_raw(&store);
+        let kept = match data.written_by_unmap() {
+            Some((at, bytes)) => storage::write_resident(c, &data, at, bytes)?,
+            None => None,
+        };
+        if let Some(write) = kept {
+            data.writes.clear();
+            data.unmap(None)?;
+            data.writes.push_back(write);
+            return Ok(1);
+        }
         let written = data.mapping.as_ref().map_or(0, |m| m.len);
         let gpu = uploads::place(c, &data, target, written);
         data.unmap(gpu)?;
@@ -314,8 +337,8 @@ extern "C" fn copy(src: u32, dst: u32, from: isize, to: isize, len: isize) {
             if from.start < to.end && to.start < from.end {
                 return Err(INVALID_VALUE);
             }
-            b.sync_range(from.clone())?;
-            b.sync_range(to.clone())?;
+            b.read_range(from.clone())?;
+            b.overwrite(to.clone())?;
             b.data.copy_within(from, to.start);
             b.bump();
         } else {
@@ -330,8 +353,8 @@ extern "C" fn copy(src: u32, dst: u32, from: isize, to: isize, len: isize) {
             };
             let from = a.check_copy(from)?;
             let to = b.check_copy(to)?;
-            a.sync_range(from.clone())?;
-            b.sync_range(to.clone())?;
+            a.read_range(from.clone())?;
+            b.overwrite(to.clone())?;
             b.data[to].copy_from_slice(&a.data[from]);
             b.bump();
         }

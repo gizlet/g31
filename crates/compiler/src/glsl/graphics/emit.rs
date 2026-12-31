@@ -10,6 +10,7 @@ mod alpha;
 pub use alpha::AlphaTest;
 mod feedback;
 mod general;
+pub use general::{DriverWord, Kernel, link_compute};
 #[cfg(test)]
 pub(super) use general::{TIGHT, VERSIONS};
 mod geometry;
@@ -688,7 +689,7 @@ impl PushFlags {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Program {
     code: Vec<u8>,
     fragment_entry: usize,
@@ -763,7 +764,16 @@ pub struct Program {
     mrt_preserves_regs: bool,
     vertex_samples: bool,
     push_flags: PushFlags,
+    /// Such a program has one compute shader and no other stage. Its constants
+    /// and uniforms are where others have those of the vertex shader.
+    kernel: Option<Box<general::Kernel>>,
     id: u64,
+}
+
+/// Whether only the driver knows a uniform with this name.
+fn is_hidden(name: &str) -> bool {
+    use super::general::{STORAGE, TEXTURE_SIZE, WORKGROUPS};
+    name.starts_with(TEXTURE_SIZE) || name.starts_with(STORAGE) || name == WORKGROUPS
 }
 
 pub(super) fn next_program_id() -> u64 {
@@ -861,16 +871,34 @@ impl Program {
     pub fn uniforms(&self) -> &[Uniform] {
         &self.uniforms
     }
+    /// Those that an application can know about. The others come behind them.
+    pub fn public_uniforms(&self) -> &[Uniform] {
+        let count = self.uniforms.partition_point(|u| !is_hidden(&u.name));
+        &self.uniforms[..count]
+    }
     /// Full uniform-block reflection. The live block words occupy the
     /// trailing part of the linked input slice in `blocks().words` order.
     pub fn blocks(&self) -> &blocks::Interface {
         &self.blocks
     }
+    fn constants(&self, stage: Stage) -> &[Push] {
+        match stage {
+            Stage::Vertex | Stage::Compute => &self.vertex_push,
+            Stage::Fragment => &self.fragment_push,
+        }
+    }
+    /// What a program of a compute shader has besides its uniforms.
+    pub fn kernel(&self) -> Option<&general::Kernel> {
+        self.kernel.as_deref()
+    }
     /// Report stage membership from the live FAU words produced by the
     /// linker, including uniforms shared by both stages.
     pub fn uses_uniform(&self, stage: Stage, index: usize) -> bool {
+        if (stage == Stage::Compute) != self.kernel.is_some() {
+            return false;
+        }
         let Some(uniform) = self.uniforms.get(index) else {
-            return stage == Stage::Fragment
+            return stage != Stage::Vertex
                 && self.sampler_at(index - self.uniforms.len()).is_some();
         };
         let total = u16::from(uniform.components).saturating_mul(uniform.array_len);
@@ -879,17 +907,13 @@ impl Program {
             return true;
         }
         let ubuf_list = match stage {
-            Stage::Vertex => &self.ubuf_vertex_uniforms,
+            Stage::Vertex | Stage::Compute => &self.ubuf_vertex_uniforms,
             Stage::Fragment => &self.ubuf_fragment_uniforms,
         };
         if ubuf_list.contains(&index) {
             return true;
         }
-        let slots = match stage {
-            Stage::Vertex => &self.vertex_push,
-            Stage::Fragment => &self.fragment_push,
-        };
-        slots
+        self.constants(stage)
             .iter()
             .chain(
                 self.feedback()
@@ -1368,10 +1392,7 @@ impl Program {
         if viewport.iter().any(|n| !(1..=65536).contains(n)) {
             return Err(error(1, "invalid viewport"));
         }
-        let slots = match stage {
-            Stage::Vertex => &self.vertex_push,
-            Stage::Fragment => &self.fragment_push,
-        };
+        let slots = self.constants(stage);
         let mut data = reserve(slots.len() + 1).map_err(|_| error(1, "out of memory"))?;
         for s in slots {
             data.push(match *s {
@@ -1502,7 +1523,7 @@ impl Program {
             return Err(error(1, "invalid viewport"));
         }
         let fast = match stage {
-            Stage::Vertex => self.push_flags.vertex_fast.as_ref(),
+            Stage::Vertex | Stage::Compute => self.push_flags.vertex_fast.as_ref(),
             Stage::Fragment => self.push_flags.fragment_fast.as_ref(),
         };
         if let Some((ops, padded)) = fast {
@@ -1545,10 +1566,7 @@ impl Program {
             }
             return Ok(usize::from(*padded));
         }
-        let slots = match stage {
-            Stage::Vertex => &self.vertex_push,
-            Stage::Fragment => &self.fragment_push,
-        };
+        let slots = self.constants(stage);
         push_words(slots, viewport, values, ubuf_va, instance, out)
     }
 
@@ -2662,6 +2680,7 @@ impl Emitter<'_> {
                     != Expr::Literal(crate::Type::F32, 1f32.to_bits());
                 project(&mut self.instructions, &mut self.slots, perspective)?;
             }
+            Stage::Compute => return Err(error(1, "a compute shader is not for draws")),
             Stage::Fragment => {
                 let mut count = clip.count_ones() as u8;
                 let mut slot = u8::from(write_varying);
@@ -3539,6 +3558,7 @@ fn link_bound(
     };
     let push_flags = PushFlags::from_pushes(&vs.push, &fs.push, words);
     Ok(Program {
+        kernel: None,
         code,
         depth_restore: false,
         user_discard: fragment.alpha_test.is_some() || !fragment.discards.is_empty(),

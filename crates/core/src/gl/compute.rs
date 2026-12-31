@@ -10,8 +10,8 @@ mod tests;
 
 pub(super) const SHADER: u32 = 0x91b9;
 pub(super) const WORK_GROUP_SIZE: u32 = 0x8267;
-pub(super) const MAX_GROUPS: [u32; 3] = [65535, 65535, 1];
-pub(super) const MAX_LOCAL: [u32; 3] = [64, 64, 1];
+pub(super) const MAX_GROUPS: [u32; 3] = [65535; 3];
+pub(super) use g31_compiler::graphics::{MAX_LOCAL, MAX_SHARED, MAX_THREADS};
 const IMAGE_2D: u32 = 0x904d;
 const UINT_IMAGE_2D: u32 = 0x9063;
 const INT_IMAGE_2D: u32 = 0x9058;
@@ -454,6 +454,30 @@ fn check(c: &mut Binding) -> Result<()> {
     vertex::drain_server_waits(c)?;
     vertex::handoff::queue_before_dispatch(c)
 }
+impl Installed {
+    fn dispatch(&self, c: &mut Binding, request: Dispatch) -> Result<()> {
+        let bin = match self {
+            Self::Special(program) => return program.dispatch(c, request),
+            Self::Linked(bin) => bin,
+        };
+        let groups = match request {
+            Dispatch::Direct(groups) => groups,
+            Dispatch::Indirect(offset) => vertex::indirect_groups(c, offset)?,
+        };
+        if groups.iter().zip(MAX_GROUPS).any(|(&n, most)| n > most) {
+            return Err(INVALID_VALUE);
+        }
+        if groups.contains(&0) {
+            return Ok(());
+        }
+        if bin.reads_textures() {
+            super::framebuffer::finish_draws(c)?;
+            vertex::handoff::queue_before_dispatch(c)?;
+        }
+        let state = c.record_dispatch(bin)?;
+        vertex::dispatch_kernel(c, &state, groups)
+    }
+}
 extern "C" fn dispatch(x: u32, y: u32, z: u32) {
     current(|c| {
         check(c)?;
@@ -465,7 +489,7 @@ extern "C" fn indirect(offset: isize) {
     current(|c| {
         check(c)?;
         let program = c.compute_program()?;
-        if c.frames.device.is_none() {
+        if c.frames.device.is_none() && matches!(program, Installed::Special(_)) {
             // A headless context can validate CPU-only calls but never
             // executes a nonempty dispatch. Do not route a GPU BO here.
             let groups = vertex::indirect(c, offset)?;

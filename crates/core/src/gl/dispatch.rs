@@ -721,7 +721,9 @@ fn parameter(t: &Objects, name: u32, pname: u32, is_shader: bool) -> Result<i32>
             0x8b4f => match shader.stage {
                 ShaderKind::Graphics(Stage::Vertex) => 0x8b31,
                 ShaderKind::Graphics(Stage::Fragment) => 0x8b30,
-                ShaderKind::Compute => compute::SHADER as i32,
+                ShaderKind::Compute | ShaderKind::Graphics(Stage::Compute) => {
+                    compute::SHADER as i32
+                }
                 ShaderKind::Geometry => 0x8dd9,
                 ShaderKind::Control => 0x8e88,
                 ShaderKind::Evaluation => 0x8e87,
@@ -783,11 +785,8 @@ fn query(name: u32, pname: u32, out: *mut i32, is_shader: bool) -> Result<()> {
             return Err(INVALID_ENUM);
         }
         if !is_shader && pname == compute::WORK_GROUP_SIZE && c.client == Client::Es {
-            let local = table
-                .program(name)?
-                .compute()
-                .ok_or(INVALID_OPERATION)?
-                .local;
+            let local = table.program(name)?.local_size();
+            let local = local.ok_or(INVALID_OPERATION)?;
             // SAFETY: GL_COMPUTE_WORK_GROUP_SIZE has three GLint outputs.
             unsafe {
                 out.cast::<[i32; 3]>()
@@ -886,7 +885,7 @@ unsafe extern "C" fn active<const UNIFORM: bool>(
             } else {
                 link.binary()
                     .ok()
-                    .and_then(|prog| prog.uniforms().get(var.index))
+                    .and_then(|prog| prog.public_uniforms().get(var.index))
                     .map_or(1, |u| i32::from(u.array_len))
             }
         } else {
@@ -949,7 +948,7 @@ fn location(p: u32, name: *const c_char, uniform: bool) -> i32 {
         let name = unsafe { CStr::from_ptr(name) }.to_bytes();
         let t = lock(&c.objects);
         let link = t.program(p)?;
-        if let Some(bin) = link.compute() {
+        if let Some(bin) = link.special() {
             return Ok(if uniform { bin.location(name) } else { None });
         }
         if name.starts_with(b"gl_") {
@@ -968,7 +967,7 @@ fn location(p: u32, name: *const c_char, uniform: bool) -> i32 {
             {
                 let stem = &base[..bracket];
                 return Ok(prog
-                    .uniforms()
+                    .public_uniforms()
                     .iter()
                     .enumerate()
                     .find(|(_, u)| u.name.as_bytes() == stem && elem < usize::from(u.array_len))
@@ -1182,23 +1181,13 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         }
         0x90d8 if c.client == Client::Es => 1,
         0x92cf | 0x92d5 | 0x90cd if c.client == Client::Es => 0,
-        0x90d7 | 0x90db | 0x90dc if c.client == Client::Es => 1,
-        0x90eb if c.client == Client::Es => 64,
-        0x8263 | 0x8266 if c.client == Client::Es => 62,
-        // Shared vectors require a successful query of thread, register
-        // and barrier limits for the associated render file.
-        0x8262 if c.client == Client::Es => {
-            if c.frames
-                .device
-                .as_ref()
-                .is_some_and(|d| d.vector_limit() >= 64)
-            {
-                1024
-            } else {
-                0
-            }
-        }
-        0x8264 | 0x8265 | 0x91bb | 0x91bc if c.client == Client::Es => 0,
+        0x90d7 if c.client == Client::Es => 1,
+        0x90db | 0x90dc if c.client == Client::Es => super::vertex::MAX_BINDINGS as i32,
+        0x90eb if c.client == Client::Es => compute::MAX_THREADS as i32,
+        0x8262 if c.client == Client::Es => compute::MAX_SHARED as i32,
+        0x8264 | 0x8265 if c.client == Client::Es => 0,
+        0x91bb if c.client == Client::Es => super::objects::blocks::PER_STAGE as i32,
+        0x91bc if c.client == Client::Es => super::MAX_SAMPLERS as i32,
         // Binding points are independent of the number of image uniforms
         // currently accepted by a single executable.
         0x8f38 if c.client == Client::Es => super::texture::image::LIMIT as i32,

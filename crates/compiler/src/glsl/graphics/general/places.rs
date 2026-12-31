@@ -9,10 +9,17 @@ pub(super) enum Root {
     Array(usize),
 }
 
+/// What holds the value that an assignment changes.
+#[derive(Clone, Debug)]
+enum Base {
+    Variable(Root),
+    Memory(Box<memory::Reference>),
+}
+
 /// The left side of an assignment.
 #[derive(Clone, Debug)]
 pub(super) struct Target {
-    root: Root,
+    base: Base,
     /// The type of a part, before the swizzle.
     ty: Ty,
     /// The first scalar of the part. With subscripts that are only known at
@@ -181,7 +188,7 @@ impl<'a> Reader<'a> {
     pub(super) fn target(&mut self, depth: usize) -> Result<Option<Target>> {
         let name = self.p.current();
         let Some(root) = self.variable(name.text).filter(|&r| self.is_mutable(r)) else {
-            return Ok(None);
+            return self.memory_target(depth);
         };
         self.p.take()?;
         let ty = match root {
@@ -189,7 +196,7 @@ impl<'a> Reader<'a> {
             Root::Array(k) => self.local_arrays[k].ty(),
         };
         let mut target = Target {
-            root,
+            base: Base::Variable(root),
             ty,
             parts: vec![(None, 0)],
             swizzle: None,
@@ -235,14 +242,7 @@ impl<'a> Reader<'a> {
                     _ if target.ty.columns != 1 || target.ty.array > 0 => {
                         return Err(error(name.line, "invalid swizzle size"));
                     }
-                    _ => {
-                        let swizzle = Swizzle::parse(name, target.ty.width)?;
-                        let lanes = swizzle.lanes();
-                        if (1..lanes.len()).any(|i| lanes[..i].contains(&lanes[i])) {
-                            return Err(error(name.line, "duplicate component in assignment"));
-                        }
-                        target.swizzle = Some(swizzle);
-                    }
+                    _ => target.swizzle = Some(Self::written(name, target.ty)?),
                 }
             } else {
                 break;
@@ -251,8 +251,44 @@ impl<'a> Reader<'a> {
         Ok(Some(target))
     }
 
-    fn part(&self, target: &Target, first: usize) -> Value {
-        let elems = match target.root {
+    /// Components that are assigned to.
+    fn written(name: Token<'_>, ty: Ty) -> Result<Swizzle> {
+        let swizzle = Swizzle::parse(name, ty.width)?;
+        let lanes = swizzle.lanes();
+        if (1..lanes.len()).any(|i| lanes[..i].contains(&lanes[i])) {
+            return Err(error(name.line, "duplicate component in assignment"));
+        }
+        Ok(swizzle)
+    }
+
+    /// The same as `target` for memory that other threads see.
+    fn memory_target(&mut self, depth: usize) -> Result<Option<Target>> {
+        let line = self.p.current().line;
+        let Some(reference) = self.reference(depth)? else {
+            return Ok(None);
+        };
+        let ty = self.referred(&reference, line)?;
+        let plain = ty.struct_id.is_none() && ty.columns == 1 && ty.array == 0;
+        let swizzle = if self.p.current().text == "." {
+            self.p.take()?;
+            let name = self.p.take()?;
+            if !plain {
+                return Err(error(name.line, "invalid swizzle size"));
+            }
+            Some(Self::written(name, ty)?)
+        } else {
+            None
+        };
+        Ok(Some(Target {
+            base: Base::Memory(Box::new(reference)),
+            ty,
+            parts: Vec::new(),
+            swizzle,
+        }))
+    }
+
+    fn part(&self, root: Root, target: &Target, first: usize) -> Value {
+        let elems = match root {
             Root::Name(i) => std::slice::from_ref(&self.names[i].1),
             Root::Array(k) => &self.local_arrays[k].elems[..],
         };
@@ -267,8 +303,8 @@ impl<'a> Reader<'a> {
         part
     }
 
-    fn set_part(&mut self, target: &Target, first: usize, value: Value) {
-        let elems = match target.root {
+    fn set_part(&mut self, root: Root, target: &Target, first: usize, value: Value) {
+        let elems = match root {
             Root::Name(i) => std::slice::from_mut(&mut self.names[i].1),
             Root::Array(k) => &mut self.local_arrays[k].elems[..],
         };
@@ -287,12 +323,18 @@ impl<'a> Reader<'a> {
     /// The present value of a target.
     pub(super) fn target_value(&mut self, target: &Target, line: usize) -> Result<Value> {
         target.ty.value(line)?;
-        let mut parts = target.parts.iter();
-        let mut value = self.part(target, parts.next().unwrap().1);
-        for &(cond, first) in parts {
-            let part = self.part(target, first);
-            value = self.merge_value(cond.unwrap(), part, value, line)?;
-        }
+        let value = match &target.base {
+            Base::Memory(reference) => self.load(reference, line)?,
+            &Base::Variable(root) => {
+                let mut parts = target.parts.iter();
+                let mut value = self.part(root, target, parts.next().unwrap().1);
+                for &(cond, first) in parts {
+                    let part = self.part(root, target, first);
+                    value = self.merge_value(cond.unwrap(), part, value, line)?;
+                }
+                value
+            }
+        };
         Ok(match target.swizzle {
             Some(swizzle) => swizzle.of(&value),
             None => value,
@@ -300,22 +342,36 @@ impl<'a> Reader<'a> {
     }
 
     /// Change every part of a target, for the threads that mean it and are
-    /// active. Returns the new value of the only part.
+    /// active. Returns the new value of the only part. With `reads`, the update
+    /// needs the old value and not only its type.
     fn change(
         &mut self,
         target: &Target,
+        reads: bool,
         line: usize,
         mut update: impl FnMut(&mut Self, Value) -> Result<Value>,
     ) -> Result<Option<Value>> {
+        let root = match &target.base {
+            Base::Memory(reference) => {
+                let old = match reads {
+                    true => self.load(reference, line)?,
+                    false => self.undefined_value(target.ty),
+                };
+                let new = update(self, old)?;
+                self.store_changes(reference, &old, &new, line)?;
+                return Ok(Some(new));
+            }
+            &Base::Variable(root) => root,
+        };
         let mut only = None;
         for &(cond, first) in &target.parts {
-            let old = self.part(target, first);
+            let old = self.part(root, target, first);
             let new = update(self, old)?;
             let active = self.cf.active;
             self.cf.active = self.and_pred(active, cond, line)?;
             let kept = self.predicate_value(old, new, line);
             self.cf.active = active;
-            self.set_part(target, first, kept?);
+            self.set_part(root, target, first, kept?);
             only = (target.parts.len() == 1).then_some(new);
         }
         Ok(only)
@@ -334,7 +390,7 @@ impl<'a> Reader<'a> {
         line: usize,
     ) -> Result<Option<Value>> {
         let swizzle = target.swizzle;
-        self.change(target, line, |r, old| {
+        self.change(target, operator != "=", line, |r, old| {
             if old.struct_id.is_some() || old.array > 0 {
                 if operator != "=" {
                     return Err(error(line, "unsupported operator for this type"));
@@ -370,7 +426,7 @@ impl<'a> Reader<'a> {
         };
         let operator = self.p.take()?;
         let line = operator.line;
-        if target.ty.array > 0 {
+        if target.ty.array > 0 && matches!(target.base, Base::Variable(_)) {
             if operator.text != "=" {
                 return Err(error(line, "unsupported operator for this type"));
             }
@@ -382,9 +438,10 @@ impl<'a> Reader<'a> {
             let lanes = target.ty.element().lanes();
             for (k, element) in elements.into_iter().enumerate() {
                 let one = Target {
+                    base: target.base.clone(),
                     ty: target.ty.element(),
                     parts: base.iter().map(|&(c, at)| (c, at + k * lanes)).collect(),
-                    ..target
+                    swizzle: None,
                 };
                 self.store(&one, element, line)?;
             }
@@ -420,7 +477,7 @@ impl<'a> Reader<'a> {
         let old = (!before).then(|| self.target_value(&target, line));
         let old = old.transpose()?;
         let swizzle = target.swizzle;
-        let new = self.change(&target, line, |r, part| match swizzle {
+        let new = self.change(&target, true, line, |r, part| match swizzle {
             Some(swizzle) => {
                 let stepped = r.stepped(swizzle.of(&part), up, line)?;
                 let mut next = part;
@@ -506,6 +563,11 @@ impl<'a> Reader<'a> {
 
     /// `[n]` as the length, `[]` as 0, or None if there is neither.
     pub(super) fn array_length(&mut self) -> Result<Option<usize>> {
+        self.length_up_to(MAX_ARRAY)
+    }
+
+    /// The same for arrays that are not held in registers.
+    pub(super) fn length_up_to(&mut self, most: u32) -> Result<Option<usize>> {
         if !self.p.eat("[") {
             return Ok(None);
         }
@@ -520,7 +582,7 @@ impl<'a> Reader<'a> {
             return Err(bad);
         }
         match self.eval_const_u32(length.idx[0], 0) {
-            Some(n @ 1..=MAX_ARRAY) => Ok(Some(n as usize)),
+            Some(n) if (1..=most).contains(&n) => Ok(Some(n as usize)),
             _ => Err(bad),
         }
     }

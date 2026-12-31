@@ -66,8 +66,8 @@ pub use submit::{
 };
 pub use timing::{ClockReport, SYSTEM_TIMESTAMP_BITS, Timestamp, TimestampGuard};
 pub use triangle::batch::{
-    BatchDraw, BatchPool, Captured, Corners, DirectBuf, DrawState, DrawTarget, DrawTargets,
-    GeneralMesh, HostBatch, IndexType, IndexedMesh, IndirectBatch, Integers, ListDraw,
+    BatchDraw, BatchPool, Captured, Corners, DirectBuf, Dispatch, DrawState, DrawTarget,
+    DrawTargets, GeneralMesh, HostBatch, IndexType, IndexedMesh, IndirectBatch, Integers, ListDraw,
     ListSubmitOpts, MAX_ATTRIBUTES, MAX_DIRECT_BUFFERS, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS,
     MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, MeshFrame, MeshPart, OpaqueBudget,
     PackedClearOp, PartIndices, PassOp, PassWaits, PreparedFastSubmit, PreparedLists, RawAttrFmt,

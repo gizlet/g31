@@ -21,6 +21,7 @@ use shaders::Shaders;
 use vertices::{Stream, Vertices};
 
 mod capture;
+mod dispatch;
 mod encode;
 mod frame;
 mod ops;
@@ -33,6 +34,7 @@ mod vertices;
 pub(in crate::triangle::batch) use vertices::Shape;
 
 pub use capture::Captured;
+pub use dispatch::Dispatch;
 pub use ops::{DrawTargets, PassOp};
 
 pub(super) const MAX_DRAWS: usize = 4096;

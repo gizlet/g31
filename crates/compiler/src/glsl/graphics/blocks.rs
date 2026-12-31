@@ -11,10 +11,12 @@ mod parser;
 #[cfg(test)]
 mod tests;
 
-use layout::{Kind, Node, Pair};
+use layout::{Kind, Node, Rule, Variants};
 
 const BLOCK_BYTES: u32 = 16384;
 const STAGE_BLOCKS: u32 = 12;
+/// Buffers that a stage can change.
+pub const STAGE_BUFFERS: u32 = 16;
 const DEPTH: u8 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +57,7 @@ enum Packing {
     #[default]
     Shared,
     Std140,
+    Std430,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -76,6 +79,31 @@ struct Definition {
     count: u32,
     line: usize,
 }
+impl Definition {
+    fn end(&self) -> usize {
+        self.first + self.count as usize
+    }
+    fn place(&self, name: &str) -> Option<(Place, &[u32])> {
+        let block = Place {
+            block: self.first,
+            offset: 0,
+            node: self.record.clone(),
+        };
+        match &self.instance {
+            Some(instance) if instance == name => Some((block, &self.dimensions[..])),
+            Some(_) => None,
+            None => Some((block.field(name)?, &[][..])),
+        }
+    }
+}
+
+/// A block, or an array of them, whose buffers a shader can change.
+#[derive(Clone, Debug)]
+pub(super) struct Storage {
+    block: Definition,
+    pub reads: bool,
+    pub writes: bool,
+}
 
 #[derive(Clone, Debug)]
 pub struct Declarations {
@@ -86,8 +114,10 @@ pub struct Declarations {
     globals: BTreeSet<String>,
     default_uniforms: BTreeSet<String>,
     binding_points: u32,
-    structures: Vec<(String, Pair)>,
+    structures: Vec<(String, Variants)>,
     definitions: Vec<Definition>,
+    storage: Vec<Storage>,
+    storage_defaults: Qualifiers,
     blocks: u32,
     words: Vec<Word>,
     inputs: BTreeMap<(usize, u32), usize>,
@@ -112,7 +142,7 @@ pub struct Word {
     pub scalar: Scalar,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Uniform {
     pub name: String,
     /// First block index for arrays of interface blocks.
@@ -133,6 +163,29 @@ pub struct Block {
     pub members: std::ops::Range<usize>,
     pub vertex: bool,
     pub fragment: bool,
+}
+
+/// A buffer that a shader can change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Buffer {
+    pub name: String,
+    pub binding: u32,
+    /// Bytes that it needs, with one element in an array without a length.
+    pub size: u32,
+    /// Whether the shader changes something in it.
+    pub changed: bool,
+    pub variables: Vec<BufferVariable>,
+}
+
+/// A part of such a buffer, as programs can ask for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BufferVariable {
+    /// The size of an array without a length is 0.
+    pub inner: Uniform,
+    /// Elements of the array that the block has as a member, and the bytes from
+    /// one to the next. Only the first one is listed.
+    pub outer_size: u32,
+    pub outer_stride: u32,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -166,6 +219,11 @@ impl Place {
             Kind::Array(_, count, stride) => Part::Array(*count, *stride),
             Kind::Value(shape, row_major, _) => Part::Value(*shape, *row_major),
         }
+    }
+    /// Bytes from one column of a matrix to the next, or from one row to the
+    /// next if those are stored one after the other.
+    pub fn stride(&self) -> u32 {
+        self.node.align
     }
     pub fn fields(&self) -> Vec<Self> {
         let fields = self.node.members().iter();
@@ -237,6 +295,8 @@ impl Declarations {
             inputs: BTreeMap::new(),
             structures: Vec::new(),
             definitions: Vec::new(),
+            storage: Vec::new(),
+            storage_defaults: Qualifiers::default(),
             blocks: 0,
             words: Vec::new(),
             constants: Vec::new(),
@@ -300,18 +360,48 @@ impl Declarations {
     /// What `name` stands for outside of all functions: the instance of a block
     /// with the dimensions of its array, or a member of a block without one.
     pub(super) fn place(&self, name: &str) -> Option<(Place, &[u32])> {
-        self.definitions.iter().find_map(|d| {
-            let block = Place {
-                block: d.first,
-                offset: 0,
-                node: d.record.clone(),
-            };
-            match &d.instance {
-                Some(instance) if instance == name => Some((block, &d.dimensions[..])),
-                Some(_) => None,
-                None => Some((block.field(name)?, &[][..])),
-            }
+        self.definitions.iter().find_map(|d| d.place(name))
+    }
+
+    /// The same for a buffer that the shader can change.
+    pub(super) fn storage_place(&self, name: &str) -> Option<(Place, &[u32], &Storage)> {
+        self.storage.iter().find_map(|s| {
+            let (place, dimensions) = s.block.place(name)?;
+            Some((place, dimensions, s))
         })
+    }
+
+    /// Where a variable of this type can be behind the first `bytes` of the
+    /// memory of a workgroup, and the first byte behind it.
+    pub(super) fn workgroup_place(
+        &self,
+        ty: &str,
+        dimensions: &[u32],
+        bytes: u32,
+        line: usize,
+    ) -> Result<Option<(Place, u32)>> {
+        let named = self.structures.iter().find(|(name, _)| name == ty);
+        let nodes = match named {
+            Some((_, nodes)) => Some(nodes.clone()),
+            None => Shape::parse(ty).map(|shape| shape.values(None)),
+        };
+        let Some(nodes) = nodes else {
+            return Ok(None);
+        };
+        let node = &nodes[Rule::Std430.variant(false)];
+        let node = Node::array(node.clone(), dimensions, Rule::Std430, line)?;
+        // Whole vectors are loaded and stored at once.
+        let offset = bytes.next_multiple_of(node.align.max(16));
+        let end = offset + node.bytes;
+        let block = 0;
+        Ok(Some((
+            Place {
+                block,
+                offset,
+                node,
+            },
+            end,
+        )))
     }
 
     /// Make an integer constant known, or hide one of the same name.

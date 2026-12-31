@@ -2,28 +2,7 @@
 //! are and writes what the program has for the buffers. Nothing goes through
 //! the CPU, and a draw is the same with and without feedback.
 use super::*;
-use g31_linux::{Buffer, Device};
-
-/// Code for the last few programs with feedback.
-#[derive(Default)]
-pub(super) struct Codes(Vec<(u64, u64, Buffer)>);
-
-impl Codes {
-    const MOST: usize = 16;
-
-    fn get(&mut self, device: &Device, program: &Program) -> std::io::Result<Buffer> {
-        let key = (device.id(), program.id());
-        if let Some((.., code)) = self.0.iter().find(|(d, p, _)| (*d, *p) == key) {
-            return Ok(code.clone());
-        }
-        let code = device.capture_code(program)?;
-        if self.0.len() == Self::MOST {
-            self.0.remove(0);
-        }
-        self.0.push((key.0, key.1, code.clone()));
-        Ok(code)
-    }
-}
+use g31_linux::Device;
 
 impl Binding {
     /// What the vertices of a draw without geometry shader have for buffers.
@@ -129,7 +108,8 @@ unsafe fn capture_vertices(
         sample.prepare_draw_all(device, second, more, &[], &[], others)
     });
     let image = image.transpose().map_err(failed)?;
-    let code = c.inputs.feedback.codes.get(device, program);
+    let codes = &mut c.inputs.feedback.codes;
+    let code = codes.get(device, program, Device::capture_code);
     let captured = g31_linux::Captured {
         program,
         uniforms: &state.values,

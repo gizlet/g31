@@ -1,5 +1,6 @@
 use super::{
-    Block, Declarations, Definition, Interface, Kind, Node, Result, Stage, Uniform, error,
+    Block, Buffer, BufferVariable, Declarations, Definition, Interface, Kind, Node, Result, Stage,
+    Uniform, error,
 };
 use std::collections::BTreeMap;
 
@@ -60,14 +61,67 @@ impl Node {
                 offset,
                 array_size: 1,
                 array_stride: 0,
-                matrix_stride: if shape.columns > 1 { 16 } else { 0 },
+                matrix_stride: if shape.columns > 1 { self.align } else { 0 },
                 row_major: *row_major,
             }),
         }
     }
 }
 
+impl Declarations {
+    /// The buffers that a shader can change, one for each element of an array
+    /// of blocks. `Place::block` counts them, and `changed` says which of them
+    /// it does change.
+    pub(in super::super) fn buffers(&self, changed: impl Fn(usize) -> bool) -> Vec<Buffer> {
+        let mut buffers = Vec::new();
+        for storage in &self.storage {
+            let d = &storage.block;
+            let members = d.record.members();
+            let mut variables = Vec::new();
+            for member in members {
+                let prefix = d.instance.as_ref().map(|_| format!("{}.", d.name));
+                let mut name = prefix.unwrap_or_default() + &member.name;
+                let mut node = &member.node;
+                let (mut outer_size, mut outer_stride) = (1, 0);
+                if let Kind::Array(element, count, stride) = &node.kind
+                    && !matches!(element.kind, Kind::Value(..))
+                {
+                    name.push_str("[0]");
+                    node = element;
+                    (outer_size, outer_stride) = (*count, *stride);
+                }
+                let mut parts = Vec::new();
+                node.reflect(&mut parts, d.first, &name, member.offset);
+                variables.extend(parts.into_iter().map(|inner| BufferVariable {
+                    inner,
+                    outer_size,
+                    outer_stride,
+                }));
+            }
+            let open = members.last().and_then(|m| match m.node.kind {
+                Kind::Array(_, 0, stride) => Some(m.offset + stride),
+                _ => None,
+            });
+            for i in 0..d.count {
+                buffers.push(Buffer {
+                    name: d.resource_name(i),
+                    binding: d.binding.map_or(0, |b| b + i),
+                    size: open.unwrap_or(d.record.bytes),
+                    changed: changed(buffers.len()),
+                    variables: variables.clone(),
+                });
+            }
+        }
+        buffers
+    }
+}
+
 impl Interface {
+    /// The blocks of the only shader of a program.
+    pub(in super::super) fn alone(shader: &Declarations) -> Result<Self> {
+        Self::merge(&[shader])
+    }
+
     /// Merge declarations even when a stage did not read the member. Instance
     /// names may differ. Distinct blocks can share a binding point.
     pub fn link(vertex: &Declarations, fragment: &Declarations) -> Result<Self> {
@@ -77,11 +131,16 @@ impl Interface {
         {
             return Err(error(1, "incompatible uniform block stages"));
         }
+        Self::merge(&[vertex, fragment])
+    }
+
+    fn merge(stages: &[&Declarations]) -> Result<Self> {
         let mut result = Self::default();
         let mut known = BTreeMap::<&str, (&Definition, usize)>::new();
         let mut bare = BTreeMap::new();
         let mut words = BTreeMap::new();
-        for (stage, decls) in [vertex, fragment].into_iter().enumerate() {
+        let apart = stages.iter().any(|decls| decls.apart);
+        for (stage, &decls) in stages.iter().enumerate() {
             let mut blocks = Vec::new();
             if decls.apart {
                 bare.clear();
@@ -102,10 +161,12 @@ impl Interface {
                     d.name.as_str()
                 } else {
                     for field in d.record.members() {
+                        let mut near = stages
+                            .iter()
+                            .enumerate()
+                            .filter(|&(other, _)| !apart || other == stage);
                         if bare.insert(&field.name, start).is_some()
-                            || !fragment.apart && vertex.default_uniforms.contains(&field.name)
-                            || decls.default_uniforms.contains(&field.name)
-                            || !fragment.apart && fragment.default_uniforms.contains(&field.name)
+                            || near.any(|(_, s)| s.default_uniforms.contains(&field.name))
                         {
                             return Err(error(
                                 d.line,
@@ -188,12 +249,12 @@ impl Interface {
     /// word index within `self.words`.
     pub(in super::super) fn register_general_block_words(
         &mut self,
-        block_active: &[(bool, bool)],
+        block_active: &[[bool; 2]],
     ) -> Vec<Option<u16>> {
         let mut starts = vec![None; self.blocks.len()];
         self.words.clear();
         for (i, block) in self.blocks.iter_mut().enumerate() {
-            let (v, f) = block_active.get(i).copied().unwrap_or((false, false));
+            let [v, f] = block_active.get(i).copied().unwrap_or_default();
             block.vertex = v;
             block.fragment = f;
             if v || f {

@@ -242,7 +242,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The type of a block member as a value.
-    fn block_type(&self, place: &Place) -> Option<Ty> {
+    pub(super) fn block_type(&self, place: &Place) -> Option<Ty> {
         Some(match place.part() {
             Part::Record(name) => self.resolve_type(name)?,
             Part::Array(count, _) => {

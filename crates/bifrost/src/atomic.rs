@@ -14,7 +14,7 @@ const ATOMIC: u128 = 7;
 const WAIT: u128 = 1 << 24;
 const STAGING_BARRIER: u128 = 1 << 17;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Operation {
     Add,
     /// Unsigned comparison.
@@ -31,10 +31,26 @@ pub enum Operation {
 }
 
 impl Operation {
+    /// What this leaves in memory, given the old word and the operand.
+    /// `CompSwap` has a second operand and is not among these.
+    pub fn of(self, old: u32, operand: u32) -> u32 {
+        let signed = |f: fn(i32, i32) -> i32| f(old as i32, operand as i32) as u32;
+        match self {
+            Self::Add => old.wrapping_add(operand),
+            Self::Min => old.min(operand),
+            Self::Max => old.max(operand),
+            Self::And => old & operand,
+            Self::Or => old | operand,
+            Self::Xor => old ^ operand,
+            Self::Exchange | Self::CompSwap => operand,
+            Self::SignedMin => signed(i32::min),
+            Self::SignedMax => signed(i32::max),
+        }
+    }
     // Mesa v7 ISA.xml. Computational atomics and their matching
     // ATOM_POST.i32 share this four-bit opcode. Unsigned min/max are
     // distinct from ASMIN/ASMAX. Exchanges have dedicated ADD messages.
-    fn computational(self) -> Option<u32> {
+    pub(crate) fn computational(self) -> Option<u32> {
         Some(match self {
             Self::Add => 2,
             Self::SignedMin => 8,

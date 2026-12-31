@@ -264,9 +264,11 @@ fn uint_locations_are_sparse_and_preserve_all_bits() {
         (gl.uiv)(1, 0, null());
     }
     gl.expect(0);
+    // A shader can have a uniform there that it does not use.
     for location in [-2, 0, 2, 3, 5, i32::MAX] {
         (gl.ui)(location, 0);
-        gl.expect(INVALID_OPERATION);
+        let known = (0..1024).contains(&location);
+        gl.expect(if known { 0 } else { INVALID_OPERATION });
         let mut out = 0xcafe;
         // SAFETY: even an unexpected successful query would fit.
         unsafe { (gl.get_ui)(p, location, &mut out) };
@@ -330,39 +332,46 @@ fn direct_counts_are_checked_before_zero_and_never_emulated_on_host() {
     (gl.direct)(0, 1, 1);
     gl.expect(INVALID_OPERATION);
     gl.install(INDEXED);
-    for (name, expected) in [(0x91be, [65535, 65535, 1]), (0x91bf, [64, 64, 1])] {
+    for (name, expected) in [(0x91be, [65535; 3]), (0x91bf, [128, 128, 64])] {
         let mut out = -1;
         for index in 0..=3 {
             // SAFETY: one indexed integer is writable for every call.
             unsafe { (gl.indexed)(name, index, &mut out) };
             if index == 3 {
                 gl.expect(INVALID_VALUE);
-                assert_eq!(out, 1);
+                assert_eq!(out, expected[2]);
             } else {
                 gl.expect(0);
                 assert_eq!(out, expected[index as usize]);
             }
         }
     }
-    let mut invocations = 0;
-    // SAFETY: GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS is one integer.
-    unsafe { (gl.integer)(0x90eb, &mut invocations) };
-    assert_eq!(invocations, 64);
-    // A headless context has no device on which to establish residency.
-    unsafe { (gl.integer)(0x8262, &mut invocations) };
-    gl.expect(0);
-    assert_eq!(invocations, 0);
-    for limit in [0x8263, 0x8266] {
-        // SAFETY: each component limit writes a single GLint.
-        unsafe { (gl.integer)(limit, &mut invocations) };
+    // Threads of a workgroup, bytes that they share, uniforms, buffers, blocks
+    // of uniforms and textures.
+    for (limit, expected) in [
+        (0x90eb, 128),
+        (0x8262, 32768),
+        (0x8263, 4096),
+        (0x90db, 16),
+        (0x91bb, 12),
+        (0x91bc, 16),
+    ] {
+        let mut out = 0;
+        // SAFETY: each of them is a single GLint.
+        unsafe { (gl.integer)(limit, &mut out) };
         gl.expect(0);
-        assert_eq!(invocations, 62);
+        assert_eq!(out, expected);
     }
     for [x, y, z] in [[0, 1, 1], [65535, 0, 1], [0, 2, 1], [1, 1, 0], [0; 3]] {
         (gl.direct)(x, y, z);
         gl.expect(0);
     }
-    for [x, y, z] in [[65536, 0, 1], [0, 65536, 1], [0, 1, 2], [u32::MAX, 1, 1]] {
+    for [x, y, z] in [
+        [65536, 0, 1],
+        [0, 65536, 1],
+        [0, 1, 65536],
+        [u32::MAX, 1, 1],
+    ] {
         (gl.direct)(x, y, z);
         gl.expect(INVALID_VALUE);
     }
@@ -748,7 +757,7 @@ fn atomic_relink_keeps_old_effects_and_validates_direct_and_indirect_domains() {
         gl.expect(0);
     }
     (gl.direct)(1, 0, 2);
-    gl.expect(INVALID_VALUE);
+    gl.expect(0);
     (gl.direct)(1, 2, 1);
     gl.expect(INVALID_OPERATION);
     let args = gl.buffer(INDIRECT, &[0, 2, 1, 4, 65535, 0, 4, 1, 1, 0, 65536, 1]);
@@ -763,7 +772,7 @@ fn atomic_relink_keeps_old_effects_and_validates_direct_and_indirect_domains() {
         (gl.indirect)(offset);
         gl.expect(expected);
     }
-    gl.recompile(s, &source.replace("binding=2", "binding=8"));
+    gl.recompile(s, &source.replace("binding=2", "binding=16"));
     (gl.link)(p);
     assert_eq!(gl.parameter(p, 0x8b82), 0);
     (gl.ui)(61, 0x8000_1234);
@@ -779,7 +788,7 @@ fn atomic_relink_keeps_old_effects_and_validates_direct_and_indirect_domains() {
     assert_eq!(gl.parameter(p, 0x8b82), 1);
     assert_eq!(gl.parameter(p, 0x8b86), 0);
     (gl.ui)(61, 13);
-    gl.expect(INVALID_OPERATION);
+    gl.expect(0);
     (gl.direct)(1, 1, 1);
     gl.expect(INVALID_OPERATION);
     // SAFETY: the client retains this name through deletion.
@@ -853,7 +862,10 @@ fn word_image_binding_and_stream_relink_independently() {
     assert_eq!(gl.parameter(p, 0x8b82), 1);
     assert_eq!(gl.uint(p, 61), 1);
     assert_eq!(gl.uint(p, 20), 0);
-    let is_empty = super::current(|c| Ok(c.compute_program()?.storage().is_none()));
+    let is_empty = super::current(|c| match c.compute_program()? {
+        super::Installed::Special(program) => Ok(program.storage().is_none()),
+        super::Installed::Linked(_) => Ok(false),
+    });
     assert!(is_empty);
     (gl.indirect)(0);
     gl.expect(0);

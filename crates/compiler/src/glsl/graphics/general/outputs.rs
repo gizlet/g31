@@ -46,7 +46,7 @@ impl<'a> Reader<'a> {
         self.undefined.contains(&node)
     }
 
-    fn undefined_value(&self, ty: Ty) -> Value {
+    pub(super) fn undefined_value(&self, ty: Ty) -> Value {
         let mut classes = Vec::new();
         self.classes(ty, &mut classes);
         let mut value = Value::of(ty);
@@ -84,6 +84,9 @@ impl<'a> Reader<'a> {
         if self.stage == Stage::Vertex {
             self.output("gl_Position", COLOR, Kind::Position, 1)?;
             return self.output("gl_PointSize", scalar, Kind::PointSize, 1);
+        }
+        if self.stage == Stage::Compute {
+            return Ok(());
         }
         self.output("gl_FragDepth", scalar, Kind::Depth, 1)?;
         if matches!(self.language, Language::Es(300..)) {

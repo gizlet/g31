@@ -4,7 +4,7 @@
 //!
 //! Reference fields: Bifrost ISA.xml and bifrost.h in Mesa 26.2.8. No
 //! compiler or generated packer is linked or called here.
-use crate::Error;
+use crate::{Error, atomic::Operation};
 pub mod blend;
 mod forward;
 mod literal;
@@ -126,6 +126,10 @@ pub enum Alu {
         data: u8,
         lane: u8,
     },
+    /// `ATOM_POST.i32`: the value that a word in memory had before the
+    /// `GraphicsOp::Atomic` whose results are in these registers
+    /// (`general::encode`).
+    AtomicResult(Operation, u8, u8),
 
     Uniform(u8),
     GlobalInvocationX,
@@ -419,7 +423,8 @@ fn encode_alu(
         | FSelect { .. }
         | ClampIndex { .. }
         | LaneId
-        | ClperOld { .. } => {
+        | ClperOld { .. }
+        | AtomicResult(..) => {
             return Err(Error::InvalidJob);
         }
     };
@@ -644,6 +649,51 @@ pub enum GraphicsOp {
         addr_lo: u8,
         hi_word: u8,
     },
+    /// Load or store one to four words, in the registers from `reg` on. The
+    /// address is in a register. Only encoded by `general::encode`.
+    Memory {
+        store: bool,
+        words: u8,
+        reg: u8,
+        address: u8,
+        place: Place,
+    },
+    /// `SEG_ADD.wls`: the lower half of the global address that belongs to the
+    /// offset `src` in the memory of the workgroup. Only encoded by
+    /// `general::encode`.
+    WorkgroupAddress {
+        dst: u8,
+        src: u8,
+    },
+    /// `ATOM_C.i32`: change a word in memory by the one in `reg`. That register
+    /// and the next one get what `Alu::AtomicResult` needs. The address is a
+    /// global one also in the memory of a workgroup. Only encoded by
+    /// `general::encode`.
+    Atomic {
+        op: Operation,
+        reg: u8,
+        address: u8,
+        place: Place,
+    },
+    /// `AXCHG.i32`: exchange a word in memory with the one in `reg`. With
+    /// `compare` it is `ACMPXCHG.i32`: do so only if memory has the word that
+    /// the next register has. The old word comes back in `reg`. Only encoded by
+    /// `general::encode`.
+    Exchange {
+        compare: bool,
+        reg: u8,
+        address: u8,
+        place: Place,
+    },
+    /// What accesses memory after this waits for all that did so before. Only
+    /// encoded by `general::encode`.
+    Fence,
+    /// All threads of a workgroup have to get here before one goes on. Only
+    /// encoded by `general::encode`.
+    Barrier,
+    /// Nothing but the end of a shader whose last instruction may be skipped.
+    /// Only encoded by `general::encode`.
+    End,
     /// A scalar spill or fill at an aligned byte offset in the current
     /// invocation's TL segment. Only encoded by `schedule::general`.
     ThreadLocal {
@@ -863,6 +913,15 @@ pub enum GraphicsOp {
 /// Vectors that a fragment shader can name in its instructions.
 pub const MAX_VARYINGS: u8 = 32;
 
+/// Where an address leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Place {
+    /// It is the lower half of an address of the GPU. The upper one is zero.
+    Global,
+    /// It is an offset in the memory that the threads of a workgroup share.
+    Workgroup,
+}
+
 impl GraphicsOp {
     fn message(self) -> u128 {
         match self {
@@ -875,7 +934,7 @@ impl GraphicsOp {
             | Self::WordsAddress(_)
             | Self::WordsAddressOf(_) => 2,
             Self::TexelAddress => 2,
-            Self::TexelLoad | Self::LoadUniform { .. } => 5,
+            Self::TexelLoad | Self::LoadUniform { .. } | Self::Memory { store: false, .. } => 5,
             Self::LoadTile { .. } => 10,
             Self::Interpolate
             | Self::InterpolateClip(_)
@@ -889,7 +948,12 @@ impl GraphicsOp {
             | Self::Texc { .. }
             | Self::SampleDepth => 3,
             Self::EmitDepthStencil | Self::EmitDepthOnly | Self::EmitDepth(_) => 12,
-            Self::StoreVarying | Self::StoreVaryingN(_) | Self::StoreIdvsPosition => 6,
+            Self::StoreVarying
+            | Self::StoreVaryingN(_)
+            | Self::StoreIdvsPosition
+            | Self::Memory { store: true, .. } => 6,
+            Self::Atomic { .. } | Self::Exchange { .. } => 7,
+            Self::Barrier => 8,
             Self::AlphaTest => 13,
             Self::Blend | Self::BlendTarget(_) | Self::BlendTargetDual(_) => 9,
             _ => 0,
@@ -980,6 +1044,13 @@ impl GraphicsOp {
             | Sample2DInto { .. }
             | Texc { .. }
             | LoadUniform { .. }
+            | Memory { .. }
+            | WorkgroupAddress { .. }
+            | Atomic { .. }
+            | Exchange { .. }
+            | Fence
+            | Barrier
+            | End
             | ThreadLocal { .. }
             | LoadTile { .. }
             | Sample2DF16 { .. }

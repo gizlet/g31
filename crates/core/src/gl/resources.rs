@@ -8,8 +8,14 @@ use super::{
     interface::{self, Variable},
     objects::*,
 };
-use g31_compiler::graphics::Stage;
-use std::ffi::{CStr, c_char, c_void};
+use g31_compiler::graphics::{
+    Stage,
+    blocks::{Buffer, BufferVariable},
+};
+use std::{
+    ffi::{CStr, c_char, c_void},
+    ops::Range,
+};
 
 const INVALID_ENUM: u32 = 0x500;
 const UNIFORM: u32 = 0x92e1;
@@ -41,10 +47,52 @@ impl<'a> Interface<'a> {
             .and_then(|p| p.control.counter.as_ref())
             .or_else(|| self.link.geometry_shader()?.counter.as_ref())
     }
+    /// The buffers of a compute shader, unless it has a form of its own.
+    fn buffers(&self) -> &'a [Buffer] {
+        self.link.kernel().map_or(&[], |kernel| &kernel.buffers)
+    }
+    /// The parts of these buffers. An array of blocks has only one set.
+    fn parts(&self) -> impl Iterator<Item = &'a BufferVariable> {
+        self.buffers()
+            .iter()
+            .enumerate()
+            .flat_map(|(index, buffer)| {
+                let own = move |v: &&BufferVariable| v.inner.block == index;
+                buffer.variables.iter().filter(own)
+            })
+    }
+    /// The numbers of the parts of a buffer.
+    fn parts_of(&self, buffer: usize) -> Range<usize> {
+        let variables = &self.buffers()[buffer].variables;
+        let block = variables.first().map(|v| v.inner.block);
+        let same = |v: &&BufferVariable| Some(v.inner.block) == block;
+        let start = self.parts().take_while(|v| !same(v)).count();
+        start..start + self.parts().filter(same).count()
+    }
     fn variables(&self) -> impl Iterator<Item = Variable<'a>> {
         let link = self.link;
         let graphics = link.binary().ok();
-        let compute = link.compute();
+        let compute = link.special();
+        let buffers = (self.kind == BLOCK).then_some(self.buffers());
+        let buffers = buffers.into_iter().flatten();
+        let buffers = buffers.enumerate().map(|(index, buffer)| Variable {
+            name: (&buffer.name).into(),
+            ty: 0,
+            index,
+        });
+        let parts = (self.kind == MEMBER).then(|| self.parts());
+        let parts = parts.into_iter().flatten();
+        let parts = parts.enumerate().map(|(index, part)| {
+            let mut name = part.inner.name.clone();
+            if part.inner.array_stride != 0 {
+                name.push_str(if name.ends_with("[0]") { "" } else { "[0]" });
+            }
+            Variable {
+                name: name.into(),
+                ty: interface::block_type(part.inner.shape),
+                index,
+            }
+        });
         let uniforms = (self.kind == UNIFORM)
             .then_some(link)
             .into_iter()
@@ -107,6 +155,8 @@ impl<'a> Interface<'a> {
             .chain(inputs)
             .chain(output)
             .chain(storage)
+            .chain(buffers)
+            .chain(parts)
             .chain(feedback)
     }
     fn resource(&self, index: u32) -> Result<Variable<'a>> {
@@ -145,6 +195,10 @@ impl<'a> Interface<'a> {
             0x92f6 if self.kind == ATOMIC => Err(INVALID_OPERATION),
             0x92f6 => Ok(interface::max_name(self.variables())),
             0x92f7 => match self.kind {
+                BLOCK if !self.buffers().is_empty() => {
+                    let counts = (0..self.buffers().len()).map(|i| self.parts_of(i).len());
+                    Ok(counts.max().unwrap_or(0) as i32)
+                }
                 BLOCK => Ok(self.variables().next().is_some().into()),
                 UNIFORM_BLOCK => Ok(self
                     .link
@@ -159,9 +213,38 @@ impl<'a> Interface<'a> {
             _ => Err(INVALID_ENUM),
         }
     }
+    /// What a shader says about one of its buffers, or a part of one.
+    fn storage_property(&self, index: usize, key: u32) -> Option<i32> {
+        if self.kind == BLOCK {
+            let buffer = self.buffers().get(index)?;
+            return Some(match key {
+                0x9302 => buffer.binding as i32,
+                0x9303 => buffer.size as i32,
+                0x9304 => self.parts_of(index).len() as i32,
+                _ => return None,
+            });
+        }
+        let part = self.parts().nth(index).filter(|_| self.kind == MEMBER)?;
+        let inner = &part.inner;
+        Some(match key {
+            0x92fb => inner.array_size as i32,
+            0x92fc => inner.offset as i32,
+            0x92fd => inner.block as i32,
+            0x92fe => inner.array_stride as i32,
+            0x92ff => inner.matrix_stride as i32,
+            0x9300 => inner.row_major.into(),
+            0x930c => part.outer_size as i32,
+            0x930d => part.outer_stride as i32,
+            _ => return None,
+        })
+    }
     fn property(&self, var: &Variable<'_>, key: u32) -> Result<i32> {
         let kind = self.kind;
-        let compute = self.link.compute();
+        if let Some(value) = self.storage_property(var.index, key) {
+            return Ok(value);
+        }
+        let computes = self.link.local_size().is_some();
+        let compute = self.link.special();
         let element_bytes = if compute
             .and_then(|p| p.storage())
             .is_some_and(|s| s.member_type == 0x8b52)
@@ -217,11 +300,12 @@ impl<'a> Interface<'a> {
                     .geometry_shader()
                     .is_some_and(|s| s.counter.is_some())
                     .into(),
-                (0x930b, _) => compute.is_some().into(),
+                (0x930b, _) => computes.into(),
+                (0x9306 | 0x930a, UNIFORM_BLOCK) if computes => 0,
                 (0x9306, INPUT) | (0x930a, OUTPUT) => 1,
                 (0x9306, UNIFORM_BLOCK) => self.link.blocks()[var.index].vertex.into(),
                 (0x930a, UNIFORM_BLOCK) => self.link.blocks()[var.index].fragment.into(),
-                (0x9306 | 0x930a, UNIFORM) if compute.is_none() => {
+                (0x9306 | 0x930a, UNIFORM) if !computes => {
                     let stage = if key == 0x9306 {
                         Stage::Vertex
                     } else {
@@ -333,8 +417,12 @@ unsafe extern "C" fn resource_iv(
             // SAFETY: props contains count input enums. Validate the full
             // list before publishing any output, even when it is truncated.
             let key = unsafe { props.add(i).read_unaligned() };
-            if kind == UNIFORM_BLOCK && key == 0x9305 {
-                let ids = uniform::indices(list.link, var.index)?;
+            let parts = match kind {
+                UNIFORM_BLOCK => Some(uniform::indices(list.link, var.index)?),
+                BLOCK if !list.buffers().is_empty() => Some(list.parts_of(var.index)),
+                _ => None,
+            };
+            if let Some(ids) = parts.filter(|_| key == 0x9305) {
                 let n = ids.len().min(capacity - values.len());
                 values.try_reserve(n).map_err(|_| OUT_OF_MEMORY)?;
                 values.extend(ids.take(n).map(|i| i as i32));

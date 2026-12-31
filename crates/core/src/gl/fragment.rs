@@ -90,7 +90,7 @@ unsafe extern "C" fn location<const INDEX: bool>(program: u32, name: *const c_ch
         }
         let table = lock(&c.objects);
         let link = table.program(program)?;
-        if link.compute().is_some() {
+        if link.local_size().is_some() {
             return Ok(None);
         }
         let binary = link.binary()?;

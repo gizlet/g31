@@ -2365,6 +2365,72 @@ interfaces remain unsupported. There is no Vulkan tessellation claim.
 
 ## GLES compute
 
+A compute shader goes to the [general compiler](#general-shaders) first. It
+takes storage blocks, shared variables, atomic functions, barriers, textures and
+uniform blocks, with any control flow. It refuses images and atomic counters.
+Shaders with one of those can still have one of a
+[few forms](#compute-shaders-of-a-few-forms).
+
+### General compute shaders
+
+Expressions of the graph have no order, but accesses to memory that other
+threads see do. A list of these
+[acts](../crates/compiler/src/glsl/graphics/general/acts.rs) stands beside the
+graph, in the order of the source code. The
+[instructions](../crates/compiler/src/glsl/graphics/emit/general/acts.rs) keep
+the order of all changes. A load waits until somebody needs its value, but at
+most until the next change. Changes that only some threads make are in a block
+that the others jump over, together with everything that nobody else needs.
+
+The driver puts the address and the size of each buffer into words of the
+uniforms. An access never leaves its buffer: an offset beyond the end becomes the
+last one with enough bytes behind it. A block without a buffer has 16 bytes of
+zeros. An index into the memory of a workgroup is limited to its array.
+
+- Buffers and the memory of a workgroup have the same messages for loads, stores
+  and exchanges, with one bit that tells them apart. The other atomic operations
+  take a global address only. `SEG_ADD` makes one for the memory of a workgroup.
+  It has to be in both halves of its tuple, or the job ends with
+  `INSTR_INVALID_ENC`.
+- An access waits for an earlier one if one of the two is a change and both are
+  in the same kind of memory. The first one behind a memory barrier waits for
+  all. `barrier()` also waits for all messages and has the slot 7.
+- The hardware fills registers from r55 on with the numbers of a thread. The
+  [job](../crates/bifrost/src/draw.rs) of a dispatch has six numbers for the
+  grid, which need 32 bits together at most.
+
+| At most | |
+| --- | ---: |
+| threads of a workgroup | 128 |
+| threads along each axis | 128, 128, 64 |
+| workgroups along each axis | 65,535 |
+| bytes that a workgroup shares | 32,768 |
+| storage blocks | 16 |
+| accesses in a shader, with those in copies of loops | 2,048 |
+
+The [tests](../crates/compiler/src/glsl/graphics/general/tests/kernels.rs) run
+all threads of a workgroup at once, on the graph and on the instructions, and
+compare random shaders with a model of their source code.
+
+### Buffers of a dispatch
+
+A shader changes a [buffer object](../crates/core/src/gl/vertex/storage/kernel.rs)
+in place. The GPU then has the newest bytes, and draws, uniform blocks and other
+dispatches read them there without a wait of the CPU. If a draw that is still to
+be submitted needs the old bytes, the dispatch works on a copy.
+
+What the program does to such a buffer costs as little as possible. If it reads
+a part, only that part comes back. If it changes a part, the GPU keeps the
+others: the new bytes go to the same memory, at once if no job uses it, and
+otherwise with a copy that the GPU makes. If it changes all, nobody waits. The
+memory has a cache, which makes reading ten times as fast. A buffer that the
+shader only reads takes the way of vertices, so that small changes go through the
+ring.
+
+The checks `compute-*` of `glcheck` cover all this.
+
+### Compute shaders of a few forms
+
 The [compute linker](../crates/core/src/gl/compute.rs) accepts a single
 GLSL ES 3.10 or 3.20 stage. Its scalar uniforms use up to 62 words including
 explicit location gaps. One std430 output block can select one of eight
@@ -2490,8 +2556,7 @@ discarded results. The latter feed an indirect dispatch without a CPU
 read in between. [Host instruction tests](../crates/compiler/tests/atomic.rs)
 decode the same shaders. Software reference results, disassembly and
 simulated serialization do not establish physical atomicity, cache
-visibility or contention cost. Shared-memory atomics,
-invocation-dependent operands and general SSBO access remain unsupported.
+visibility or contention cost.
 
 To compare GPU copies when preparing atomic counters and result arrays,
 set `G31_GL_ATOMIC_COPY=prune` before context creation. The default

@@ -1,0 +1,735 @@
+//! Compute shaders on the graph and on the instructions.
+use super::{
+    machine,
+    team::{Team, Thread},
+    *,
+};
+use std::fmt::Write;
+
+const START: &str = "#version 310 es\n";
+
+/// Where a buffer of the test starts.
+fn address(buffer: usize) -> u32 {
+    0x0100_0000 * (buffer as u32 + 1) + 0x40
+}
+
+/// What a dispatch finds.
+#[derive(Clone, Default)]
+struct Scene {
+    groups: [u32; 3],
+    buffers: Vec<Vec<u32>>,
+    /// The buffers of the blocks, if not each has the one with its number.
+    blocks: Vec<usize>,
+    uniforms: Vec<(&'static str, Vec<u32>)>,
+}
+
+impl Scene {
+    fn driver(&self, word: emit::DriverWord) -> u32 {
+        let buffer = |k: u8| self.blocks.get(usize::from(k)).copied().unwrap_or(k.into());
+        let size = |k: u8| 4 * self.buffers[buffer(k)].len() as u32;
+        match word {
+            emit::DriverWord::Address(k) => address(buffer(k)),
+            emit::DriverWord::Size(k) => size(k),
+            emit::DriverWord::Last(k, bytes) => size(k) - u32::from(bytes),
+            emit::DriverWord::Groups(axis) => self.groups[usize::from(axis)],
+        }
+    }
+
+    /// Run `thread` for each thread, and give back the buffers.
+    fn run(
+        &self,
+        size: [u32; 3],
+        shared_bytes: u32,
+        thread: impl Fn(&Thread) + Sync,
+    ) -> Vec<Vec<u32>> {
+        let mut memory = HashMap::new();
+        for (k, words) in self.buffers.iter().enumerate() {
+            memory.extend((address(k)..).step_by(4).zip(words.iter().copied()));
+        }
+        let [x, y, z] = self.groups;
+        for group in 0..x * y * z {
+            let group = [group % x, group / x % y, group / x / y];
+            let team = Team::new(memory, shared_bytes, size.iter().product());
+            let threads = Thread::all(&team, size, group);
+            std::thread::scope(|scope| {
+                for t in &threads {
+                    scope.spawn(|| thread(t));
+                }
+            });
+            memory = std::mem::take(&mut *team.global.lock().unwrap());
+        }
+        let buffers = self.buffers.iter().enumerate();
+        buffers
+            .map(|(k, words)| {
+                let at = (address(k)..).step_by(4).take(words.len());
+                at.map(|at| memory[&at]).collect()
+            })
+            .collect()
+    }
+}
+
+/// The buffers after a dispatch, for which all versions of a shader agree. With
+/// `tight`, there are only so many registers at first.
+fn dispatch(source: &str, scene: &Scene, tight: &[usize]) -> Result<Vec<Vec<u32>>> {
+    let shader = compile_general_shader(Stage::Compute, source)?;
+    let optimized = opt::optimize(&shader);
+    let size = shader.compute.local_size.unwrap();
+    let mut env = Env::default();
+    for u in &shader.general_uniforms {
+        let words = match emit::DriverWord::parse(&u.name) {
+            Some(word) => vec![scene.driver(word)],
+            None if u.name == WORKGROUPS => scene.groups.to_vec(),
+            None => {
+                let mut own = scene.uniforms.iter();
+                own.find(|(name, _)| *name == u.name).unwrap().1.clone()
+            }
+        };
+        env.named.insert(String::leak(u.name.to_string()), words);
+    }
+    let env = |thread: &Thread| Env {
+        named: env.named.clone(),
+        thread: Some(thread.clone()),
+        ..Env::default()
+    };
+    let shared = shader.compute.shared_bytes;
+    let expected = scene.run(size, shared, |t| {
+        interp::run(&shader, &env(t));
+    });
+    if let Some(optimized) = &optimized {
+        let found = scene.run(size, shared, |t| {
+            interp::run(optimized, &env(t));
+        });
+        assert_eq!(found, expected, "optimizer\n{source}");
+    }
+    for &tight in tight {
+        emit::VERSIONS.take();
+        emit::TIGHT.set(tight);
+        let program = emit::link_compute(&shader);
+        emit::TIGHT.set(0);
+        let program = program?;
+        let kernel = program.kernel().unwrap();
+        let mut uniforms = vec![0; program.uniform_words()];
+        for u in program.uniforms() {
+            let own = scene.uniforms.iter().find(|(name, _)| *name == u.name);
+            if let Some((_, words)) = own {
+                uniforms[usize::from(u.word)..][..words.len()].copy_from_slice(words);
+            }
+        }
+        for &(at, word) in &kernel.driver {
+            uniforms[usize::from(at)] = scene.driver(word);
+        }
+        for version in emit::VERSIONS.take() {
+            let push = machine::constants(&version.slots, &uniforms);
+            for noise in [0x3f51_7cc1, 0xc2b2_ae35] {
+                let found = scene.run(size, shared, |thread| {
+                    let start = machine::Start {
+                        uniforms: uniforms.clone(),
+                        noise,
+                        thread: Some((thread, kernel.thread_words)),
+                        jumps: version.jumps.clone(),
+                        ..Default::default()
+                    };
+                    machine::run(&version.ops, &push, &start);
+                });
+                assert_eq!(found, expected, "instructions, {tight} registers\n{source}");
+            }
+        }
+    }
+    Ok(expected)
+}
+
+/// The same for a shader that has to work, with many and with few registers.
+#[track_caller]
+fn dispatched(source: &str, scene: &Scene) -> Vec<Vec<u32>> {
+    let source = format!("{START}{source}");
+    dispatch(&source, scene, &[0, 10]).unwrap_or_else(|e| panic!("{e:?}\n{source}"))
+}
+
+fn floats(values: impl IntoIterator<Item = f32>) -> Vec<u32> {
+    values.into_iter().map(f32::to_bits).collect()
+}
+
+#[test]
+fn each_thread_finds_its_own_numbers() {
+    let source = "layout(local_size_x = 4, local_size_y = 3, local_size_z = 2) in;
+        layout(std430, binding = 0) buffer Out { uvec4 v[]; } o;
+        void main() {
+            uint i = gl_GlobalInvocationID.x + gl_NumWorkGroups.x * gl_WorkGroupSize.x
+                * (gl_GlobalInvocationID.y + gl_NumWorkGroups.y * gl_WorkGroupSize.y * gl_GlobalInvocationID.z);
+            o.v[i] = uvec4(gl_LocalInvocationID.x + 100u * gl_LocalInvocationID.y + 10000u * gl_LocalInvocationID.z,
+                gl_LocalInvocationIndex, gl_WorkGroupID.x + 100u * gl_WorkGroupID.y, uint(o.v.length()));
+        }";
+    let scene = Scene {
+        groups: [3, 2, 1],
+        buffers: vec![vec![7; 4 * 4 * 3 * 2 * 6]],
+        ..Default::default()
+    };
+    let out = &dispatched(source, &scene)[0];
+    for (i, found) in (0..).zip(out.chunks(4)) {
+        let [x, y, z] = [i % 12, i / 12 % 6, i / 72];
+        let [lx, ly, lz] = [x % 4, y % 3, z];
+        let expected = [
+            lx + 100 * ly + 10000 * lz,
+            lx + 4 * (ly + 3 * lz),
+            x / 4 + 100 * (y / 3),
+            144,
+        ];
+        assert_eq!(found, expected, "thread {i}");
+    }
+}
+
+#[test]
+fn a_load_finds_what_the_last_store_left() {
+    let source = "layout(local_size_x = 1) in;
+        layout(std430, binding = 0) buffer Data { int a[8]; };
+        layout(std430, binding = 1) buffer More { int b[]; };
+        void main() {
+            int first = a[0], second = a[1];
+            a[0] = second;
+            a[1] = first;
+            int third = a[0] + a[1];
+            b[1] = third;
+            a[2] = b[1] * 2;
+            b[0] = first - second;
+            a[3] += a[2];
+            a[4]++;
+            a[5] = a[4]--;
+            ivec2 pair = ivec2(a[6], a[7]);
+            a[6] = pair.y; a[7] = pair.x;
+        }";
+    let scene = Scene {
+        groups: [1; 3],
+        buffers: vec![vec![5, 3, 0, 9, 20, 0, 11, 12], vec![0; 2]],
+        ..Default::default()
+    };
+    let found = dispatched(source, &scene);
+    assert_eq!(found[0], [3, 5, 16, 25, 20, 21, 12, 11]);
+    assert_eq!(found[1], [2, 8]);
+}
+
+#[test]
+fn structures_and_matrices_have_their_places() {
+    let source = "layout(local_size_x = 2) in;
+        struct Body { vec3 at; float mass; mat3 turn; vec2 rest[2]; bool here; };
+        layout(std430, binding = 0) readonly buffer From { uint count; Body from[]; };
+        layout(std430, binding = 1) writeonly buffer To { Body to[]; };
+        layout(std140, binding = 2) buffer Old { float list[3]; layout(row_major) mat2x3 m; } old;
+        uniform float scale;
+        void main() {
+            uint i = gl_GlobalInvocationID.x;
+            Body b = from[i];
+            b.at *= scale;
+            b.turn[1] = b.turn[0] + b.turn[2];
+            b.rest[1] = b.rest[0].yx;
+            b.here = !b.here;
+            to[i] = b;
+            to[i].turn[2][1] = float(count);
+            if (i == 1u) {
+                old.list[2] = old.m[1].z;
+                old.m[0] = vec3(1.0, 2.0, 3.0);
+            }
+        }";
+    // 4 + 12 + 4 words, and 1 with 3 to fill it.
+    let body = |k: u32| (0..24).map(move |i| (k * 100 + i) as f32);
+    let mut from = floats(body(0).chain(body(1)));
+    for k in 0..2 {
+        from[24 * k + 20] = k as u32;
+    }
+    from.splice(0..0, [2, 0, 0, 0]);
+    let scene = Scene {
+        groups: [1; 3],
+        buffers: vec![from, vec![0; 48], floats((0..24).map(|i| i as f32))],
+        uniforms: vec![("scale", floats([0.5]))],
+        ..Default::default()
+    };
+    let found = dispatched(source, &scene);
+    for k in 0..2 {
+        let v = |i: usize| (100 * k + i) as f32;
+        let to = &found[1][24 * k..][..24];
+        let mut expected = vec![v(0) / 2.0, v(1) / 2.0, v(2) / 2.0, v(3)];
+        expected.extend([v(4), v(5), v(6), 0.0]);
+        expected.extend([v(4) + v(12), v(5) + v(13), v(6) + v(14), 0.0]);
+        expected.extend([v(12), 2.0, v(14), 0.0]);
+        expected.extend([v(16), v(17), v(17), v(16)]);
+        assert_eq!(to[..20], floats(expected));
+        assert_eq!(to[20], 1 - k as u32);
+    }
+    // Each row of the matrix has a vector of its own behind the list.
+    let mut old: Vec<f32> = (0..24).map(|i| i as f32).collect();
+    old[8] = old[12 + 9];
+    for (row, value) in [1.0, 2.0, 3.0].into_iter().enumerate() {
+        old[12 + 4 * row] = value;
+    }
+    assert_eq!(found[2], floats(old));
+}
+
+#[test]
+fn a_workgroup_adds_what_its_threads_have() {
+    let source = "layout(local_size_x = 16) in;
+        layout(std430, binding = 0) buffer In { uint v[]; };
+        layout(std430, binding = 1) buffer Out { uint sums[]; };
+        shared uint part[16];
+        shared uint most, count;
+        void main() {
+            uint i = gl_LocalInvocationIndex;
+            if (i == 0u) { most = 0u; count = 0u; }
+            part[i] = v[gl_GlobalInvocationID.x];
+            barrier();
+            for (uint step = 8u; step > 0u; step >>= 1) {
+                if (i < step) { part[i] += part[i + step]; }
+                memoryBarrierShared();
+                barrier();
+            }
+            atomicMax(most, v[gl_GlobalInvocationID.x]);
+            atomicAdd(count, 1u);
+            barrier();
+            if (i == 0u) {
+                sums[gl_WorkGroupID.x] = part[0];
+                sums[gl_WorkGroupID.x + gl_NumWorkGroups.x] = most * 100u + count;
+            }
+        }";
+    let v: Vec<u32> = (0..48).map(|i| i * 7 % 31).collect();
+    let mut expected: Vec<u32> = v.chunks(16).map(|part| part.iter().sum()).collect();
+    expected.extend(v.chunks(16).map(|p| p.iter().max().unwrap() * 100 + 16));
+    let scene = Scene {
+        groups: [3, 1, 1],
+        buffers: vec![v, vec![0; 6]],
+        ..Default::default()
+    };
+    assert_eq!(dispatched(source, &scene)[1], expected);
+}
+
+#[test]
+fn atomic_functions_return_the_old_value() {
+    let source = "layout(local_size_x = 1) in;
+        layout(std430, binding = 0) buffer Data { uint u[8]; int s[4]; uint old[12]; };
+        shared uint own; shared int less;
+        void main() {
+            old[0] = atomicAdd(u[0], 5u);
+            old[1] = atomicMin(u[1], 5u);
+            old[2] = atomicMax(u[2], 5u);
+            old[3] = atomicAnd(u[3], 5u);
+            old[4] = atomicOr(u[4], 5u);
+            old[5] = atomicXor(u[5], 5u);
+            old[6] = atomicExchange(u[6], 5u);
+            old[7] = atomicCompSwap(u[7], 80u, 5u) + atomicCompSwap(u[7], 80u, 6u);
+            old[8] = uint(atomicMin(s[0], -5));
+            old[9] = uint(atomicMax(s[1], -5));
+            own = 3u; less = 9;
+            old[10] = atomicAdd(own, 4u) * 10u + atomicCompSwap(own, 7u, 1u);
+            atomicMin(less, -2);
+            old[11] = uint(atomicExchange(less, 1)) + own;
+        }";
+    let mut data: Vec<u32> = (1..=8).map(|i| 10 * i).collect();
+    data.extend([3, -9, 0, 0].map(|v: i32| v as u32));
+    data.extend([0; 12]);
+    let scene = Scene {
+        groups: [1; 3],
+        buffers: vec![data],
+        ..Default::default()
+    };
+    let found = &dispatched(source, &scene)[0];
+    assert_eq!(found[..8], [15, 5, 30, 40 & 5, 50 | 5, 60 ^ 5, 5, 5]);
+    assert_eq!(found[8..10], [-5, -5].map(|v: i32| v as u32));
+    let old = [
+        10,
+        20,
+        30,
+        40,
+        50,
+        60,
+        70,
+        85,
+        3,
+        -9i32 as u32,
+        37,
+        u32::MAX,
+    ];
+    assert_eq!(found[12..], old);
+}
+
+#[test]
+fn accesses_outside_of_a_buffer_stay_inside() {
+    // The interpreters refuse any other address.
+    let source = "layout(local_size_x = 1) in;
+        layout(std430, binding = 0) buffer Data { vec4 v[]; };
+        layout(std430, binding = 1) buffer Few { uint few[4]; uint rest[]; };
+        shared uint own[5];
+        uniform int at;
+        void main() {
+            v[at] = vec4(1.0);
+            few[uint(at) + 1u] = uint(v[at + 100].x);
+            own[at] = 3u;
+            rest[-at] = own[at] + uint(rest.length()) + uint(v.length());
+        }";
+    for at in [-1, 0, 2, 3, 1 << 28, i32::MAX, i32::MIN] {
+        let scene = Scene {
+            groups: [1; 3],
+            buffers: vec![vec![0; 13], vec![0; 6]],
+            uniforms: vec![("at", vec![at as u32])],
+            ..Default::default()
+        };
+        dispatched(source, &scene);
+    }
+}
+
+/// Statements of a random shader. Each thread has eight words for itself in a
+/// buffer and eight in the memory of the workgroup.
+enum Act {
+    Set(usize, Sum),
+    Store(Memory, Sum, Sum),
+    Add(Memory, Sum, Sum),
+    /// Two components of a vector with four of the words.
+    Pair(Sum, Sum, Sum),
+    Swap(usize, Memory, &'static str, Sum, Sum),
+    If(Sum, Vec<Act>, Vec<Act>),
+    /// With the number of the variable that counts.
+    For(usize, Sum, Vec<Act>),
+    Leave(Sum),
+    Skip(Sum),
+    Wait,
+}
+
+#[derive(Clone, Copy)]
+enum Memory {
+    Buffer,
+    Shared,
+}
+
+enum Sum {
+    Number(i32),
+    Variable(usize),
+    Counter(usize),
+    Load(Memory, Box<Sum>),
+    /// A component of a vector.
+    Lane(Box<Sum>, usize),
+    Join(char, Box<Sum>, Box<Sum>),
+}
+
+struct Maker<'a> {
+    random: &'a mut programs::Random,
+    counters: usize,
+    /// Statements that may still come.
+    left: usize,
+}
+
+impl Maker<'_> {
+    fn memory(&mut self) -> Memory {
+        [Memory::Buffer, Memory::Buffer, Memory::Shared][self.random.below(3)]
+    }
+
+    fn sum(&mut self, depth: usize) -> Sum {
+        let part = |m: &mut Self| Box::new(m.sum(depth + 1));
+        match self.random.below(if depth > 2 { 3 } else { 9 }) {
+            0 => Sum::Number(self.random.below(13) as i32 - 5),
+            1 if self.counters > 0 => Sum::Counter(self.random.below(self.counters)),
+            1 | 2 => Sum::Variable(self.random.below(4)),
+            3 | 4 => {
+                let memory = self.memory();
+                Sum::Load(memory, part(self))
+            }
+            5 => {
+                let at = part(self);
+                Sum::Lane(at, self.random.below(4))
+            }
+            _ => {
+                let op = ['+', '-', '*', '&', '^', '|'][self.random.below(6)];
+                let left = part(self);
+                Sum::Join(op, left, part(self))
+            }
+        }
+    }
+
+    fn block(&mut self, depth: usize, in_loop: bool) -> Vec<Act> {
+        let count = 1 + self.random.below(4);
+        (0..count).map(|_| self.act(depth, in_loop)).collect()
+    }
+
+    fn act(&mut self, depth: usize, in_loop: bool) -> Act {
+        self.left = self.left.saturating_sub(1);
+        let deep = depth > 2 || self.left == 0;
+        match self.random.below(if deep { 9 } else { 14 }) {
+            0 | 1 => Act::Set(self.random.below(4), self.sum(0)),
+            2 | 3 => Act::Store(self.memory(), self.sum(1), self.sum(0)),
+            4 => Act::Add(self.memory(), self.sum(1), self.sum(1)),
+            5 => Act::Pair(self.sum(1), self.sum(1), self.sum(1)),
+            6 => {
+                let name = ["Add", "Min", "Xor", "Exchange", "CompSwap"][self.random.below(5)];
+                let variable = self.random.below(4);
+                Act::Swap(variable, self.memory(), name, self.sum(1), self.sum(1))
+            }
+            7 if in_loop => Act::Leave(self.sum(1)),
+            8 if in_loop => Act::Skip(self.sum(1)),
+            7 | 8 if depth == 0 => Act::Wait,
+            7 | 8 => Act::Set(self.random.below(4), self.sum(0)),
+            9..=11 => {
+                let cond = self.sum(1);
+                let yes = self.block(depth + 1, in_loop);
+                let no = match self.random.below(2) {
+                    0 => Vec::new(),
+                    _ => self.block(depth + 1, in_loop),
+                };
+                Act::If(cond, yes, no)
+            }
+            _ => {
+                let limit = self.sum(1);
+                self.counters += 1;
+                let body = self.block(depth + 1, true);
+                self.counters -= 1;
+                Act::For(self.counters, limit, body)
+            }
+        }
+    }
+}
+
+impl Memory {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Buffer => "data",
+            Self::Shared => "own",
+        }
+    }
+}
+
+impl Sum {
+    fn source(&self) -> String {
+        match self {
+            Self::Number(n) => format!("({n})"),
+            Self::Variable(k) => format!("i{k}"),
+            Self::Counter(k) => format!("c{k}"),
+            Self::Load(memory, at) => {
+                format!("{}[base + ({} & 7)]", memory.name(), at.source())
+            }
+            Self::Lane(at, lane) => {
+                let lane = ["x", "y", "z", "w"][*lane];
+                format!("same.v[2 * me + ({} & 1)].{lane}", at.source())
+            }
+            Self::Join(op, a, b) => format!("({} {op} {})", a.source(), b.source()),
+        }
+    }
+}
+
+/// How a block ends.
+#[derive(PartialEq)]
+enum End {
+    Whole,
+    Left,
+    Skipped,
+}
+
+/// One thread as its syntax tree says.
+struct State {
+    variables: [i32; 4],
+    counters: [i32; 4],
+    data: [i32; 8],
+    own: [i32; 8],
+}
+
+impl State {
+    fn memory(&mut self, memory: Memory, at: i32) -> &mut i32 {
+        let words = match memory {
+            Memory::Buffer => &mut self.data,
+            Memory::Shared => &mut self.own,
+        };
+        &mut words[at as usize & 7]
+    }
+
+    fn sum(&mut self, sum: &Sum) -> i32 {
+        match sum {
+            Sum::Number(n) => *n,
+            Sum::Variable(k) => self.variables[*k],
+            Sum::Counter(k) => self.counters[*k],
+            Sum::Load(memory, at) => {
+                let at = self.sum(at);
+                *self.memory(*memory, at)
+            }
+            Sum::Lane(at, lane) => self.data[4 * (self.sum(at) & 1) as usize + lane],
+            Sum::Join(op, a, b) => {
+                let (a, b) = (self.sum(a), self.sum(b));
+                match op {
+                    '+' => a.wrapping_add(b),
+                    '-' => a.wrapping_sub(b),
+                    '*' => a.wrapping_mul(b),
+                    '&' => a & b,
+                    '^' => a ^ b,
+                    _ => a | b,
+                }
+            }
+        }
+    }
+
+    fn block(&mut self, acts: &[Act]) -> End {
+        for act in acts {
+            match act {
+                Act::Set(k, sum) => self.variables[*k] = self.sum(sum),
+                Act::Store(memory, at, sum) => {
+                    let at = self.sum(at);
+                    let value = self.sum(sum);
+                    *self.memory(*memory, at) = value;
+                }
+                Act::Add(memory, at, sum) => {
+                    let at = self.sum(at);
+                    let value = self.sum(sum);
+                    let word = self.memory(*memory, at);
+                    *word = word.wrapping_add(value);
+                }
+                Act::Pair(at, x, w) => {
+                    let at = 4 * (self.sum(at) & 1) as usize;
+                    let (x, w) = (self.sum(x), self.sum(w));
+                    (self.data[at], self.data[at + 3]) = (x, w);
+                }
+                Act::Swap(k, memory, name, at, sum) => {
+                    let at = self.sum(at);
+                    let value = self.sum(sum);
+                    let word = self.memory(*memory, at);
+                    let old = *word;
+                    *word = match *name {
+                        "Add" => old.wrapping_add(value),
+                        "Min" => old.min(value),
+                        "Xor" => old ^ value,
+                        "CompSwap" if old != 3 => old,
+                        _ => value,
+                    };
+                    self.variables[*k] = old;
+                }
+                Act::If(cond, yes, no) => {
+                    let taken = if self.sum(cond) > 0 { yes } else { no };
+                    let end = self.block(taken);
+                    if end != End::Whole {
+                        return end;
+                    }
+                }
+                Act::For(k, limit, body) => {
+                    let limit = self.sum(limit) & 3;
+                    for i in 0..limit {
+                        self.counters[*k] = i;
+                        if self.block(body) == End::Left {
+                            break;
+                        }
+                    }
+                }
+                Act::Leave(cond) if self.sum(cond) > 2 => return End::Left,
+                Act::Skip(cond) if self.sum(cond) > 2 => return End::Skipped,
+                Act::Leave(_) | Act::Skip(_) | Act::Wait => {}
+            }
+        }
+        End::Whole
+    }
+}
+
+fn write_block(out: &mut String, acts: &[Act], depth: usize) {
+    let tab = "    ".repeat(depth);
+    for act in acts {
+        let line = match act {
+            Act::Set(k, sum) => format!("i{k} = {};", sum.source()),
+            Act::Store(memory, at, sum) => {
+                let name = memory.name();
+                format!("{name}[base + ({} & 7)] = {};", at.source(), sum.source())
+            }
+            Act::Add(memory, at, sum) => {
+                let name = memory.name();
+                format!("{name}[base + ({} & 7)] += {};", at.source(), sum.source())
+            }
+            Act::Pair(at, x, w) => {
+                let [at, x, w] = [at, x, w].map(Sum::source);
+                format!("same.v[2 * me + ({at} & 1)].xw = ivec2({x}, {w});")
+            }
+            Act::Swap(k, memory, name, at, sum) => {
+                let (memory, at) = (memory.name(), at.source());
+                let first = if *name == "CompSwap" { "3, " } else { "" };
+                let sum = sum.source();
+                format!("i{k} = atomic{name}({memory}[base + ({at} & 7)], {first}{sum});")
+            }
+            Act::If(cond, yes, no) => {
+                writeln!(out, "{tab}if ({} > 0) {{", cond.source()).unwrap();
+                write_block(out, yes, depth + 1);
+                if !no.is_empty() {
+                    writeln!(out, "{tab}}} else {{").unwrap();
+                    write_block(out, no, depth + 1);
+                }
+                "}".to_owned()
+            }
+            Act::For(k, limit, body) => {
+                let limit = limit.source();
+                let head = format!("int l{k} = {limit} & 3, c{k} = 0; c{k} < l{k}; c{k}++");
+                writeln!(out, "{tab}for ({head}) {{").unwrap();
+                write_block(out, body, depth + 1);
+                "}".to_owned()
+            }
+            Act::Leave(cond) => format!("if ({} > 2) {{ break; }}", cond.source()),
+            Act::Skip(cond) => format!("if ({} > 2) {{ continue; }}", cond.source()),
+            Act::Wait => "barrier();".to_owned(),
+        };
+        writeln!(out, "{tab}{line}").unwrap();
+    }
+}
+
+#[test]
+fn random_kernels_do_what_their_syntax_tree_says() {
+    const THREADS: usize = 3;
+    // G31_KERNELS asks for more.
+    let number = |name| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    let first = number("G31_KERNELS_FROM").unwrap_or(0);
+    let count = number("G31_KERNELS").unwrap_or(200);
+    let mut refused = Vec::new();
+    for seed in first..first + count {
+        let mut maker = Maker {
+            random: &mut programs::Random(seed),
+            counters: 0,
+            left: 14,
+        };
+        let count = 3 + maker.random.below(5);
+        let main: Vec<_> = (0..count).map(|_| maker.act(0, false)).collect();
+        let mut source = format!(
+            "{START}layout(local_size_x = {THREADS}) in;
+layout(std430, binding = 0) buffer Data {{ int data[]; }};
+layout(std430, binding = 0) buffer Same {{ ivec4 v[]; }} same;
+shared int own[{}];
+void main() {{
+    int me = int(gl_LocalInvocationIndex), base = me * 8;
+    int i0 = 1, i1 = me, i2 = 7, i3 = -2;
+    for (int k = 0; k < 8; k++) {{ own[base + k] = k * me; }}
+",
+            8 * THREADS
+        );
+        write_block(&mut source, &main, 1);
+        source.push_str("    data[base + 24] = i0 ^ i1; data[base + 25] = i2 + i3;\n");
+        source.push_str(
+            "    for (int k = 0; k < 4; k++) { data[base + 26 + k] = own[base + k]; }\n}\n",
+        );
+
+        let buffer: Vec<u32> = (0..48).map(|k| k * 5 % 17 - 4).map(|v| v as u32).collect();
+        let mut expected = buffer.clone();
+        for me in 0..THREADS {
+            let mut state = State {
+                variables: [1, me as i32, 7, -2],
+                counters: [0; 4],
+                data: std::array::from_fn(|k| buffer[8 * me + k] as i32),
+                own: std::array::from_fn(|k| (k * me) as i32),
+            };
+            state.block(&main);
+            let [a, b, c, d] = state.variables;
+            for (k, word) in state.data.into_iter().enumerate() {
+                expected[8 * me + k] = word as u32;
+            }
+            let rest = [a ^ b, c.wrapping_add(d)]
+                .into_iter()
+                .chain(state.own.into_iter().take(4));
+            for (k, word) in rest.enumerate() {
+                expected[24 + 8 * me + k] = word as u32;
+            }
+        }
+        let scene = Scene {
+            groups: [1; 3],
+            buffers: vec![buffer],
+            blocks: vec![0, 0],
+            ..Default::default()
+        };
+        match dispatch(&source, &scene, &[0, 8, 12]) {
+            Ok(found) => assert_eq!(found[0], expected, "seed {seed}\n{source}"),
+            Err(e) => refused.push((seed, e)),
+        }
+    }
+    eprintln!("{} of {count} kernels refused: {refused:?}", refused.len());
+    assert!(refused.is_empty());
+}

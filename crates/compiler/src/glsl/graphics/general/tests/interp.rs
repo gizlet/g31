@@ -1,8 +1,8 @@
 //! Evaluates the expression graph of a general shader for one pixel or
 //! vertex, before or after optimization. Loops run the way `emit_loop` lays
 //! them out. The code generator is not covered.
-use super::super::*;
-use std::collections::HashMap;
+use super::{super::*, team::Thread};
+use std::{collections::HashMap, ops::Range};
 
 /// What one invocation reads.
 #[derive(Default)]
@@ -17,6 +17,8 @@ pub(in crate::glsl::graphics) struct Env {
     /// Whether the pixel belongs to the back of a triangle.
     pub back: bool,
     pub point: [f32; 2],
+    /// Only for compute shaders.
+    pub thread: Option<Thread>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -46,6 +48,8 @@ struct Machine<'s, 'a> {
     outs: Vec<Option<Vec<u32>>>,
     /// Carried values of the loops that run, innermost last.
     carried: Vec<(usize, Vec<u32>)>,
+    /// The last results of each access to memory.
+    loaded: Vec<[u32; 4]>,
 }
 
 fn f(word: u32) -> f32 {
@@ -101,7 +105,7 @@ impl Machine<'_, '_> {
                 });
                 lane.expect("carried value outside its loop")
             }
-            (_, GENERAL_LOOP_OUT_BASE..GENERAL_LOOP_PLACEHOLDER) => {
+            (_, GENERAL_LOOP_OUT_BASE..=GENERAL_LOOP_PLACEHOLDER) => {
                 let id = shader.loop_of(Expr::Input(Type::F32, slot)).unwrap();
                 if self.outs[id].is_none() {
                     let values = self.run(id);
@@ -109,6 +113,14 @@ impl Machine<'_, '_> {
                 }
                 let lane = self.lane(id, slot, |l| &l.outs).unwrap();
                 self.outs[id].as_ref().unwrap()[lane]
+            }
+            (Stage::Compute, GENERAL_THREAD_BASE..) => {
+                let thread = self.env.thread.as_ref().unwrap();
+                thread.words[usize::from(slot - GENERAL_THREAD_BASE)]
+            }
+            (Stage::Compute, GENERAL_ACT_BASE..) => {
+                let k = usize::from(slot - GENERAL_ACT_BASE);
+                self.loaded[k / 4][k % 4]
             }
             _ => panic!("input slot {slot} is not modelled"),
         }
@@ -157,6 +169,7 @@ impl Machine<'_, '_> {
 
     fn run(&mut self, id: usize) -> Vec<u32> {
         let l = self.shader.general_loops[id].clone();
+        let effects = self.shader.has_effects(l.acts.clone());
         let mut values: Vec<u32> = l.init.iter().map(|&n| self.node(n)).collect();
         let outside = (self.known.clone(), self.outs.clone());
         for trip in 0.. {
@@ -165,9 +178,16 @@ impl Machine<'_, '_> {
             self.outs.clone_from(&outside.1);
             self.carried.push((id, values.clone()));
             let broken = |m: &mut Self| l.broken.is_some_and(|b| f(m.node(b)) > 0.0);
+            // Loads alone can come at any time. The test may need them.
+            if !effects {
+                self.act(l.acts.clone(), Some(id));
+            }
             if f(self.node(l.cond)) <= 0.0 || (l.early_break && broken(self)) {
                 self.carried.pop();
                 break;
+            }
+            if effects {
+                self.act(l.acts.clone(), Some(id));
             }
             values = l.next.iter().map(|&n| self.node(n)).collect();
             let last = !l.early_break && broken(self);
@@ -178,6 +198,29 @@ impl Machine<'_, '_> {
         }
         (self.known, self.outs) = outside;
         values
+    }
+
+    /// Do what the source code does to memory, in its order.
+    fn act(&mut self, range: Range<usize>, inside: Option<usize>) {
+        let mut k = range.start;
+        while k < range.end {
+            if let Some(id) = self.shader.loop_around(k, inside) {
+                let values = self.run(id);
+                self.outs[id] = Some(values);
+                k = self.shader.general_loops[id].acts.end;
+                continue;
+            }
+            let act = self.shader.compute.acts[k];
+            if act.guard.is_none_or(|guard| f(self.node(guard)) > 0.0) {
+                // Those that only wait have no address.
+                let words: Vec<_> = act.sources().map(|n| self.node(n)).collect();
+                let address = words.first().copied().unwrap_or(0);
+                let data = words.into_iter().skip(1).collect();
+                let thread = self.env.thread.as_ref().unwrap();
+                self.loaded[k] = thread.act(act.deed, act.memory, address, data);
+            }
+            k += 1;
+        }
     }
 
     fn node(&mut self, id: usize) -> u32 {
@@ -330,7 +373,9 @@ pub(super) fn run(shader: &Shader<'_>, env: &Env) -> Outcome {
         known: vec![None; shader.nodes.len()],
         outs: vec![None; shader.general_loops.len()],
         carried: Vec::new(),
+        loaded: vec![[0; 4]; shader.compute.acts.len()],
     };
+    m.act(0..shader.compute.acts.len(), None);
     for d in &shader.discards {
         let (a, b) = (f(m.node(d.left)), f(m.node(d.right)));
         let hit = match d.cmp {

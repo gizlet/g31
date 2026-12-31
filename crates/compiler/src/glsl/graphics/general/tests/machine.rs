@@ -2,8 +2,10 @@
 //! covers register allocation, branches and loops. Scheduling and encoding
 //! come after it.
 use super::interp::{TEXELS, scaled, split, table, texel};
-use crate::glsl::graphics::emit::Push;
-use g31_bifrost::isa::{Alu, Bitwise, DiscardComparison, FloatCmp, GraphicsOp as Op};
+use super::team::{SHARED, Thread};
+use crate::glsl::graphics::{emit::Push, general::Deed};
+use g31_bifrost::atomic::Operation;
+use g31_bifrost::isa::{Alu, Bitwise, DiscardComparison, FloatCmp, GraphicsOp as Op, Place};
 use g31_bifrost::triangle::list::Integers;
 use std::collections::HashMap;
 
@@ -13,10 +15,12 @@ const FETCH: u32 = 0xf418_6800;
 const BUFFER: [u32; 2] = [0x7654_3210, 0x1234_5678];
 /// Position stores need their address, which the hardware puts there.
 const ADDRESS: [(usize, u32); 2] = [(58, 0xadd4_e550), (59, 0xadd4_e551)];
+/// An atomic operation answers with two words that only belong together.
+const HALF: u32 = 0x5a3c_96e1;
 
 /// What an invocation finds when it starts.
 #[derive(Default)]
-pub(super) struct Start {
+pub(super) struct Start<'a> {
     pub pixel: [u32; 2],
     pub attributes: Vec<[f32; 4]>,
     /// Those that the descriptors have integers for.
@@ -36,6 +40,9 @@ pub(super) struct Start {
     /// Which blocks other pixels of the quad need: none, those with a bit, or
     /// all.
     pub company: u32,
+    /// Only for compute shaders, with the registers from r55 on that the
+    /// hardware fills, one bit for each.
+    pub thread: Option<(&'a Thread, u8)>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -159,6 +166,9 @@ impl Machine<'_> {
             Alu::RoundEven(a) => v(a).round_ties_even().to_bits(),
             Alu::FMin(a, b) => v(a).min(v(b)).to_bits(),
             Alu::FMax(a, b) => v(a).max(v(b)).to_bits(),
+            // A thread that has not taken part must not use the result.
+            Alu::AtomicResult(_, a, b) if i(b) == i(a) ^ HALF => i(a),
+            Alu::AtomicResult(..) => !HALF,
             op => panic!("{op:?} is not modelled"),
         }
     }
@@ -196,13 +206,19 @@ fn written(op: Op) -> std::ops::Range<u8> {
         Op::ThreadLocal {
             reg, store: false, ..
         } => reg..reg + 1,
+        Op::Memory {
+            store, words, reg, ..
+        } => reg..reg + if store { 0 } else { words },
+        Op::WorkgroupAddress { dst, .. } => dst..dst + 1,
+        Op::Atomic { reg, .. } => reg..reg + 2,
+        Op::Exchange { compare, reg, .. } => reg..reg + 1 + u8::from(compare),
         Op::ThreadLocal { store: true, .. } => 0..0,
         Op::Label(_) | Op::BranchIfZero { .. } | Op::BranchIfAll { .. } | Op::Jump { .. } => 0..0,
         op => panic!("{op:?} in a block"),
     }
 }
 
-pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
+pub(super) fn run(ops: &[Op], push: &[u32], start: &Start<'_>) -> Outcome {
     let noise = |r: usize| start.noise.wrapping_mul(2 * r as u32 + 1);
     let mut m = Machine {
         regs: std::array::from_fn(noise),
@@ -211,7 +227,13 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
         memory: HashMap::new(),
     };
     let vertex = !start.attributes.is_empty();
-    if vertex {
+    if let Some((thread, words)) = start.thread {
+        for (k, &word) in thread.words.iter().enumerate() {
+            if words >> k & 1 != 0 {
+                m.regs[55 + k] = word;
+            }
+        }
+    } else if vertex {
         for (r, word) in ADDRESS {
             m.regs[r] = word;
         }
@@ -408,6 +430,64 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
                     DiscardComparison::LessEqual => a <= b,
                 };
             }
+            Op::Memory {
+                store,
+                words,
+                reg,
+                address,
+                place,
+            } => {
+                let deed = if store {
+                    Deed::Store(words)
+                } else {
+                    Deed::Load(words)
+                };
+                let data = (reg..reg + words).map(|r| m.get(r)).collect();
+                let (thread, _) = start.thread.unwrap();
+                let found = thread.act(deed, place, m.get(address), data);
+                if !store {
+                    for (r, &word) in (reg..reg + words).zip(&found) {
+                        m.set(r, word);
+                    }
+                }
+            }
+            Op::WorkgroupAddress { dst, src } => {
+                let address = SHARED + m.get(src);
+                m.set(dst, address);
+            }
+            Op::Atomic {
+                op,
+                reg,
+                address,
+                place,
+            } => {
+                let (thread, _) = start.thread.unwrap();
+                let base = if place == Place::Workgroup { SHARED } else { 0 };
+                let address = m.get(address).wrapping_sub(base);
+                let data = vec![m.get(reg)];
+                let old = thread.act(Deed::Change(op), place, address, data)[0];
+                m.set(reg, old);
+                m.set(reg + 1, old ^ HALF);
+            }
+            Op::Exchange {
+                compare,
+                reg,
+                address,
+                place,
+            } => {
+                let op = if compare {
+                    Operation::CompSwap
+                } else {
+                    Operation::Exchange
+                };
+                let (thread, _) = start.thread.unwrap();
+                let data = vec![m.get(reg), m.get(reg + 1)];
+                let old = thread.act(Deed::Change(op), place, m.get(address), data)[0];
+                m.set(reg, old);
+            }
+            Op::Fence => {}
+            Op::Barrier => start.thread.unwrap().0.wait(),
+            Op::End => break,
             Op::BlendTarget(0) => {
                 out.color = (!killed).then(|| m.vector());
                 break;

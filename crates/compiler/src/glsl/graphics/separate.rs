@@ -48,6 +48,7 @@ pub fn link_alone(shader: &Shader<'_>, bindings: &[(&str, u32, u32)]) -> Result<
         return Err(error(1, "a separate stage must use the general profile"));
     }
     let mut other = match shader.stage {
+        Stage::Compute => return Err(error(1, "a compute shader has no other stage")),
         Stage::Vertex => compile_general_shader(
             Stage::Fragment,
             "#version 300 es\nout highp vec4 o;void main(){o=vec4(0);}",
@@ -64,7 +65,7 @@ pub fn link_alone(shader: &Shader<'_>, bindings: &[(&str, u32, u32)]) -> Result<
             other.read_all(&shader.general_varyings_out);
             link_with_indexed_targets(shader, &other, 0, &[], 1)
         }
-        Stage::Fragment => {
+        Stage::Fragment | Stage::Compute => {
             other.write_all(&shader.general_varyings_in);
             link_with_indexed_targets(&other, shader, 0, bindings, 1)
         }

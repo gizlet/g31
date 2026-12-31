@@ -46,7 +46,7 @@ fn numbers<const N: usize>(offset: usize, indexed: bool) -> Option<[i32; N]> {
         if end > bytes.data.len() {
             return Err(INVALID_OPERATION);
         }
-        bytes.sync_range(offset..end)?;
+        bytes.read_range(offset..end)?;
         let (words, _) = bytes.data[offset..end].as_chunks::<4>();
         Ok(Some(std::array::from_fn(|i| i32::from_le_bytes(words[i]))))
     })

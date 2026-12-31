@@ -160,6 +160,7 @@ impl Program {
                         || before_expansion.contains(&needle)
                 }
                 Stage::Fragment => self.fragment_push.contains(&needle),
+                Stage::Compute => false,
             }
         });
         let base = self.words;

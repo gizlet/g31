@@ -54,7 +54,7 @@ pub(in crate::triangle) fn matches_views(
     program: &crate::triangle::Program,
     view_count: usize,
 ) -> bool {
-    if program.is_general() {
+    if program.is_general() || program.kernel().is_some() {
         return program.sampler_count() == view_count;
     }
     matches(program, view_count == 2) && (view_count <= 2)

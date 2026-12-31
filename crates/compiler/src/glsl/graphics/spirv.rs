@@ -618,6 +618,7 @@ impl<'a> Module<'a> {
             uniform_locations: false,
             general_ubo_slices: Vec::new(),
             general_loops: Vec::new(),
+            compute: Default::default(),
         })
     }
 }

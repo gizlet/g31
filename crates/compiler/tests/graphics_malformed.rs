@@ -21,7 +21,7 @@ precision mediump float;
 fn parse(stage: Stage, source: &str) -> Result<Shader<'_>, Diagnostic> {
     let result = match stage {
         Stage::Vertex => compile_uv_vertex(source),
-        Stage::Fragment => compile_sampled_fragment(source),
+        _ => compile_sampled_fragment(source),
     };
     let plain = compile_shader(stage, source);
     for parsed in [&plain, &result] {
