@@ -103,7 +103,10 @@ pub const MAX_SAMPLERS: usize = 16;
 const MAX_DECLARED_SAMPLERS: usize = 64;
 /// Vectors that a vertex shader reads.
 pub const MAX_ATTRIBUTES: usize = 16;
-pub(super) const ATTRIBUTE_END: u16 = super::ATTRIBUTE_BASE + 4 * MAX_ATTRIBUTES as u16;
+/// Vectors that it can declare. Those without a use do not count.
+pub(super) const MAX_DECLARED_ATTRIBUTES: usize = 48;
+pub(super) const ATTRIBUTE_END: u16 = super::ATTRIBUTE_BASE + 4 * MAX_DECLARED_ATTRIBUTES as u16;
+const _: () = assert!(ATTRIBUTE_END <= GENERAL_LOOKUP_BASE);
 /// Four-lane slots between the stages. Several varyings can share one.
 pub const MAX_VARYINGS: usize = 16;
 /// Names that a stage can declare for them.
@@ -659,7 +662,7 @@ impl<'a> Reader<'a> {
         if let Some(k) = self.general_attrs.iter().position(|a| a.decl.name == name) {
             return Ok(k);
         }
-        if self.general_attrs.len() >= MAX_ATTRIBUTES {
+        if self.general_attrs.len() >= MAX_DECLARED_ATTRIBUTES {
             return Err(error(line, "too many vertex attributes"));
         }
         let decl = Decl {

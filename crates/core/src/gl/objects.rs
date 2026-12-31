@@ -69,7 +69,8 @@ pub enum Client {
     Desktop,
 }
 
-fn has_leading_version_directive(source: &str) -> bool {
+/// The words behind `#version`, if the source starts with it.
+fn version(source: &str) -> Option<&str> {
     let bytes = source.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -91,22 +92,23 @@ fn has_leading_version_directive(source: &str) -> bool {
             _ => break,
         }
     }
-    if i >= bytes.len() || bytes[i] != b'#' {
-        return false;
-    }
-    i += 1;
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-        i += 1;
-    }
-    let rest = &bytes[i..];
-    rest.starts_with(b"version")
-        && !rest
-            .get(7)
-            .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_')
+    let line = source.get(i..)?.strip_prefix('#')?.lines().next()?;
+    let words = line
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix("version")?;
+    let ends = |c: char| !(c.is_ascii_alphanumeric() || c == '_');
+    words.chars().next().is_none_or(ends).then_some(words)
+}
+
+/// Whether several attributes of a vertex shader can have one location. The
+/// shader then uses no more than one of them in any path through it. Later
+/// languages than GLSL ES 1.00 forbid it, or allow to refuse it.
+fn shares_locations(source: &str) -> bool {
+    version(source).is_some_and(|words| words.trim() == "100")
 }
 
 fn effective_graphics_source(source: &Arc<str>, client: Client) -> Arc<str> {
-    if has_leading_version_directive(source) {
+    if version(source).is_some() {
         return source.clone();
     }
     let header = match client {
@@ -2307,7 +2309,8 @@ impl Binding {
             {
                 return Err("invalid uniform block interface or binding".into());
             }
-            let locations = table.programs[&name].bindings.resolve(program)?;
+            let shared = shares_locations(&stages.sources[0]);
+            let locations = table.programs[&name].bindings.resolve(program, shared)?;
             Ok((stages, locations))
         });
         let link = table.programs.get_mut(&name).unwrap();
@@ -3534,9 +3537,60 @@ mod tests {
     }
 
     #[test]
+    fn attributes_of_old_shaders_can_share_a_location() {
+        for (head, input, allowed) in [
+            ("", "attribute", true),
+            ("#version 100\n", "attribute", true),
+            ("#version 300 es\n", "in", false),
+            ("#version 310 es\n", "in", false),
+        ] {
+            let mut gl = Binding::new(Client::Es, Group::default());
+            let mut table = lock(&gl.objects);
+            let p = table.new_program().unwrap();
+            let vertex = format!(
+                "{head}{input} vec4 a; {input} mat2 b; uniform bool one;
+                void main() {{ if (one) gl_Position = a; else gl_Position = b[1].xyxy; }}"
+            );
+            let fragment = format!("{head}void main() {{}}");
+            for (stage, source) in [(Stage::Vertex, vertex), (Stage::Fragment, fragment)] {
+                let id = table.new_shader(stage).unwrap();
+                let shader = table.shader_mut(id).unwrap();
+                shader.source = Arc::from(source);
+                shader.compile(Client::Es);
+                assert!(shader.compiled(), "{}", shader.log);
+                table.attach(p, id, Client::Es).unwrap();
+            }
+            let link = table.programs.get_mut(&p).unwrap();
+            link.bindings.bind(4, b"a").unwrap();
+            link.bindings.bind(3, b"b").unwrap();
+            drop(table);
+            gl.link(p).unwrap();
+            let table = lock(&gl.objects);
+            let link = table.program(p).unwrap();
+            assert_eq!(link.linked(), allowed, "{head}: {}", link.log);
+            if allowed {
+                assert_eq!(link.attribute(b"a"), Ok(Some(4)));
+                assert_eq!(link.attribute(b"b"), Ok(Some(3)));
+            } else {
+                assert!(link.log.contains("overlap"), "{}", link.log);
+            }
+        }
+    }
+
+    #[test]
     fn default_version_header_and_shared_uniform_cow_invalidation() {
-        assert!(!has_leading_version_directive("void main() {}"));
-        assert!(has_leading_version_directive("  /* c */ #version 300 es\n"));
+        assert_eq!(version("void main() {}"), None);
+        assert_eq!(version("  /* c */ #version 300 es\nvoid"), Some(" 300 es"));
+        assert_eq!(version("//\n# \tversion\n"), Some(""));
+        for other in [
+            "",
+            "#",
+            "#versions 100",
+            "#define version",
+            "/* #version 100",
+        ] {
+            assert_eq!(version(other), None, "{other}");
+        }
         assert!(
             effective_graphics_source(&Arc::from("void main() {}"), Client::Es)
                 .starts_with("#version 100\n")
