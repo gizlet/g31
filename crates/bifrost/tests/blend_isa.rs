@@ -12,6 +12,8 @@ use g31_bifrost::{
 /// v7.xml has the numbers of the formats. Bits 12 to 19 of a conversion take
 /// one of them, bit 20 stands for sRGB, and 1 in bits 24 to 26 for f32.
 const RGBA8: u32 = 237 << 12 | 1 << 24;
+const RGBA16F: u32 = 223 << 12 | 1 << 24;
+const RGBA8_SNORM: u32 = 123 << 12 | 1 << 24;
 
 const DATA: Inputs = Inputs {
     conversion: RGBA8,
@@ -180,7 +182,8 @@ fn a_blend_shader_reads_and_writes_what_is_in_the_tile() {
         (Srgb8Alpha8, arithmetic, RGBA8 | 1 << 20),
         (Srgb8Alpha8, logic, RGBA8),
         (Rg16Float, arithmetic, 207 << 12 | 1 << 24),
-        (Rgba16Float, arithmetic, 223 << 12 | 1 << 24),
+        (Rgba16Float, arithmetic, RGBA16F),
+        (Raw(RawFormat::Rgba8Snorm), arithmetic, RGBA8_SNORM),
     ] {
         let state = ColorState { blend, mask: 15 };
         let data = Inputs {
@@ -237,9 +240,12 @@ const FACTORS: [Factor; 19] = {
 
 fn expected(a: Arithmetic, data: Inputs, alpha_to_one: bool, mask: u8) -> [f32; 4] {
     let dst = data.previous();
-    // Only half floats keep what is less than zero or more than one.
-    let limited = data.conversion == RGBA8;
-    let stored = |v: f32| if limited { v.clamp(0., 1.) } else { v };
+    // Only half floats keep what is less than −1 or more than one.
+    let stored = |v: f32| match data.conversion {
+        RGBA8 => v.clamp(0., 1.),
+        RGBA8_SNORM => v.clamp(-1., 1.),
+        _ => v,
+    };
     let mut src = data.src.map(stored);
     let mut second = data.secondary.map(stored);
     if alpha_to_one {
@@ -299,39 +305,56 @@ fn expected(a: Arithmetic, data: Inputs, alpha_to_one: bool, mask: u8) -> [f32; 
 }
 
 #[test]
-fn blending_into_half_floats_has_no_limits() {
+fn blending_into_raw_targets_has_the_limits_of_their_numbers() {
     use Equation::*;
-    let constant = [2.5f32, -1.25, 0.5, 3.].map(f32::to_bits);
-    for (i, src) in FACTORS.into_iter().enumerate() {
-        for (j, dst) in FACTORS.into_iter().enumerate() {
-            let equation = [Add, Subtract, ReverseSubtract, Min, Max][(i + j) % 5];
-            let a = Arithmetic {
-                rgb: Channel { src, dst, equation },
-                alpha: Channel {
-                    src: dst,
-                    dst: src,
-                    equation: Add,
-                },
-                constant,
-            };
-            for mask in [15, 1 + (i * 19 + j) as u8 % 15] {
-                let data = Inputs {
-                    src: [1.75, -0.5, 6.25, 1.5],
-                    secondary: [-2., 0.25, 3.5, -0.75],
-                    tile: Some([4.5, -3.25, 0.125, 2.]),
-                    conversion: 223 << 12 | 1 << 24,
-                    sample: None,
-                    ..DATA
+    let signed = TargetFormat::Raw(RawFormat::Rgba8Snorm);
+    let targets = [
+        (
+            TargetFormat::Rgba16Float,
+            RGBA16F,
+            [2.5f32, -1.25, 0.5, 3.],
+            [4.5, -3.25, 0.125, 2.],
+        ),
+        // The program limits colors, while constants have limits already.
+        (
+            signed,
+            RGBA8_SNORM,
+            [0.75, -1., 0.5, -0.25],
+            [0.25, -0.75, 1., -0.5],
+        ),
+    ];
+    for (format, conversion, constant, tile) in targets {
+        for (i, src) in FACTORS.into_iter().enumerate() {
+            for (j, dst) in FACTORS.into_iter().enumerate() {
+                let equation = [Add, Subtract, ReverseSubtract, Min, Max][(i + j) % 5];
+                let a = Arithmetic {
+                    rgb: Channel { src, dst, equation },
+                    alpha: Channel {
+                        src: dst,
+                        dst: src,
+                        equation: Add,
+                    },
+                    constant: constant.map(f32::to_bits),
                 };
-                let state = ColorState {
-                    blend: BlendMode::Arithmetic(a),
-                    mask,
-                };
-                let code = compile(0, state, TargetFormat::Rgba16Float, false, false);
-                let (got, want) = (data.run(&code.unwrap()), expected(a, data, false, mask));
-                for (got, want) in got.into_iter().zip(want) {
-                    // One rounding instead of two where a shader has a constant.
-                    assert!((got - want).abs() < 1e-5, "{got} instead of {want}: {a:?}");
+                for mask in [15, 1 + (i * 19 + j) as u8 % 15] {
+                    let data = Inputs {
+                        src: [1.75, -0.5, 6.25, 1.5],
+                        secondary: [-2., 0.25, 3.5, -0.75],
+                        tile: Some(tile),
+                        conversion,
+                        sample: None,
+                        ..DATA
+                    };
+                    let state = ColorState {
+                        blend: BlendMode::Arithmetic(a),
+                        mask,
+                    };
+                    let code = compile(0, state, format, false, false);
+                    let (got, want) = (data.run(&code.unwrap()), expected(a, data, false, mask));
+                    for (got, want) in got.into_iter().zip(want) {
+                        // One rounding instead of two where a shader has a constant.
+                        assert!((got - want).abs() < 1e-5, "{got} instead of {want}: {a:?}");
+                    }
                 }
             }
         }
@@ -364,6 +387,11 @@ fn only_a_whole_color_replaces_half_floats_without_a_shader() {
         panic!("a constant needs a shader")
     };
     assert_eq!(limited.constant, [f32::MAX.to_bits(); 4]);
+    let signed = TargetFormat::Raw(RawFormat::Rgba8Snorm);
+    let BlendMode::Arithmetic(limited) = state(signed, Some(a), 15).blend else {
+        panic!("a constant needs a shader")
+    };
+    assert_eq!(limited.constant, [1f32.to_bits(); 4]);
     // The alpha of red and green is one.
     a.rgb.dst = Factor::OneMinusDstAlpha;
     assert_eq!(state(Rg16Float, Some(a), 15), whole);

@@ -799,6 +799,9 @@ impl TextureInfo {
                     ) | (
                         Format::R8Unorm
                             | Format::Rg8Unorm
+                            | Format::R8Snorm
+                            | Format::Rg8Snorm
+                            | Format::Rgba8Snorm
                             | Format::Rgb565
                             | Format::Rgba4444
                             | Format::Rgb10A2Unorm

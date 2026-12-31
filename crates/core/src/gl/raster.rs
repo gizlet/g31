@@ -48,12 +48,16 @@ pub(super) struct Targets {
     /// Floats of 32 bits, for which a program has to keep all bits of its
     /// colors.
     pub wide: u8,
+    /// Numbers from −1 to 1.
+    pub signed: u8,
 }
 impl Targets {
     /// Whether all are alike.
     fn uniform(self) -> bool {
-        let all = [self.opaque, self.raw, self.integers, self.narrow, self.wide];
-        all.iter().all(|bits| matches!(bits, 0 | &u8::MAX))
+        let floats = [self.wide, self.signed];
+        let all = [self.opaque, self.raw, self.integers, self.narrow];
+        let mut bits = all.iter().chain(&floats);
+        bits.all(|bits| matches!(bits, 0 | &u8::MAX))
     }
     /// Add the target with this number.
     pub fn insert(&mut self, i: usize, format: TargetFormat, opaque: bool) {
@@ -63,6 +67,7 @@ impl Targets {
             self.integers |= u8::from(raw.class != TexelClass::Float) << i;
             self.narrow |= u8::from(raw.channels < 3) << i;
             self.wide |= u8::from(format.has_wide_floats()) << i;
+            self.signed |= u8::from(raw.normalized) << i;
         }
     }
     /// The same for the slots of a draw.
@@ -73,6 +78,7 @@ impl Targets {
             integers: route(self.integers),
             narrow: route(self.narrow),
             wide: route(self.wide),
+            signed: route(self.signed),
         }
     }
     /// What a blend shader has to know about a target. A single channel is as
@@ -90,6 +96,7 @@ impl Targets {
             } else {
                 TexelClass::Float
             },
+            normalized: has(self.signed),
         })
     }
 }
@@ -171,7 +178,7 @@ pub(super) struct State {
     color0: Color,
     colors_rest: Option<Box<[Color; 7]>>,
     targets: Targets,
-    /// Only targets with half floats take it as it is.
+    /// Only targets with floats take it as it is.
     pub blend_color: [f32; 4],
     logic: LogicOp,
     logic_enabled: bool,

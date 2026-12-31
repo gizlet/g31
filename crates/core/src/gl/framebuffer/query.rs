@@ -49,10 +49,6 @@ pub(in crate::gl) fn bits(format: u32) -> Result<[u32; 6]> {
         RGBA4 => [4, 4, 4, 4, 0, 0],
         RGB5_A1 => [5, 5, 5, 1, 0, 0],
         texture::RGB10_A2 => [10, 10, 10, 2, 0, 0],
-        texture::R8_SNORM => [8, 0, 0, 0, 0, 0],
-        texture::RG8_SNORM => [8, 8, 0, 0, 0, 0],
-        texture::RGB8_SNORM => [8, 8, 8, 0, 0, 0],
-        texture::RGBA8_SNORM => [8, 8, 8, 8, 0, 0],
         RGBA | RGBA8 | SRGB8_ALPHA8 => [8, 8, 8, 8, 0, 0],
         DEPTH16 => [0, 0, 0, 0, 16, 0],
         DEPTH24 => [0, 0, 0, 0, 24, 0],
@@ -78,12 +74,13 @@ pub(in crate::gl) fn bits(format: u32) -> Result<[u32; 6]> {
 
 /// What kind of numbers the components are.
 pub(in crate::gl) fn component_type(format: u32) -> u32 {
+    const FLOAT: u32 = 0x1406;
+    if let Some(floats) = texture::Floats::of(format) {
+        return if floats.signed() { 0x8f9c } else { FLOAT };
+    }
     match format {
         0 => 0,
-        DEPTH32F | D32FS8 => 0x1406,
-        texture::R8_SNORM | texture::RG8_SNORM => 0x8f9c,
-        texture::RGB8_SNORM | texture::RGBA8_SNORM => 0x8f9c,
-        _ if texture::Floats::of(format).is_some() => 0x1406,
+        DEPTH32F | D32FS8 => FLOAT,
         _ => match texture::Integers::of(format) {
             Some(integers) if integers.signed => 0x1404,
             Some(_) => 0x1405,

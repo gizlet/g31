@@ -306,10 +306,6 @@ fn raw_layout(internal: u32) -> Option<(u32, u32)> {
     Some(match internal {
         RG16F | RGBA16F => return None,
         RGB10_A2 => (RGBA, UNSIGNED_INT_2_10_10_10_REV),
-        R8_SNORM => (RED, BYTE),
-        RG8_SNORM => (RG, BYTE),
-        RGB8_SNORM => (RGB, BYTE),
-        RGBA8_SNORM => (RGBA, BYTE),
         _ => match Floats::of(internal) {
             Some(floats) => floats.client(),
             None => return Integers::of(internal).map(Integers::client),
@@ -342,10 +338,9 @@ pub(super) fn client_bytes(internal: u32) -> Option<usize> {
 /// The bytes of the number one where a level has a channel more than the
 /// program knows.
 fn fourth(internal: u32) -> &'static [u8] {
-    match internal {
-        RGB16F => &[0, 0x3c],
-        RGB8_SNORM => &[127],
-        _ => Integers::of(internal).map_or(&[], Integers::fourth),
+    match Floats::of(internal) {
+        Some(floats) => floats.fourth(),
+        None => Integers::of(internal).map_or(&[], Integers::fourth),
     }
 }
 pub(super) fn is_extended_format(internal: u32) -> bool {
@@ -369,18 +364,16 @@ fn only_on_host(internal: u32) -> bool {
     is_extended_format(internal) && internal != RGB10_A2 && raw_target(internal).is_none()
 }
 /// Whether a level of this format can get its mipmaps from a command. ES asks
-/// for one that is filtered and that some framebuffer takes. With
-/// GL_EXT_color_buffer_half_float, RGB16F is one of those.
+/// for one that is filtered and that some framebuffer takes. All floats are
+/// filtered with GL_OES_texture_float_linear. With
+/// GL_EXT_color_buffer_half_float, some framebuffer takes RGB16F.
 fn makes_mipmaps(client: Client, internal: u32) -> bool {
-    let wide = Floats::of(internal).is_some_and(Floats::wide);
-    let unfit = wide || only_on_host(internal) && internal != RGB16F;
+    let unfit = only_on_host(internal) && internal != RGB16F;
     converts(internal) && !(client == Client::Es && unfit)
 }
 pub(super) fn native_bpp(internal: u32) -> Option<usize> {
     match internal {
-        R8_SNORM => Some(1),
-        RG8_SNORM => Some(2),
-        RGB8_SNORM | RGBA8_SNORM | RGB10_A2 => Some(4),
+        RGB10_A2 => Some(4),
         _ => match Floats::of(internal) {
             Some(floats) => Some(floats.bytes()),
             None => Integers::of(internal).map(|i| i.texture.block_bytes() as usize),
@@ -392,9 +385,6 @@ fn host_format(internal: u32) -> g31_linux::TextureFormat {
     use g31_linux::TextureFormat as F;
     match internal {
         RGB10_A2 => F::Rgb10A2Unorm,
-        R8_SNORM => F::R8Snorm,
-        RG8_SNORM => F::Rg8Snorm,
-        RGB8_SNORM | RGBA8_SNORM => F::Rgba8Snorm,
         _ if is_depth_format(internal) => F::Z24X8,
         _ => match Floats::of(internal) {
             Some(floats) => floats.texture(),
@@ -435,9 +425,9 @@ pub(super) fn copied_channels(internal: u32) -> [u8; 4] {
 }
 fn components(format: u32) -> u32 {
     match format {
-        ALPHA | LUMINANCE | RED | R8 | R8_SNORM => 1,
-        LUMINANCE_ALPHA | RG | RG8 | RG8_SNORM => 2,
-        RGB | RGB8 | RGB8_SNORM | SRGB8 | RGB565 => 3,
+        ALPHA | LUMINANCE | RED | R8 => 1,
+        LUMINANCE_ALPHA | RG | RG8 => 2,
+        RGB | RGB8 | SRGB8 | RGB565 => 3,
         _ if is_depth_format(format) => 1,
         _ => match Floats::of(format) {
             Some(floats) => floats.channels.into(),
@@ -3271,10 +3261,6 @@ fn storable(client: Client, format: u32) -> Result<Option<blocks::Spec>> {
                 | SRGB8
                 | SRGB8_ALPHA8
                 | RGB10_A2
-                | R8_SNORM
-                | RG8_SNORM
-                | RGB8_SNORM
-                | RGBA8_SNORM
                 | DEPTH16
                 | DEPTH24
                 | DEPTH32F

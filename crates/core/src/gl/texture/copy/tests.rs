@@ -311,7 +311,9 @@ fn copies_convert_between_normalized_and_half_float_levels() {
 
 #[test]
 fn copies_convert_to_and_from_all_floats() {
-    for internal in [R16F, RGB16F, R32F, RG32F, RGB32F, RGBA32F, R11F_G11F_B10F] {
+    let formats = [R16F, RGB16F, R32F, RG32F, RGB32F, RGBA32F, R11F_G11F_B10F];
+    let signed = [R8_SNORM, RG8_SNORM, RGB8_SNORM, RGBA8_SNORM];
+    for internal in formats.into_iter().chain(signed) {
         let floats = Floats::of(internal).unwrap();
         let bytes = floats.bytes();
         let color = [1.0, 0.0, 1.0, 0.0];
@@ -326,8 +328,9 @@ fn copies_convert_to_and_from_all_floats() {
         }
         // The other way round, as far as a level of bytes can have the colors.
         floats.store([0.2, 9.0, -1.0, 1.0], &mut want);
+        let red = if floats.signed() { 50 } else { 51 };
         let got = copy_one(R8, &[7; 16], stored([1, 1], internal, &want)).unwrap();
-        assert_eq!(got[12..], [51, 7, 7, 7], "{internal:#x}");
+        assert_eq!(got[12..], [red, 7, 7, 7], "{internal:#x}");
     }
 }
 
@@ -353,9 +356,10 @@ fn a_new_level_keeps_the_sizes_of_the_components() {
         (RGB565, RGB565),
         (RG16F, RGBA16F),
         (R32F, RGBA32F),
-        (RGBA, RGBA16F),
         (RGB, RGB565),
         (RGB10_A2, RGB10_A2),
+        (R8_SNORM, RGBA8_SNORM),
+        (RGB8_SNORM, RGBA8_SNORM),
     ] {
         assert!(allowed(internal, from), "{internal:#x} {from:#x}");
     }
@@ -368,6 +372,11 @@ fn a_new_level_keeps_the_sizes_of_the_components() {
         (RGBA, RGB10_A2),
         (RGB9_E5, RGBA16F),
         (RGBA8, RGB8),
+        (RGBA, RGBA16F),
+        (RGBA, RGBA8_SNORM),
+        (RGBA8, RGBA8_SNORM),
+        (RG8_SNORM, RGBA8),
+        (RG8_SNORM, R8_SNORM),
     ] {
         assert!(!allowed(internal, from), "{internal:#x} {from:#x}");
     }
@@ -421,16 +430,7 @@ fn copies_fill_the_old_formats_as_shaders_see_them() {
 
 #[test]
 fn copies_refuse_levels_that_cannot_store_framebuffer_colors() {
-    for (internal, texel) in [
-        (RGB9_E5, 4),
-        (R8_SNORM, 1),
-        (RG8_SNORM, 2),
-        (RGB8_SNORM, 4),
-        (RGBA8_SNORM, 4),
-        (DEPTH16, 4),
-        (DEPTH24, 4),
-        (D24S8, 4),
-    ] {
+    for (internal, texel) in [(RGB9_E5, 4), (DEPTH16, 4), (DEPTH24, 4), (D24S8, 4)] {
         let result = std::panic::catch_unwind(|| {
             copy_one(internal, &vec![7; 4 * texel], image([4, 3], RGBA8, 1))
         });

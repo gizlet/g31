@@ -42,16 +42,21 @@ impl Read {
 }
 
 /// Whether ES allows a new level of this format for a copy of colors with that
-/// one. A sized format has to have the same bits for all components that both
-/// have, and an unsized one has none for ten bits.
+/// one. Both have the same kind of numbers. A sized format has to have the same
+/// bits for all components that both have, and an unsized one has none for ten
+/// bits.
 fn defines(internal: u32, from: u32) -> bool {
+    use super::super::framebuffer::query;
+    if query::component_type(internal) != query::component_type(from) {
+        return false;
+    }
     if matches!(
         internal,
         RED | RG | RGB | RGBA | ALPHA | LUMINANCE | LUMINANCE_ALPHA
     ) {
         return from != RGB10_A2;
     }
-    let bits = |format| super::super::framebuffer::query::bits(format).unwrap_or_default();
+    let bits = |format| query::bits(format).unwrap_or_default();
     let mut pairs = bits(internal).into_iter().zip(bits(from));
     pairs.all(|(new, old)| new == 0 || old == 0 || new == old)
 }

@@ -1,6 +1,7 @@
-//! Formats of floats. A level keeps its texels as the program has uploaded
-//! them. The GPU knows no texels of three half floats, so those get a fourth
-//! one, which is one.
+//! Formats of floats, and of bytes that stand for numbers from −1 to 1. A level
+//! keeps its texels as the program has uploaded them. The GPU knows no texels of
+//! three half floats or three such bytes, so those get a fourth channel, which
+//! is one.
 use super::*;
 
 /// The largest number of RGB9_E5.
@@ -14,6 +15,8 @@ enum Kind {
     Packed,
     /// Three times nine bits with one exponent.
     Shared,
+    /// Bytes from −127 to 127, for numbers from −1 to 1.
+    Signed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,15 +39,18 @@ impl Floats {
             RGBA32F => (4, Kind::Single),
             R11F_G11F_B10F => (3, Kind::Packed),
             RGB9_E5 => (3, Kind::Shared),
+            R8_SNORM => (1, Kind::Signed),
+            RG8_SNORM => (2, Kind::Signed),
+            RGB8_SNORM => (3, Kind::Signed),
+            RGBA8_SNORM => (4, Kind::Signed),
             _ => return None,
         };
         Some(Self { channels, kind })
     }
 
-    /// Whether each number has 32 bits. A program has to keep all of them for a
-    /// target, and OpenGL ES neither filters such texels nor makes mipmaps.
-    pub fn wide(self) -> bool {
-        self.kind == Kind::Single
+    /// Whether the numbers are bytes with a sign.
+    pub fn signed(self) -> bool {
+        self.kind == Kind::Signed
     }
 
     /// Whether copies from a framebuffer can write the format.
@@ -59,6 +65,7 @@ impl Floats {
             Kind::Single => [32; 4],
             Kind::Packed => [11, 11, 10, 0],
             Kind::Shared => [9, 9, 9, 0],
+            Kind::Signed => [8; 4],
         };
         std::array::from_fn(|i| if i < self.channels.into() { bits[i] } else { 0 })
     }
@@ -72,6 +79,7 @@ impl Floats {
             Kind::Single => FLOAT,
             Kind::Packed => UNSIGNED_INT_10F_11F_11F_REV,
             Kind::Shared => UNSIGNED_INT_5_9_9_9_REV,
+            Kind::Signed => BYTE,
         };
         (formats[usize::from(self.channels) - 1], ty)
     }
@@ -80,17 +88,15 @@ impl Floats {
     /// if the format takes it.
     pub fn client_bytes(self, ty: u32) -> Option<usize> {
         let channels = usize::from(self.channels);
-        match ty {
-            _ if ty == self.client().1 && channels == 3 && !self.is_even() => Some(4),
-            FLOAT => Some(4 * channels),
-            HALF_FLOAT if !self.wide() => Some(2 * channels),
+        match (self.kind, ty) {
+            (Kind::Signed, BYTE) => Some(channels),
+            (Kind::Signed, _) => None,
+            (Kind::Packed | Kind::Shared, _) if ty == self.client().1 => Some(4),
+            (_, FLOAT) => Some(4 * channels),
+            (Kind::Single, _) => None,
+            (_, HALF_FLOAT) => Some(2 * channels),
             _ => None,
         }
-    }
-
-    /// Whether all of its numbers have the same whole bytes.
-    fn is_even(self) -> bool {
-        matches!(self.kind, Kind::Half | Kind::Single)
     }
 
     /// Bytes of a texel in a level.
@@ -101,6 +107,18 @@ impl Floats {
             Kind::Half => 2 * channels,
             Kind::Single => 4 * channels,
             Kind::Packed | Kind::Shared => 4,
+            Kind::Signed if channels == 3 => 4,
+            Kind::Signed => channels,
+        }
+    }
+
+    /// The bytes of the number one where a level has a channel that the program
+    /// does not know.
+    pub fn fourth(self) -> &'static [u8] {
+        match (self.kind, self.channels) {
+            (Kind::Half, 3) => &[0, 0x3c],
+            (Kind::Signed, 3) => &[127],
+            _ => &[],
         }
     }
 
@@ -117,6 +135,9 @@ impl Floats {
             (Kind::Single, _) => F::Rgba32Float,
             (Kind::Packed, _) => F::R11fG11fB10f,
             (Kind::Shared, _) => F::Rgb9E5Float,
+            (Kind::Signed, 1) => F::R8Snorm,
+            (Kind::Signed, 2) => F::Rg8Snorm,
+            (Kind::Signed, _) => F::Rgba8Snorm,
         }
     }
 
@@ -147,6 +168,12 @@ impl Floats {
                 let parts = [word, word >> 9, word >> 18];
                 known.copy_from_slice(&parts.map(|bits| (bits & 511) as f32 * unit));
             }
+            Kind::Signed => {
+                for (value, &byte) in known.iter_mut().zip(texel) {
+                    // Two bytes stand for −1.
+                    *value = (f32::from(byte as i8) / 127.0).max(-1.0);
+                }
+            }
         }
         color
     }
@@ -154,10 +181,10 @@ impl Floats {
     /// Write a color as a texel of a level.
     pub fn store(self, color: [f32; 4], texel: &mut [u8]) {
         let [r, g, b, _] = color;
+        let alpha = if self.channels == 3 { 1.0 } else { color[3] };
+        let color = [r, g, b, alpha];
         match self.kind {
             Kind::Half => {
-                let alpha = if self.channels == 3 { 1.0 } else { color[3] };
-                let color = [r, g, b, alpha];
                 for (bits, value) in texel.as_chunks_mut().0.iter_mut().zip(color) {
                     *bits = f32_to_f16(value).to_le_bytes();
                 }
@@ -169,13 +196,23 @@ impl Floats {
             }
             Kind::Packed => texel.copy_from_slice(&pack_r11g11b10f([r, g, b]).to_le_bytes()),
             Kind::Shared => texel.copy_from_slice(&share_exponent([r, g, b]).to_le_bytes()),
+            Kind::Signed => {
+                for (byte, value) in texel.iter_mut().zip(color) {
+                    *byte = signed_byte(value);
+                }
+            }
         }
     }
 
     /// Whether a program can read the texels in this form.
     pub fn read_as(self, client: Client, format: u32, ty: u32) -> bool {
         let all = client == Client::Desktop && matches!(format, RED | RG | RGB);
-        (format, ty) == self.client() || matches!(ty, FLOAT | HALF_FLOAT) && (format == RGBA || all)
+        let types = match ty {
+            BYTE => self.signed(),
+            FLOAT | HALF_FLOAT => !self.signed() || client == Client::Desktop,
+            _ => false,
+        };
+        (format, ty) == self.client() || types && (format == RGBA || all)
     }
 
     /// A row of texels in one of these forms.
@@ -190,20 +227,38 @@ impl Floats {
             RGB => 3,
             _ => 4,
         };
-        let step = if ty == FLOAT { 4 * count } else { 2 * count };
+        let step = count
+            * match ty {
+                FLOAT => 4,
+                HALF_FLOAT => 2,
+                _ => 1,
+            };
         for (texel, out) in row.chunks_exact(stored).zip(out.chunks_exact_mut(step)) {
             let color = self.load(texel);
-            if ty == FLOAT {
-                for (bytes, value) in out.as_chunks_mut().0.iter_mut().zip(color) {
-                    *bytes = value.to_le_bytes();
+            match ty {
+                FLOAT => {
+                    for (bytes, value) in out.as_chunks_mut().0.iter_mut().zip(color) {
+                        *bytes = value.to_le_bytes();
+                    }
                 }
-            } else {
-                for (bytes, value) in out.as_chunks_mut().0.iter_mut().zip(color) {
-                    *bytes = f32_to_f16(value).to_le_bytes();
+                HALF_FLOAT => {
+                    for (bytes, value) in out.as_chunks_mut().0.iter_mut().zip(color) {
+                        *bytes = f32_to_f16(value).to_le_bytes();
+                    }
+                }
+                _ => {
+                    for (byte, value) in out.iter_mut().zip(color) {
+                        *byte = signed_byte(value);
+                    }
                 }
             }
         }
     }
+}
+
+/// The nearest of the numbers from −1 to 1 that a byte has.
+fn signed_byte(v: f32) -> u8 {
+    (v.clamp(-1.0, 1.0) * 127.0).round_ties_even() as i8 as u8
 }
 
 fn word(texel: &[u8]) -> u32 {
@@ -298,7 +353,7 @@ fn share_exponent(color: [f32; 3]) -> u32 {
 mod tests {
     use super::*;
 
-    const ALL: [u32; 10] = [
+    const ALL: [u32; 14] = [
         R16F,
         RG16F,
         RGB16F,
@@ -309,6 +364,10 @@ mod tests {
         RGBA32F,
         R11F_G11F_B10F,
         RGB9_E5,
+        R8_SNORM,
+        RG8_SNORM,
+        RGB8_SNORM,
+        RGBA8_SNORM,
     ];
 
     fn stored(format: Floats, color: [f32; 4]) -> Vec<u8> {
@@ -323,7 +382,10 @@ mod tests {
             let format = Floats::of(internal).unwrap();
             assert_eq!(super::super::native_bpp(internal), Some(format.bytes()));
             assert_eq!(format.texture().block_bytes() as usize, format.bytes());
-            let color = [0.75, 2.0, 0.125, 0.5];
+            let color = match format.signed() {
+                true => [1.0, -1.0, 9.0 / 127.0, -100.0 / 127.0],
+                false => [0.75, 2.0, 0.125, 0.5],
+            };
             let mut want = [0.0, 0.0, 0.0, 1.0];
             let known = ..usize::from(format.channels);
             want[known].copy_from_slice(&color[known]);
@@ -334,6 +396,9 @@ mod tests {
             let mut out = vec![0; bytes];
             format.unpack(&stored(format, color), kept, ty, &mut out);
             assert_eq!(out, stored(format, color)[..bytes], "{internal:#x}");
+            // What a level has beyond that is the number one.
+            let ones = stored(format, [1.0; 4]);
+            assert_eq!(ones[bytes..], *format.fourth(), "{internal:#x}");
         }
         assert_eq!(Floats::of(RGBA8), None);
     }
@@ -370,6 +435,28 @@ mod tests {
         assert_eq!(format.load(&stored(format, color)), color);
         let large = format.load(&stored(format, [1e9, f32::INFINITY, -1.0, 0.0]));
         assert_eq!(large, [65024.0, f32::INFINITY, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn bytes_with_a_sign_have_the_nearest_number_from_minus_one_to_one() {
+        let format = Floats::of(RGBA8_SNORM).unwrap();
+        assert_eq!(
+            stored(format, [-7.0, 0.5, f32::INFINITY, -0.01]),
+            [129, 64, 127, 255]
+        );
+        assert_eq!(format.load(&[128, 129, 0, 127]), [-1.0, -1.0, 0.0, 1.0]);
+        for byte in -127..=127i8 {
+            let texel = [byte as u8; 4];
+            assert_eq!(stored(format, format.load(&texel)), texel);
+        }
+        let (es, desktop) = (Client::Es, Client::Desktop);
+        let red = Floats::of(R8_SNORM).unwrap();
+        assert!(red.read_as(es, RGBA, BYTE) && red.read_as(es, RED, BYTE));
+        assert!(!red.read_as(es, RGBA, FLOAT) && red.read_as(desktop, RGBA, FLOAT));
+        assert!(!Floats::of(R16F).unwrap().read_as(es, RGBA, BYTE));
+        let mut four = [9; 8];
+        red.unpack(&[200, 5], RGBA, BYTE, &mut four);
+        assert_eq!(four, [200, 0, 0, 127, 5, 0, 0, 127]);
     }
 
     #[test]

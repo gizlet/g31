@@ -1,4 +1,5 @@
-//! V7 blend shader ABI. The tile holds normalized colors or half floats.
+//! V7 blend shader ABI. The tile holds normalized colors or those of a raw
+//! target.
 //! r0..3 = source, r4..7 = secondary source, r8..11 = previous color.
 //! r12..15 are scratch. The outer fragment owns r48 (link), r60 (coverage)
 //! and r61 (sample ID). Never write these or consume fragment uniforms.
@@ -15,7 +16,9 @@ const NEXT: u128 = (3 << 11) | (1 << 16);
 const TILE: u128 = 10;
 const BLEND: u128 = 9;
 const WAIT: u128 = 1 << 24;
+/// Limit a result to numbers from zero to one, or from −1 to 1.
 const SAT: u32 = 3 << 15;
+const SIGNED: u32 = 2 << 15;
 const ONE: u32 = 1.0_f32.to_bits();
 const MOV: u32 = 0x701968;
 const ADD: u32 = 0x2c0000;
@@ -112,12 +115,20 @@ impl Shader {
         // -src + FAU.lo
         self.fma(dst, &[src], ADD | (1 << 7) | (4 << 3), Some(ONE))
     }
-    fn normalized(&mut self, reg: u8) -> Result<(), Error> {
-        self.fma(reg, &[reg], ADD | SAT | (3 << 3), None)
+    fn limit(&mut self, reg: u8, limits: u32) -> Result<(), Error> {
+        self.fma(reg, &[reg], ADD | limits | (3 << 3), None)
     }
-    /// How a sum ends. Floats have no limits.
-    fn clamp(&self) -> u32 {
-        if self.format.raw().is_some() { 0 } else { SAT }
+    fn normalized(&mut self, reg: u8) -> Result<(), Error> {
+        self.limit(reg, SAT)
+    }
+    /// The limits of the colors in the target. Floats have none. Factors get
+    /// none of their own: one minus a color of −1 is two.
+    fn limits(&self) -> u32 {
+        match self.format.raw() {
+            None => SAT,
+            Some(raw) if raw.normalized => SIGNED,
+            Some(_) => 0,
+        }
     }
 
     /// RSHIFT_AND from one high preloaded register. Port 1 is disabled and
@@ -282,7 +293,7 @@ impl Shader {
         let s2 = (select >> 3) & 7;
         self.emit(
             regs,
-            self.clamp() | s0 | (4 << 3) | (s2 << 6),
+            self.limits() | s0 | (4 << 3) | (s2 << 6),
             ADD_NOP,
             NEXT,
             Some(u64::from(bits)),
@@ -335,7 +346,7 @@ impl Shader {
             ReverseSubtract => 1 << 7,
             _ => unreachable!(),
         };
-        self.fma(lane, &[x, y], ADD | self.clamp() | sign, None)
+        self.fma(lane, &[x, y], ADD | self.limits() | sign, None)
     }
 }
 
@@ -413,16 +424,19 @@ pub fn compile(
     }
     let inputs = if state.blend.uses_src1() { 8 } else { 4 };
     let used = used_source_mask(state);
-    // The advanced equations only have a meaning for colors up to one.
-    let keep = format.raw().is_some() && !matches!(state.blend, BlendMode::Advanced(_));
+    let limits = match state.blend {
+        // These equations only have a meaning for colors up to one.
+        BlendMode::Advanced(_) => SAT,
+        _ => shader.limits(),
+    };
     for reg in 0..inputs {
         if used & (1 << reg) == 0 {
             continue;
         }
         if alpha_to_one && multisample && reg % 4 == 3 {
             shader.literal(reg, ONE)?;
-        } else if !keep {
-            shader.normalized(reg)?;
+        } else if limits != 0 {
+            shader.limit(reg, limits)?;
         }
     }
     if let BlendMode::Advanced(equation) = state.blend {
