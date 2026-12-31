@@ -1015,6 +1015,8 @@ const EXTENSIONS_LIST: &[&std::ffi::CStr] = &[
     c"GL_EXT_copy_image",
     c"GL_OES_copy_image",
     c"GL_EXT_blend_func_extended",
+    c"GL_EXT_draw_buffers_indexed",
+    c"GL_OES_draw_buffers_indexed",
     c"GL_OES_vertex_array_object",
     c"GL_EXT_map_buffer_range",
     c"GL_OES_mapbuffer",
