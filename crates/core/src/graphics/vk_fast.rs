@@ -14,7 +14,7 @@ use g31_linux::{
     Occlusion, PassOp, PreparedLists, Primitive, RasterDraw, RasterState, RectClear, RenderOp,
     SampledImage, Sampler, SamplerParams, Status, StencilOp, StencilTest, StorageLayout, Texels,
     TextureCharge, TextureFormat, Triangle, TriangleArrays, Wrap, afbc_tiled_layout,
-    clear_quad_program, color_preload_program, depth_restore_program, report, utiled_texture_bytes,
+    clear_quad_program, color_preload_program, report, utiled_texture_bytes,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -4264,7 +4264,7 @@ fn list_of<'a>(
 fn ops_of<'a>(
     prepared: &'a [PreparedDraw<'_>],
     before: Option<RectClear>,
-    clears: &[(u32, Option<u8>, RectClear)],
+    clears: &[InlineClear],
 ) -> Option<Vec<PassOp<'a>>> {
     let clear = |slot: Option<u8>, clear: RectClear| {
         let mut masks = [0; 8];
@@ -4314,41 +4314,43 @@ fn packed_draws<'a>(
 
 // The native pass keeps its initial load and final store. Rectangle positions
 // refer to original draws, even when zero-count draws disappear in preparation.
-struct DepthClears<'a>(&'a [abi::DepthClear]);
-
-impl<'a> DepthClears<'a> {
-    fn new(
-        clears: &'a [abi::DepthClear],
-        size: [u32; 2],
-        draws: u32,
-        d16: bool,
-    ) -> io::Result<Self> {
-        if !clears.is_empty()
-            && (!d16
-                || clears.len() > abi::MAX_DEPTH_CLEARS
-                || size.into_iter().any(|n| !(1..=16384).contains(&n))
-                || !clears.is_sorted_by_key(|c| c.before_draw)
-                || clears.iter().any(|c| {
-                    c.before_draw > draws
-                        || !(0.0..=1.0).contains(&c.depth)
-                        || !g31_abi::rect_fits(c.rect, size)
-                }))
-        {
-            return Err(refused!());
-        }
-        Ok(Self(clears))
+fn check_depth_clears(
+    clears: &[abi::DepthClear],
+    size: [u32; 2],
+    draws: u32,
+    d16: bool,
+) -> io::Result<()> {
+    if !clears.is_empty()
+        && (!d16
+            || clears.len() > abi::MAX_DEPTH_CLEARS
+            || size.into_iter().any(|n| !(1..=16384).contains(&n))
+            || !clears.is_sorted_by_key(|c| c.before_draw)
+            || clears.iter().any(|c| {
+                c.before_draw > draws
+                    || !(0.0..=1.0).contains(&c.depth)
+                    || !g31_abi::rect_fits(c.rect, size)
+            }))
+    {
+        return Err(refused!());
     }
+    Ok(())
+}
 
-    fn through(&mut self, draw: u32) -> impl Iterator<Item = g31_linux::RectClear> + 'a {
-        let n = self.0.iter().take_while(|c| c.before_draw <= draw).count();
-        let (head, tail) = self.0.split_at(n);
-        self.0 = tail;
-        head.iter().map(|c| g31_linux::RectClear {
+/// A clear of a rectangle in front of the draw with this number, and the slot
+/// of the color that it clears.
+type InlineClear = (u32, Option<u8>, RectClear);
+
+/// Put the clears of the depth between the others.
+fn with_depth_clears(others: &mut Vec<InlineClear>, clears: &[abi::DepthClear]) {
+    others.extend(clears.iter().map(|c| {
+        let clear = RectClear {
             depth: Some(c.depth),
             scissor: Some(c.rect.map(|n| n as i32)),
             ..Default::default()
-        })
-    }
+        };
+        (c.before_draw, None, clear)
+    }));
+    others.sort_by_key(|c| c.0);
 }
 
 fn out_of_memory(e: &io::Error) -> bool {
@@ -4480,7 +4482,7 @@ fn submit_pass_inner(
     if counted && (counters.len() != draws.len() || resolve.is_some()) {
         return Err(refused!());
     }
-    let mut depth_clears = DepthClears::new(clears, size, pass.draw_count, d16)?;
+    check_depth_clears(clears, size, pass.draw_count, d16)?;
     if d16 && draws.iter().any(|draw| draw.stencil_test != 0) {
         return Err(refused!());
     }
@@ -4569,10 +4571,10 @@ fn submit_pass_inner(
     let mut sampled_rt_res: Vec<(u64, Handle)> = Vec::new();
     let mut read_res: Vec<u64> = Vec::new();
     let mut prepared: Vec<PreparedDraw<'_>> = Vec::with_capacity(draws.len());
-    let mut inline_clears: Vec<(u32, Option<u8>, g31_linux::RectClear)> = Vec::new();
+    let mut inline_clears: Vec<InlineClear> = Vec::new();
     let mut any_zs_used = depth_only;
     let mut any_zs_written = false;
-    let whole_passes = !d16 && Whole::enabled(&session.pooled_fpk);
+    let whole_passes = Whole::enabled(&session.pooled_fpk);
 
     let left_out = |e: &io::Error| report(format_args!("a draw was left out: {e}"));
     // Do without a draw that fails, unless more memory can help.
@@ -4831,6 +4833,7 @@ fn submit_pass_inner(
             counter,
         });
     }
+    with_depth_clears(&mut inline_clears, clears);
 
     // Collect color & depth buffers and acquire/reuse `ImageWrite` leases.
     let mut color_bos: Vec<&Buffer> = Vec::with_capacity(color_count);
@@ -4853,15 +4856,16 @@ fn submit_pass_inner(
             return Err(refused!());
         }
         let bo = unsafe { &*d.bo.cast::<Buffer>() };
+        let own = bo.mapping().reservation;
+        // Only the encoder for whole passes looks at what an image covers.
+        let shared = || {
+            color_bos.iter().any(|c| c.mapping().reservation == own)
+                || sampled_rt_res.iter().any(|(res, _)| *res == own)
+        };
         if (msaa && bo.storage_layout() != StorageLayout::Linear)
             || (d16
                 && (!d16_span(d, size, bo.storage_layout(), bo.size())
-                    || color_bos
-                        .iter()
-                        .any(|c| c.mapping().reservation == bo.mapping().reservation)
-                    || sampled_rt_res
-                        .iter()
-                        .any(|(res, _)| *res == bo.mapping().reservation)))
+                    || !whole_passes && shared()))
         {
             return Err(refused!());
         }
@@ -5071,7 +5075,6 @@ fn submit_pass_inner(
                 _ => ColorLoad::Keep,
             };
             if !msaa
-                && clears.is_empty()
                 && inline_clears.is_empty()
                 && matches!(load, ColorLoad::Keep)
                 && let Some(first) = prepared.first()
@@ -5117,7 +5120,6 @@ fn submit_pass_inner(
                 };
                 submitted = whole.ops(&targets, &ops);
             } else if let ColorLoad::Clear(clear_rgba) = load
-                && clears.is_empty()
                 && inline_clears.is_empty()
                 && !restore_depth
             {
@@ -5186,7 +5188,6 @@ fn submit_pass_inner(
                     });
                 }
             } else if keep::eligible(load, msaa, ds.is_some())
-                && clears.is_empty()
                 && inline_clears.is_empty()
                 && !prepared.is_empty()
                 && prepared.iter().all(|p| p.mesh.is_some())
@@ -5255,19 +5256,16 @@ fn submit_pass_inner(
             // shaders with 5..=8 vertex attributes without falling back to CPU expansion.
             if submitted.is_none()
                 && !msaa
-                && !d16
-                && clears.is_empty()
+                && (!d16 || whole_passes)
                 && !(prepared.is_empty() && inline_clears.is_empty())
                 && prepared.iter().all(|p| p.mesh.is_some())
                 && let Ok(c_off_u32) = u32::try_from(c.offset)
             {
                 let preload_prog = color_preload_program().ok();
-                let restore_prog = depth_restore_program().ok();
                 let clear_prog = clear_quad_program().ok();
                 let mut prior_view: Option<SampledImage> = None;
-                let mut depth_view: Option<SampledImage> = None;
+                let mut depth_load: Option<(&Program, SampledImage, RasterState)> = None;
                 let can_pack = (!matches!(load, ColorLoad::Keep) || preload_prog.is_some())
-                    && (!restore_depth || restore_prog.is_some())
                     && (inline_clears.is_empty() || clear_prog.is_some());
                 if can_pack {
                     let mut clear_ops: Vec<(u32, [f32; 4], RasterState)> = Vec::new();
@@ -5309,14 +5307,13 @@ fn submit_pass_inner(
                                 prior_view = target.load_view(&session.device, c_off_u32).ok();
                             }
                             if chunk_restore
-                                && depth_view.is_none()
+                                && depth_load.is_none()
                                 && let Some(d_att) = ds.as_ref()
                             {
-                                depth_view = session.device.depth_restore_view(d_att, size).ok();
+                                depth_load = session.device.depth_load(d_att, size).ok();
                             }
                             if (chunk_keep && (prior_view.is_none() || preload_prog.is_none()))
-                                || (chunk_restore
-                                    && (depth_view.is_none() || restore_prog.is_none()))
+                                || (chunk_restore && depth_load.is_none())
                             {
                                 all_ok = false;
                                 break;
@@ -5372,15 +5369,8 @@ fn submit_pass_inner(
                                     state,
                                 ));
                             }
-                            if chunk_restore {
-                                let state = RasterState::depth_restore();
-                                let program = restore_prog.unwrap();
-                                list_draws.push(whole::cover(
-                                    program,
-                                    &[],
-                                    depth_view.as_ref(),
-                                    state,
-                                ));
+                            if chunk_restore && let Some((program, view, state)) = &depth_load {
+                                list_draws.push(whole::cover(program, &[], Some(view), state));
                             }
                             let mut local_ic = ic_cursor;
                             let clear = |i: usize| {
@@ -5458,11 +5448,17 @@ fn submit_pass_inner(
                                     };
                                     match piece.draws(&target, &list_draws) {
                                         Some(result) => result,
-                                        // Again, in pieces for the other encoder.
-                                        None => {
+                                        // Again, in pieces for the other encoder,
+                                        // which has no lists with 16 bits of depth.
+                                        None if !d16 => {
                                             in_one_piece = false;
                                             continue;
                                         }
+                                        None if prev_fence.is_none() => {
+                                            all_ok = false;
+                                            break;
+                                        }
+                                        None => Err(refused!()),
                                     }
                                 }
                                 Ok(None) => match PreparedLists::prepare_draws(
@@ -5527,13 +5523,12 @@ fn submit_pass_inner(
                     let expanded = expand_draws(&prepared, owned_writes);
                     let total_tris: usize = expanded.iter().map(|e| e.points.len()).sum();
                     let mut ops: Vec<RenderOp<'_>> =
-                        Vec::with_capacity(total_tris + clears.len() + inline_clears.len());
+                        Vec::with_capacity(total_tris + inline_clears.len());
                     // A packed D24S8 LOAD restores both aspects. Apply an independent
                     // clear of the other aspect before any of the user's geometry.
                     ops.extend(half_clear.map(RenderOp::Clear));
                     let mut ic_idx = 0usize;
                     for (p, ex) in prepared.iter().zip(&expanded) {
-                        ops.extend(depth_clears.through(p.ordinal).map(RenderOp::Clear));
                         while ic_idx < inline_clears.len() && inline_clears[ic_idx].0 <= p.ordinal {
                             ops.push(RenderOp::Clear(inline_clears[ic_idx].2));
                             ic_idx += 1;
@@ -5565,7 +5560,6 @@ fn submit_pass_inner(
                             }));
                         }
                     }
-                    ops.extend(depth_clears.through(pass.draw_count).map(RenderOp::Clear));
                     while ic_idx < inline_clears.len() {
                         ops.push(RenderOp::Clear(inline_clears[ic_idx].2));
                         ic_idx += 1;
@@ -5633,8 +5627,7 @@ fn submit_pass_inner(
             let expanded = expand_draws(&prepared, owned_writes);
             let total_tris: usize = expanded.iter().map(|e| e.points.len()).sum();
             let stride0 = colors[0].stride;
-            let mut ops: Vec<MrtOp<'_>> =
-                Vec::with_capacity(total_tris + clears.len() + inline_clears.len());
+            let mut ops: Vec<MrtOp<'_>> = Vec::with_capacity(total_tris + inline_clears.len());
             let depth_only_clear = |clear| MrtOp::Clear {
                 clear,
                 masks: [0; 8],
@@ -5651,7 +5644,6 @@ fn submit_pass_inner(
             ops.extend(half_clear.map(depth_only_clear));
             let mut ic_idx = 0usize;
             for (p, ex) in prepared.iter().zip(&expanded) {
-                ops.extend(depth_clears.through(p.ordinal).map(depth_only_clear));
                 while ic_idx < inline_clears.len() && inline_clears[ic_idx].0 <= p.ordinal {
                     ops.push(to_mrt_clear((
                         inline_clears[ic_idx].1,
@@ -5690,7 +5682,6 @@ fn submit_pass_inner(
                     });
                 }
             }
-            ops.extend(depth_clears.through(pass.draw_count).map(depth_only_clear));
             while ic_idx < inline_clears.len() {
                 ops.push(to_mrt_clear((
                     inline_clears[ic_idx].1,
@@ -7074,20 +7065,39 @@ mod msaa_tests {
             },
             last,
         ];
-        let mut clears = DepthClears::new(&patches, [64; 2], 3, true).unwrap();
-        let capture = |c: g31_linux::RectClear| {
-            assert_eq!((c.color_mask, c.stencil), (0, None));
-            (c.depth.unwrap(), c.scissor.unwrap())
+        check_depth_clears(&patches, [64; 2], 3, true).unwrap();
+        // They come between the clears of colors, those of one place in order.
+        let color = |at| {
+            let clear = RectClear {
+                color: [at; 4],
+                color_mask: 15,
+                ..RectClear::default()
+            };
+            (u32::from(at), Some(2), clear)
         };
-        let a = (0.25, [3, 5, 41, 33]);
-        let b = (0.625, [22, 9, 21, 35]);
-        assert_eq!(clears.through(0).map(capture).collect::<Vec<_>>(), [a]);
-        assert_eq!(clears.through(2).map(capture).collect::<Vec<_>>(), [b, a]);
-        assert_eq!(clears.through(3).map(capture).collect::<Vec<_>>(), [b]);
-        assert_eq!(clears.through(3).count(), 0);
-        assert!(DepthClears::new(&[first], [64; 2], 0, true).is_ok());
-        assert!(DepthClears::new(&[first], [64; 2], 0, false).is_err());
-        assert!(DepthClears::new(&[last, first], [64; 2], 3, true).is_err());
+        let mut all = vec![color(0), color(2)];
+        with_depth_clears(&mut all, &patches);
+        let order: Vec<_> = all
+            .iter()
+            .map(|&(at, slot, c)| (at, slot, c.depth))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (0, Some(2), None),
+                (0, None, Some(0.25)),
+                (1, None, Some(0.625)),
+                (1, None, Some(0.25)),
+                (2, Some(2), None),
+                (3, None, Some(0.625)),
+            ]
+        );
+        let depth = all[1].2;
+        assert_eq!((depth.color_mask, depth.stencil), (0, None));
+        assert_eq!(depth.scissor, Some([3, 5, 41, 33]));
+        assert!(check_depth_clears(&[first], [64; 2], 0, true).is_ok());
+        assert!(check_depth_clears(&[first], [64; 2], 0, false).is_err());
+        assert!(check_depth_clears(&[last, first], [64; 2], 3, true).is_err());
         for bad in [
             last,
             abi::DepthClear {
@@ -7111,7 +7121,7 @@ mod msaa_tests {
                 ..first
             },
         ] {
-            assert!(DepthClears::new(&[first, bad], [64; 2], 2, true).is_err());
+            assert!(check_depth_clears(&[first, bad], [64; 2], 2, true).is_err());
         }
     }
 

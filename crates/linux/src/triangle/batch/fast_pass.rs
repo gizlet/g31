@@ -156,6 +156,19 @@ pub(super) fn validate_depth_attachment(
     if d.format != crate::DepthFormat::D24S8 {
         return Ok(false);
     }
+    check_depth(device, dst, color_offset, size, d)?;
+    Ok(true)
+}
+
+/// Whether a pass can draw into this depth buffer and this color, whatever the
+/// format of the depth.
+pub(super) fn check_depth(
+    device: &Device,
+    dst: ColorAttachment<'_>,
+    color_offset: u32,
+    size: [u32; 2],
+    d: DepthStencil<'_>,
+) -> io::Result<()> {
     if d.buffer.file_id() != device.id()
         || d.buffer.is_heap()
         || !(0.0..=1.0).contains(&d.clear_depth)
@@ -164,7 +177,7 @@ pub(super) fn validate_depth_attachment(
     {
         return Err(invalid("invalid packed depth attachment"));
     }
-    Ok(true)
+    Ok(())
 }
 
 #[inline(never)]

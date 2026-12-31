@@ -210,8 +210,7 @@ Vertices can come in all formats of 8, 16 and 32 bits per component that Vulkan
 has, normalized, scaled or whole, and in those of 10 bits.
 
 Both stages can read textures. A texture that both read is one entry in the
-table of the draw. Only the encoder above has a table for vertex shaders, and
-passes with 16 bits of depth do not go there yet.
+table of the draw. Only the encoder above has a table for vertex shaders.
 
 `vkcheck push indirect- depthbias- samples4- input- pulled-` tests this on a
 board.
@@ -301,15 +300,13 @@ only bit 50 retains D16 sampling and buffer transfers. The ABI reuses one
 reserved byte of `DepthAttachment` for the format tag. Zero keeps D24S8.
 
 The [native frame](../crates/linux/src/triangle/raster.rs) stores Z16 at
-two bytes per pixel, with 64-byte row and binding alignment. Other attachments
-in that subpass need a separate memory allocation. A 17 × 3 image
+two bytes per pixel, with 64-byte row and binding alignment. A 17 × 3 image
 uses 192 bytes and a 128 × 128 image uses 32768 bytes. The texture unit reads
 the same plane for filtering and depth comparisons. A full-area CLEAR sets
-the depth value in the framebuffer descriptor. An explicit LOAD or a batch
-continuation [copies the plane on JS1](../crates/linux/src/triangle/pass/d16.rs)
-after earlier readers and writers. The render pass waits for that copy and
-restores each depth value using `texelFetch` and `gl_FragDepth` with every
-color route masked. No CPU readback or pixel conversion occurs during
+the depth value in the framebuffer descriptor. A LOAD is a triangle in front of
+the other draws, whose [shader](../crates/linux/src/triangle/pass/d16.rs) reads
+the plane with `texelFetch` and writes it to `gl_FragDepth`. The older encoders
+copy the plane on JS1 first. No CPU readback or pixel conversion occurs during
 rendering or sampling. Depth-only and split subpasses require the full
 render area. A single subpass with color can preserve depth outside a partial
 render area using LOAD.

@@ -22,7 +22,7 @@ pub(super) struct Whole<'a> {
 impl Whole<'_> {
     /// Whether this process uses the encoder at all.
     pub fn enabled(device: &Device) -> bool {
-        device.accepts_draws(None, &[])
+        device.accepts_draws(&[])
     }
 
     fn waits(&self) -> PassWaits<'_> {
@@ -40,7 +40,7 @@ impl Whole<'_> {
         target: &DrawTarget<'_>,
         draws: &[ListDraw<'_>],
     ) -> Option<io::Result<Fence>> {
-        let accepted = self.device.accepts_draws(target.depth, draws);
+        let accepted = self.device.accepts_draws(draws);
         accepted.then(|| self.device.submit_draws(target, draws, self.waits()))
     }
 

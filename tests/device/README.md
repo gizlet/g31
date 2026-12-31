@@ -43,7 +43,6 @@ The results say nothing about conformance and do not count as evidence for
 | `blend-srgb8a8-{min,max}` | The same blend shaders compare encoded values |
 | `types-*` | Upload formats without a conversion |
 | `copybits-rg16f-rgba8` | Copies between half-float and 8-bit textures |
-| `pulled-d16*` | Textures in vertex shaders of passes with 16 bits of depth |
 | `owndepth-*` | Depth and stencil images that a pass only reads, or that share an allocation with the color |
 | `samples4-part` | A pass with four samples that resolves only a part of its image |
 | `limit-*` | Limits below what Vulkan 1.0 requires, because the features are missing |

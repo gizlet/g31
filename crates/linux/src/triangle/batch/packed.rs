@@ -194,7 +194,7 @@ impl Default for ListSubmitOpts {
 }
 
 impl Device {
-    /// Build a depth-pair `SampledImage` for in-pass depth-only restore.
+    /// Depth and stencil as textures for `depth_restore_program`.
     pub fn depth_restore_view(
         &self,
         depth: &DepthStencil<'_>,
@@ -204,6 +204,27 @@ impl Device {
             return Err(invalid("packed depth-pair load requires D24S8"));
         }
         self.depth_pair(depth.buffer, depth.offset, size, depth.stride)
+    }
+
+    /// A program, a texture and a state for one triangle that brings the depth
+    /// of an image, and its stencil if it has one, into the tiles.
+    pub fn depth_load(
+        &self,
+        depth: &DepthStencil<'_>,
+        size: [u32; 2],
+    ) -> io::Result<(&'static Program, crate::SampledImage, RasterState)> {
+        Ok(match depth.format {
+            crate::DepthFormat::D24S8 => (
+                depth_restore_program()?,
+                self.depth_restore_view(depth, size)?,
+                RasterState::depth_restore(),
+            ),
+            crate::DepthFormat::D16 => (
+                pass::d16::program()?,
+                pass::d16::view(self, depth.buffer, depth.offset, size, depth.stride)?,
+                RasterState::depth_only_restore(),
+            ),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

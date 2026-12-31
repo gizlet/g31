@@ -1694,6 +1694,13 @@ fn compare_random_primitives() {
         clear_depth: 0.5,
         clear_stencil: 7,
     };
+    let depth16 = DepthStencil {
+        format: DepthFormat::D16,
+        offset: 64,
+        stride: 512,
+        clear_stencil: 0,
+        ..depth
+    };
     let modes = [
         BlendMode::Replace,
         BlendMode::Replace,
@@ -1714,7 +1721,9 @@ fn compare_random_primitives() {
         let several = random.next(3) != 0;
         let samples = if several && random.next(3) == 0 { 4 } else { 0 };
         let has_depth = random.next(2) == 0;
-        let depth = has_depth.then_some(depth);
+        let has_stencil = samples == 4 || random.next(3) != 0;
+        let format = if has_stencil { depth } else { depth16 };
+        let depth = has_depth.then_some(format);
         let count = 1 + random.next(4);
         let colors: Vec<Option<MrtColor<'_>>> = (0..count)
             .map(|slot| {
@@ -1750,6 +1759,8 @@ fn compare_random_primitives() {
             let mut state = random.pick(&states);
             if !has_depth {
                 state.depth = None;
+            }
+            if !has_depth || !has_stencil {
                 state.stencil = None;
                 state.stencil_back = None;
             }
@@ -1825,5 +1836,61 @@ fn compare_random_primitives() {
         let reference = old_primitives(&device, &draws, addresses, depth, mode, several);
         let to = addresses.target;
         compare(&device, &pass, &draws, reference, to, None, &memory, &label);
+    }
+}
+
+#[test]
+fn draws_that_need_a_stencil_do_not_go_where_there_is_none() {
+    let device = faults::fixture_with(|info| info.tiler_features = FEATURES);
+    let image = |id, bytes| Buffer::batch_fixture(&device, id, MemoryKind::Data, bytes);
+    let (color, zs) = (image(10, 256 * 128 * 4), image(20, 256 * 128 * 4));
+    let target = |format, stride| DrawTarget {
+        color: ColorAttachment {
+            buffer: &color,
+            size: SIZE,
+            stride: 1024,
+            bgra: false,
+        },
+        offset: 0,
+        clear: [0; 4],
+        depth: Some(DepthStencil {
+            format,
+            offset: 0,
+            buffer: &zs,
+            stride,
+            clear_depth: 0.5,
+            clear_stencil: 0,
+        }),
+        opts: Default::default(),
+    };
+    let restore = packed::depth_restore_program().unwrap();
+    let restore16 = crate::triangle::pass::d16::program().unwrap();
+    assert!(restore.restores_depth() && !restore16.restores_depth());
+    assert!(restore16.writes_depth());
+    let (both, depth) = (
+        RasterState::depth_restore(),
+        RasterState::depth_only_restore(),
+    );
+    for (format, stride, stencil) in [
+        (DepthFormat::D24S8, 1024, true),
+        (DepthFormat::D16, 512, false),
+    ] {
+        let frame = Frame::one(&device, &target(format, stride)).unwrap();
+        assert_eq!(frame.check(restore, &both, false).is_ok(), stencil);
+        assert_eq!(frame.check(restore16, &both, false).is_ok(), stencil);
+        assert!(frame.check(restore16, &depth, false).is_ok());
+        assert!(frame.check(restore16, &depth, true).is_err());
+        // Both images can be in one buffer, but not in the same place.
+        let mut same = target(format, stride);
+        let shared = image(30, 2 * 256 * 128 * 4);
+        same.color.buffer = &shared;
+        for (offset, disjoint) in [(1024 * 100, false), (1024 * 128, true)] {
+            same.depth = same.depth.map(|z| DepthStencil {
+                buffer: &shared,
+                offset,
+                ..z
+            });
+            assert_eq!(Frame::one(&device, &same).is_ok(), disjoint);
+        }
     }
 }

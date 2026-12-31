@@ -41,7 +41,7 @@ pub(in crate::triangle) fn compile(fast: bool) -> io::Result<Program> {
     Ok(p)
 }
 
-fn program() -> io::Result<&'static Program> {
+pub(in crate::triangle) fn program() -> io::Result<&'static Program> {
     static PROGRAM: OnceLock<Program> = OnceLock::new();
     if let Some(p) = PROGRAM.get() {
         return Ok(p);
@@ -74,6 +74,23 @@ pub(in crate::triangle) fn valid_draw(draw: &RasterDraw<'_>) -> bool {
         && !draw.draw.program.restores_depth()
 }
 
+/// The plane as a texture for `program`.
+pub(in crate::triangle) fn view(
+    device: &Device,
+    buffer: &Buffer,
+    offset: u32,
+    size: [u32; 2],
+    stride: u32,
+) -> io::Result<SampledImage> {
+    let format = u32::from_le_bytes(*b"Z16 ");
+    let nearest = Sampler::NEAREST;
+    let mut image =
+        device.sample_linear_with_sampler(buffer, offset, size, stride, format, nearest)?;
+    // Whoever writes the plane has a fence that the pass waits for.
+    image.attachment_load = true;
+    Ok(image)
+}
+
 pub(in crate::triangle) fn restore(
     device: &Device,
     depth: DepthStencil<'_>,
@@ -85,17 +102,9 @@ pub(in crate::triangle) fn restore(
     let bytes = plane_bytes(size, depth.stride, 2)?;
     let (copy, ready) =
         device.snapshot_writeback(depth.buffer, depth.offset, bytes, waits, None)?;
-    let mut image = device.sample_linear_with_sampler(
-        &copy,
-        0,
-        size,
-        depth.stride,
-        u32::from_le_bytes(*b"Z16 "),
-        Sampler::NEAREST,
-    )?;
     // The private snapshot is retained by the seed. Its only writer is the
     // copy fence, passed directly to the consuming job (including MRT).
-    image.attachment_load = true;
+    let image = view(device, &copy, 0, size, depth.stride)?;
     Ok((shader, image, ready))
 }
 

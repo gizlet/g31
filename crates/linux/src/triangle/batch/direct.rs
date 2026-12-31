@@ -393,7 +393,7 @@ impl<'a> DirectPass<'a> {
         let (shaders, textures) = if let Some(b) = before {
             (b.shaders, b.textures)
         } else {
-            self.frame.check(program, route.is_some())?;
+            self.frame.check(program, state, route.is_some())?;
             if state.counter != 0
                 && (!self.queries.counts_at(state.counter) || program.restores_depth())
             {
@@ -604,10 +604,8 @@ fn unique(mut buffers: Vec<Buffer>) -> Vec<Buffer> {
 
 impl Device {
     /// Whether `submit_draws` can draw `draws` with this depth.
-    pub fn accepts_draws(&self, depth: Option<DepthStencil<'_>>, draws: &[ListDraw<'_>]) -> bool {
-        self.direct()
-            && depth.is_none_or(|z| z.format == crate::DepthFormat::D24S8)
-            && accepts(draws.iter())
+    pub fn accepts_draws(&self, draws: &[ListDraw<'_>]) -> bool {
+        self.direct() && accepts(draws.iter())
     }
 
     /// Draw `draws` into `target`.
