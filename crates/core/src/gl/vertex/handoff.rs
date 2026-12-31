@@ -2006,7 +2006,7 @@ pub(super) fn submit_list(
     {
         return Ok(fence);
     }
-    if device.accepts_draws(target.depth, draws) {
+    if device.accepts_draws(draws) {
         return device.submit_draws(target, draws, waits);
     }
     let batch = layout

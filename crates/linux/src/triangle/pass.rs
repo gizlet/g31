@@ -112,10 +112,9 @@ impl DepthStencil<'_> {
         if self.buffer.handle() != dst.buffer.handle() && !self.buffer.shares_image(dst.buffer) {
             return Ok(true);
         }
-        // Suballocated color + D24S8 attachments in one linear BO (e.g. VMA)
-        // are valid when their byte ranges are strictly disjoint.
-        if self.format != crate::DepthFormat::D24S8
-            || dst.buffer.storage_layout() != crate::StorageLayout::Linear
+        // Suballocated color and depth in one linear BO (e.g. VMA) are valid
+        // when their byte ranges are strictly disjoint.
+        if dst.buffer.storage_layout() != crate::StorageLayout::Linear
             || self.buffer.storage_layout() != crate::StorageLayout::Linear
         {
             return Ok(false);

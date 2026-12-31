@@ -4646,7 +4646,7 @@ fn try_submit_bound(
                     },
                 )?;
                 if let Some(draws) = draws {
-                    if whole && one && device.accepts_draws(ds, &draws) {
+                    if whole && one && device.accepts_draws(&draws) {
                         tile_bounds_opt = bounds;
                         found = Some(Direct::Draws(draws));
                     } else if lists()

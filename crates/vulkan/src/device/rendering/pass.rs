@@ -184,20 +184,6 @@ impl Pass {
                     bound[a.index] = Some(image);
                 }
             }
-            // A depth write owns the BO reservation. A nonzero binding offset
-            // is fine, but another attachment in this job cannot share it.
-            if let Some(z) = subpass
-                .depth
-                .filter(|z| z.description.format == F::D16_UNORM)
-            {
-                let depth = bound[z.index].as_ref().ok_or(INVALID)?;
-                for a in subpass.attachments().filter(|a| a.index != z.index) {
-                    let other = bound[a.index].as_ref().ok_or(INVALID)?;
-                    if Arc::ptr_eq(&depth.backing.memory, &other.backing.memory) {
-                        return Err(UNSUPPORTED);
-                    }
-                }
-            }
         }
         Ok(())
     }

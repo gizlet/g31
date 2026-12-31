@@ -64,6 +64,7 @@ struct Load {
     program: &'static Program,
     image: SampledImage,
     state: RasterState,
+    masks: [u8; 8],
 }
 
 impl DrawTargets<'_> {
@@ -76,7 +77,7 @@ impl DrawTargets<'_> {
             ColorLoad::Keep => planes(c.target.buffer),
             ColorLoad::From(_) | ColorLoad::FromAt(..) => false,
         }) && self.depth.is_none_or(|z| {
-            z.format == crate::DepthFormat::D24S8 && (!self.restore || planes(z.buffer))
+            (one || z.format == crate::DepthFormat::D24S8) && (!self.restore || planes(z.buffer))
         })
     }
 }
@@ -111,6 +112,7 @@ fn loads(device: &Device, targets: &DrawTargets<'_>, frame: &Frame) -> io::Resul
                         program: program(slot, true)?,
                         image: target.load_view_target_format(device, at, format)?,
                         state: sample(RasterState::default(), plane),
+                        masks: [15; 8],
                     });
                 }
             }
@@ -123,13 +125,17 @@ fn loads(device: &Device, targets: &DrawTargets<'_>, frame: &Frame) -> io::Resul
         let depth = targets
             .depth
             .ok_or(invalid("missing MRT depth attachment"))?;
-        let step = pass::plane_bytes(frame.size, depth.stride, 4)?;
+        let step = pass::plane_bytes(frame.size, depth.stride, depth.format.bytes())?;
         for plane in 0..planes {
-            let at = depth.offset + plane * step;
+            let offset = depth.offset + plane * step;
+            let depth = DepthStencil { offset, ..depth };
+            let (program, image, state) = device.depth_load(&depth, frame.size)?;
+            // The program for 16 bits has a color as well.
             loads.push(Load {
-                program: packed::depth_restore_program()?,
-                image: device.depth_pair(depth.buffer, at, frame.size, depth.stride)?,
-                state: sample(RasterState::depth_restore(), plane),
+                program,
+                image,
+                state: sample(state, plane),
+                masks: [0; 8],
             });
         }
     }
@@ -244,7 +250,7 @@ impl Device {
         let mut draws = Draws::default();
         for load in &loads {
             let draw = cover(load.program, &[], Some(&load.image), load.state);
-            draws.push(draw, &REPLACE, [15; 8]);
+            draws.push(draw, &REPLACE, load.masks);
         }
         for (op, color) in ops.iter().zip(&clears) {
             match op {

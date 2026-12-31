@@ -468,7 +468,7 @@ fn older_vulkan_provider_keeps_d16_sampling_and_d24s8_attachments() {
 }
 
 #[test]
-fn d16_color_subpasses_clear_once_then_load_without_stencil_or_shared_writes() {
+fn d16_color_subpasses_clear_once_then_load_without_stencil() {
     let app = recorder();
     let d = &app.api;
     let z = vk::AttachmentReference::default()
@@ -523,10 +523,17 @@ fn d16_color_subpasses_clear_once_then_load_without_stencil_or_shared_writes() {
                 None,
             )
         };
-        let (shared, view) = make_z(app.memory, 512);
-        assert!(make_fb(view).is_err());
-        d.destroy_image_view(view, None);
-        d.destroy_image(shared, None);
+        // Color and depth can come from one memory object, but not overlap.
+        for (at, accepted) in [(256, false), (512, true)] {
+            let (shared, view) = make_z(app.memory, at);
+            let fb = make_fb(view);
+            assert_eq!(fb.is_ok(), accepted);
+            if let Ok(fb) = fb {
+                d.destroy_framebuffer(fb, None);
+            }
+            d.destroy_image_view(view, None);
+            d.destroy_image(shared, None);
+        }
         let memory = memory::fixture(4096);
         let (depth, view) = make_z(memory, 128);
         let fb = make_fb(view).unwrap();

@@ -36,10 +36,8 @@ impl Frame {
         let offset =
             u32::try_from(target.offset).map_err(|_| invalid("packed color offset overflow"))?;
         color.validate(device, offset)?;
-        if let Some(d) = target.depth
-            && !fast_pass::validate_depth_attachment(device, color, offset, size, d)?
-        {
-            return Err(invalid("a depth format for another encoder"));
+        if let Some(d) = target.depth {
+            fast_pass::check_depth(device, color, offset, size, d)?;
         }
         let layout = color.buffer.storage_layout();
         let bytes = if layout.is_afbc() {
@@ -95,10 +93,14 @@ impl Frame {
         }
     }
 
-    /// Fail if a draw with this program cannot go here.
-    pub fn check(&self, program: &Program, routed: bool) -> io::Result<()> {
+    /// Fail if a draw with this program and this state cannot go here.
+    pub fn check(&self, program: &Program, state: &RasterState, routed: bool) -> io::Result<()> {
+        let stencil = state.stencil.or(state.stencil_back).is_some();
+        let has_stencil = self
+            .depth
+            .is_some_and(|z| z.format == crate::DepthFormat::D24S8);
         if routed != matches!(self.kind, Kind::Several(_))
-            || program.restores_depth() && self.depth.is_none()
+            || (program.restores_depth() || stencil && self.depth.is_some()) && !has_stencil
         {
             return Err(invalid("a draw for other targets"));
         }
