@@ -160,7 +160,9 @@ pub(super) unsafe extern "system" fn color(
             for r in ranges {
                 for (mip, layer) in parts(dst, *r)? {
                     if let Some(format) = drawn_as(dst) {
-                        let to = ClearTo::Color(format, unorm8(dst.format, value.float32));
+                        let color = unorm8(dst.format, value.float32);
+                        let color = color.map(|v| (f32::from(v) / 255.).to_bits());
+                        let to = ClearTo::Color(format, color);
                         let clear = RecordedClear::new(dst, dst.level(mip)?, layer, to);
                         stream.vk_clear(clear).map_err(error)?;
                     } else {

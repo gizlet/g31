@@ -2,6 +2,7 @@
 //! to flush it. Shared buffer and texture storage have separate group budgets.
 use super::super::texture::Prepared;
 use super::*;
+use g31_linux::ClearColor;
 use g31_linux::RenderOp;
 
 const MAX_BYTES: usize = 34 << 20;
@@ -298,7 +299,7 @@ impl Inputs {
         &mut self,
         state: super::super::raster::State,
         mask: u32,
-        color: [u8; 4],
+        color: ClearColor,
     ) -> Result<()> {
         let next = self.projected(2, 0, Entry::Clear, 0, self.budget.expansion)?;
         push(&mut self.clears, (self.pending.len(), state, mask, color))?;

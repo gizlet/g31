@@ -38,7 +38,7 @@ fn pooled_lists_keep_their_exact_heap_and_replace_every_indexed_input() {
         let input = PreparedLists::prepare_draws(
             [64, 64],
             2560,
-            [i as u8; 4],
+            [i as u8; 4].into(),
             &[command(&mesh, &p, &values)],
             false,
         )

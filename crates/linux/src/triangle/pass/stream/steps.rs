@@ -1,6 +1,7 @@
 //! Real cursor and submit acknowledgement, with a synthetic fence at the
 //! last possible boundary. The borrowed command list is rebuilt each turn.
 use super::*;
+use crate::ClearColor;
 use crate::{
     Buffer, RectClear, Status,
     submit::{
@@ -39,9 +40,9 @@ fn target<'a>(
     }
 }
 
-const LOAD: ColorLoad<'static> = ColorLoad::Clear([0; 4]);
+const LOAD: ColorLoad<'static> = ColorLoad::Clear(ClearColor::unorm([0; 4]));
 const CLEAR: RenderOp<'static> = RenderOp::Clear(RectClear {
-    color: [8; 4],
+    color: ClearColor::unorm([8; 4]),
     color_mask: 15,
     depth: Some(0.25),
     stencil: None,

@@ -37,7 +37,7 @@ fn plane(handle: u32, slot: u32, mode: SampleMode) -> Plane {
         bgra: !slot.is_multiple_of(2),
         opaque: false,
         format: crate::TargetFormat::Rgba8,
-        clear: [3 + slot as u8, 17, 55, 239],
+        clear: [3 + slot as u8, 17, 55, 239].into(),
     }
 }
 fn valid(plan: &Plan<'_>, packet: &Packet, maps: [Mapping; 5]) -> bool {
@@ -130,7 +130,7 @@ fn sparse_outputs_use_one_geometry_record_and_one_fragment_job() {
                 assert_eq!(ptr(f, rt + 32), p.mapping.gpu_va + u64::from(p.offset));
                 assert_eq!(word(f, rt + 40), p.stride);
                 assert_eq!(word(f, rt + 44), p.stride * 64);
-                assert_eq!(f[rt + 48..rt + 52], p.clear);
+                assert_eq!(f[rt + 48..rt + 52], p.clear.to_unorm());
                 assert_eq!(
                     (word(f, rt + 4) >> 16) & 0xfff,
                     if p.bgra { 0x60a } else { 0x688 }
@@ -256,11 +256,11 @@ fn opaque_attachment_keeps_destination_alpha_one_without_modifying_fragment_alph
         };
         let x = Plane {
             opaque: true,
-            clear: [51, 75, 97, 2],
+            clear: [51, 75, 97, 2].into(),
             ..plane(5, 0, mode)
         };
         let a = Plane {
-            clear: [17, 25, 131, 32],
+            clear: [17, 25, 131, 32].into(),
             ..plane(6, 1, mode)
         };
         frame.slots[0] = Some(x);
@@ -282,7 +282,7 @@ fn opaque_attachment_keeps_destination_alpha_one_without_modifying_fragment_alph
             if continued {
                 // A Keep pass has a zero clear followed by the seed quad.
                 for p in batch.frame.slots.iter_mut().flatten() {
-                    p.clear = [0; 4];
+                    p.clear = [0; 4].into();
                 }
             }
             let mut plan = Plan::new(&draws).unwrap();
@@ -300,7 +300,12 @@ fn opaque_attachment_keeps_destination_alpha_one_without_modifying_fragment_alph
                     &[51, 75, 97, 255]
                 }
             );
-            assert_eq!(&f[304..308], if continued { &[0; 4] } else { &a.clear });
+            let clear = if continued {
+                [0; 4]
+            } else {
+                a.clear.to_unorm()
+            };
+            assert_eq!(f[304..308], clear);
             let g = &image.draws[0];
             assert_eq!(word(g, 580), 0x70d3_2503);
             assert_eq!(word(g, 596), 0xf0d3_2503);
@@ -337,7 +342,7 @@ fn eight_colors_and_depth_restore_all_36_sample_views_in_one_checked_chain() {
             Some(Plane {
                 // Mix X and alpha-bearing outputs in both channel orders.
                 opaque: i % 4 < 2,
-                clear: [0; 4],
+                clear: [0; 4].into(),
                 ..plane(5 + i as u32, i as u32, mode)
             })
         }),

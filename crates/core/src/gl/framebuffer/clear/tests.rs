@@ -133,7 +133,7 @@ fn four_sample_clears_snapshot_values_and_masks_without_changing_gl_clear_state(
         let recorded = patches();
         assert_eq!(recorded.len(), 5);
         assert!(recorded.iter().all(|p| p.scissor == Some([3, 4, 5, 6])));
-        assert_eq!(recorded[0].color, [0, 128, 255, 64]);
+        assert_eq!(recorded[0].color.to_floats(), [-1., 0.5, 1.5, 0.25]);
         assert_eq!(recorded[0].color_mask, 5);
         assert!(recorded[1..].iter().all(|p| p.color_mask == 0));
         assert_eq!((recorded[1].depth, recorded[1].stencil), (Some(0.), None));
@@ -190,8 +190,8 @@ fn color_none_and_disabled_writes_do_not_discard_previous_commands() {
         }
         let all = patches();
         assert_eq!(all.len(), 3);
-        assert_eq!(all[1].color, [0, 255, 0, 255]);
-        assert_eq!(all[2].color, [0, 255, 255, 0]);
+        assert_eq!(all[1].color, [0, 255, 0, 255].into());
+        assert_eq!(all[2].color, [0, 255, 255, 0].into());
         assert!(
             all.iter()
                 .skip(1)

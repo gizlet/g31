@@ -229,6 +229,10 @@ pub struct BlendDesc {
     pub mask: u8,
 }
 
+/// `BlendDesc::enable` of a clear between draws, whose color is in
+/// `DrawDesc::blend_constants` with all its bits.
+pub const CLEAR_WORDS: u8 = 2;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ColorAttachment {
@@ -240,6 +244,7 @@ pub struct ColorAttachment {
     /// Vulkan `VkFormat`.
     pub format: u32,
     pub load_op: u32,
+    /// Eight bits of each number, see `GraphicsVkClearWords`.
     pub clear_rgba: [u8; 4],
     pub image_uid: u64,
 }

@@ -23,7 +23,7 @@ pub mod image;
 pub mod indirect;
 pub use compute::{COMPUTE_BYTES, Dispatch1D, encode_scalar_compute};
 pub use frame::{
-    AfbcTiledLayout, ClearPass, Color, Crc, Depth, Layout, MAX_CLEAR_BYTES, MrtPass,
+    AfbcTiledLayout, ClearColor, ClearPass, Color, Crc, Depth, Layout, MAX_CLEAR_BYTES, MrtPass,
     PRE_FRAME_BYTES, PreFrameColorShader, Surface, Target, afbc_tiled_layout, apply_crc,
     apply_pre_frame_color, crc_clear_color, crc_layout, encode_pre_frame_color,
     pre_frame_color_shader, set_fragment_tile_bounds,

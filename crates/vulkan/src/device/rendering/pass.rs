@@ -650,8 +650,8 @@ fn prepare_scope(
                 Load::DONT_CARE => g31_abi::vk::LOAD_OP_DONT_CARE,
                 _ => g31_abi::vk::LOAD_OP_LOAD,
             };
-            let clear_rgba = if att.description.load_op == Load::CLEAR {
-                clear_word(values.get(att.index).copied().ok_or(INVALID)?)?.to_le_bytes()
+            let clear = if att.description.load_op == Load::CLEAR {
+                clear_words(values.get(att.index).copied().ok_or(INVALID)?)
             } else {
                 [0; 4]
             };
@@ -659,7 +659,7 @@ fn prepare_scope(
                 target: references(att),
                 tile_resolve,
                 load_op,
-                clear_rgba,
+                clear,
             });
         }
         let vk_depth = if let Some(att) = &pass.depth {

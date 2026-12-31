@@ -332,7 +332,7 @@ impl<'a> Pass<'a> {
                 ColorLoad::Clear(value) => value,
                 ColorLoad::Keep => {
                     seeds += n;
-                    [0; 4]
+                    ClearColor::default()
                 }
                 ColorLoad::From(src) | ColorLoad::FromAt(src, _) => {
                     let at = if let ColorLoad::FromAt(_, at) = load {
@@ -346,7 +346,7 @@ impl<'a> Pass<'a> {
                         return Err(invalid("MRT import feedback or extent"));
                     }
                     seeds += 1;
-                    [0; 4]
+                    ClearColor::default()
                 }
             };
             frame.slots[i] = Some(Plane {
@@ -685,7 +685,7 @@ mod tests {
                 opaque: false,
                 format,
                 offset,
-                load: ColorLoad::Clear([9; 4]),
+                load: ColorLoad::Clear([9; 4].into()),
             })
         };
         let depth = |buffer, format: DepthFormat, offset| DepthStencil {

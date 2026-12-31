@@ -1,8 +1,8 @@
 //! Independent offsets and words from v7.xml for a single RGBA8 target.
 //! No allocation, render node, shader execution or simulated GPU result.
 use g31_bifrost::{
-    CLEAR_BYTES, ClearPass, Color, Depth, Error, JobHeader, JobType, Layout, Samples, Surface,
-    Target, isa,
+    CLEAR_BYTES, ClearColor, ClearPass, Color, Depth, Error, JobHeader, JobType, Layout, Samples,
+    Surface, Target, isa,
     raster::{Compare, DepthTest, RasterState, StencilOp, StencilTest},
     triangle::*,
 };
@@ -19,7 +19,7 @@ const DRAW: Triangle = Triangle {
     stride: 192,
     points: [[-1., -1.], [1., -1.], [-1., 1.]],
     color: [255, 128, 16, 192],
-    clear: [1, 3, 5, 7],
+    clear: ClearColor::unorm([1, 3, 5, 7]),
 };
 const POSITIONS_4X: [u32; 4] = [0x0020_0060, 0x0060_00e0, 0x00a0_0020, 0x00e0_00a0];
 fn wd(b: &[u8], at: usize) -> u32 {
@@ -109,7 +109,7 @@ fn packed_depth_stencil_keeps_four_planes_when_color_resolves() {
     for mode in [SampleMode::Layered4, SampleMode::Resolve4] {
         let color = Target {
             surface: surface(A.target, 3648 * u64::from(mode.color_planes())),
-            clear: Color::Bgra8(DRAW.clear),
+            clear: Color::Bgra8(DRAW.clear.to_unorm()),
             resolve: mode.resolve(),
         };
         let pass = ClearPass {
@@ -331,7 +331,7 @@ fn all_written_layers_must_fit_and_avoid_control_data() {
             samples: Samples::Four,
             colors: &[Target {
                 surface: color,
-                clear: Color::Rgba8(DRAW.clear),
+                clear: Color::Rgba8(DRAW.clear.to_unorm()),
                 resolve: false,
             }],
             depth: Some((depth, Depth::D24S8(0.5, 3))),

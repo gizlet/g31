@@ -2,6 +2,7 @@
 //! assembled raster state. Ordinary row-based clients share the same
 //! admission checks, layout, resource proof and command encoder.
 use super::*;
+use crate::ClearColor;
 use crate::SampledImage;
 
 /// The raster state of a draw. Draws with the same one can refer to it, and
@@ -94,7 +95,7 @@ impl<'a> TriangleArrays<'a> {
                     stride,
                     points: self.points[at],
                     color: [0; 4],
-                    clear: [0; 4],
+                    clear: ClearColor::default(),
                 },
             },
             state: RasterState {
@@ -338,7 +339,7 @@ impl<'a> PreparedLists<'a> {
     pub fn prepare(
         size: [u32; 2],
         stride: u32,
-        clear: [u8; 4],
+        clear: ClearColor,
         arrays: &[TriangleArrays<'a>],
         depth: bool,
     ) -> io::Result<Option<Self>> {

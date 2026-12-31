@@ -953,7 +953,7 @@ fn old_primitives(
                         stride: 1024,
                         points: a.points[0],
                         color: [0; 4],
-                        clear: [1, 2, 3, 4],
+                        clear: [1, 2, 3, 4].into(),
                     },
                 },
                 state: RasterState {
@@ -1332,7 +1332,7 @@ fn compare_random_passes() {
                 bgra: false,
             },
             offset: 0,
-            clear: [1, 2, 3, 4],
+            clear: [1, 2, 3, 4].into(),
             depth: has_depth.then_some(depth),
             opts: packed::ListSubmitOpts {
                 store_zs: random.next(2) == 0,
@@ -1596,7 +1596,7 @@ fn compare_meshes_of_all_primitives() {
                 bgra: false,
             },
             offset: 0,
-            clear: [0; 4],
+            clear: [0; 4].into(),
             depth: None,
             opts: Default::default(),
         };
@@ -1676,7 +1676,7 @@ fn compare_meshes_of_all_primitives() {
                 let lists = packed::PreparedLists::prepare_draws(
                     SIZE,
                     1024,
-                    [0; 4],
+                    [0; 4].into(),
                     &draw(mesh, state),
                     false,
                 );
@@ -1776,7 +1776,7 @@ fn compare_random_primitives() {
                     opaque: formats[slot] == rgba8 && random.next(3) == 0,
                     format: formats[slot],
                     offset: 0,
-                    load: crate::ColorLoad::Clear([1, 2, 3, 4]),
+                    load: crate::ColorLoad::Clear([1, 2, 3, 4].into()),
                 })
             })
             .collect();
@@ -1852,7 +1852,7 @@ fn compare_random_primitives() {
                         bgra: false,
                     },
                     offset: 0,
-                    clear: [1, 2, 3, 4],
+                    clear: [1, 2, 3, 4].into(),
                     depth,
                     opts: Default::default(),
                 };
@@ -1890,7 +1890,7 @@ fn draws_that_need_a_stencil_do_not_go_where_there_is_none() {
             bgra: false,
         },
         offset: 0,
-        clear: [0; 4],
+        clear: [0; 4].into(),
         depth: Some(DepthStencil {
             format,
             offset: 0,

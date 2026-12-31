@@ -140,7 +140,7 @@ impl Scene {
                             size: SIZE,
                             stride: STRIDE,
                             points,
-                            clear: [0; 4],
+                            clear: [0; 4].into(),
                             color: [0; 4],
                         },
                     });

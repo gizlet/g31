@@ -5213,7 +5213,7 @@ fn check_overlap(bytes: &[u8], reverse: bool, order: StoreOrder) -> io::Result<u
         } else if green {
             [0, 255, 0, 255]
         } else {
-            super::INPUT.clear
+            super::INPUT.clear.to_unorm()
         };
         if order == StoreOrder::Bgra {
             expected.swap(0, 2);
@@ -5424,7 +5424,7 @@ mod tests {
     #[test]
     fn both_orders_have_distinct_known_overlap_results() {
         for reverse in [false, true] {
-            let mut image = [INPUT.clear; 4096];
+            let mut image = [INPUT.clear.to_unorm(); 4096];
             // Independent construction from the two right triangles'
             // normalized leg distances.
             for green in [reverse, !reverse] {
@@ -5462,7 +5462,7 @@ mod tests {
             );
             bgra[0].swap(0, 2);
             assert!(check_overlap(bgra.as_flattened(), reverse, StoreOrder::Bgra).is_err());
-            image[9 * 64 + 9] = INPUT.clear;
+            image[9 * 64 + 9] = INPUT.clear.to_unorm();
             assert!(check_overlap(image.as_flattened(), reverse, StoreOrder::Rgba).is_err());
         }
     }
@@ -6005,14 +6005,14 @@ mod tests {
         let bgra = plan.encode(BASE, 0x809).unwrap();
         assert_eq!(rgba.draws, bgra.draws);
         for pass in [&rgba, &bgra] {
-            assert_eq!(pass.fragment[240..244], INPUT.clear);
+            assert_eq!(pass.fragment[240..244], INPUT.clear.to_unorm());
         }
         let write = |packet: &Packet, logical: [u8; 4]| {
             let swizzle = u16::from_le_bytes(packet.fragment[198..200].try_into().unwrap());
             std::array::from_fn::<_, 4, _>(|i| logical[usize::from((swizzle >> (3 * i)) & 7)])
         };
-        assert_eq!(write(&rgba, INPUT.clear), [9, 19, 27, 255]);
-        assert_eq!(write(&bgra, INPUT.clear), [27, 19, 9, 255]);
+        assert_eq!(write(&rgba, INPUT.clear.to_unorm()), [9, 19, 27, 255]);
+        assert_eq!(write(&bgra, INPUT.clear.to_unorm()), [27, 19, 9, 255]);
         assert_eq!(write(&rgba, [197, 81, 36, 107]), [197, 81, 36, 107]);
         assert_eq!(write(&bgra, [197, 81, 36, 107]), [36, 81, 197, 107]);
         let mut restored = bgra.fragment;
@@ -6706,7 +6706,7 @@ mod tests {
         assert!(Plan::new(&vec![first; input::MAX_BATCH_DRAWS + 1]).is_err());
         for t in [
             Triangle {
-                clear: [0; 4],
+                clear: [0; 4].into(),
                 ..INPUT
             },
             Triangle {
@@ -7007,7 +7007,7 @@ mod tests {
         let (ref_draws, ref_lists) = packed::PreparedLists::prepare_draws(
             [1024, 768],
             4096,
-            [0, 0, 0, 255],
+            [0, 0, 0, 255].into(),
             &list_draws,
             false,
         )
@@ -7124,11 +7124,16 @@ mod tests {
                     })
                 })
                 .collect();
-            let (rasters, lists) =
-                packed::PreparedLists::prepare_draws([1024, 768], 8192, [0; 4], &draws, false)
-                    .unwrap()
-                    .unwrap()
-                    .into_parts();
+            let (rasters, lists) = packed::PreparedLists::prepare_draws(
+                [1024, 768],
+                8192,
+                [0; 4].into(),
+                &draws,
+                false,
+            )
+            .unwrap()
+            .unwrap()
+            .into_parts();
             let cmds: Vec<BatchDraw<'_>> = rasters.iter().map(|r| r.draw).collect();
             let mut plan = Plan::new_for_rasters(&cmds, &rasters).unwrap();
             plan.packed = Some(&lists);

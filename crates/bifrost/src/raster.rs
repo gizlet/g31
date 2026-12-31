@@ -1767,7 +1767,7 @@ mod trusted_tests {
             stride: 512,
             points: [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]],
             color: [10, 20, 30, 255],
-            clear: [0; 4],
+            clear: Default::default(),
         };
         let addrs = Addresses {
             geometry: 0x0200_0000,
@@ -1824,7 +1824,7 @@ mod trusted_tests {
             stride: 512,
             points: [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]],
             color: [10, 20, 30, 255],
-            clear: [0; 4],
+            clear: Default::default(),
         };
         let addrs = Addresses {
             geometry: 0x0200_0000,
@@ -2001,7 +2001,7 @@ mod trusted_tests {
             stride: 4096,
             points: [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]],
             color: [10, 20, 30, 255],
-            clear: [0; 4],
+            clear: Default::default(),
         };
         let addrs = Addresses {
             geometry: 0x0200_0000,

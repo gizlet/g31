@@ -112,7 +112,7 @@ fn verify(color: &[u8], zs: &[u8]) -> io::Result<u32> {
     }
     for y in 0..WIDTH {
         for x in 0..WIDTH {
-            let mut expected = super::INPUT.clear;
+            let mut expected = super::INPUT.clear.to_unorm();
             let mut depth_stencil = [255, 255, 255, 3];
             if (12..52).contains(&x) && (8..56).contains(&y) {
                 // The U axis is reversed and each 8x8 texel covers 6x6 pixels.
@@ -257,7 +257,7 @@ mod tests {
         for i in 0..4096 {
             let x = i % 64;
             let y = i / 64;
-            let mut rgba = super::super::INPUT.clear;
+            let mut rgba = super::super::INPUT.clear.to_unorm();
             let mut packed = 0x03ff_ffffu32;
             for layer in 0..4 {
                 let raster = state(layer);

@@ -202,7 +202,7 @@ fn one_index_list_covers_every_instance_including_non_power_of_two_divisors() {
         let batch = PreparedLists::prepare_draws(
             [640, 480],
             2560,
-            [1, 2, 3, 4],
+            [1, 2, 3, 4].into(),
             &[command(&mesh, &p, &args)],
             true,
         )
@@ -278,7 +278,7 @@ fn indexed_and_array_draws_share_one_checked_depth_pass() {
     let batch = PreparedLists::prepare_draws(
         [640, 480],
         2560,
-        [1, 2, 3, 4],
+        [1, 2, 3, 4].into(),
         &[flat, command(&mesh, &p, &args), overlay(640), overlay(70)],
         true,
     )
@@ -298,7 +298,7 @@ fn staged_indexed_blocks_cannot_alias_or_shrink_the_geometry_bo() {
     let mut pass = PreparedLists::prepare_draws(
         [640, 480],
         2560,
-        [1, 2, 3, 4],
+        [1, 2, 3, 4].into(),
         &[command(&a, &p, &args), command(&b, &p, &args)],
         true,
     )
@@ -352,14 +352,14 @@ fn malformed_or_sparse_indexed_inputs_never_submit() {
         state.instance_id = 1;
     }
     assert!(
-        PreparedLists::prepare_draws(INPUT.size, INPUT.stride, [0; 4], &[packet], true)
+        PreparedLists::prepare_draws(INPUT.size, INPUT.stride, [0; 4].into(), &[packet], true)
             .unwrap()
             .is_none()
     );
     let mut prepared = PreparedLists::prepare_draws(
         INPUT.size,
         INPUT.stride,
-        [0; 4],
+        [0; 4].into(),
         &[command(&mesh, &p, &args)],
         true,
     )

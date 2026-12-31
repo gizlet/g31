@@ -18,7 +18,7 @@ const EDGE: [u8; 4] = [0, 0, 37, 0];
 
 fn mask(color: [u8; 4], bits: u8, rect: [i32; 4]) -> RectClear {
     RectClear {
-        color,
+        color: color.into(),
         color_mask: bits,
         scissor: Some(rect),
         ..Default::default()
@@ -110,7 +110,7 @@ impl Device {
         let first = self.render_pass_at(
             src,
             PREFIX_A,
-            ColorLoad::Clear(BASE),
+            ColorLoad::Clear(BASE.into()),
             &[
                 RenderOp::Clear(mask(BOX, 15, [3, 2, 24, 16])),
                 RenderOp::Clear(mask(RED_BLUE, 5, [9, 8, 11, 7])),
@@ -316,7 +316,7 @@ mod tests {
                     if (l..l + w).contains(&(x as i32)) && (t..t + h).contains(&(y as i32)) {
                         for (lane, channel) in pixel.iter_mut().enumerate() {
                             if c.color_mask & (1 << lane) != 0 {
-                                *channel = c.color[lane];
+                                *channel = c.color.to_unorm()[lane];
                             }
                         }
                         if c.depth.is_some() {

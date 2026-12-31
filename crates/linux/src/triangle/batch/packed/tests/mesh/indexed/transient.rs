@@ -65,7 +65,7 @@ fn run(mode: Mode, mixed: bool, fixed: bool, resize: bool) -> Vec<Vec<u8>> {
         let input = PreparedLists::prepare_draws(
             [640, 480],
             2560,
-            [step as u8; 4],
+            [step as u8; 4].into(),
             &draws[..1 + usize::from(mixed)],
             true,
         )

@@ -447,7 +447,7 @@ fn two_sampler_headers_are_contiguous_but_keep_independent_mip_tables() {
         stride: 256,
         points: [[-1., -1.], [1., -1.], [0., 1.]],
         color: [0; 4],
-        clear: [0; 4],
+        clear: [0; 4].into(),
     };
     let mut jobs = t.encode(a, 0x809).unwrap();
     jobs.bind_smooth_streams(a.geometry, 2).unwrap();

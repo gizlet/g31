@@ -1,6 +1,7 @@
 //! Context-owned cache for private geometry submissions. No Render owns
 //! this pool, since every pooled buffer already keeps its render file alive.
 use super::*;
+use crate::ClearColor;
 use std::sync::{Arc, Mutex};
 
 /// One frame inside a coalesced static `IndexedMesh` batch (`clear` + per-frame uniforms).
@@ -1207,7 +1208,7 @@ fn bind_checksums(
     device: &Device,
     dst: crate::ColorAttachment<'_>,
     offset: u32,
-    clear: [u8; 4],
+    clear: ClearColor,
     depth: Option<DepthStencil<'_>>,
     frame: &mut [u8],
 ) -> io::Result<Option<(Checksums, Buffer)>> {
@@ -1228,7 +1229,7 @@ fn bind_checksums(
 fn encode_frame(
     dst: crate::ColorAttachment<'_>,
     depth: Option<DepthStencil<'_>>,
-    clear: [u8; 4],
+    clear: ClearColor,
     a: Addresses,
     out: &mut [u8],
 ) -> io::Result<()> {
@@ -1454,7 +1455,7 @@ impl Device {
                 let clear_rec_idx = 2 * idx - 1;
                 let draw_gpu = geom_va + (clear_rec_idx * GEOMETRY_BYTES) as u64;
                 let clear_state = frame.clear.state(depth.is_some())?;
-                let clear_rgba = frame.clear.color.map(|c| f32::from(c) / 255.0);
+                let clear_rgba = frame.clear.color.to_floats();
                 let vs_len = cp
                     .push_into(ShaderStage::Vertex, dst.size, &clear_rgba, &mut vs_buf)
                     .map_err(io::Error::other)?;
@@ -1705,7 +1706,7 @@ impl Device {
         &self,
         dst: crate::ColorAttachment<'_>,
         offset: u64,
-        initial: [u8; 4],
+        initial: ClearColor,
         ops: &[PackedClearOp<'a>],
         depth: Option<DepthStencil<'_>>,
         fs_wait: Option<&Fence>,
@@ -2156,7 +2157,7 @@ impl Device {
                 (PackedClearOp::Clear(c), None) => {
                     let cp = clear_prog.ok_or_else(|| invalid("missing clear shader"))?;
                     let clear_state = c.state(depth.is_some())?;
-                    let clear_rgba = c.color.map(|v| f32::from(v) / 255.0);
+                    let clear_rgba = c.color.to_floats();
                     let vs_len = cp
                         .push_into(ShaderStage::Vertex, dst.size, &clear_rgba, &mut vs_buf)
                         .map_err(io::Error::other)?;
@@ -2412,7 +2413,7 @@ impl Device {
         state: RasterState,
         dst: crate::ColorAttachment<'_>,
         offset: u64,
-        clear: [u8; 4],
+        clear: ClearColor,
         depth: Option<DepthStencil<'_>>,
         fs_wait: Option<&Fence>,
     ) -> io::Result<Option<Fence>> {

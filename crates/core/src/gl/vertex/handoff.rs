@@ -5,6 +5,7 @@ use super::super::framebuffer::{Colors, Plane, acquire_writes, acquire_writes_wa
 use super::super::raster::State;
 use super::super::texture::{Others, Sample};
 use super::*;
+use g31_linux::ClearColor;
 use g31_linux::Device;
 use std::collections::VecDeque;
 use std::io;
@@ -755,7 +756,7 @@ struct FboWork {
     depth_only_restore: bool,
     full_zs_restore: bool,
     discard_zs: bool,
-    clear_rgba: [u8; 4],
+    clear_rgba: ClearColor,
     clear_depth: f32,
     clear_stencil: u8,
     layout: stream::Layout,
@@ -785,7 +786,7 @@ struct MrtWork {
     depth: Option<Plane>,
     elide_zs: bool,
     restore: bool,
-    clear: Option<u32>,
+    clear: Option<ClearColor>,
     clear_depth: f32,
     clear_stencil: u8,
     layout: stream::Layout,
@@ -2245,9 +2246,9 @@ fn execute_mrt_work(work: &MrtWork) -> io::Result<(g31_linux::Fence, PreparedRea
             clear_stencil: work.clear_stencil,
         })
     };
-    let load = work.clear.map_or(g31_linux::ColorLoad::Keep, |v| {
-        g31_linux::ColorLoad::Clear(v.to_le_bytes())
-    });
+    let load = work
+        .clear
+        .map_or(g31_linux::ColorLoad::Keep, g31_linux::ColorLoad::Clear);
     let targets = work.colors.each_ref().map(|p| {
         p.as_ref().map(|plane| g31_linux::MrtColor {
             opaque: plane.opaque(),
@@ -4428,7 +4429,7 @@ pub(in crate::gl) fn submit_switch(
         }
         // Frame::resolve supplies a private plane. There is no application
         // color image to preload, and all draws have disabled color writes.
-        c.inputs.clear = Some(0);
+        c.inputs.clear = Some(ClearColor::default());
     }
     try_promote_fullscreen_clear(c, colors);
     let msaa = colors.iter().flatten().any(|p| p.samples != 0);
@@ -4442,7 +4443,6 @@ pub(in crate::gl) fn submit_switch(
             return g31_abi::FRAME_DECLINED;
         };
         let pixel = State::for_blit([0, 0, 1, 1], false).routed(c.frames.all_slots());
-        let color = color.to_le_bytes();
         if c.inputs.push_clear(pixel, 0x4000, color).is_err() {
             return g31_abi::FRAME_DECLINED;
         }
@@ -5321,9 +5321,9 @@ fn try_submit_offload(
     } else {
         super::super::framebuffer::DepthPublish::Materialized
     };
-    let mut clear_rgba = c.inputs.clear.map_or([0; 4], u32::to_le_bytes);
+    let mut clear_rgba = c.inputs.clear.unwrap_or_default();
     if dst.opaque() {
-        clear_rgba[3] = 255;
+        clear_rgba = clear_rgba.opaque();
     }
     let discard_zs = c.inputs.discard_zs;
     let dirties_stencil = c.inputs.dirties_stencil();

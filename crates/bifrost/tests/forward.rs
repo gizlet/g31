@@ -22,7 +22,7 @@ fn record(state: &RasterState, mode: SampleMode, discard: bool) -> [u8; GEOMETRY
         size: [32, 32],
         stride: 128,
         color: [0; 4],
-        clear: [0; 4],
+        clear: [0; 4].into(),
     };
     let code = isa::flat_shaders();
     let mut jobs = tri

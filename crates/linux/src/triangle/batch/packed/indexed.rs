@@ -1,6 +1,7 @@
 //! Frozen dense geometry. Each submitted draw owns an immutable snapshot.
 //! A new VBO generation or VAO change cannot redirect a pending draw.
 use super::*;
+use crate::ClearColor;
 use std::sync::Arc;
 use triangle::native::Layout as Native;
 
@@ -168,7 +169,7 @@ impl<'a> Indexed<'_, 'a> {
                     stride,
                     points: v.map(|p| [p[0], p[1]]),
                     color: [0; 4],
-                    clear: [0; 4],
+                    clear: ClearColor::default(),
                 },
             },
             state: RasterState {
@@ -182,7 +183,7 @@ impl<'a> PreparedLists<'a> {
     pub fn prepare_draws(
         size: [u32; 2],
         stride: u32,
-        clear: [u8; 4],
+        clear: ClearColor,
         draws: &[ListDraw<'a>],
         depth: bool,
     ) -> io::Result<Option<Self>> {

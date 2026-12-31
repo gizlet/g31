@@ -10,6 +10,7 @@ mod probe;
 mod snapshot_tests;
 pub(in crate::triangle) mod stream;
 use super::{Buffer, Device, Fence, MemoryKind, Program, ShaderStage, invalid};
+use crate::ClearColor;
 use crate::Contents;
 use crate::{
     Arithmetic, BatchDraw, BlendMode, Compare, DepthStencil, DepthTest, MAX_BATCH_DRAWS,
@@ -41,7 +42,7 @@ pub struct ColorAttachment<'a> {
 /// on the same image during an alias snapshot.
 #[derive(Clone, Copy, Debug)]
 pub enum ColorLoad<'a> {
-    Clear([u8; 4]),
+    Clear(ClearColor),
     /// Snapshot the destination before writing to it.
     Keep,
     /// A separate image with the same extent, for example another FBO.
@@ -54,7 +55,7 @@ pub enum ColorLoad<'a> {
 pub struct RectClear {
     /// Logical RGBA independent of memory order. Set bits 0..3 to
     /// select channels. The default mask writes no color channels.
-    pub color: [u8; 4],
+    pub color: ClearColor,
     pub color_mask: u8,
     /// Storage-space [x,y,width,height]. None covers the whole target.
     pub scissor: Option<[i32; 4]>,
@@ -399,7 +400,7 @@ pub(super) fn depth_only_restore_uv_shader() -> io::Result<&'static Program> {
 
 pub(super) fn quad<'a>(
     dst: ColorAttachment<'_>,
-    initial: [u8; 4],
+    initial: ClearColor,
     program: &'a Program,
     uniforms: &'a [f32],
     texture: Option<&'a SampledImage>,
@@ -625,7 +626,7 @@ impl Device {
         };
         let copy = quad(
             dst,
-            [0; 4],
+            ClearColor::default(),
             copy_shader()?,
             &[],
             Some(&view),
@@ -696,7 +697,7 @@ impl Device {
                 triangle: Triangle {
                     size: dst_size,
                     stride,
-                    clear: [0; 4],
+                    clear: ClearColor::default(),
                     points: tri_points[i],
                     color: [0; 4],
                 },
@@ -751,7 +752,7 @@ impl Device {
         let view = src.sample_at_format(self, offset, format, Sampler::NEAREST)?;
         let copy = quad(
             dst,
-            [0; 4],
+            ClearColor::default(),
             copy_shader()?,
             &[],
             Some(&view),
@@ -941,7 +942,7 @@ impl Device {
         let count = pass_count(ops, !matches!(load, ColorLoad::Clear(_)), depth.is_some())?;
         let initial = match load {
             ColorLoad::Clear(c) => c,
-            _ => [0; 4],
+            _ => ClearColor::default(),
         };
         if count == 0
             && depth.is_none()
@@ -952,7 +953,7 @@ impl Device {
             && dst.buffer.storage_layout() == crate::StorageLayout::Linear
             && dst.buffer.target_format() == crate::TargetFormat::Rgba8
         {
-            let mut bytes = initial;
+            let mut bytes = initial.to_unorm();
             if dst.bgra {
                 bytes.swap(0, 2);
             }
@@ -971,7 +972,7 @@ impl Device {
                     }
                     [0.; 4]
                 }
-                RenderOp::Clear(c) => c.color.map(|v| f32::from(v) / 255.0),
+                RenderOp::Clear(c) => c.color.to_floats(),
             });
         }
         let mut draws = Vec::new();
@@ -1044,7 +1045,7 @@ impl Device {
                     let copy = copy_shader()?;
                     let seed = quad(
                         scratch,
-                        [0; 4],
+                        ClearColor::default(),
                         copy,
                         &[],
                         Some(&previous),
@@ -1190,7 +1191,7 @@ impl Device {
             restored.extend(
                 quad(
                     dst,
-                    [0; 4],
+                    ClearColor::default(),
                     shader,
                     &[],
                     Some(&image),
@@ -1294,7 +1295,7 @@ impl Device {
             restored.extend(
                 quad(
                     dst,
-                    [0; 4],
+                    ClearColor::default(),
                     restore_prog,
                     &[],
                     Some(&snapshot),
@@ -1341,7 +1342,7 @@ impl Device {
         restored.extend(
             quad(
                 dst,
-                [0; 4],
+                ClearColor::default(),
                 shader,
                 &[],
                 Some(&snapshot),

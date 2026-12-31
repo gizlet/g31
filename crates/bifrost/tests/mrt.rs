@@ -18,7 +18,7 @@ const DRAW: Triangle = Triangle {
     stride: 64,
     points: [[-1., -1.], [1., -1.], [-1., 1.]],
     color: [1, 2, 3, 4],
-    clear: [0; 4],
+    clear: g31_bifrost::ClearColor::unorm([0; 4]),
 };
 fn wd(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())

@@ -66,7 +66,7 @@ fn draw_flat(
         stride: 128,
         points: [[-1., -1.], [0., -1.], [-1., 1.]],
         color: [0; 4],
-        clear: [0; 4],
+        clear: [0; 4].into(),
     };
     let vp = p.push_for_instance([32; 2], &[], instance).unwrap();
     let fp = p

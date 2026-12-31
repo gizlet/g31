@@ -9,6 +9,7 @@
 //! `DirectPass::encode` fills that memory, and `Device::submit_direct` hands
 //! it to the GPU.
 use super::*;
+use crate::ClearColor;
 use crate::triangle::raster::{self, SampledImage, pair};
 use crate::{ColorAttachment, MrtColor, Primitive};
 use fast_pass::BlendEntry;
@@ -47,7 +48,7 @@ pub(super) const PIECE: usize = 2 << 20;
 pub struct DrawTarget<'a> {
     pub color: ColorAttachment<'a>,
     pub offset: u64,
-    pub clear: [u8; 4],
+    pub clear: ClearColor,
     pub depth: Option<DepthStencil<'a>>,
     pub opts: packed::ListSubmitOpts,
 }

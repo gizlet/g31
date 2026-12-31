@@ -42,6 +42,7 @@ use super::{
 use crate::preload::two_tris_cover_unit_square;
 use facts::{Fact, Facts};
 use g31_abi::Handle;
+use g31_linux::ClearColor;
 use g31_linux::Primitive;
 use std::{
     collections::{HashMap, VecDeque},
@@ -474,11 +475,11 @@ pub(super) struct Inputs {
     pixel_pack: Option<Store>,
     pixel_unpack: Option<Store>,
     texture_buffer: Option<Store>,
-    clear: Option<u32>,
+    clear: Option<ClearColor>,
     load_dirty: bool,
     reset_zs: bool,
     pub(super) discard_zs: bool,
-    clears: Vec<(usize, super::raster::State, u32, [u8; 4])>,
+    clears: Vec<(usize, super::raster::State, u32, ClearColor)>,
     depth: f32,
     stencil: u8,
     pending: Vec<Packet>,
@@ -506,11 +507,11 @@ pub(super) struct Inputs {
 #[derive(Default)]
 struct Recording {
     budget: budget::Usage,
-    clear: Option<u32>,
+    clear: Option<ClearColor>,
     load_dirty: bool,
     reset_zs: bool,
     discard_zs: bool,
-    clears: Vec<(usize, super::raster::State, u32, [u8; 4])>,
+    clears: Vec<(usize, super::raster::State, u32, ClearColor)>,
     depth: f32,
     stencil: u8,
     pending: Vec<Packet>,
@@ -1270,7 +1271,7 @@ pub(super) fn enqueue_resolve(
         ..Rare::NONE
     };
     enqueue(c, Packet::with(state, raster.captured(), 1, rare))?;
-    c.inputs.clear = Some(0);
+    c.inputs.clear = Some(ClearColor::default());
     c.inputs.load_dirty = true;
     Ok(())
 }
@@ -1285,7 +1286,7 @@ pub(super) fn enqueue_blit_quad(
 ) -> Result<()> {
     admit_blit(c, 2)?;
     if full && c.inputs.pending.is_empty() && c.inputs.clears.is_empty() {
-        c.inputs.clear = Some(0);
+        c.inputs.clear = Some(ClearColor::default());
         c.inputs.load_dirty = true;
     }
     let raster = super::raster::State::for_blit_single(area, full);
@@ -1384,7 +1385,7 @@ pub(super) fn try_promote_leading_clear(
         }
         let mut rem = mask;
         if rem & 0x4000 != 0 && state.full_color_mask(slots) {
-            c.inputs.clear = Some(u32::from_le_bytes(rgba));
+            c.inputs.clear = Some(rgba);
             c.inputs.load_dirty = true;
             rem &= !0x4000;
         }
@@ -1540,7 +1541,7 @@ pub(super) fn try_promote_fullscreen_clear(c: &mut Binding, colors: &super::fram
             false
         };
         if covered {
-            c.inputs.clear = Some(0);
+            c.inputs.clear = Some(ClearColor::default());
             c.inputs.load_dirty = true;
         }
         return;
@@ -1615,7 +1616,7 @@ pub(super) fn try_promote_fullscreen_clear(c: &mut Binding, colors: &super::fram
         && first.raster.keeps_ndc_tri(signed_area(tris[0]))
         && first.raster.keeps_ndc_tri(signed_area(tris[1]))
     {
-        c.inputs.clear = Some(0);
+        c.inputs.clear = Some(ClearColor::default());
         c.inputs.load_dirty = true;
     }
 }
@@ -2761,7 +2762,7 @@ pub(super) extern "C" fn begin(color: u32) {
             return Err(INVALID_OPERATION);
         }
         c.inputs.discard_packets();
-        c.inputs.clear = Some(color);
+        c.inputs.clear = Some(color.to_le_bytes().into());
         c.inputs.load_dirty = false;
         Ok(())
     })
@@ -2782,6 +2783,14 @@ pub(super) extern "C" fn configure(w: u32, h: u32, depth_stencil: bool) {
 }
 pub(super) extern "C" fn clear_mask(mask: u32, color: u32) -> u32 {
     current(|c| {
+        // The caller only has eight bits of what the context knows exactly.
+        let exact = ClearColor::floats(c.clear_color);
+        let color = color.to_le_bytes();
+        let color = if exact.to_unorm() == color {
+            exact
+        } else {
+            color.into()
+        };
         Ok(clear_bound(c, mask, color, c.raster.clone())
             .err()
             .unwrap_or(0))
@@ -2793,7 +2802,7 @@ pub(super) extern "C" fn clear_mask(mask: u32, color: u32) -> u32 {
 pub(super) fn clear_bound(
     c: &mut Binding,
     mask: u32,
-    color: u32,
+    color: ClearColor,
     state: super::raster::State,
 ) -> Result<()> {
     if c.legacy.in_begin() || c.inputs.submission_failed {
@@ -2869,17 +2878,16 @@ pub(super) fn clear_bound(
         }
         return Ok(());
     }
-    let rgba = color.to_le_bytes();
     // Exclude fully masked clears before charging two triangles. Actual
     // storage orientation and height are applied when the packet submits.
-    let patch = state.rect_clear(0, false, zs, mask, rgba)?;
+    let patch = state.rect_clear(0, false, zs, mask, color)?;
     if state.written() == 0 && patch.depth.is_none() && patch.stencil.is_none() {
         return Ok(());
     }
     if patch.stencil.is_some() {
         c.frames.set_stencil_dirty(true);
     }
-    c.inputs.push_clear(state, mask, rgba)
+    c.inputs.push_clear(state, mask, color)
 }
 impl Inputs {
     /// Whether the recorded pass can do without its depth plane, because
@@ -4131,13 +4139,7 @@ fn try_submit_bound(
         dst.opaque() && (cfg!(any(test, debug_assertions)) || c.inputs.any(Fact::Blended));
     let multi =
         count > 1 || opaque_needs_mrt || !c.inputs.barriers.is_empty() || c.inputs.any(Fact::Apart);
-    let clear_rgba = |v: u32| -> [u8; 4] {
-        let mut bytes = v.to_le_bytes();
-        if dst.opaque() {
-            bytes[3] = 255;
-        }
-        bytes
-    };
+    let clear_rgba = |v: ClearColor| if dst.opaque() { v.opaque() } else { v };
     let server_waits = if deferred {
         drain_server_waits(c)?;
         Vec::new()
@@ -4463,7 +4465,7 @@ fn try_submit_bound(
         }
     }
     let keep_color = i.clear.is_none();
-    let color_rgba = i.clear.map_or([0; 4], clear_rgba);
+    let color_rgba = i.clear.map_or_else(ClearColor::default, clear_rgba);
     let can_preload = !cfg!(any(test, debug_assertions)) && !indexed::strict_audit();
     let restore_zs = can_preload && ds.is_some() && !effective_reset_zs && prior_materialized;
     let depth_only_restore = restore_zs
@@ -5107,7 +5109,7 @@ mod tests {
                 });
                 assert_eq!(code, g31_abi::BUSY);
                 assert!(!c.inputs.submission_failed);
-                assert_eq!(c.inputs.clear, Some(0x0102_0304));
+                assert_eq!(c.inputs.clear, Some([4, 3, 2, 1].into()));
                 Ok(has_work(c))
             }));
             assert!(pending());
@@ -5144,7 +5146,7 @@ mod tests {
                 let (_, ref state, mask, color) = c.inputs.clears[0];
                 let first = state.rect_clear(48, true, true, mask, color)?;
                 assert_eq!(first.scissor, Some([2, 40, 7, 5]));
-                assert_eq!(first.color, [0x44, 0x33, 0x22, 0x11]);
+                assert_eq!(first.color, [0x44, 0x33, 0x22, 0x11].into());
                 assert_eq!(first.color_mask, 15);
                 assert!(first.depth.is_none() && first.stencil.is_none());
                 let (_, ref state, mask, color) = c.inputs.clears[1];

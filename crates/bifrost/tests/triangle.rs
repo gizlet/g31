@@ -12,7 +12,7 @@ const PASS: Triangle = Triangle {
     size: [64, 64],
     stride: 256,
     color: [255, 128, 51, 255],
-    clear: [9, 19, 27, 255],
+    clear: g31_bifrost::ClearColor::unorm([9, 19, 27, 255]),
 };
 fn wd(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())

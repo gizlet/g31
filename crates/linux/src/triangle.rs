@@ -21,7 +21,7 @@ mod texel;
 pub(super) mod vertices;
 use super::{Buffer, Device, Fence, MemoryKind, Stage, invalid, probe};
 use g31_bifrost::{
-    CLEAR_BYTES, JobHeader, JobType,
+    CLEAR_BYTES, ClearColor, JobHeader, JobType,
     isa::{FRAGMENT_ENTRY, GRAPHICS_CODE_BYTES},
     triangle::{
         self, Addresses, GEOMETRY_BYTES, HEAP_BYTES, POSITIONS, SampleMode, TILER_JOB, Triangle,
@@ -36,7 +36,7 @@ const INPUT: Triangle = Triangle {
     stride: 256,
     points: [[-0.75, -0.75], [0.75, -0.75], [-0.75, 0.25]],
     color: [255, 128, 51, 255],
-    clear: [9, 19, 27, 255],
+    clear: ClearColor::unorm([9, 19, 27, 255]),
 };
 
 fn ptr(bytes: &[u8], offset: usize) -> u64 {
@@ -1503,7 +1503,7 @@ fn check_pixels(bytes: &[u8], smooth: bool) -> io::Result<u32> {
                 INPUT.color
             }
         } else {
-            INPUT.clear
+            INPUT.clear.to_unorm()
         };
         if *actual != expected {
             return Err(io::Error::other(format!(
@@ -1618,7 +1618,7 @@ mod tests {
 
     #[test]
     fn interpolated_oracle_rejects_flat_fill_and_channel_swap() {
-        let mut image = [INPUT.clear; 4096];
+        let mut image = [INPUT.clear.to_unorm(); 4096];
         for y in 8usize..40 {
             for x in 8usize..56 {
                 let uv = |i: usize| (i as f32 + 0.5) / 64.0;
@@ -1640,7 +1640,7 @@ mod tests {
 
     #[test]
     fn independent_area_reference_and_negative_controls() {
-        let mut image = [INPUT.clear; 4096];
+        let mut image = [INPUT.clear.to_unorm(); 4096];
         assert!(check_pixels(image.as_flattened(), false).is_err());
         for y in 8..40 {
             for x in 8..56 {
@@ -1651,7 +1651,7 @@ mod tests {
             }
         }
         assert_eq!(check_pixels(image.as_flattened(), false).unwrap(), 768);
-        image[8 * 64 + 8] = INPUT.clear;
+        image[8 * 64 + 8] = INPUT.clear.to_unorm();
         assert!(check_pixels(image.as_flattened(), false).is_err());
     }
 }

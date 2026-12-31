@@ -5,6 +5,7 @@ use super::super::{RGBA4_FOURCC, copy_view, gl_for_fourcc};
 use super::{Device, INVALID_OPERATION, OUT_OF_MEMORY, Plane, Region, Result};
 use crate::gl::vertex::handoff::others;
 use g31_compiler::graphics::{self, Program};
+use g31_linux::ClearColor;
 use g31_linux::{
     BatchDraw, BlendMode, ColorAttachment, ColorLoad, Fence, Filter, MrtColor, MrtOp, RasterDraw,
     RasterState, SampledImage, Sampler, SamplerParams, Triangle,
@@ -400,7 +401,7 @@ impl Copy {
                                 size: dst.size,
                                 stride: dst.stride,
                                 points,
-                                clear: [0; 4],
+                                clear: ClearColor::default(),
                                 color: [0; 4],
                             },
                         },
@@ -413,9 +414,9 @@ impl Copy {
         let full = self.channels == 15
             && self.region.area == [0, 0, dst.size[0] as i32, dst.size[1] as i32];
         let load = if let Some(value) = self.initialize {
-            ColorLoad::Clear(value)
+            ColorLoad::Clear(value.into())
         } else if full {
-            ColorLoad::Clear([0; 4])
+            ColorLoad::Clear(ClearColor::default())
         } else {
             ColorLoad::Keep
         };
@@ -458,14 +459,21 @@ fn materialize_uniform_depth(device: &Device, plane: &Plane) -> Result<()> {
         device.render_pass_streamed_msaa4(
             target,
             0,
-            ColorLoad::Clear([0; 4]),
+            ColorLoad::Clear(ClearColor::default()),
             &[],
             Some(ds),
             false,
             &[],
         )
     } else {
-        device.render_pass_at(target, 0, ColorLoad::Clear([0; 4]), &[], Some(ds), &[])
+        device.render_pass_at(
+            target,
+            0,
+            ColorLoad::Clear(ClearColor::default()),
+            &[],
+            Some(ds),
+            &[],
+        )
     })?;
     plane.initialized.set_materialized();
     Ok(())

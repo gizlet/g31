@@ -19,7 +19,7 @@ const DRAW: Triangle = Triangle {
     stride: 128,
     points: [[-0.5, -0.25], [0.25, 0.75], [1., -1.]],
     color: [0; 4],
-    clear: [0; 4],
+    clear: g31_bifrost::ClearColor::unorm([0; 4]),
 };
 fn linked(code: &[u8], index: usize, mode: SampleMode) -> Jobs<&[u8]> {
     let stages = Stages {

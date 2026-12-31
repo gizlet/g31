@@ -125,6 +125,8 @@ pub const GRAPHICS_VK_DEPTH_CLEAR: u64 = 1 << 56;
 pub const GRAPHICS_VK_MARK: u64 = 1 << 57;
 /// The Vulkan table appends counters of samples, and passes that use them.
 pub const GRAPHICS_VK_COUNT: u64 = 1 << 58;
+/// The Vulkan table appends clear colors that keep all their bits.
+pub const GRAPHICS_VK_CLEAR_WORDS: u64 = 1 << 59;
 /// No binding change or submission. Use the ordinary vendor flush and bind.
 pub const FRAME_DECLINED: i32 = 1;
 /// Sentinel target for `FrameHandoff::try_bind` requesting an asynchronous
@@ -561,7 +563,28 @@ pub struct GraphicsVkCount {
     pub destroy_vk_counter: unsafe extern "C" fn(counter: Handle),
 }
 
+/// Clear colors as `VkClearColorValue` has them.
+#[repr(C)]
+pub struct GraphicsVkClearWords {
+    pub base: GraphicsVkCount,
+    /// One color for each attachment of the next pass of the session, which
+    /// then stand in for `vk::ColorAttachment::clear_rgba`.
+    pub set_vk_clear_words:
+        unsafe extern "C" fn(session: Handle, colors: *const [u32; 4], count: u32),
+}
+
 impl Api {
+    /// # Safety
+    /// The provider holds a valid table for every negotiated feature.
+    pub unsafe fn graphics_vk_clear_words(&self) -> Option<&GraphicsVkClearWords> {
+        unsafe { self.graphics_vk_count()? };
+        if self.header.features & GRAPHICS_VK_CLEAR_WORDS == 0 {
+            return None;
+        }
+        // SAFETY: the check above covers the alignment and the prefix.
+        unsafe { (self.graphics)().cast::<GraphicsVkClearWords>().as_ref() }
+    }
+
     /// # Safety
     /// The provider holds a valid table for every negotiated feature.
     pub unsafe fn graphics_vk_count(&self) -> Option<&GraphicsVkCount> {

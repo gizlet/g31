@@ -17,7 +17,7 @@ const PASS: Triangle = Triangle {
     size: [64, 4],
     stride: 256,
     points: [[-1., -1.], [1., -1.], [-1., 1.]],
-    clear: [0; 4],
+    clear: g31_bifrost::ClearColor::unorm([0; 4]),
     color: [0; 4],
 };
 const GPU: Addresses = Addresses {

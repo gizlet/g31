@@ -1,6 +1,7 @@
 //! Resolve a materialized four-plane color image without changing any
 //! source samples. All four lookups use the same integer framebuffer texel.
 use super::*;
+use crate::ClearColor;
 use crate::{BatchDraw, RasterDraw, Sampler, StorageLayout, TargetFormat, Triangle};
 use g31_compiler::graphics::{Program, Stage, compile_general_shader, link};
 use std::sync::OnceLock;
@@ -62,7 +63,7 @@ pub(in crate::triangle) fn triangle(size: [u32; 2], stride: u32) -> Triangle {
         stride,
         points: [[-1., -1.], [3., -1.], [-1., 3.]],
         color: [0; 4],
-        clear: [0; 4],
+        clear: ClearColor::default(),
     }
 }
 
@@ -149,6 +150,13 @@ impl Device {
             extra: None,
         });
         // Preparation is complete. Never replay a submitted job on error.
-        self.render_pass_at(dst, to, ColorLoad::Clear([0; 4]), &[op], None, inputs)
+        self.render_pass_at(
+            dst,
+            to,
+            ColorLoad::Clear(ClearColor::default()),
+            &[op],
+            None,
+            inputs,
+        )
     }
 }

@@ -204,7 +204,14 @@ fn collect<'a>(
     ops: &[RenderOp<'a>],
     sizes: &[usize],
 ) -> io::Result<Option<(Vec<RasterDraw<'a>>, Lists<'a>)>> {
-    capture(INPUT.size, INPUT.stride, [1, 2, 3, 4], ops, sizes, false)
+    capture(
+        INPUT.size,
+        INPUT.stride,
+        [1, 2, 3, 4].into(),
+        ops,
+        sizes,
+        false,
+    )
 }
 
 #[test]
@@ -220,7 +227,10 @@ fn fallback_is_decided_for_the_whole_pass_before_any_submit() {
     let base = ops[3];
     let sizes = [2, 2];
     let (reps, _) = collect(&ops, &sizes).unwrap().unwrap();
-    assert!(reps.iter().all(|r| r.draw.triangle.clear == [1, 2, 3, 4]));
+    assert!(
+        reps.iter()
+            .all(|r| r.draw.triangle.clear == [1, 2, 3, 4].into())
+    );
     for change in 0..14 {
         let draw = item(&mut ops[3]);
         match change {
@@ -547,7 +557,7 @@ fn preload_programs_match_packed_quad_inputs() {
         extra: None,
     });
     assert!(
-        PreparedLists::prepare_draws([64, 64], 256, [0; 4], &[draw], false)
+        PreparedLists::prepare_draws([64, 64], 256, [0; 4].into(), &[draw], false)
             .unwrap()
             .is_some()
     );

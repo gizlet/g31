@@ -47,7 +47,7 @@ fn template(gpu: u64, state: RasterState, sample: SampleMode) -> Record {
         stride: SIZE[0] * 4,
         points: [[-1., -1.], [1., -1.], [1., 1.]],
         color: [0; 4],
-        clear: [0; 4],
+        clear: [0; 4].into(),
     };
     let code = isa::flat_shaders();
     let mut jobs = triangle

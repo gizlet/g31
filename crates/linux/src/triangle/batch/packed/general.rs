@@ -2875,7 +2875,7 @@ impl<'a> GeneralDraw<'_, 'a> {
                     stride,
                     points: first_points,
                     color: [0; 4],
-                    clear: [0; 4],
+                    clear: ClearColor::default(),
                 },
             },
             state: RasterState {

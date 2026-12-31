@@ -175,7 +175,7 @@ impl Pass<'_> {
             }
             let load = if continued {
                 if let Some(plane) = &mut frame.slots[slot] {
-                    plane.clear = [0; 4];
+                    plane.clear = ClearColor::default();
                 }
                 ColorLoad::Keep
             } else {
@@ -245,7 +245,7 @@ impl Pass<'_> {
             .try_reserve_exact(ops.len())
             .map_err(io::Error::other)?;
         uniforms.extend(ops.iter().map(|op| match op {
-            MrtOp::Clear { clear, .. } => clear.color.map(|b| f32::from(b) / 255.),
+            MrtOp::Clear { clear, .. } => clear.color.to_floats(),
             _ => [0.; 4],
         }));
         let mut draws = Vec::new();

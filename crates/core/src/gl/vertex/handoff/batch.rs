@@ -452,7 +452,7 @@ impl Draws {
         color: &Plane,
         depth: Option<DepthStencil<'_>>,
         layout: stream::Layout,
-        initial: [u8; 4],
+        initial: ClearColor,
     ) -> Result<Option<Fence>> {
         if self.packets.len() + self.clears.len() > g31_linux::MAX_BATCH_DRAWS
             || self.images.len() != self.packets.len()
@@ -827,7 +827,7 @@ fn try_append_mesh(
         aspects,
     };
     let clear = RectClear {
-        color: c.inputs.clear.ok_or(INVALID_OPERATION)?.to_le_bytes(),
+        color: c.inputs.clear.ok_or(INVALID_OPERATION)?,
         color_mask: 15,
         depth: (depth.is_some() && aspects.0).then_some(c.inputs.depth),
         stencil: (depth.is_some() && aspects.1).then_some((c.inputs.stencil, 255)),
@@ -1023,7 +1023,7 @@ pub(super) fn append(
         aspects,
     };
     let clear = RectClear {
-        color: i.clear.ok_or(INVALID_OPERATION)?.to_le_bytes(),
+        color: i.clear.ok_or(INVALID_OPERATION)?,
         color_mask: 15,
         depth: aspects.0.then_some(i.depth),
         stencil: aspects.1.then_some((i.stencil, 255)),

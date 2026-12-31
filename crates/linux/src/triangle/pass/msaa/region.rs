@@ -2,6 +2,7 @@
 //! source once with the native tile store, then submit a single JS1 chain
 //! touching only the selected RGBA8/BGRA8 bytes in each destination row.
 use super::*;
+use crate::ClearColor;
 use crate::blit::Rows;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,7 +83,7 @@ impl Device {
             self.render_pass_inner(
                 scratch,
                 0,
-                ColorLoad::Clear([0; 4]),
+                ColorLoad::Clear(ClearColor::default()),
                 &draws,
                 None,
                 inputs,

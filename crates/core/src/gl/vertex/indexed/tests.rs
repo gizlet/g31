@@ -176,8 +176,14 @@ fn dense_rows_ignore_holes_and_keep_original_order_after_overwrite_and_delete() 
         };
         let images = [None, None];
         let rasters = stream::Rasters::new(&layout, packets, 480, 0)?;
-        let prepared =
-            layout.lists([640, 480], 2560, [2, 3, 4, 255], packets, &images, &rasters)?;
+        let prepared = layout.lists(
+            [640, 480],
+            2560,
+            [2, 3, 4, 255].into(),
+            packets,
+            &images,
+            &rasters,
+        )?;
         assert!(prepared.is_some());
         assert!(frozen.fallback.get().is_none());
         // The ordered replay uses the original packet without another

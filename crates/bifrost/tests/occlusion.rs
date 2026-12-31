@@ -20,7 +20,7 @@ const DRAW: Triangle = Triangle {
     size: [32, 32],
     stride: 128,
     color: [0; 4],
-    clear: [0; 4],
+    clear: g31_bifrost::ClearColor::unorm([0; 4]),
 };
 
 fn read(b: &[u8; GEOMETRY_BYTES]) -> (u32, u64) {

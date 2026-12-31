@@ -3,6 +3,7 @@
 use super::{
     INVALID_ENUM, INVALID_OPERATION, INVALID_VALUE, Result, c_void, current, null, vertex,
 };
+use g31_linux::ClearColor;
 
 const COLOR: u32 = 0x1800;
 const DEPTH: u32 = 0x1801;
@@ -54,34 +55,33 @@ unsafe fn issue(buffer: u32, index: i32, values: Values) {
         };
         // SAFETY: the checked selector determines the required element
         // count. Read unaligned client values immediately into this packet.
-        let rgba = unsafe {
+        let color = unsafe {
             match values {
                 Values::Float(p) if buffer == DEPTH => {
                     state = state.with_clear(Some(read(p)?.max(0.)), None);
-                    [0; 4]
+                    ClearColor::default()
                 }
                 Values::Signed(p) if buffer == STENCIL => {
                     state = state.with_clear(None, Some(read(p)?));
-                    [0; 4]
+                    ClearColor::default()
                 }
                 Values::Pair(z, s) => {
                     state = state.with_clear(Some(z.max(0.)), Some(s));
-                    [0; 4]
+                    ClearColor::default()
                 }
-                Values::Float(p) => read(p.cast::<[f32; 4]>())?
-                    .map(|v| (v.clamp(0., 1.) * 255.).round_ties_even() as u8),
+                Values::Float(p) => ClearColor::floats(read(p.cast::<[f32; 4]>())?),
                 // The current color formats are normalized. A mismatched
                 // integer clear has undefined results but is not a GL error.
                 // Saturate the numeric arguments to the normalized range.
-                Values::Signed(p) => {
-                    read(p.cast::<[i32; 4]>())?.map(|v| if v > 0 { 255 } else { 0 })
-                }
-                Values::Unsigned(p) => {
-                    read(p.cast::<[u32; 4]>())?.map(|v| if v > 0 { 255 } else { 0 })
-                }
+                Values::Signed(p) => read(p.cast::<[i32; 4]>())?
+                    .map(|v| if v > 0 { 255 } else { 0 })
+                    .into(),
+                Values::Unsigned(p) => read(p.cast::<[u32; 4]>())?
+                    .map(|v| if v > 0 { 255 } else { 0 })
+                    .into(),
             }
         };
-        vertex::clear_bound(c, mask, u32::from_le_bytes(rgba), state)
+        vertex::clear_bound(c, mask, color, state)
     })
 }
 

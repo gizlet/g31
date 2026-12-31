@@ -12,7 +12,7 @@ fn chain(p: Plan, a: Addresses) -> Vec<Record> {
             size: [64, 64],
             stride: 256,
             color: [255, 128, 51, 255],
-            clear: [9, 19, 27, 255],
+            clear: [9, 19, 27, 255].into(),
         };
         let mode = if p.restore == 8 {
             SampleMode::Layered4

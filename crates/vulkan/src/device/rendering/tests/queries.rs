@@ -2,7 +2,7 @@
 //! takes the passes. It adds the vertices of each draw to its counter, and says
 //! that the GPU is at work until the test lets it go.
 use super::*;
-use g31_abi::{Api, GraphicsVkCount, Handle as Token, vk as abi};
+use g31_abi::{Api, GraphicsVkClearWords, Handle as Token, vk as abi};
 use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
@@ -15,6 +15,8 @@ struct Core {
     counters: AtomicUsize,
     /// For each pass the number of the counter of each draw.
     passes: Mutex<Vec<Vec<Option<usize>>>>,
+    /// The clear colors that passes start with.
+    colors: Mutex<Vec<[u32; 4]>>,
     /// Who wants to know when the GPU is done.
     wakers: Mutex<Vec<(g31_abi::MarkWake, usize)>>,
 }
@@ -70,6 +72,11 @@ unsafe extern "C" fn poll(
     }
     wakers.push((wake, argument.expose_provenance()));
     0
+}
+unsafe extern "C" fn clear_to(session: Token, colors: *const [u32; 4], count: u32) {
+    // SAFETY: the driver lends that many colors.
+    let colors = unsafe { std::slice::from_raw_parts(colors, count as usize) };
+    core(session).colors.lock().unwrap().push(colors[0]);
 }
 unsafe extern "C" fn submit(session: Token, pass: *const abi::PassDesc) -> i32 {
     let count = unsafe { (*pass).draw_count };
@@ -139,16 +146,18 @@ unsafe extern "C" fn transfer(bo: Token, at: u64, data: *mut u8, len: usize, wri
 unsafe extern "C" fn destroy(_: Token) {}
 
 extern "C" fn table() -> *const g31_abi::Graphics {
-    static TABLE: OnceLock<GraphicsVkCount> = OnceLock::new();
-    let table = TABLE.get_or_init(|| {
+    static TABLE: OnceLock<GraphicsVkClearWords> = OnceLock::new();
+    let all = TABLE.get_or_init(|| {
         // SAFETY: plain copies of the immutable table of the real core.
-        let mut table = unsafe {
+        let mut all = unsafe {
             let real = g31_abi::resolve(
                 g31_core::g31_get_api_v1,
-                g31_abi::GRAPHICS_VK_FEATURES | g31_abi::GRAPHICS_VK_COUNT,
+                g31_abi::GRAPHICS_VK_FEATURES | g31_abi::GRAPHICS_VK_CLEAR_WORDS,
             );
-            ptr::read((real.unwrap().graphics)().cast::<GraphicsVkCount>())
+            ptr::read((real.unwrap().graphics)().cast::<GraphicsVkClearWords>())
         };
+        all.set_vk_clear_words = clear_to;
+        let table = &mut all.base;
         let marks = &mut table.base;
         marks.mark_vk_session = mark;
         marks.poll_vk_mark = poll;
@@ -162,9 +171,9 @@ extern "C" fn table() -> *const g31_abi::Graphics {
         table.submit_vk_counted_pass = submit_counted;
         table.read_vk_counter = read;
         table.destroy_vk_counter = drop_counter;
-        table
+        all
     });
-    ptr::from_ref(table).cast()
+    ptr::from_ref(all).cast()
 }
 
 struct Test {
@@ -197,6 +206,7 @@ impl Test {
                 busy: AtomicBool::new(false),
                 counters: AtomicUsize::new(0),
                 passes: Mutex::default(),
+                colors: Mutex::default(),
                 wakers: Mutex::default(),
             }));
             let render = Arc::new(queue::Render {
@@ -327,6 +337,22 @@ impl Drop for Test {
             d.destroy_buffer(self.buffer, None);
         }
     }
+}
+
+#[test]
+fn a_pass_hands_over_all_bits_of_its_clear_color() {
+    let test = Test::new();
+    test.app
+        .record(|| {
+            test.pass(|draw| draw(3));
+            test.pass(|draw| draw(3));
+        })
+        .unwrap();
+    test.submit();
+    // SAFETY: the queue belongs to this test.
+    unsafe { test.app.api.device_wait_idle().unwrap() };
+    let color = clear_words(COLOR);
+    assert_eq!(*test.core.colors.lock().unwrap(), [color; 2]);
 }
 
 #[test]

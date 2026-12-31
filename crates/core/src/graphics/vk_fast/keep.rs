@@ -255,8 +255,12 @@ mod tests {
         assert!(eligible(ColorLoad::Keep, false, false));
         assert!(!eligible(ColorLoad::Keep, true, false));
         assert!(!eligible(ColorLoad::Keep, false, true));
-        assert!(!eligible(ColorLoad::Clear([0; 4]), false, false));
-        assert!(!eligible(ColorLoad::Clear([8, 9, 1, 2]), false, false));
+        assert!(!eligible(ColorLoad::Clear([0; 4].into()), false, false));
+        assert!(!eligible(
+            ColorLoad::Clear([8, 9, 1, 2].into()),
+            false,
+            false
+        ));
     }
 
     #[test]

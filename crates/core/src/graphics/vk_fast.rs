@@ -6,6 +6,7 @@ use g31_compiler::graphics::{
     PUSH_SET, Program, SamplerKind, SpirvProgram, VERTEX_INDEX, compile_sampled_fragment,
     compile_uv_vertex, link, link_spirv_general,
 };
+use g31_linux::ClearColor;
 use g31_linux::{
     Arithmetic, BatchDraw, BatchPool, BlendMode, Buffer, Channel, ColorAttachment, ColorLoad,
     ColorState, Compare, DepthBias, DepthFormat, DepthStencil, DepthTest, Device, DrawState,
@@ -615,6 +616,8 @@ struct SessionState {
     /// primitives.
     assembled: [Option<Buffer>; 3],
     scratch: Vec<u8>,
+    /// The clear colors of the next pass, if the caller has set them.
+    clear_words: Option<[ClearColor; abi::MAX_COLOR_ATTACHMENTS]>,
 }
 
 struct VkSession {
@@ -4426,7 +4429,7 @@ fn try_fast_packed_draws(
     prepared: &[PreparedDraw<'_>],
     size: [u32; 2],
     stride: u32,
-    clear: [u8; 4],
+    clear: ClearColor,
     prior: Option<&SampledImage>,
     target: ColorAttachment<'_>,
     offset: u64,
@@ -4521,7 +4524,7 @@ fn packed_draws<'a>(
     prepared: &'a [PreparedDraw<'_>],
     size: [u32; 2],
     stride: u32,
-    clear: [u8; 4],
+    clear: ClearColor,
     depth: bool,
     prior: Option<&'a SampledImage>,
 ) -> Option<PreparedLists<'a>> {
@@ -4629,6 +4632,21 @@ impl VkSession {
     }
 
     fn submit(
+        &self,
+        pass: &abi::PassDesc,
+        coverage: Option<&[abi::Coverage4]>,
+        resolve: Option<&abi::ColorAttachment>,
+        clears: &[abi::DepthClear],
+        counters: &[Option<&Occlusion>],
+    ) -> i32 {
+        let result = self.submit_or_clear(pass, coverage, resolve, clears, counters);
+        // They were for this pass only.
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.clear_words = None;
+        result
+    }
+
+    fn submit_or_clear(
         &self,
         pass: &abi::PassDesc,
         coverage: Option<&[abi::Coverage4]>,
@@ -4787,6 +4805,13 @@ fn submit_pass_inner(
         unsafe { std::slice::from_raw_parts(pass.colors, pass.color_count as usize) }
     };
     let color_count = colors.len();
+    let clear_colors = st.clear_words.unwrap_or_else(|| {
+        std::array::from_fn(|i| {
+            colors
+                .get(i)
+                .map_or(Default::default(), |c| c.clear_rgba.into())
+        })
+    });
     if let Some(samples) = coverage
         && (samples.len() != draws.len() || !valid_msaa4(size, colors, depth, samples))
     {
@@ -4820,13 +4845,13 @@ fn submit_pass_inner(
         if d.program.is_null() && d.topology == INLINE_CLEAR_TOPOLOGY {
             let (color_idx, color, color_mask) = if d.blend_count > 0 && d.blends[0].enable != 0 {
                 let b0 = d.blends[0];
-                (
-                    Some(b0.dst_a),
-                    [b0.src_rgb, b0.dst_rgb, b0.op_rgb, b0.src_a],
-                    b0.mask & 0xf,
-                )
+                let color = match b0.enable {
+                    abi::CLEAR_WORDS => ClearColor::words(d.blend_constants.map(f32::to_bits)),
+                    _ => [b0.src_rgb, b0.dst_rgb, b0.op_rgb, b0.src_a].into(),
+                };
+                (Some(b0.dst_a), color, b0.mask & 0xf)
             } else {
-                (None, [0; 4], 0)
+                (None, ClearColor::default(), 0)
             };
             let clear_depth = (d.depth_write != 0).then_some(d.depth_range[0].clamp(0.0, 1.0));
             let clear_stencil =
@@ -5215,8 +5240,8 @@ fn submit_pass_inner(
         // through the callback, then the session retains its image lease.
         let bo = unsafe { &*dst.bo.cast::<Buffer>() };
         let clear = match colors[0].load_op {
-            abi::LOAD_OP_CLEAR => Some(colors[0].clear_rgba),
-            abi::LOAD_OP_DONT_CARE => Some([0; 4]),
+            abi::LOAD_OP_CLEAR => Some(clear_colors[0]),
+            abi::LOAD_OP_DONT_CARE => Some(ClearColor::default()),
             _ => None,
         };
         clear
@@ -5355,8 +5380,8 @@ fn submit_pass_inner(
                 bgra: c.format == VK_FMT_B8G8R8A8_UNORM,
             };
             let mut load = match c.load_op {
-                abi::LOAD_OP_CLEAR => ColorLoad::Clear(c.clear_rgba),
-                abi::LOAD_OP_DONT_CARE => ColorLoad::Clear([0; 4]),
+                abi::LOAD_OP_CLEAR => ColorLoad::Clear(clear_colors[0]),
+                abi::LOAD_OP_DONT_CARE => ColorLoad::Clear(ClearColor::default()),
                 _ => ColorLoad::Keep,
             };
             if !msaa
@@ -5365,7 +5390,7 @@ fn submit_pass_inner(
                 && let Some(first) = prepared.first()
                 && try_promote_clear(first, size, 1)
             {
-                load = ColorLoad::Clear([0; 4]);
+                load = ColorLoad::Clear(ClearColor::default());
             }
 
             // Keep mesh order and fence dependencies across all packed paths.
@@ -5493,7 +5518,7 @@ fn submit_pass_inner(
                     &prepared,
                     size,
                     c.stride,
-                    [0; 4],
+                    ClearColor::default(),
                     Some(&prior),
                     target,
                     c.offset,
@@ -5512,15 +5537,21 @@ fn submit_pass_inner(
                     let target = DrawTarget {
                         color: target,
                         offset: c.offset,
-                        clear: [0; 4],
+                        clear: ClearColor::default(),
                         depth: None,
                         opts: options,
                     };
                     submitted = whole.draws(&target, &draws);
                 }
                 if submitted.is_none()
-                    && let Some(batch) =
-                        packed_draws(&prepared, size, c.stride, [0; 4], false, Some(&prior))
+                    && let Some(batch) = packed_draws(
+                        &prepared,
+                        size,
+                        c.stride,
+                        ClearColor::default(),
+                        false,
+                        Some(&prior),
+                    )
                 {
                     submitted = Some(pooled.submit_lists_deferred_waits_opts(
                         batch,
@@ -5569,11 +5600,7 @@ fn submit_pass_inner(
                             continue;
                         }
                         match rc.state(ds.is_some()) {
-                            Ok(st_clear) => clear_ops.push((
-                                ord,
-                                rc.color.map(|v| f32::from(v) / 255.0),
-                                st_clear,
-                            )),
+                            Ok(st_clear) => clear_ops.push((ord, rc.color.to_floats(), st_clear)),
                             Err(_) => clear_ok = false,
                         }
                     }
@@ -5604,11 +5631,11 @@ fn submit_pass_inner(
                                 break;
                             }
                             let clear_rgba = if !first_chunk {
-                                [0; 4]
+                                ClearColor::default()
                             } else {
                                 match load {
                                     ColorLoad::Clear(rgba) => rgba,
-                                    _ => [0; 4],
+                                    _ => ClearColor::default(),
                                 }
                             };
                             let overhead = usize::from(chunk_keep) + usize::from(chunk_restore);
@@ -5830,7 +5857,7 @@ fn submit_pass_inner(
                                     triangle: Triangle {
                                         size,
                                         stride: c.stride,
-                                        clear: [0; 4],
+                                        clear: ClearColor::default(),
                                         points: ex.points[ti],
                                         color: [0; 4],
                                     },
@@ -5880,8 +5907,8 @@ fn submit_pass_inner(
             let mut targets: [Option<MrtColor<'_>>; 8] = [None; 8];
             for (i, (c, &bo)) in colors.iter().zip(&color_bos).enumerate() {
                 let load = match c.load_op {
-                    abi::LOAD_OP_CLEAR => ColorLoad::Clear(c.clear_rgba),
-                    abi::LOAD_OP_DONT_CARE => ColorLoad::Clear([0; 4]),
+                    abi::LOAD_OP_CLEAR => ColorLoad::Clear(clear_colors[i]),
+                    abi::LOAD_OP_DONT_CARE => ColorLoad::Clear(ClearColor::default()),
                     _ => ColorLoad::Keep,
                 };
                 targets[i] = Some(MrtColor {
@@ -5949,7 +5976,7 @@ fn submit_pass_inner(
                                 triangle: Triangle {
                                     size,
                                     stride: stride0,
-                                    clear: [0; 4],
+                                    clear: ClearColor::default(),
                                     points: ex.points[ti],
                                     color: [0; 4],
                                 },
@@ -6420,7 +6447,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         match pooled.try_submit_fast_draws(
             dst_size,
             b.dst_stride,
-            [0; 4],
+            ClearColor::default(),
             draws,
             target,
             b.dst_offset,
@@ -6436,9 +6463,13 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
                 submitted = Some(Ok(fence));
             }
             Ok(None) => {
-                if let Ok(Some(batch)) =
-                    PreparedLists::prepare_draws(dst_size, b.dst_stride, [0; 4], draws, false)
-                {
+                if let Ok(Some(batch)) = PreparedLists::prepare_draws(
+                    dst_size,
+                    b.dst_stride,
+                    ClearColor::default(),
+                    draws,
+                    false,
+                ) {
                     submitted = Some(pooled.submit_lists_deferred_waits_opts(
                         batch,
                         target,
@@ -6460,7 +6491,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         Some(r) => r,
         None => {
             let load = if any_full {
-                ColorLoad::Clear([0; 4])
+                ColorLoad::Clear(ClearColor::default())
             } else {
                 ColorLoad::Keep
             };
@@ -6477,7 +6508,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
                             triangle: Triangle {
                                 size: dst_size,
                                 stride: b.dst_stride,
-                                clear: [0; 4],
+                                clear: ClearColor::default(),
                                 points: p,
                                 color: [0; 4],
                             },
@@ -6911,6 +6942,7 @@ pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
             numbers: None,
             assembled: [const { None }; 3],
             scratch: Vec::new(),
+            clear_words: None,
         }),
     })
     .cast()
@@ -6933,6 +6965,29 @@ pub(super) unsafe extern "C" fn wait_vk_session(session: Handle) -> i32 {
     drop(st);
     s.outcome("a copy", flushed);
     s.outcome("part of a render pass", drained)
+}
+
+pub(super) unsafe extern "C" fn set_vk_clear_words(
+    session: Handle,
+    colors: *const [u32; 4],
+    count: u32,
+) {
+    if session.is_null()
+        || !session.cast::<VkSession>().is_aligned()
+        || colors.is_null()
+        || !colors.is_aligned()
+        || count as usize > abi::MAX_COLOR_ATTACHMENTS
+    {
+        return;
+    }
+    // SAFETY: the caller keeps the session and lends `count` colors.
+    let (s, colors) = unsafe {
+        let colors = std::slice::from_raw_parts(colors, count as usize);
+        (&*session.cast::<VkSession>(), colors)
+    };
+    let color = |i| colors.get(i).copied().map(ClearColor::words);
+    let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.clear_words = Some(std::array::from_fn(|i| color(i).unwrap_or_default()));
 }
 
 pub(super) unsafe extern "C" fn submit_vk_pass(session: Handle, pass: *const abi::PassDesc) -> i32 {
@@ -7354,7 +7409,7 @@ mod msaa_tests {
         // They come between the clears of colors, those of one place in order.
         let color = |at| {
             let clear = RectClear {
-                color: [at; 4],
+                color: [at; 4].into(),
                 color_mask: 15,
                 ..RectClear::default()
             };

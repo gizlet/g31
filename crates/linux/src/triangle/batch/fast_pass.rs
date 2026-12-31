@@ -10,6 +10,7 @@
 //! cleanly to `PreparedLists::prepare_draws` + `submit_lists_deferred_waits_opts`.
 
 use super::*;
+use crate::ClearColor;
 use crate::ColorAttachment;
 use g31_bifrost::raster::{ColorState, Primitive};
 use g31_bifrost::triangle::list::{self, GeneralMeshLayout, Layout};
@@ -121,7 +122,7 @@ struct FastPlan<'a> {
     color_layout: crate::StorageLayout,
     target_format: crate::TargetFormat,
     order: StoreOrder,
-    clear: [u8; 4],
+    clear: ClearColor,
     size: [u32; 2],
     stride: u32,
     texture_features: [u64; 4],
@@ -904,7 +905,7 @@ impl FastPlan<'_> {
 pub(super) struct RecordPass {
     pub(super) size: [u32; 2],
     pub(super) stride: u32,
-    pub(super) clear: [u8; 4],
+    pub(super) clear: ClearColor,
     pub(super) heap_bytes: u32,
     pub(super) features: u64,
     pub(super) texture_features: [u64; 4],
@@ -1168,7 +1169,7 @@ impl<'a> FastPlan<'a> {
         device: &Device,
         size: [u32; 2],
         stride: u32,
-        clear: [u8; 4],
+        clear: ClearColor,
         draws: &[packed::ListDraw<'a>],
         dst: ColorAttachment<'_>,
         offset: u64,
@@ -1788,7 +1789,7 @@ impl Device {
         &self,
         size: [u32; 2],
         stride: u32,
-        clear: [u8; 4],
+        clear: ClearColor,
         draws: &[packed::ListDraw<'_>],
         dst: ColorAttachment<'_>,
         offset: u64,
@@ -1803,7 +1804,7 @@ impl Device {
         &self,
         size: [u32; 2],
         stride: u32,
-        clear: [u8; 4],
+        clear: ClearColor,
         draws: &[packed::ListDraw<'_>],
         dst: ColorAttachment<'_>,
         offset: u64,
@@ -1944,7 +1945,7 @@ impl Device {
         &self,
         size: [u32; 2],
         stride: u32,
-        clear: [u8; 4],
+        clear: ClearColor,
         draws: &[packed::ListDraw<'_>],
         dst: ColorAttachment<'_>,
         offset: u64,
@@ -2195,7 +2196,7 @@ mod tests {
                 &device,
                 [64, 64],
                 256,
-                [10, 20, 30, 255],
+                [10, 20, 30, 255].into(),
                 list_draws,
                 dst,
                 0,
@@ -2209,7 +2210,7 @@ mod tests {
             let (ref_draws, ref_lists) = packed::PreparedLists::prepare_draws(
                 [64, 64],
                 256,
-                [10, 20, 30, 255],
+                [10, 20, 30, 255].into(),
                 list_draws,
                 depth.is_some(),
             )
@@ -2542,7 +2543,7 @@ mod tests {
             &device,
             [64, 64],
             256,
-            [10, 20, 30, 255],
+            [10, 20, 30, 255].into(),
             &d_inline,
             dst,
             0,
@@ -2644,7 +2645,7 @@ mod tests {
             &device,
             [64, 64],
             256,
-            [10, 20, 30, 255],
+            [10, 20, 30, 255].into(),
             &d_blend,
             dst,
             0,
@@ -2665,7 +2666,7 @@ mod tests {
         let (ref_draws, ref_lists) = packed::PreparedLists::prepare_draws(
             [64, 64],
             256,
-            [10, 20, 30, 255],
+            [10, 20, 30, 255].into(),
             &d_blend_ref,
             false,
         )
@@ -2793,7 +2794,7 @@ mod tests {
             &device,
             [64, 64],
             256,
-            [10, 20, 30, 255],
+            [10, 20, 30, 255].into(),
             &d_three_blend,
             dst,
             0,
@@ -2806,7 +2807,7 @@ mod tests {
         let (ref3_draws, ref3_lists) = packed::PreparedLists::prepare_draws(
             [64, 64],
             256,
-            [10, 20, 30, 255],
+            [10, 20, 30, 255].into(),
             &[
                 packed::ListDraw::arrays(packed::TriangleArrays {
                     program: p_preload,
@@ -3011,7 +3012,7 @@ mod tests {
             &device,
             [64, 64],
             256,
-            [10, 20, 30, 255],
+            [10, 20, 30, 255].into(),
             &d_xyuv,
             dst,
             0,
@@ -3146,7 +3147,7 @@ mod tests {
             device,
             [64, 64],
             256,
-            [0; 4],
+            [0; 4].into(),
             draws,
             dst,
             0,
