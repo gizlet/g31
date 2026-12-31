@@ -1349,12 +1349,11 @@ static const char *sampler_of(int kind, int shadow) {
     return names[kind + 4 * shadow];
 }
 static int compares; // the sampler has depths
-static void answer(const struct images *t, int tol, const char *when) {
+static unsigned char got_for[H * W][4]; // what the shader found
+static void ask_all(const struct images *t, const char *when) {
     static GLuint programs[I_KINDS + 1], at;
     static struct target out;
-    static unsigned char got[H * W][4];
     int kind = t->kind;
-    if (!questions) return;
     if (!programs[kind]) {
         char fs[900], vs[900];
         // The functions of a later version need it in both shaders.
@@ -1376,15 +1375,19 @@ static void answer(const struct images *t, int tol, const char *when) {
     glBindTexture(images_target(t), t->tex);
     clear(&out, A, -1);
     draw_rect(programs[kind], 0, 0, W, H, 0);
-    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, got_for);
     no_error(when);
+}
+static void answer(const struct images *t, int tol, const char *when) {
+    if (!questions) return;
+    ask_all(t, when);
     int wrong = 0, first = 0;
     for (int i = 0; i < questions; i++) {
         int bad = 0;
-        for (int k = 0; k < 4; k++) bad |= abs(got[i][k] - answers[i][k]) > tol;
+        for (int k = 0; k < 4; k++) bad |= abs(got_for[i][k] - answers[i][k]) > tol;
         if (bad && !wrong++) first = i;
     }
-    unsigned char *g = got[first], *w = answers[first];
+    unsigned char *g = got_for[first], *w = answers[first];
     float *p = asked[first];
     if (wrong)
         fail("%s: %d of %d lookups wrong, first at %g %g %g %g: %d %d %d %d instead of %d %d %d %d", when, wrong, questions,
@@ -1959,6 +1962,38 @@ static void cube_edges(int level) {
         memcpy(answers[questions++], edges[i].c, 4);
     }
     answer(&t, 3, "at an edge");
+}
+
+// Places beside the pictures: at the edges of a cube, where the rounding of a
+// calculation decides, and those that are no numbers. A shader has to find some
+// texel for each of them. There were some that the GPU never answered for.
+static int by_bytes(const void *a, const void *b) { return memcmp(a, b, 4); }
+static void image_anywhere(int arg) {
+    static const float edges[] = {-18 / 17.f, -1, -16 / 17.f, 16 / 17.f, 1, 18 / 17.f, 0, .3f};
+    static const float others[] = {NAN, INFINITY, -INFINITY, 1e38f, -1e38f, 1e-42f, -0.f, .3f};
+    static unsigned char all[6 * 17 * 17][4];
+    int kind = arg % (I_KINDS + 1), cube = kind == I_CUBE, texels = 0;
+    const float *some = arg / (I_KINDS + 1) ? others : edges;
+    struct images t;
+    images_new(&t, kind, 17, cube ? 17 : 13, cube ? 6 : kind == I_FLAT ? 1 : 5, GL_NEAREST, GL_NEAREST);
+    t.levels = 1;
+    images_storage(&t, GL_RGBA8);
+    images_level(&t, 0, 0);
+    for (int i = 0; i < t.n; i++)
+        for (int k = 0; k < t.w * t.h; k++) texel_of(i, 0, k % t.w, k / t.w, all[texels++]);
+    qsort(all, texels, 4, by_bytes);
+    asked_for = kind == I_FLAT ? "o = texture(t, p.xy);" : "o = texture(t, p.xyz);";
+    srand(arg);
+    for (int round = 0; round < 8; round++) {
+        for (int i = 0; i < W * H; i++)
+            for (int k = 0; k < 3; k++) asked[i][k] = some[rand() >> 5 & 7];
+        ask_all(&t, "looking anywhere");
+        for (int i = 0; i < W * H; i++) {
+            unsigned char *c = got_for[i];
+            float *p = asked[i];
+            if (!bsearch(c, all, texels, 4, by_bytes)) fail("no texel for %g %g %g: %d %d %d %d", p[0], p[1], p[2], c[0], c[1], c[2], c[3]);
+        }
+    }
 }
 
 // Textures that cannot be used as they are: 1: with a comparison.
@@ -7647,6 +7682,7 @@ int main(int argc, char **argv) {
     for (int i = I_KINDS + 1; i < (I_KINDS + 1) * F_FORMS; i++)
         add(image_lookup, i, "images-%s-%s", image_kinds[i % (I_KINDS + 1)], lookup_forms[i / (I_KINDS + 1)]);
     for (int i = 0; i < 4; i++) add(cube_edges, i, "images-cube-edges%d", i);
+    for (int i = 0; i < 2 * (I_KINDS + 1); i++) add(image_anywhere, i, "images-%s-%s", image_kinds[i % (I_KINDS + 1)], i > I_KINDS ? "nowhere" : "beside");
     for (int i = 0; i < 2 * I_KINDS * N_CASES; i++)
         add(images_missing, i, "images-%s-missing-%s%s", image_kinds[i % I_KINDS], missing_cases[i / I_KINDS % N_CASES], i / I_KINDS / N_CASES ? "-shadow" : "");
     add(image_state, 0, "images-errors");

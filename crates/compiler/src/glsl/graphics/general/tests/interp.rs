@@ -149,6 +149,20 @@ impl Machine<'_, '_> {
             }
             lookups::LookupKind::Fetch { layer: None, .. } => [u as i32, v as i32],
             lookups::LookupKind::Any(lookups::Access {
+                cube: true,
+                offset: None,
+                reference: None,
+                ..
+            }) => {
+                // The upper bits that the side takes the place of.
+                const BITS: u32 = 1 << 29;
+                let place = [f(u & (BITS - 1) | BITS), f(v)];
+                let inside = place.iter().all(|at| (0.0..=1.0).contains(at));
+                assert!(inside, "{place:?} is not on a side");
+                let [x, y] = place.map(|at| ((at * TEXELS as f32) as i32).min(TEXELS - 1));
+                return [u / BITS, x as u32, y as u32, 0];
+            }
+            lookups::LookupKind::Any(lookups::Access {
                 task: lookups::Task::Gather(component),
                 offset: None,
                 layer: None,

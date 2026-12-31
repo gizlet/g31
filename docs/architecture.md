@@ -1606,7 +1606,10 @@ next one. All slices of a level of a volume are one surface. A shader finds the
 side of a cube and the position on it with
 [ordinary arithmetic](../crates/compiler/src/glsl/graphics/general/textures.rs).
 The number of the side takes the place of the upper three bits of the first
-coordinate. Filters go on across the edges of a cube.
+coordinate. Filters go on across the edges of a cube. The position has to stay
+between 0 and 1: the texture unit never answers for some places that rounding
+brings just below 0 at an edge, and the GPU then hangs until the kernel ends the
+pass.
 
 If a pass has drawn to one of the images, the next draw that samples the texture
 waits for that pass and reads the image back.
