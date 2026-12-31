@@ -1095,11 +1095,12 @@ fn admit_draw_slots(c: &mut Binding, n: usize) -> Result<u8> {
         flush_copy_target(c, true)?;
     }
     c.inputs.discard_zs = false;
-    c.raster.ensure_blend_cache();
     if c.inputs.submission_failed {
         return Err(INVALID_OPERATION);
     }
     let (selected, draw_slots) = c.frames.require_draw_slots()?;
+    c.raster.draw_into(c.frames.targets());
+    c.raster.ensure_blend_cache();
     if c.raster.dual_blend() && selected & !1 != 0 {
         return Err(INVALID_OPERATION);
     }

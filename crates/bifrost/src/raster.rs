@@ -570,6 +570,13 @@ impl BlendMode {
             other => other,
         }
     }
+    /// What the blend unit has to have as its constant.
+    pub fn unit_constant(self) -> Option<u16> {
+        match self {
+            Self::FixedConst(.., constant) => Some(constant),
+            _ => None,
+        }
+    }
     fn equation(self, mask: u8) -> u32 {
         // A + B*C. The low 12 bits apply to RGB and the next 12 to A.
         // D + (S-D)*As and S + D*(1-As) differ for nonpremultiplied RGB.
@@ -765,10 +772,7 @@ impl ColorState {
             // unit drops the draw otherwise. Mesa uses RGBA here as well.
             mem_fmt &= !0xff;
         }
-        let const_bits = match self.blend {
-            BlendMode::FixedConst(_, _, c) => u32::from(c) << 16,
-            _ => 0,
-        };
+        let const_bits = u32::from(self.blend.unit_constant().unwrap_or(0)) << 16;
         Ok([
             const_bits
                 | srgb_bit
@@ -805,6 +809,16 @@ fn blends_with_formats(
             None if link.is_some() => return Err(Error::InvalidTarget),
             None => (),
         }
+    }
+    // Whatever becomes of target 0, the blend unit takes the constant for all
+    // targets from its descriptor.
+    let drawn = colors.iter().flatten().filter(|c| c.mask != 0);
+    let mut constants = drawn.filter_map(|c| c.blend.unit_constant());
+    if let Some(constant) = constants.next() {
+        if constants.any(|other| other != constant) {
+            return Err(Error::InvalidUniform);
+        }
+        words[0][0] = words[0][0] & 0xffff | u32::from(constant) << 16;
     }
     Ok(words)
 }
@@ -1655,6 +1669,49 @@ impl RasterState {
 mod trusted_tests {
     use super::*;
     use crate::triangle::{Addresses, HEAP_BYTES, SampleMode, Stages, Triangle};
+
+    #[test]
+    fn all_targets_take_the_constant_of_the_first_one() {
+        const FS: u64 = 0x0400_0000;
+        let formats = [TargetFormat::Rgba8; MAX_COLORS];
+        let state = |blend, mask| Some(ColorState { blend, mask });
+        let by = |constant| BlendMode::FixedConst(0x722, 0x122, constant);
+        let words = |colors: &[Option<ColorState>], links: &Links| {
+            blends_with_formats(colors, false, FS, links, &formats)
+        };
+        let constant = |words: [[u32; 4]; MAX_COLORS]| words[0][0] >> 16;
+
+        // It is there even if the first target is not blended or not drawn to.
+        let none = Links::default();
+        for first in [
+            state(BlendMode::Replace, 15),
+            state(BlendMode::Replace, 0),
+            None,
+        ] {
+            let found = words(&[first, state(by(0x3fc0), 15)], &none).unwrap();
+            assert_eq!(constant(found), 0x3fc0);
+            let own = words(&[first, state(BlendMode::SrcAlpha, 15)], &none).unwrap();
+            assert_eq!(found[0][0] & 0xffff, own[0][0]);
+            assert_eq!(found[0][1..], own[0][1..]);
+        }
+        let by_shader = state(
+            BlendMode::Arithmetic(crate::blend::Arithmetic::default()),
+            15,
+        );
+        let mut links = none;
+        links[0] = Some(BlendLink {
+            pc: FS + 0x1000,
+            return_pc: 0,
+        });
+        let found = words(&[by_shader, state(by(0x3fc0), 15)], &links).unwrap();
+        assert_eq!(constant(found), 0x3fc0);
+
+        // There is only one.
+        let both = [state(by(0x3fc0), 15), state(by(0x7f80), 15)];
+        assert_eq!(words(&both, &none), Err(Error::InvalidUniform));
+        let hidden = [state(by(0x3fc0), 0), state(by(0x7f80), 15)];
+        assert_eq!(constant(words(&hidden, &none).unwrap()), 0x7f80);
+    }
 
     #[test]
     fn apply_linked_trusted_matches_apply_linked_bit_for_bit() {

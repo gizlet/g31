@@ -117,6 +117,33 @@ impl Bindings {
         }
         Ok((f.routes.active, f.attached() & f.routes.active))
     }
+    /// What the targets of a complete framebuffer hold. Of the window that is
+    /// not known before the end of the pass.
+    #[inline]
+    pub(in crate::gl) fn targets(&self) -> Targets {
+        if self.draw == 0 {
+            return Targets::default();
+        }
+        let Ok(frame) = self.frame(DRAW) else {
+            return Targets::default();
+        };
+        let held = frame.held.get();
+        if held == Targets::default() {
+            return held;
+        }
+        let drawn = frame.attached() & frame.routes.active;
+        let first = drawn.trailing_zeros() as usize;
+        let routed = |held: u8| {
+            (0..8).fold(0, |bits, slot| {
+                let from = if drawn >> slot & 1 != 0 { slot } else { first };
+                let image = frame.routes.map.get(from).copied().unwrap_or(0);
+                bits | (held >> image & 1) << slot
+            })
+        };
+        Targets {
+            opaque: routed(held.opaque),
+        }
+    }
     pub(in crate::gl) fn selected_slots(&self) -> u8 {
         if self.draw == 0 {
             u8::from(self.default_draw != Some(NONE))
