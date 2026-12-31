@@ -89,14 +89,19 @@ fn layout(b: &[u8; GEOMETRY_BYTES]) -> Result<(u64, usize, usize, bool), Error> 
         return Err(Error::InvalidAddress);
     }
     for slot in 0..count {
-        let (at, fmt, stride) = if slot == 0 {
-            (POSITIONS, 94, 16)
+        // A varying has floats or words.
+        let (at, formats, stride) = if slot == 0 {
+            (POSITIONS, [94 << 22; 2], 16)
         } else if size && slot + 1 == count {
-            (POINT_SIZE, 199, 2)
+            (POINT_SIZE, [199 << 22; 2], 2)
         } else {
-            (VARYING_DATA + (slot - 1) * 64, 191, 16)
+            let formats = [false, true].map(crate::triangle::output_format);
+            (VARYING_DATA + (slot - 1) * 64, formats, 16)
         };
-        if ptr(b, 840 + slot * 8) != (fmt << 22) | slot as u64
+        let format = ptr(b, 840 + slot * 8);
+        if !formats
+            .map(|f| u64::from(f) | slot as u64)
+            .contains(&format)
             || ptr(b, table + slot * 16) != (base + at as u64) | 1
             || get(b, table + slot * 16 + 8) != stride
         {

@@ -6,10 +6,8 @@ use g31_bifrost::raster::ForwardPixels;
 const VERTEX_STATE: usize = 64;
 /// A state and what each color target does with the color.
 const FRAGMENT_STATE: usize = 64 + 16 * 8;
-/// Formats of the position, which has to be exact, of a varying and of the
-/// size of a point.
+/// Formats of the position, which has to be exact, and of the size of a point.
 const SNAP4: u32 = 94 << 22;
-const RGBA32F: u32 = 191 << 22;
 const R16F: u32 = 199 << 22;
 
 #[derive(Clone, Copy)]
@@ -242,8 +240,9 @@ impl<'a> Shaders<'a> {
         // Positions, varyings of a vertex side by side, sizes of points.
         let mut outputs = [0u32; 2 * (2 + MAX_VARYINGS)];
         outputs[0] = SNAP4;
+        let words = self.program.flat_mask();
         for i in 0..count {
-            outputs[2 + 2 * i] = RGBA32F | 1;
+            outputs[2 + 2 * i] = triangle::output_format(words >> i & 1 != 0) | 1;
             outputs[3 + 2 * i] = (encode::VECTOR * i) as u32;
         }
         let mut used = 2 + 2 * count;

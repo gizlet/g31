@@ -1111,7 +1111,9 @@ fn batch_graph(
                     geo((triangle::VARYING_DATA + 64 * index) as u64, bytes)
                 };
                 let offset = table + 16 * (index + 1);
-                if ptr(g, 848 + 8 * index) != ((191 << 22) | (index + 1) as u64) {
+                let formats = [false, true].map(triangle::output_format);
+                let formats = formats.map(|format| u64::from(format | (index + 1) as u32));
+                if !formats.contains(&ptr(g, 848 + 8 * index)) {
                     return Err(invalid("invalid interpolation stream"));
                 }
                 for chain in [&mut first, &mut second] {

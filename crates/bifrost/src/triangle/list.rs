@@ -535,12 +535,17 @@ impl Layout {
         }
         for slot in 0..=self.streams() {
             let desc = vtable + slot * 16;
-            let (at, format) = if slot == 0 {
-                (POSITIONS, 94)
+            // A varying has floats or words.
+            let (at, formats) = if slot == 0 {
+                (POSITIONS, [94 << 22; 2])
             } else {
-                (VARYING_DATA + (slot - 1) * 64, 191)
+                let formats = [false, true].map(super::output_format);
+                (VARYING_DATA + (slot - 1) * 64, formats)
             };
-            if ptr(b, OUTPUT + slot * 8) != (format << 22) | slot as u64
+            let format = ptr(b, OUTPUT + slot * 8);
+            if !formats
+                .map(|f| u64::from(f) | slot as u64)
+                .contains(&format)
                 || ptr(b, desc) != (gpu + at as u64) | 1
                 || get(b, desc + 8) != 16
                 || get(b, desc + 12) != 48

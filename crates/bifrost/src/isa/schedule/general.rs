@@ -286,9 +286,16 @@ enum MsgKind {
         /// `1` = `f32` (`0x43800`), `2` = `s32` (`0x45800`), `3` = `u32` (`0x47800`).
         reg_fmt: u8,
     },
-    VaryingAddress(u8),
+    /// For floats, or for what the descriptor says.
+    VaryingAddress {
+        index: u8,
+        words: bool,
+    },
     /// Its number is in this register.
-    VaryingAddressOf(u8),
+    VaryingAddressOf {
+        reg: u8,
+        words: bool,
+    },
     StoreVarying(u8),
     StoreIdvsPosition,
     Interpolate,
@@ -378,7 +385,10 @@ impl MsgKind {
     fn message_type(self) -> u64 {
         use MsgKind::*;
         match self {
-            Attribute(_) | AttributeInto { .. } | VaryingAddress(_) | VaryingAddressOf(_) => 2,
+            Attribute(_)
+            | AttributeInto { .. }
+            | VaryingAddress { .. }
+            | VaryingAddressOf { .. } => 2,
             Interpolate
             | InterpolateClip(_)
             | InterpolateFlat(_)
@@ -412,7 +422,7 @@ impl MsgKind {
             | LoadTile { dst_base, .. } => u64::from(dst_base),
             ThreadLocal { reg, .. } => u64::from(reg),
             FragCoordInto { dst, .. } => u64::from(dst),
-            VaryingAddress(_) | VaryingAddressOf(_) | SampleDepth => 4,
+            VaryingAddress { .. } | VaryingAddressOf { .. } | SampleDepth => 4,
             Sample2D(_)
             | StoreVarying(_)
             | StoreIdvsPosition
@@ -451,7 +461,7 @@ impl MsgKind {
                 store: true, reg, ..
             } => 1u64 << reg,
             LoadUniform { addr_lo, .. } => 1u64 << addr_lo,
-            VaryingAddressOf(r) => 1u64 << r,
+            VaryingAddressOf { reg, .. } => 1u64 << reg,
             LoadTile { pixel, cov, .. } => (1u64 << pixel) | (1u64 << cov),
             StoreVarying(n) => ((1u64 << n) - 1) | (1u64 << 4) | (1u64 << 5) | (1u64 << 6),
             StoreIdvsPosition => 0x000f | (1u64 << 4) | (1u64 << 58) | (1u64 << 59),
@@ -490,7 +500,7 @@ impl MsgKind {
             }
             PointCoord => 0x0300,
             FragCoordInto { dst, .. } => 1u64 << dst,
-            VaryingAddress(_) | VaryingAddressOf(_) => 0x0070,
+            VaryingAddress { .. } | VaryingAddressOf { .. } => 0x0070,
             Sample2D(_) => 0x000f,
             Sample2DF16 { dst_pair, .. } => 3u64 << dst_pair,
             SampleDepth => 0x00f0,
@@ -782,8 +792,14 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
             dst_base,
             reg_fmt: if signed { 2 } else { 3 },
         }),
-        VaryingAddress(i) if i < 16 => Lowered::Msg(MsgKind::VaryingAddress(i)),
-        VaryingAddressOf(r) if is_work_reg(r) => Lowered::Msg(MsgKind::VaryingAddressOf(r)),
+        VaryingAddress(index) | WordsAddress(index) if index < 16 => {
+            let words = matches!(op, WordsAddress(_));
+            Lowered::Msg(MsgKind::VaryingAddress { index, words })
+        }
+        VaryingAddressOf(reg) | WordsAddressOf(reg) if is_work_reg(reg) => {
+            let words = matches!(op, WordsAddressOf(_));
+            Lowered::Msg(MsgKind::VaryingAddressOf { reg, words })
+        }
         StoreVarying => Lowered::Msg(MsgKind::StoreVarying(4)),
         StoreVaryingN(n) if (1..=4).contains(&n) => Lowered::Msg(MsgKind::StoreVarying(n)),
         StoreIdvsPosition => Lowered::Msg(MsgKind::StoreIdvsPosition),
@@ -2168,8 +2184,8 @@ fn pack_tuple_bits(
             SlotOp::Msg(msg, ref srcs) => match msg {
                 MsgKind::Attribute(_)
                 | MsgKind::AttributeInto { .. }
-                | MsgKind::VaryingAddress(_) => &srcs[..2],
-                MsgKind::VaryingAddressOf(_)
+                | MsgKind::VaryingAddress { .. } => &srcs[..2],
+                MsgKind::VaryingAddressOf { .. }
                 | MsgKind::StoreVarying(_)
                 | MsgKind::StoreIdvsPosition
                 | MsgKind::Texc { .. }
@@ -2465,14 +2481,17 @@ fn pack_tuple_bits(
                 let s1 = sel_of(srcs[1]);
                 0x41800 | (u32::from(reg_fmt) << 13) | s0 | (s1 << 3) | (u32::from(idx) << 6)
             }
-            MsgKind::VaryingAddress(idx) => {
+            // LEA_ATTR_IMM and LEA_ATTR. The registers have f32, or whatever the
+            // descriptor has.
+            MsgKind::VaryingAddress { index, words } => {
                 let s0 = sel_of(srcs[0]);
                 let s1 = sel_of(srcs[1]);
-                0xc0800 | s0 | (s1 << 3) | (u32::from(idx) << 6)
+                let base = if words { 0xc8000 } else { 0xc0800 };
+                base | s0 | (s1 << 3) | (u32::from(index) << 6)
             }
-            MsgKind::VaryingAddressOf(_) => {
+            MsgKind::VaryingAddressOf { words, .. } => {
                 let [s0, s1, s2] = [0, 1, 2].map(|i| sel_of(srcs[i]));
-                0xc0c00 | s0 | (s1 << 3) | (s2 << 6)
+                (if words { 0xc8400 } else { 0xc0c00 }) | s0 | (s1 << 3) | (s2 << 6)
             }
             MsgKind::StoreVarying(n) => {
                 let s0 = sel_of(srcs[0]);
@@ -2489,8 +2508,9 @@ fn pack_tuple_bits(
             MsgKind::Interpolate => 0x50304,
             MsgKind::InterpolateClip(slot) => 0x50304 | (u32::from(slot) << 3),
             MsgKind::InterpolateFlat(slot) => 0x53b03 | (u32::from(slot) << 3),
+            // LD_VAR_FLAT_IMM.auto or LD_VAR_IMM.f32.
             MsgKind::InterpolateInto { slot, flat, .. } => {
-                (if flat { 0x53b03 } else { 0x50304 }) | (u32::from(slot) << 3)
+                (if flat { 0xcfb03 } else { 0x50304 }) | (u32::from(slot) << 3)
             }
             MsgKind::PointCoord => 0x528a4,
             MsgKind::FragCoordInto { w, .. } => 0x528a4 | (if w { 2 } else { 3 }) << 3,
@@ -3143,7 +3163,7 @@ fn clause_quadwords(n_tuples: usize, const_count: usize) -> usize {
 
 fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<ScheduledTuple> {
     let (mut srcs, fau) = match msg {
-        MsgKind::Attribute(_) | MsgKind::AttributeInto { .. } | MsgKind::VaryingAddress(_) => (
+        MsgKind::Attribute(_) | MsgKind::AttributeInto { .. } | MsgKind::VaryingAddress { .. } => (
             [
                 ResolvedSrc::Reg(61),
                 ResolvedSrc::Reg(62),
@@ -3151,11 +3171,11 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
             ],
             FauUse::None,
         ),
-        MsgKind::VaryingAddressOf(r) => (
+        MsgKind::VaryingAddressOf { reg, .. } => (
             [
                 ResolvedSrc::Reg(61),
                 ResolvedSrc::Reg(62),
-                ResolvedSrc::Reg(r),
+                ResolvedSrc::Reg(reg),
             ],
             FauUse::None,
         ),
@@ -5581,6 +5601,36 @@ mod tests {
         assert_eq!(wait(5), 1 << slot(5)); // fill reads the latest store
         assert_eq!(wait(6), 1 << slot(6)); // both fills target r10
         assert_eq!(wait(7), (1 << slot(3)) | (1 << slot(7))); // drain at ATEST
+    }
+
+    #[test]
+    fn words_between_the_stages_are_not_converted() {
+        use GraphicsOp::*;
+        let load = |flat| InterpolateInto {
+            slot: 1,
+            dst_base: 8,
+            flat,
+        };
+        for (fragment, ops, expected) in [
+            (false, vec![VaryingAddress(1), StoreVarying], 0xc0800),
+            (false, vec![WordsAddress(1), StoreVarying], 0xc8000),
+            (false, vec![VaryingAddressOf(9), StoreVarying], 0xc0c00),
+            (false, vec![WordsAddressOf(9), StoreVarying], 0xc8400),
+            (true, vec![load(false), AlphaTest, Blend], 0x50200),
+            (true, vec![load(true), AlphaTest, Blend], 0xcfa00),
+        ] {
+            let mut code = Vec::new();
+            encode(&ops, fragment, &mut code).unwrap().unwrap();
+            // The clause with the message has nothing else.
+            let words = code
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .map(|&w| u128::from_le_bytes(w));
+            let adds = words.map(|w| (w >> 66 & 0x1ffff) as u32 | ((w & 7) as u32) << 17);
+            let adds: Vec<_> = adds.map(|add| add & !0x1ff).collect();
+            assert!(adds.contains(&expected), "{ops:?}: {adds:x?}");
+        }
     }
 
     #[test]
