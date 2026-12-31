@@ -489,6 +489,34 @@ static void float_levels(int arg) {
     }
 }
 
+// Linear filters, between large and small numbers and such with a sign.
+static void float_filtered(int arg) {
+    const struct floats *f = &float_formats[arg];
+    enum { SIDE = 8 };
+    float data[SIDE * SIDE][4], *to = data[0], number[SIDE * SIDE][4], most = f->fraction == 23 ? 3e6f : 3e4f;
+    if (f->fraction == 23 && !strstr((const char *)glGetString(GL_EXTENSIONS), "GL_OES_texture_float_linear")) skip("no GL_OES_texture_float_linear");
+    for (int i = 0; i < SIDE * SIDE; i++) for (int k = 0; k < 4; k++) {
+        float v = (const float[]){most * (i * 37 % 64) / 64, i * 11 % 64, (i * 23 % 64) / 1024.f, i % 2}[k];
+        number[i][k] = k >= f->parts ? k == 3 : f->sign && i % 3 == 0 ? -v : v;
+        if (k < f->parts) *to++ = number[i][k];
+    }
+    whole_texture(GL_TEXTURE_2D);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, f->internal, SIDE, SIDE, 0, f->format, GL_FLOAT, data);
+    no_error("creating the texture");
+    floats_found("2D", "textureLod(t, (0.5 + vec2(p) * 0.109375) / 8.0, 0.0)", 0, W, H, whole_got);
+    for (int i = 0; i < W * H; i++) for (int k = 0; k < 4; k++) {
+        float x = i % W * 0.109375f, y = i / W * 0.109375f, u = x - floorf(x), v = y - floorf(y), limits[4] = {most, 64, 1 / 16.f, 1};
+        int at = (int)y * SIDE + (int)x;
+        float above = number[at][k] * (1 - u) + number[at + 1][k] * u, below = number[at + SIDE][k] * (1 - u) + number[at + SIDE + 1][k] * u;
+        float want = above * (1 - v) + below * v, got = as_float(whole_got[i][k]), off = limits[k] / (f->fraction < 8 ? 20 : 60);
+        if (f->internal == GL_RGB9_E5) off = most / 60; // the largest number says what the others can be
+        if (!(fabsf(want - got) <= off)) fail("part %d of texel %d,%d is %.9g instead of %.9g", k, i % W, i / W, got, want);
+    }
+}
+
 // What programs learn about the formats.
 static void float_state(int arg) {
     (void)arg;
@@ -524,5 +552,6 @@ static void add_floats(void) {
     for (int i = 0; i < FLOAT_TARGETS * FD_WAYS; i++) add(float_drawn, i, "floats-%s-%s", float_formats[i / FD_WAYS].name, float_draws[i % FD_WAYS]);
     for (int i = 0; i < 2 * FLOATS; i++)
         if (i / 2 < FLOAT_TARGETS || i % 2 == 0) add(float_levels, i, "floats-%s-levels%s", float_formats[i / 2].name, i % 2 ? "-drawn" : "");
+    for (int i = 0; i < FLOATS; i++) add(float_filtered, i, "floats-%s-filtered", float_formats[i].name);
     add(float_state, 0, "floats-state");
 }

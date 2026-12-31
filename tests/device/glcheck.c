@@ -4347,6 +4347,8 @@ static void drawn_mipmap(int arg) {
     int i = arg / 4;
     if (!make(&t, i, 0)) return;
     const struct format *f = t.f;
+    if ((f->internal == GL_R32F || f->internal == GL_RGBA32F) && !strstr((const char *)glGetString(GL_EXTENSIONS), "GL_OES_texture_float_linear"))
+        skip("no GL_OES_texture_float_linear");
     if (arg & 1) {
         clear(&t, A, -1);
         glGenerateMipmap(GL_TEXTURE_2D);
@@ -7615,6 +7617,7 @@ static void drawn_in_parts(int arg) {
 
 #include "integers_gl.h"
 #include "floats_gl.h"
+#include "signed_gl.h"
 
 // ---------------------------------------------------------------------- main
 
@@ -7809,6 +7812,7 @@ int main(int argc, char **argv) {
     add_compute();
     add_integers();
     add_floats();
+    add_signed();
     add(facing, 0, "sides");
     add(facing, 1, "sides-clockwise");
     add(facing, 2, "sides-point");
