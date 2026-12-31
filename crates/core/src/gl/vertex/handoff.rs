@@ -1,7 +1,9 @@
 //! Hand a submitted offscreen pass to the per-file completion service.
 //! A binding can record more CPU packets, but never submits a dependent
 //! pass or publishes a sync marker before the previous result is known.
-use super::super::framebuffer::{Colors, Plane, acquire_writes, acquire_writes_waiting};
+use super::super::framebuffer::{
+    Colors, Plane, acquire_writes, acquire_writes_waiting, written_memory,
+};
 use super::super::raster::State;
 use super::super::texture::{Others, Sample};
 use super::*;
@@ -13,6 +15,7 @@ use std::time::Duration;
 mod attempt;
 mod batch;
 mod continuation;
+pub(in crate::gl) mod jobs;
 pub(in crate::gl) mod others;
 pub(super) use attempt::refused;
 pub(super) use batch::OpenBatches;
@@ -2555,8 +2558,55 @@ struct Pass {
     deferred_write: bool,
     held_deferred_steal: bool,
     superseded: bool,
+    /// Compute jobs that follow each other, each of which waits for the one
+    /// before.
+    job: bool,
 }
 impl Pass {
+    /// The entry of a compute job. It writes the first images, and has the leases
+    /// for the second ones from passes before it.
+    fn of_job(
+        fence: g31_linux::Fence,
+        images: [(SmallIds, Vec<g31_linux::ImageWrite>); 2],
+        keep: Box<dyn Send>,
+    ) -> Self {
+        let [(changed, writes), (extra_held, others)] = images;
+        let slot = |leases: Vec<_>| (!leases.is_empty()).then(|| new_write_slot(Some(leases)));
+        let (write_slot, held_slot) = (slot(writes), slot(others));
+        let (token, done) = running::Running::pair();
+        let slots = [write_slot.clone(), held_slot.clone()];
+        let outputs = Outputs {
+            file: fence.file_id(),
+            color: changed.first().copied().unwrap_or(0),
+            depth: None,
+        };
+        fence.on_complete(move |ok| {
+            // Release the leases before waking any CPU waiter of the token.
+            for slot in slots.iter().flatten() {
+                release_write_slot(slot, ok);
+            }
+            drop(keep);
+            done(ok);
+        });
+        let mut extra_outputs = SmallIds::new();
+        extra_outputs.extend_from_slice(changed.get(1..).unwrap_or_default());
+        Self {
+            token,
+            outputs: Some(outputs),
+            extra_outputs,
+            fence: Some(fence),
+            leases_transferred: write_slot.is_none(),
+            write_slot,
+            held_slot,
+            worker: None,
+            extra_held,
+            reads: SmallIds::new(),
+            deferred_write: false,
+            held_deferred_steal: false,
+            superseded: false,
+            job: true,
+        }
+    }
     fn has_wait_source(&self) -> bool {
         self.fence.is_some() || self.worker.as_ref().is_some_and(|w| !w.parked())
     }
@@ -3762,7 +3812,6 @@ struct MipBatchSubmitted {
     fence: g31_linux::Fence,
     owned_writes: Vec<g31_linux::ImageWrite>,
     res_ids: Vec<u64>,
-    dev_id: u64,
     keep_waits: Vec<Vec<g31_linux::Fence>>,
 }
 
@@ -3771,7 +3820,6 @@ fn submit_mip_batch_bfs(
     batch: Vec<PendingGlMip>,
 ) -> std::result::Result<MipBatchSubmitted, Vec<g31_linux::ImageWrite>> {
     let dev0 = batch[0].device.clone();
-    let dev_id = dev0.id();
     let pooled = batch_pool.map(|p| dev0.with_batch_pool(p));
     let dev = pooled.as_ref().unwrap_or(&dev0);
 
@@ -3824,7 +3872,6 @@ fn submit_mip_batch_bfs(
                 fence,
                 owned_writes,
                 res_ids,
-                dev_id,
                 keep_waits,
             })
         }
@@ -3869,43 +3916,16 @@ pub(in crate::gl) fn flush_pending_gl_mips(c: &mut Binding) -> Result<()> {
             fence,
             owned_writes,
             res_ids,
-            dev_id,
             keep_waits,
         }) => {
-            let slot = new_write_slot(Some(owned_writes));
-            let (token, done) = running::Running::pair();
-            let release = slot.clone();
-            fence.on_complete(move |ok| {
-                release_write_slot(&release, ok);
-                drop(keep_waits);
-                done(ok);
-            });
-            for &id in &res_ids {
+            let mut ids = SmallIds::new();
+            ids.extend_from_slice(&res_ids);
+            for &id in ids.iter() {
                 c.inputs.record_fbo_output(id);
             }
-            let mut extra_outputs = SmallIds::new();
-            for &id in &res_ids[1..] {
-                extra_outputs.push(id);
-            }
-            c.inputs.detached.push(Pass {
-                token,
-                outputs: Some(Outputs {
-                    file: dev_id,
-                    color: res_ids[0],
-                    depth: None,
-                }),
-                extra_outputs,
-                fence: Some(fence),
-                write_slot: Some(slot),
-                held_slot: None,
-                worker: None,
-                extra_held: SmallIds::new(),
-                reads: SmallIds::new(),
-                leases_transferred: false,
-                deferred_write: false,
-                held_deferred_steal: false,
-                superseded: false,
-            });
+            let images = [(ids, owned_writes), Default::default()];
+            let pass = Pass::of_job(fence, images, Box::new(keep_waits));
+            c.inputs.detached.push(pass);
             Ok(())
         }
         Err(_writers) => {
@@ -4100,70 +4120,44 @@ pub(in crate::gl) fn steal_mip_writer(
 /// pass token fails the context like any detached graphics pass.
 pub(in crate::gl) fn push_compute_write(
     c: &mut Binding,
-    device: &Device,
     fence: g31_linux::Fence,
     plane: &Plane,
     writer: g31_linux::ImageWrite,
     keep: Box<dyn Send>,
 ) {
-    let slot = new_write_slot(Some(vec![writer]));
-    let (token, done) = running::Running::pair();
-    let release = slot.clone();
-    fence.on_complete(move |ok| {
-        // Release the lease before waking any CPU waiter of the token.
-        release_write_slot(&release, ok);
-        drop(keep);
-        done(ok);
-    });
-    c.inputs
-        .record_fbo_output(plane.buffer.mapping().reservation);
-    c.inputs.detached.push(Pass {
-        token,
-        outputs: Some(Outputs {
-            file: device.id(),
-            color: plane.buffer.mapping().reservation,
-            depth: None,
-        }),
-        extra_outputs: SmallIds::new(),
-        fence: Some(fence),
-        write_slot: Some(slot),
-        held_slot: None,
-        worker: None,
-        extra_held: SmallIds::new(),
-        reads: SmallIds::new(),
-        leases_transferred: false,
-        deferred_write: false,
-        held_deferred_steal: false,
-        superseded: false,
-    });
+    let mut ids = SmallIds::new();
+    ids.push(plane.buffer.mapping().reservation);
+    c.inputs.record_fbo_output(ids[0]);
+    let images = [(ids, vec![writer]), Default::default()];
+    c.inputs.detached.push(Pass::of_job(fence, images, keep));
 }
 
 /// Before a dispatch: put every detached pass on the kernel queues ahead of
-/// the compute job, without waiting for it to complete. Dispatches that read
-/// or write images still `join` on their own. Otherwise fall back to `join`.
+/// the compute job, without waiting for it to complete. Otherwise fall back to
+/// `join`.
 pub(in crate::gl) fn queue_before_dispatch(c: &mut Binding) -> Result<()> {
     if !pending(c) {
         return Ok(());
     }
     dispatch_batches(c)?;
     match c.inputs.detached.wait_queued() {
-        Ok(true) => {
-            ready(c, false)?;
-            // Keep at most 2 compute+blit cycles (4 detached passes) ahead of a
-            // new dispatch so ping-pong SSBO spares and retired image planes are
-            // reclaimed before allocating again, while leaving a full cycle
-            // queued on the GPU so it never idles.
-            if c.inputs.detached.len() >= 4 {
-                let drain = c.inputs.detached.len() - 2;
-                advance(c, drain)?;
-            }
-            Ok(())
-        }
+        Ok(true) => ready(c, false).map(|_| ()),
         Ok(false) => join(c),
         Err(_) => {
             lose(c);
             Err(0x507)
         }
+    }
+}
+
+/// Before a dispatch that writes to new memory. Keep at most 2 compute+blit
+/// cycles (4 detached passes) ahead of it so ping-pong SSBO spares and retired
+/// image planes are reclaimed before allocating again, while leaving a full
+/// cycle queued on the GPU so it never idles.
+pub(in crate::gl) fn pace_dispatches(c: &mut Binding) -> Result<()> {
+    match c.inputs.detached.len() {
+        count @ 4.. => advance(c, count - 2),
+        _ => Ok(()),
     }
 }
 
@@ -4288,10 +4282,11 @@ fn local_outputs_all(
             return None;
         }
         let id = p.buffer.mapping().reservation;
-        if primary.is_none() {
-            primary = Some(id);
-        } else {
-            extra.push(id);
+        match primary {
+            None => primary = Some(id),
+            // Layers of a texture can be in one piece of memory.
+            Some(first) if first == id || extra.contains(&id) => (),
+            Some(_) => extra.push(id),
         }
     }
     let color = primary?;
@@ -4578,6 +4573,7 @@ pub(in crate::gl) fn submit_switch(
         0
     };
     let mut chained: Option<ChainedWrite> = None;
+    let target_memory = || written_memory(colors, depth.filter(|_| !elide_zs));
     if matches!(c.fbo_handoff, Mode::Pair | Mode::Batch)
         && !feedback
         && let Some(out) = outputs
@@ -4615,25 +4611,10 @@ pub(in crate::gl) fn submit_switch(
                         .detached
                         .defer_war_chain_at(holder_idx, out, &extra_outputs)
                 {
-                    let target_owned: Vec<g31_linux::Buffer> = colors
-                        .iter()
-                        .flatten()
-                        .map(|p| p.buffer.clone())
-                        .chain(
-                            (!elide_zs)
-                                .then_some(depth)
-                                .flatten()
-                                .map(|z| z.buffer.clone()),
-                        )
-                        .collect();
+                    let target_owned = target_memory().into_iter().cloned().collect();
                     chained = Some(ChainedWrite::new_war_deferred(src_slot, target_owned, ws));
                 } else {
-                    let target_bufs: Vec<&g31_linux::Buffer> = colors
-                        .iter()
-                        .flatten()
-                        .map(|p| &p.buffer)
-                        .chain((!elide_zs).then_some(depth).flatten().map(|z| &z.buffer))
-                        .collect();
+                    let target_bufs = target_memory();
                     chained = c.inputs.detached.steal_war_chain_at(
                         holder_idx,
                         out,
@@ -4820,6 +4801,7 @@ pub(in crate::gl) fn submit_switch(
         deferred_write: false,
         held_deferred_steal: false,
         superseded: false,
+        job: false,
     });
     0
 }
@@ -5475,6 +5457,7 @@ fn try_submit_offload(
         deferred_write: has_deferred_war,
         held_deferred_steal: false,
         superseded: false,
+        job: false,
     });
     Some(0)
 }
@@ -5597,6 +5580,7 @@ fn try_submit_mrt_offload(
         MAX_CHAINED_INFLIGHT
     };
     let mut chained = None;
+    let target_memory = || written_memory(colors, depth.filter(|_| !elide_zs));
     let mut deferred_war: Option<(WriteSlot, Vec<g31_linux::Buffer>)> = None;
     let mut deferred_war_wait: Option<WaitSource> = None;
     let same_ok = c
@@ -5613,17 +5597,7 @@ fn try_submit_mrt_offload(
             .detached
             .defer_same_fbo_chain(eff_outputs, &extra_outputs)
         {
-            let target_owned: Vec<g31_linux::Buffer> = colors
-                .iter()
-                .flatten()
-                .map(|p| p.buffer.clone())
-                .chain(
-                    (!elide_zs)
-                        .then_some(depth)
-                        .flatten()
-                        .map(|z| z.buffer.clone()),
-                )
-                .collect();
+            let target_owned = target_memory().into_iter().cloned().collect();
             deferred_war = Some((src_slot, target_owned));
             deferred_war_wait = Some(ws);
         } else {
@@ -5638,26 +5612,11 @@ fn try_submit_mrt_offload(
             .detached
             .defer_war_chain(eff_outputs, &extra_outputs)
         {
-            let target_owned: Vec<g31_linux::Buffer> = colors
-                .iter()
-                .flatten()
-                .map(|p| p.buffer.clone())
-                .chain(
-                    (!elide_zs)
-                        .then_some(depth)
-                        .flatten()
-                        .map(|z| z.buffer.clone()),
-                )
-                .collect();
+            let target_owned = target_memory().into_iter().cloned().collect();
             deferred_war = Some((src_slot, target_owned));
             deferred_war_wait = Some(ws);
         } else {
-            let target_bufs: Vec<&g31_linux::Buffer> = colors
-                .iter()
-                .flatten()
-                .map(|p| &p.buffer)
-                .chain((!elide_zs).then_some(depth).flatten().map(|z| &z.buffer))
-                .collect();
+            let target_bufs = target_memory();
             chained = c
                 .inputs
                 .detached
@@ -5687,13 +5646,7 @@ fn try_submit_mrt_offload(
     } else if let Some(ws) = deferred_war_wait {
         (None, SmallWaits::One(ws))
     } else {
-        let buffers = || {
-            colors
-                .iter()
-                .flatten()
-                .map(|p| &p.buffer)
-                .chain((!elide_zs).then_some(depth).flatten().map(|z| &z.buffer))
-        };
+        let buffers = || target_memory().into_iter();
         let leases = match acquire_writes(buffers()) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 let len = c.inputs.detached.len();
@@ -5822,6 +5775,7 @@ fn try_submit_mrt_offload(
         deferred_write: has_deferred_war,
         held_deferred_steal: false,
         superseded: false,
+        job: false,
     });
     Some(0)
 }
@@ -6211,6 +6165,7 @@ fn submit_default_async_single(
         deferred_write: false,
         held_deferred_steal: false,
         superseded: false,
+        job: false,
     });
     if end_frame {
         c.inputs.upload_ring.end_frame();

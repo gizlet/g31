@@ -25,6 +25,7 @@ fn attach() -> impl FnOnce(bool) + Send + 'static {
             deferred_write: false,
             held_deferred_steal: false,
             superseded: false,
+            job: false,
         });
         Ok(())
     });
@@ -289,6 +290,7 @@ fn in_flight(outputs: Option<Outputs>) -> (Pass, impl FnOnce(bool)) {
             deferred_write: false,
             held_deferred_steal: false,
             superseded: false,
+            job: false,
         },
         done,
     )
@@ -780,7 +782,7 @@ fn a_full_image_store_waits_only_for_unknown_passes_never_for_readers() {
 }
 
 #[test]
-fn queue_before_dispatch_paces_at_two_cycles_leaving_newest_in_flight() {
+fn dispatches_are_paced_at_two_cycles_leaving_newest_in_flight() {
     let (_ctx, error) = capture::open([0, 1, 3]);
     let (p0, d0) = in_flight(Some(A));
     let (p1, d1) = in_flight(Some(B));
@@ -792,6 +794,7 @@ fn queue_before_dispatch_paces_at_two_cycles_leaving_newest_in_flight() {
         c.inputs.detached.push(p2);
         // Under 4 detached passes: no CPU wait at all.
         queue_before_dispatch(c)?;
+        pace_dispatches(c)?;
         assert_eq!(c.inputs.detached.len(), 3);
         c.inputs.detached.push(p3);
         Ok(())
@@ -804,6 +807,8 @@ fn queue_before_dispatch_paces_at_two_cycles_leaving_newest_in_flight() {
     });
     current(|c| {
         queue_before_dispatch(c)?;
+        assert_eq!(c.inputs.detached.len(), 4);
+        pace_dispatches(c)?;
         assert_eq!(c.inputs.detached.len(), 2);
         Ok(())
     });

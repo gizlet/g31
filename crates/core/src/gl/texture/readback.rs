@@ -168,7 +168,7 @@ pub(super) fn copy_plane_fourcc(
     }
     let stored = gl_for_fourcc(fourcc);
     // Other formats become RGBA8.
-    let same = src_bpp == 8 || raw_target(stored).is_some();
+    let same = src_bpp == 8 || in_raw_plane(stored);
     let dst_bpp = if same { src_bpp } else { 4 };
     let dst_len = (size[0] as usize)
         .checked_mul(size[1] as usize)

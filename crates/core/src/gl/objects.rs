@@ -930,6 +930,10 @@ impl Executable {
     pub(super) fn reads_textures(&self) -> bool {
         self.sampler_count != 0
     }
+    /// The images of a compute shader.
+    pub(super) fn images(&self) -> &[graphics::Image] {
+        super::interface::images(&self.program)
+    }
     /// The form of the program for these uniforms. None if one of them is not
     /// a value that code can depend on.
     fn specialization(&self, numeric: &[f32]) -> Option<SpecKey> {
@@ -1296,6 +1300,13 @@ impl Link {
             && ordinal < bin.program.sampler_count()
         {
             return Ok(UniformValue::Sampler(values.samplers[ordinal]));
+        }
+        let images = super::interface::images(&bin.program);
+        let image = index.checked_sub(bin.uniform_fast.len() + bin.program.sampler_count());
+        if let Some(image) = image.and_then(|i| images.get(i))
+            && elem == 0
+        {
+            return Ok(UniformValue::Sampler(image.binding as i32));
         }
         let u = bin.program.public_uniforms().get(index);
         let u = u.ok_or(INVALID_OPERATION)?;
@@ -2346,6 +2357,10 @@ impl Binding {
         let limit = super::vertex::MAX_BINDINGS as u32;
         if buffers.iter().any(|b| b.binding >= limit) {
             return Err("storage block binding exceeds the device limit".into());
+        }
+        let mut images = super::interface::images(&program).iter();
+        if images.any(|image| image.binding >= super::texture::image::LIMIT) {
+            return Err("image unit exceeds the device limit".into());
         }
         let sources = [source.clone(), Arc::from("")];
         let locations = [0; MAX_INPUTS];

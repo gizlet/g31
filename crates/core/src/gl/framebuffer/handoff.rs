@@ -61,8 +61,8 @@ fn all_local_targets(f: &Frame, slots: u8) -> bool {
 fn local_msaa_target(c: &Binding, f: &Frame, slots: u8) -> bool {
     let private = |a: Option<&Attachment>| {
         matches!(a, Some(Attachment::Buffer(_)))
-            && a.and_then(Attachment::backing)
-                .is_some_and(|b| b.private_image())
+            && a.and_then(Attachment::plane)
+                .is_some_and(|plane| plane.buffer.private_image())
     };
     slots == 1
         && f.samples() == 4

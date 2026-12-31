@@ -41,7 +41,7 @@ fn with_link<T: Default>(program: u32, f: impl FnOnce(&Link, &Binding) -> Result
 
 pub(super) fn indices(link: &Link, index: usize) -> Result<Range<usize>> {
     let members = &link.blocks().get(index).ok_or(INVALID_VALUE)?.members;
-    let first = link.member_base();
+    let first = interface::first_member(link);
     Ok(first + members.start..first + members.end)
 }
 

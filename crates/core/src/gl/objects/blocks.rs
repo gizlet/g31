@@ -81,9 +81,12 @@ impl Link {
         self.binary().map_or(&[], |p| p.blocks().blocks.as_slice())
     }
 
+    /// The members of blocks have numbers behind those of all other uniforms.
     pub(in crate::gl) fn member_base(&self) -> usize {
-        self.binary()
-            .map_or(0, |p| p.public_uniforms().len() + p.sampler_count())
+        self.binary().map_or(0, |p| {
+            let images = crate::gl::interface::images(p).len();
+            p.public_uniforms().len() + p.sampler_count() + images
+        })
     }
 
     pub(in crate::gl) fn member(&self, index: usize) -> Option<&Uniform> {

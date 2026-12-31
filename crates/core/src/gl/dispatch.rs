@@ -880,14 +880,11 @@ unsafe extern "C" fn active<const UNIFORM: bool>(
         .ok_or(INVALID_VALUE)?;
         string_output(&var.name, capacity, length, name)?;
         let count = if UNIFORM {
-            if let Some(m) = link.member(var.index) {
-                m.array_size as i32
-            } else {
-                link.binary()
-                    .ok()
-                    .and_then(|prog| prog.public_uniforms().get(var.index))
-                    .map_or(1, |u| i32::from(u.array_len))
-            }
+            let member = link.member(var.index);
+            member.map_or_else(
+                || interface::array_size(link, &var),
+                |m| m.array_size as i32,
+            )
         } else {
             1
         };
@@ -1040,6 +1037,7 @@ const EXTENSIONS_LIST: &[&std::ffi::CStr] = &[
     c"GL_OES_texture_npot",
     c"GL_EXT_texture_format_BGRA8888",
     c"GL_EXT_read_format_bgra",
+    c"GL_OES_shader_image_atomic",
     c"GL_KHR_texture_compression_astc_ldr",
 ];
 
@@ -1193,12 +1191,12 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         0x8264 | 0x8265 if c.client == Client::Es => 0,
         0x91bb if c.client == Client::Es => super::objects::blocks::PER_STAGE as i32,
         0x91bc if c.client == Client::Es => super::MAX_SAMPLERS as i32,
-        // Binding points are independent of the number of image uniforms
-        // currently accepted by a single executable.
-        0x8f38 if c.client == Client::Es => super::texture::image::LIMIT as i32,
-        0x8f39 if c.client == Client::Es => 8,
+        // An image has a unit that nothing else can change, so that there is no
+        // use for more images than units.
+        0x8f38 | 0x90cf | 0x91bd if c.client == Client::Es => super::texture::image::LIMIT as i32,
+        // Images, storage buffers and the colors of a pass.
+        0x8f39 if c.client == Client::Es => 32,
         0x90ca | 0x90ce if c.client == Client::Es => 0,
-        0x90cf | 0x91bd if c.client == Client::Es => 2,
         super::raster::DITHER | 0x0b44..=0x0b46 => c.raster.integer(name)?,
         0x8ca6 | 0x8caa | 0x8ca7 => c.frames.query(name)?,
         _ => super::vertex::integer(c, name).or_else(|e| {

@@ -71,11 +71,13 @@ impl Device {
     }
 
     /// Write what the program captures of each vertex to the start of
-    /// `targets`, instance after instance.
+    /// `targets`, instance after instance. The caller has submitted all its own
+    /// passes that write what the program samples, and can have their leases.
     pub fn capture(
         &self,
         captured: &Captured<'_>,
         targets: &[&Buffer],
+        owned: &[crate::ImageWrite],
         waits: &[&Fence],
     ) -> io::Result<Fence> {
         let Captured {
@@ -257,7 +259,12 @@ impl Device {
         kept.extend(mesh.extra_gpu_bos().iter().flatten());
         let images = image_buffers(image.into_iter());
         let images: Vec<&Buffer> = images.iter().collect();
-        let finish = self.submit_compute_batch_fast(first, &kept, targets, &images, &[], waits)?;
+        let readers = crate::submit::Readers {
+            images: &images,
+            beside_others: true,
+        };
+        let finish =
+            self.submit_compute_batch_fast(first, &kept, targets, readers, owned, waits)?;
         if let Some(pool) = pool {
             pool.retire_data_buffer(memory, &finish);
         }

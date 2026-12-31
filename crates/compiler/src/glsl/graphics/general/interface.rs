@@ -15,8 +15,9 @@ struct Qualifiers {
     input: bool,
     output: bool,
     uniform: bool,
-    /// The texture unit of a sampler.
+    /// The texture unit of a sampler, or the unit of an image.
     binding: Option<u32>,
+    image: images::ImageQualifiers,
 }
 
 /// One name of a declaration.
@@ -69,7 +70,16 @@ impl<'a> Reader<'a> {
                 | "attribute"
                 | "varying"
                 | "uniform"
-        )
+        ) || self.access_follows()
+    }
+
+    /// Whether a qualifier for the memory of an image is next.
+    fn access_follows(&self) -> bool {
+        self.stage == Stage::Compute
+            && matches!(
+                self.p.current().text,
+                "readonly" | "writeonly" | "coherent" | "volatile" | "restrict"
+            )
     }
 
     fn qualifiers(&mut self) -> Result<Qualifiers> {
@@ -80,6 +90,13 @@ impl<'a> Reader<'a> {
             let t = self.p.current();
             if t.text == "layout" {
                 self.layout_of(&mut q)?;
+                continue;
+            }
+            if self.access_follows() {
+                let [reads, writes] = &mut q.image.only;
+                *reads |= t.text == "readonly";
+                *writes |= t.text == "writeonly";
+                self.p.take()?;
                 continue;
             }
             let (input, output) = match t.text {
@@ -143,6 +160,11 @@ impl<'a> Reader<'a> {
                         _ => index = value,
                     }
                 }
+                name if self.stage == Stage::Compute => {
+                    let format = images::ImageFormat::parse(name);
+                    let wrong = error(t.line, "unsupported layout qualifier");
+                    q.image.format = Some(format.ok_or(wrong)?);
+                }
                 _ => return Err(error(t.line, "unsupported layout qualifier")),
             }
             if !self.p.eat(",") {
@@ -152,7 +174,8 @@ impl<'a> Reader<'a> {
         let line = self.p.current().line;
         self.p.expect(")")?;
         let dual = fragment
-            && (self.language == Language::Desktop(330) || es && self.ext_blend_func_extended);
+            && (self.language == Language::Desktop(330)
+                || es && self.extensions.blend_func_extended);
         if let Some(index) = index {
             if index > 1 || q.location.is_none() || !dual {
                 let what = "fragment index requires a location and index 0 or 1";
@@ -180,6 +203,9 @@ impl<'a> Reader<'a> {
         let next = self.p.tokens.get(self.p.at + 1).map_or("", |t| t.text);
         if next == "{" && !q.uniform {
             return self.interface_block(&q);
+        }
+        if q.uniform && self.image_follows() {
+            return self.image_declaration(q.image, [q.location, q.binding]);
         }
         let t = self.p.take()?;
         let ty = self

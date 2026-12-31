@@ -17,7 +17,7 @@ mod samples;
 mod texels;
 mod upload;
 mod utiled;
-pub use images::Texels;
+pub use images::{ImagePlaces, Texels};
 pub use mips::{LinearMip, validate_mips};
 pub use upload::{BlockSupport, texture_bytes};
 pub use utiled::{Packing, afbc_texture_bytes, utiled_texture_bytes};
@@ -458,6 +458,8 @@ pub(super) enum TextureSource {
     Levels(Mapping, Format),
     /// An array, a cube or a volume, with a table of its surfaces.
     Images(Option<Mapping>, images::Images),
+    /// The same in memory that passes and compute shaders write.
+    Rows(Mapping, images::Images),
     /// Private mip chain. A separate descriptor holds the original mapping.
     UTiled(Option<Mapping>, Packing),
     /// Private AFBC Tiled (YTR) RGBA8 mip chain starting at `UTILED_PIXELS`.
@@ -513,6 +515,7 @@ fn fourcc(value: u32) -> io::Result<(Format, bool)> {
         b"AB30" => Ok((Format::Rgb10A2Unorm, false)),
         b"RF16" => Ok((Format::Rg16Float, false)),
         b"AB4H" => Ok((Format::Rgba16Float, false)),
+        b"BGR9" => Ok((Format::Rgb9E5Float, false)),
         b"Z16 " => Ok((Format::Z16, false)),
         b"Z24X" => Ok((Format::Z24X8, false)),
         _ => Err(invalid("unsupported linear texture FourCC")),
@@ -555,7 +558,10 @@ impl TextureInfo {
     pub fn shared(self) -> bool {
         self.plane().is_some()
             || self.external(0).is_some()
-            || matches!(self.source, TextureSource::Samples(_))
+            || matches!(
+                self.source,
+                TextureSource::Samples(_) | TextureSource::Rows(..)
+            )
     }
     /// Entries in the table of surfaces.
     pub fn surfaces(self) -> usize {
@@ -595,7 +601,7 @@ impl TextureInfo {
             TextureSource::Plane(p) | TextureSource::Samples(p) => p.offset.into(),
             TextureSource::Afbc(_) => sampled::AFBC_PIXELS as u64,
             TextureSource::UTiled(..) => sampled::UTILED_PIXELS as u64,
-            TextureSource::Images(_, images) => {
+            TextureSource::Images(_, images) | TextureSource::Rows(_, images) => {
                 images::Plan::new(images, self.size, self.levels.into())?
                     .first
                     .into()
@@ -608,7 +614,9 @@ impl TextureInfo {
             TextureSource::Inline(format)
             | TextureSource::Levels(_, format)
             | TextureSource::Mips(_, format, _) => format,
-            TextureSource::Images(_, images) => images.texels.format(),
+            TextureSource::Images(_, images) | TextureSource::Rows(_, images) => {
+                images.texels.format()
+            }
             TextureSource::UTiled(_, packing) => packing.format,
             TextureSource::Afbc(_) => Format::Rgba8,
             TextureSource::Plane(p) | TextureSource::Samples(p) => p.format,
@@ -625,6 +633,7 @@ impl TextureInfo {
             TextureSource::Plane(p) | TextureSource::Samples(p) => Some(p.mapping),
             TextureSource::Levels(m, _)
             | TextureSource::Mips(m, _, _)
+            | TextureSource::Rows(m, _)
             | TextureSource::Texels(m, ..) => Some(m),
             TextureSource::Images(m, _) | TextureSource::UTiled(m, _) | TextureSource::Afbc(m) => m,
             TextureSource::Inline(_) => None,
@@ -807,6 +816,7 @@ impl TextureInfo {
                             | Format::Rgb10A2Unorm
                             | Format::Rgb10A2Uint
                             | Format::R11fG11fB10f
+                            | Format::Rgb9E5Float
                             | Format::R16Float
                             | Format::Rg16Float
                             | Format::Rgba16Float

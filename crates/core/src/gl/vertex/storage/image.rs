@@ -591,14 +591,7 @@ fn issue_vector_image(
             writer.complete();
             fence.on_complete(move |_| drop(source));
         } else {
-            super::super::handoff::push_compute_write(
-                c,
-                device,
-                fence,
-                &plane,
-                writer,
-                Box::new(source),
-            );
+            super::super::handoff::push_compute_write(c, fence, &plane, writer, Box::new(source));
         }
         return plan.publish(plane);
     }

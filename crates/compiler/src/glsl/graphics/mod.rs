@@ -29,8 +29,9 @@ pub use emit::{
     link_with_clip_distances, link_with_feedback, link_with_indexed_targets, link_with_targets,
 };
 pub use general::{
-    MAX_ATTRIBUTES, MAX_LOCAL, MAX_SAMPLERS, MAX_SHARED, MAX_THREADS, MAX_VARYINGS, NO_ATTRIBUTE,
-    TEXTURE_SIZE, VERTEX_ID, compile_general_shader,
+    Image, ImageFormat, ImageShape, ImageWord, MAX_ATTRIBUTES, MAX_IMAGES, MAX_LOCAL, MAX_SAMPLERS,
+    MAX_SHARED, MAX_THREADS, MAX_VARYINGS, NO_ATTRIBUTE, TEXTURE_SIZE, VERTEX_ID,
+    compile_general_shader,
 };
 pub use separate::{link_alone, stage_and_name};
 pub use spirv::{link_spirv, link_spirv_with_draw_parameters};
@@ -594,7 +595,7 @@ struct Reader<'a> {
     tried_loops: Vec<general::Tried>,
     /// Variables and arrays that all functions see.
     globals: general::Scope,
-    ext_blend_func_extended: bool,
+    extensions: directives::Extensions,
 }
 
 impl<'a> Reader<'a> {
@@ -646,7 +647,7 @@ impl<'a> Reader<'a> {
                     if self.stage == Stage::Fragment
                         && (self.language == Language::Desktop(330)
                             || (matches!(self.language, Language::Es(300..))
-                                && self.ext_blend_func_extended)) =>
+                                && self.extensions.blend_func_extended)) =>
                 {
                     &mut index
                 }
@@ -1472,7 +1473,8 @@ impl<'a> Reader<'a> {
             self.declaration(location, index)?;
         }
         if self.stage == Stage::Fragment && matches!(self.language, Language::Es(_)) {
-            self.outputs.validate_es(self.ext_blend_func_extended)?;
+            self.outputs
+                .validate_es(self.extensions.blend_func_extended)?;
         }
         if self.profile == Profile::Compatibility && self.input.is_none() {
             // Conventional input aliases hardware position index zero.
@@ -1770,7 +1772,7 @@ fn preamble(
     stage: Stage,
     source: &str,
     allow_numeric: bool,
-) -> Result<(Parser<'_>, Language, bool)> {
+) -> Result<(Parser<'_>, Language, directives::Extensions)> {
     preamble_tokens(stage, lex(source)?, allow_numeric)
 }
 
@@ -1778,7 +1780,7 @@ fn preamble_tokens<'a>(
     stage: Stage,
     tokens: Vec<super::Token<'a>>,
     allow_numeric: bool,
-) -> Result<(Parser<'a>, Language, bool)> {
+) -> Result<(Parser<'a>, Language, directives::Extensions)> {
     let max_nodes = if allow_numeric {
         general::MAX_GENERAL_NODES
     } else {
@@ -1820,9 +1822,8 @@ fn preamble_tokens<'a>(
         Language::Desktop(v) => (false, v),
         Language::Spirv => (false, 310),
     };
-    let ext_blend_func_extended =
-        directives::apply(&mut p, ver_num, is_es, stage == Stage::Fragment && is_es)?;
-    Ok((p, language, ext_blend_func_extended))
+    let extensions = directives::apply(&mut p, ver_num, is_es, stage == Stage::Fragment && is_es)?;
+    Ok((p, language, extensions))
 }
 
 pub fn compile_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
@@ -1854,7 +1855,7 @@ pub fn compile_sampled_fragment(source: &str) -> Result<Shader<'_>> {
 }
 
 fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Shader<'_>> {
-    let (p, language, ext_blend_func_extended) = preamble(stage, source, false)?;
+    let (p, language, extensions) = preamble(stage, source, false)?;
     let compat_fragment = stage == Stage::Fragment && profile == Profile::Compatibility;
     if profile == Profile::Compatibility {
         if !matches!(language, Language::Desktop(110 | 120 | 130 | 140)) {
@@ -1956,7 +1957,7 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         real_loops: 0,
         tried_loops: Vec::new(),
         globals: (0, 0, 0),
-        ext_blend_func_extended,
+        extensions,
     }
     .parse()
 }

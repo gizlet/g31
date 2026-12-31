@@ -3,6 +3,7 @@
 //! 4x4 matrices have shorter ways of their own.
 use super::*;
 use crate::gl::dispatch::{record_error, within};
+use crate::gl::interface::element;
 use g31_compiler::graphics::{TEXTURE_SIZE, blocks::Scalar};
 use std::ffi::c_void;
 
@@ -46,8 +47,10 @@ impl Places {
         let uniforms = program.public_uniforms().iter();
         let uniforms = uniforms.map(|u| (u.location, u.array_len));
         let samplers = (0..program.sampler_count()).map(|i| (program.sampler_place(i).location, 1));
+        let images = crate::gl::interface::images(program).iter();
+        let images = images.map(|image| (image.location.filter(|_| image.used), 1));
         let mut own = Vec::new();
-        for (index, (location, count)) in uniforms.chain(samplers).enumerate() {
+        for (index, (location, count)) in uniforms.chain(samplers).chain(images).enumerate() {
             let Some(first) = location.map(usize::from) else {
                 continue;
             };
@@ -90,12 +93,6 @@ impl Link {
             _ => own,
         }
     }
-}
-
-/// Name of an array, and the number of the element.
-fn element(name: &str) -> Option<(&str, usize)> {
-    let (array, number) = name.strip_suffix(']')?.rsplit_once('[')?;
-    Some((array, number.parse().ok()?))
 }
 
 impl Executable {

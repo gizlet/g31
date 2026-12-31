@@ -71,7 +71,7 @@ pub(super) const RGB32F: u32 = 0x8815;
 pub(super) const RGBA32F: u32 = 0x8814;
 pub(super) const RGB10_A2: u32 = 0x8059;
 pub(super) const R11F_G11F_B10F: u32 = 0x8c3a;
-const RGB9_E5: u32 = 0x8c3d;
+pub(super) const RGB9_E5: u32 = 0x8c3d;
 pub(super) const R8_SNORM: u32 = 0x8f94;
 pub(super) const RG8_SNORM: u32 = 0x8f95;
 pub(super) const RGB8_SNORM: u32 = 0x8f96;
@@ -928,7 +928,7 @@ impl Sample {
                 if levels.len() > 1
                     && !p.buffer.is_afbc()
                     && p.samples == 0
-                    && gpu_mip_tex_format(level.internal).is_some()
+                    && plane_format(level.internal).is_some()
                     && levels.iter().all(|l| {
                         matches!(
                             &l.source,
@@ -940,7 +940,8 @@ impl Sample {
                         )
                     }) =>
             {
-                let (tex_fmt, _, is_srgb) = gpu_mip_tex_format(level.internal).unwrap();
+                let format = plane_format(level.internal).unwrap();
+                let (tex_fmt, is_srgb) = format.texture();
                 let mut mips = [g31_linux::LinearMip::default(); 15];
                 for (dst, l) in mips.iter_mut().zip(levels) {
                     let Source::Rendered(lp) = &l.source else {
@@ -1232,7 +1233,7 @@ impl Texture {
         let Some(base) = self.at(first) else {
             return false;
         };
-        if gpu_mip_tex_format(base.internal).is_none() {
+        if plane_format(base.internal).is_none() {
             return false;
         }
         let Source::Rendered(p0) = &base.source else {
@@ -1514,8 +1515,13 @@ pub(super) fn local_target(slot: &Slot, level: i32) -> bool {
         .at(level as usize)
         .is_some_and(|image| matches!(image.source, Source::Owned(_) | Source::Rendered(_)))
 }
-pub(super) fn backing(slot: &Slot, level: i32) -> Option<g31_linux::Buffer> {
-    lock(slot).at(level as usize)?.source.buffer().cloned()
+/// The plane of a level that passes or shaders have written.
+pub(super) fn plane(slot: &Slot, level: i32) -> Option<Plane> {
+    match &lock(slot).at(level as usize)?.source {
+        Source::Rendered(plane) => Some(plane.clone()),
+        Source::External(image) => Plane::imported(image).ok(),
+        Source::Owned(_) | Source::Blocks(_) => None,
+    }
 }
 pub(super) fn has_gpu_storage(slot: &Slot) -> bool {
     let t = lock(slot);
@@ -1711,13 +1717,19 @@ pub(super) fn blit_sample(
     Some(Sample::from_inner(inner))
 }
 
+/// Whether planes have the texels of a format as the program has uploaded them,
+/// and only a copy of their bits can move them.
+fn in_raw_plane(internal: u32) -> bool {
+    raw_target(internal).is_some() || internal == RGB9_E5
+}
+
 /// Whether a new plane for a level may be compressed. Image units access
 /// integers in place, and sRGB planes stay linear.
 fn allow_tiled(internal: u32) -> bool {
     !matches!(
         internal,
         SRGB8 | SRGB8_ALPHA8 | R8 | RG8 | RGB10_A2 | RG16F | RGBA16F
-    ) && raw_target(internal).is_none()
+    ) && !in_raw_plane(internal)
 }
 #[test]
 fn integer_and_srgb_levels_never_move_to_a_compressed_plane() {
@@ -3471,42 +3483,38 @@ fn cached_mip_source_view(
     Ok(view)
 }
 
+/// Formats that a draw for each level can shrink.
 fn gpu_mip_tex_format(
     internal: u32,
 ) -> Option<(g31_linux::TextureFormat, g31_linux::TargetFormat, bool)> {
-    match internal {
-        R8 => Some((
-            g31_linux::TextureFormat::R8Unorm,
-            g31_linux::TargetFormat::R8,
-            false,
-        )),
-        RG8 => Some((
-            g31_linux::TextureFormat::Rg8Unorm,
-            g31_linux::TargetFormat::Rg8,
-            false,
-        )),
-        RGB565 => Some((
-            g31_linux::TextureFormat::Rgb565,
-            g31_linux::TargetFormat::Rgb565,
-            false,
-        )),
-        RGB | RGB8 | RGBA | RGBA8 | ALPHA | LUMINANCE | LUMINANCE_ALPHA => Some((
-            g31_linux::TextureFormat::Rgba8,
-            g31_linux::TargetFormat::Rgba8,
-            false,
-        )),
-        SRGB8_ALPHA8 => Some((
-            g31_linux::TextureFormat::Rgba8,
-            g31_linux::TargetFormat::Srgb8Alpha8,
-            true,
-        )),
-        RGB10_A2 => Some((
-            g31_linux::TextureFormat::Rgb10A2Unorm,
-            g31_linux::TargetFormat::Rgb10A2,
-            false,
-        )),
-        _ => None,
-    }
+    let known = matches!(
+        internal,
+        R8 | RG8
+            | RGB565
+            | RGB
+            | RGB8
+            | RGBA
+            | RGBA8
+            | ALPHA
+            | LUMINANCE
+            | LUMINANCE_ALPHA
+            | SRGB8_ALPHA8
+            | RGB10_A2
+    );
+    known.then(|| {
+        let target = super::framebuffer::target_format_for_gl(internal);
+        let (texture, srgb) = target.texture();
+        (texture, target, srgb)
+    })
+}
+
+/// How levels of a format are in memory that passes and shaders write, if draws
+/// can read several of them there together.
+fn plane_format(internal: u32) -> Option<g31_linux::TargetFormat> {
+    let known = gpu_mip_tex_format(internal).is_some()
+        || raw_target(internal).is_some()
+        || matches!(internal, RG16F | RGBA16F);
+    known.then(|| super::framebuffer::target_format_for_gl(internal))
 }
 
 fn mip_pyramid_layout(
@@ -3668,7 +3676,6 @@ fn generate_mips_gpu(
                 if super::vertex::handoff::can_publish_compute(c, device, &src_base) {
                     super::vertex::handoff::push_compute_write(
                         c,
-                        device,
                         fence,
                         &src_base,
                         writer,
@@ -3828,7 +3835,6 @@ fn generate_mips_gpu(
         if super::vertex::handoff::can_publish_compute(c, device, publish_plane) {
             super::vertex::handoff::push_compute_write(
                 c,
-                device,
                 fence,
                 publish_plane,
                 writer,

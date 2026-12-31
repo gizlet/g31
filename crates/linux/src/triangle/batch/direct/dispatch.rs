@@ -99,17 +99,20 @@ impl Device {
     }
 
     /// Run dispatches one after the other. Their shaders may change all of
-    /// `buffers`. The caller can hold images that they sample for writing.
+    /// `changed`, and read all of `read` besides their textures. The caller has
+    /// submitted all its own passes that write any of these images, and can have
+    /// their leases.
     pub fn dispatch(
         &self,
         dispatches: &[Dispatch<'_>],
-        buffers: &[&Buffer],
+        changed: &[&Buffer],
+        read: &[&Buffer],
         owned: &[crate::ImageWrite],
         waits: &[&Fence],
     ) -> io::Result<Fence> {
         if dispatches.is_empty()
             || dispatches.len() > MAX_DISPATCHES
-            || buffers.iter().any(|b| b.file_id() != self.id())
+            || changed.iter().chain(read).any(|b| b.file_id() != self.id())
         {
             return Err(invalid("dispatches that nobody can run"));
         }
@@ -195,13 +198,17 @@ impl Device {
         kept.extend(dispatches.iter().map(|d| d.code));
         // The next dispatch may change the same buffers while this one runs.
         // The kernel orders the two, and a lease would refuse the next.
-        for &buffer in buffers {
+        for &buffer in changed {
             buffer.invalidate_crc();
             kept.push(buffer);
         }
         let images = image_buffers(dispatches.iter().filter_map(|d| d.image));
-        let images: Vec<&Buffer> = images.iter().collect();
-        let finish = self.submit_compute_batch_fast(first, &kept, &[], &images, owned, waits)?;
+        let images: Vec<&Buffer> = images.iter().chain(read.iter().copied()).collect();
+        let readers = crate::submit::Readers {
+            images: &images,
+            beside_others: true,
+        };
+        let finish = self.submit_compute_batch_fast(first, &kept, &[], readers, owned, waits)?;
         if let Some(pool) = pool {
             pool.retire_data_buffer(memory, &finish);
         }

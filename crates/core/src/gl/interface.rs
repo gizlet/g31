@@ -2,7 +2,7 @@
 //! dense attribute indices used in the GPU descriptor table.
 use super::{Locations, MAX_ATTRIBS, MAX_INPUTS, VERTEX_NUMBER, objects::*};
 use g31_compiler::graphics::{
-    NO_ATTRIBUTE, Program, VERTEX_ID,
+    Image, ImageShape, NO_ATTRIBUTE, Program, SamplerKind, VERTEX_ID,
     blocks::{Scalar, Shape},
 };
 use std::{borrow::Cow, collections::HashMap};
@@ -172,60 +172,122 @@ pub(super) fn attributes(p: &Program) -> impl Iterator<Item = Variable<'_>> {
     attrs.into_iter().flatten()
 }
 
-pub(super) fn uniforms(p: &Program) -> impl Iterator<Item = Variable<'_>> {
-    p.public_uniforms()
-        .iter()
-        .enumerate()
-        .map(|(index, u)| Variable {
-            // The name of an array is that of its first element.
-            name: if u.array_len > 1 {
-                Cow::from(format!("{}[0]", u.name))
-            } else {
-                Cow::from(&u.name)
-            },
-            ty: numeric_type(u.scalar, u.components, u.columns),
-            index,
-        })
-        .chain((0..p.sampler_count()).filter_map(|i| {
-            p.sampler_at(i).map(|name| Variable {
-                name: Cow::from(name),
-                ty: p.buffer_sampler_type().unwrap_or_else(|| {
-                    use g31_compiler::graphics::SamplerKind;
-                    // The types for textures of floats and of integers with and
-                    // without a sign.
-                    let types = match p.sampler_kind(i) {
-                        SamplerKind::Tex2D => [0x8b5e, 0x8dca, 0x8dd2],
-                        SamplerKind::Tex3D => [0x8b5f, 0x8dcb, 0x8dd3],
-                        SamplerKind::Cube => [0x8b60, 0x8dcc, 0x8dd4],
-                        SamplerKind::Tex2DShadow => [0x8b62; 3],
-                        SamplerKind::Tex2DArray => [0x8dc1, 0x8dcf, 0x8dd7],
-                        SamplerKind::Tex2DArrayShadow => [0x8dc4; 3],
-                        SamplerKind::CubeShadow => [0x8dc5; 3],
-                        SamplerKind::Tex2DMS => [0x9108, 0x9109, 0x910a],
-                        SamplerKind::Buffer => [0x8dc2, 0x8dd0, 0x8dd8],
-                    };
-                    types[p.sampler_texels(i) as usize]
-                }),
-                index: p.public_uniforms().len() + i,
-            })
-        }))
+/// The type for textures of floats and of integers with and without a sign.
+fn sampler_type(p: &Program, i: usize) -> u32 {
+    if let Some(ty) = p.buffer_sampler_type() {
+        return ty;
+    }
+    let types = match p.sampler_kind(i) {
+        SamplerKind::Tex2D => [0x8b5e, 0x8dca, 0x8dd2],
+        SamplerKind::Tex3D => [0x8b5f, 0x8dcb, 0x8dd3],
+        SamplerKind::Cube => [0x8b60, 0x8dcc, 0x8dd4],
+        SamplerKind::Tex2DShadow => [0x8b62; 3],
+        SamplerKind::Tex2DArray => [0x8dc1, 0x8dcf, 0x8dd7],
+        SamplerKind::Tex2DArrayShadow => [0x8dc4; 3],
+        SamplerKind::CubeShadow => [0x8dc5; 3],
+        SamplerKind::Tex2DMS => [0x9108, 0x9109, 0x910a],
+        SamplerKind::Buffer => [0x8dc2, 0x8dd0, 0x8dd8],
+    };
+    types[p.sampler_texels(i) as usize]
+}
+fn image_type(image: &Image) -> u32 {
+    let first = match image.shape {
+        ImageShape::Flat => 0x904d,
+        ImageShape::Volume => 0x904e,
+        ImageShape::Cube => 0x9050,
+        ImageShape::Array => 0x9053,
+    };
+    // Those of floats, of integers with a sign and of others are 11 apart.
+    first + 11 * image.format.class as u32
 }
 
-/// The location of a uniform with exactly this name, or of the first element
-/// of an array with this name.
+/// A sampler or an image. The driver has a number for each element of an array,
+/// in one row with the other uniforms.
+struct Opaque<'a> {
+    name: &'a str,
+    ty: u32,
+    number: usize,
+}
+fn opaques(p: &Program) -> impl Iterator<Item = Opaque<'_>> {
+    let first = p.public_uniforms().len();
+    let samplers = (0..p.sampler_count()).filter_map(move |i| {
+        Some(Opaque {
+            name: p.sampler_at(i)?,
+            ty: sampler_type(p, i),
+            number: first + i,
+        })
+    });
+    let first = first + p.sampler_count();
+    let images = images(p).iter().enumerate();
+    samplers.chain(
+        images
+            .filter(|(_, image)| image.used)
+            .map(move |(i, image)| Opaque {
+                name: &image.name,
+                ty: image_type(image),
+                number: first + i,
+            }),
+    )
+}
+
+/// The images of a compute shader.
+pub(super) fn images(p: &Program) -> &[Image] {
+    p.kernel().map_or(&[], |kernel| &kernel.images)
+}
+
+/// Name of an array, and the number of the element.
+pub(super) fn element(name: &str) -> Option<(&str, usize)> {
+    let (array, number) = name.strip_suffix(']')?.rsplit_once('[')?;
+    Some((array, number.parse().ok()?))
+}
+
+/// All uniforms outside of blocks, as a program sees them. An array is one of
+/// them, with the name and the number of its first element.
+pub(super) fn uniforms(p: &Program) -> impl Iterator<Item = Variable<'_>> {
+    let numbers = p.public_uniforms().iter().enumerate();
+    let numbers = numbers.map(|(index, u)| Variable {
+        name: if u.array_len > 1 {
+            Cow::from(format!("{}[0]", u.name))
+        } else {
+            Cow::from(&u.name)
+        },
+        ty: numeric_type(u.scalar, u.components, u.columns),
+        index,
+    });
+    let first = |o: &Opaque<'_>| element(o.name).is_none_or(|(_, number)| number == 0);
+    numbers.chain(opaques(p).filter(first).map(|o| Variable {
+        name: Cow::from(o.name),
+        ty: o.ty,
+        index: o.number,
+    }))
+}
+
+/// The number of a uniform with exactly this name, or of the first element of an
+/// array with this name.
 pub(super) fn find_uniform(p: &Program, name: &[u8]) -> Option<i32> {
     let same = |v: &Variable<'_>| {
         let own = v.name.as_bytes();
         own == name || own.strip_suffix(b"[0]") == Some(name)
     };
-    uniforms(p).find(same).map(|v| v.index as i32)
+    let element = || opaques(p).find(|o| o.name.as_bytes() == name);
+    let found = uniforms(p).find(same).map(|v| v.index);
+    let found = found.or_else(|| element().map(|o| o.number));
+    found.map(|number| number as i32)
 }
 
 /// Number of elements of a variable outside of all blocks.
 pub(super) fn array_size(link: &Link, var: &Variable<'_>) -> i32 {
-    let program = link.binary().ok();
-    let uniform = program.and_then(|p| p.public_uniforms().get(var.index));
-    uniform.map_or(1, |u| i32::from(u.array_len))
+    let Ok(program) = link.binary() else {
+        return 1;
+    };
+    if let Some(uniform) = program.public_uniforms().get(var.index) {
+        return uniform.array_len.into();
+    }
+    let Some((array, _)) = element(&var.name) else {
+        return 1;
+    };
+    let own = |o: &Opaque<'_>| element(o.name).is_some_and(|(name, _)| name == array);
+    opaques(program).filter(own).count() as i32
 }
 
 pub(super) fn max_name<'a>(vars: impl Iterator<Item = Variable<'a>>) -> i32 {
@@ -256,8 +318,8 @@ pub(super) fn block_type(shape: g31_compiler::graphics::blocks::Shape) -> u32 {
     }
 }
 
-/// The public active index space also contains named block members.
-/// Default-block locations above and compute locations may be sparse.
+/// The public active index space also contains named block members, behind all
+/// others. Default-block locations above and compute locations may be sparse.
 pub(super) fn linked_uniforms(link: &Link) -> impl Iterator<Item = Variable<'_>> {
     let first = link.member_base();
     let members = link
@@ -286,17 +348,13 @@ pub(super) fn linked_uniforms(link: &Link) -> impl Iterator<Item = Variable<'_>>
         )
 }
 
+/// The active index of the first member of a block.
+pub(super) fn first_member(link: &Link) -> usize {
+    link.binary().map_or(0, |p| uniforms(p).count())
+}
+
 pub(super) fn uniform_at(link: &Link, index: u32) -> Result<Variable<'_>> {
-    let index = index as usize;
-    if let Some(member) = link.member(index) {
-        return Ok(Variable {
-            name: Cow::from(&member.name),
-            ty: block_type(member.shape),
-            index,
-        });
-    }
-    if link.binary().is_ok() && index >= link.member_base() {
-        return Err(INVALID_VALUE);
-    }
-    linked_uniforms(link).nth(index).ok_or(INVALID_VALUE)
+    linked_uniforms(link)
+        .nth(index as usize)
+        .ok_or(INVALID_VALUE)
 }

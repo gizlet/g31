@@ -31,6 +31,8 @@ pub(in crate::glsl::graphics) struct Compute<'a> {
     /// Bytes that the threads of a workgroup share.
     pub shared_bytes: u32,
     shared: Vec<Shared<'a>>,
+    pub(super) images: Vec<images::Image>,
+    pub(super) declared_images: Vec<images::Images<'a>>,
 }
 
 /// A variable that they share.
@@ -94,18 +96,28 @@ struct Lane {
     scalar: blocks::Scalar,
 }
 
-fn atomic(name: &str) -> Option<Operation> {
+/// What stands behind `atomic` in the name of a function.
+pub(super) fn operation(name: &str) -> Option<Operation> {
     Some(match name {
-        "atomicAdd" => Operation::Add,
-        "atomicMin" => Operation::Min,
-        "atomicMax" => Operation::Max,
-        "atomicAnd" => Operation::And,
-        "atomicOr" => Operation::Or,
-        "atomicXor" => Operation::Xor,
-        "atomicExchange" => Operation::Exchange,
-        "atomicCompSwap" => Operation::CompSwap,
+        "Add" => Operation::Add,
+        "Min" => Operation::Min,
+        "Max" => Operation::Max,
+        "And" => Operation::And,
+        "Or" => Operation::Or,
+        "Xor" => Operation::Xor,
+        "Exchange" => Operation::Exchange,
+        "CompSwap" => Operation::CompSwap,
         _ => return None,
     })
+}
+
+/// The same for numbers that can be negative.
+pub(super) fn with_sign(operation: Operation) -> Operation {
+    match operation {
+        Operation::Min => Operation::SignedMin,
+        Operation::Max => Operation::SignedMax,
+        other => other,
+    }
 }
 
 impl<'a> Reader<'a> {
@@ -807,7 +819,7 @@ impl<'a> Reader<'a> {
             self.act(deed, (Memory::Global, 0), address, &[], nothing, line)?;
             return Ok(Some(Value::floats(0, 1)));
         }
-        let Some(mut operation) = atomic(name.text) else {
+        let Some(mut operation) = name.text.strip_prefix("atomic").and_then(operation) else {
             return Ok(None);
         };
         self.p.take()?;
@@ -838,11 +850,7 @@ impl<'a> Reader<'a> {
             operands.swap(0, 1);
         }
         if ty.class == Class::Sint {
-            operation = match operation {
-                Operation::Min => Operation::SignedMin,
-                Operation::Max => Operation::SignedMax,
-                other => other,
-            };
+            operation = with_sign(operation);
         }
         let address = self.address(&reference, 0, 4, line)?;
         let deed = Deed::Change(operation);
@@ -867,4 +875,22 @@ fn runs(vector: &[Lane], same: impl Fn(usize, usize) -> bool) -> Vec<&[Lane]> {
         }
     }
     out
+}
+
+/// Limits that only shaders since GLSL ES 3.10 can name.
+pub(super) fn limit(name: &str) -> Option<&'static [i32]> {
+    const LOCAL: [i32; 3] = {
+        let [x, y, z] = MAX_LOCAL;
+        [x as i32, y as i32, z as i32]
+    };
+    Some(match name {
+        "gl_MaxComputeWorkGroupCount" => &[65535; 3],
+        "gl_MaxComputeWorkGroupSize" => &LOCAL,
+        "gl_MaxComputeUniformComponents" => &[4096],
+        "gl_MaxComputeTextureImageUnits" => &[16],
+        "gl_MaxImageUnits" | "gl_MaxComputeImageUniforms" | "gl_MaxCombinedImageUniforms" => &[8],
+        "gl_MaxVertexImageUniforms" | "gl_MaxFragmentImageUniforms" => &[0],
+        "gl_MaxCombinedShaderOutputResources" => &[32],
+        _ => return None,
+    })
 }

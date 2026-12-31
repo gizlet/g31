@@ -56,16 +56,30 @@ pub(super) enum Keep {
     /// Packed depth and stencil. Passes move them as four plain bytes.
     Depth,
 }
-/// Fill a plane with what another one of the same raw format and size has.
-pub(in crate::gl) fn copy_raw(device: &Device, from: &Plane, to: &Plane) -> Result<()> {
-    let color = MrtColor {
-        target: attachment(to),
-        offset: to.offset.into(),
-        opaque: false,
-        format: to.target_format(),
-        load: ColorLoad::FromAt(attachment(from), from.offset),
-    };
-    wait(device.render_pass_streamed_mrt(&[Some(color)], &[], None, false, 0, &[]))
+/// Fill a plane with the texels of another one of the same format and size, as
+/// they are. Both have them in rows.
+pub(in crate::gl) fn copy_bits(device: &Device, from: &Plane, to: &Plane) -> Result<()> {
+    const MOST: u32 = 16384;
+    let [width, height] = to.size;
+    let words = (width * to.bpp() as u32).div_ceil(4);
+    for first in (0..words).step_by(MOST as usize) {
+        let part = |plane: &Plane| u64::from(plane.offset + 4 * first);
+        let size = [(words - first).min(MOST), height];
+        let source = g31_linux::ImageStoreSource {
+            buffer: &from.buffer,
+            offset: part(from),
+            size,
+            stride: from.stride,
+        };
+        let target = g31_linux::ImageStoreSource {
+            buffer: &to.buffer,
+            offset: part(to),
+            size,
+            stride: to.stride,
+        };
+        wait(device.copy_image_words(source, target, &[]))?;
+    }
+    Ok(())
 }
 /// The format that moves texels of this size without a look at them.
 fn bits_of(bytes: usize) -> Option<RawFormat> {
@@ -401,7 +415,7 @@ impl Copy {
             let b = attachment(&temp);
             let offset = u64::from(src.offset);
             if raw_of_fourcc(src.format).is_some() {
-                copy_raw(device, &src, &temp)?;
+                copy_bits(device, &src, &temp)?;
             } else {
                 wait(if reduce {
                     device.resolve_msaa4(a, offset, b, 0, &[])

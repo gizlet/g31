@@ -833,6 +833,20 @@ impl TargetFormat {
             normalized,
         })
     }
+    /// How a texture reads the same texels, and whether it decodes sRGB.
+    pub const fn texture(self) -> (Pixel, bool) {
+        let format = match self {
+            Self::Rgba8 | Self::Srgb8Alpha8 => Pixel::Rgba8,
+            Self::R8 => Pixel::R8Unorm,
+            Self::Rg8 => Pixel::Rg8Unorm,
+            Self::Rgb565 => Pixel::Rgb565,
+            Self::Rgb10A2 => Pixel::Rgb10A2Unorm,
+            Self::Rg16Float => Pixel::Rg16Float,
+            Self::Rgba16Float => Pixel::Rgba16Float,
+            Self::Raw(format) => format.texture(),
+        };
+        (format, matches!(self, Self::Srgb8Alpha8))
+    }
     /// What the registers hold that become a color.
     pub const fn class(self) -> Class {
         match self.raw() {

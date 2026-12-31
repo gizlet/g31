@@ -70,7 +70,7 @@
     X(glActiveShaderProgram, ACTIVESHADERPROGRAM) X(glBindProgramPipeline, BINDPROGRAMPIPELINE) \
     X(glCreateShaderProgramv, CREATESHADERPROGRAMV) X(glDeleteProgram, DELETEPROGRAM) \
     X(glDeleteProgramPipelines, DELETEPROGRAMPIPELINES) X(glGenProgramPipelines, GENPROGRAMPIPELINES) \
-    X(glGetIntegeri_v, GETINTEGERI_V) X(glReadBuffer, READBUFFER) \
+    X(glGetIntegeri_v, GETINTEGERI_V) X(glGetBooleani_v, GETBOOLEANI_V) X(glGetUniformiv, GETUNIFORMIV) X(glUniform3i, UNIFORM3I) X(glReadBuffer, READBUFFER) \
     X(glGetProgramInfoLog, GETPROGRAMINFOLOG) X(glGetProgramPipelineiv, GETPROGRAMPIPELINEIV) \
     X(glIsProgram, ISPROGRAM) X(glIsProgramPipeline, ISPROGRAMPIPELINE) X(glProgramUniform1f, PROGRAMUNIFORM1F) \
     X(glUseProgramStages, USEPROGRAMSTAGES) X(glValidateProgramPipeline, VALIDATEPROGRAMPIPELINE) \
@@ -7619,6 +7619,10 @@ static void drawn_in_parts(int arg) {
 #include "floats_gl.h"
 #include "signed_gl.h"
 
+// ------------------------------------------------ images in compute shaders
+
+#include "images_gl.h"
+
 // ---------------------------------------------------------------------- main
 
 static void start(void) {
@@ -7813,6 +7817,7 @@ int main(int argc, char **argv) {
     add_integers();
     add_floats();
     add_signed();
+    add_images();
     add(facing, 0, "sides");
     add(facing, 1, "sides-clockwise");
     add(facing, 2, "sides-point");

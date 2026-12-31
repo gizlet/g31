@@ -6832,11 +6832,12 @@ fn hide_last(uniforms: &mut [Uniform], lists: &mut [&mut Vec<usize>]) {
     uniforms.sort_by_key(|u| super::is_hidden(&u.name));
 }
 
-fn check_locations(uniforms: &[Uniform], samplers: &[SamplerPlace]) -> Result<()> {
+/// `single` are those of samplers and images, which are listed one by one.
+fn check_locations(uniforms: &[Uniform], single: impl Iterator<Item = Option<u16>>) -> Result<()> {
     let uniforms = uniforms.iter();
     let mut taken: Vec<_> = uniforms
         .filter_map(|u| Some((u.location?, u.array_len)))
-        .chain(samplers.iter().filter_map(|s| Some((s.location?, 1))))
+        .chain(single.filter_map(|location| Some((location?, 1))))
         .collect();
     taken.sort_unstable();
     if taken.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
@@ -7223,7 +7224,8 @@ pub(super) fn link_general(
     });
     let form_plan = form_plan.transpose()?;
 
-    check_locations(&uniforms, &sampler_places)?;
+    let places = sampler_places.iter().map(|sampler| sampler.location);
+    check_locations(&uniforms, places)?;
     let lists = &mut [&mut ubuf_vertex_uniforms, &mut ubuf_fragment_uniforms];
     hide_last(&mut uniforms, lists);
 

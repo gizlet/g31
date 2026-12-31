@@ -1,9 +1,6 @@
 # Checks that this driver is known to fail, for the -k option. What is missing
 # or wrong is described in README.md. Remove a name once its check passes.
 
-# glcheck
-intimage-atomic
-
 # vkcheck
 owndepth-d16
 owndepth-d24s8

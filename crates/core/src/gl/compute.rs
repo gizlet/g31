@@ -448,16 +448,18 @@ fn check(c: &mut Binding) -> Result<()> {
     if c.client != Client::Es || c.legacy.in_begin() {
         return Err(INVALID_OPERATION);
     }
-    // A dispatch no longer follows a full drain of detached passes. Still
-    // honor every imported server wait before any compute job is queued,
-    // and keep earlier passes ahead of it on the kernel queues.
+    // Honor every imported server wait before any compute job is queued, and
+    // keep earlier passes ahead of it on the kernel queues.
     vertex::drain_server_waits(c)?;
     vertex::handoff::queue_before_dispatch(c)
 }
 impl Installed {
     fn dispatch(&self, c: &mut Binding, request: Dispatch) -> Result<()> {
         let bin = match self {
-            Self::Special(program) => return program.dispatch(c, request),
+            Self::Special(program) => {
+                vertex::handoff::pace_dispatches(c)?;
+                return program.dispatch(c, request);
+            }
             Self::Linked(bin) => bin,
         };
         let groups = match request {
@@ -470,12 +472,13 @@ impl Installed {
         if groups.contains(&0) {
             return Ok(());
         }
-        if bin.reads_textures() {
-            super::framebuffer::finish_draws(c)?;
-            vertex::handoff::queue_before_dispatch(c)?;
+        if bin.reads_textures() || bin.images().iter().any(|image| image.used) {
+            vertex::finish_draws(c)?;
         }
+        // Textures move to other memory if the shader changes them.
+        let images = vertex::find_images(c, bin.images())?;
         let state = c.record_dispatch(bin)?;
-        vertex::dispatch_kernel(c, &state, groups)
+        vertex::dispatch_kernel(c, &state, groups, &images)
     }
 }
 extern "C" fn dispatch(x: u32, y: u32, z: u32) {

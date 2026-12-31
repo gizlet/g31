@@ -349,7 +349,10 @@ impl Device {
             job.gpu_va(),
             &[&job, &code],
             &writers,
-            &readers,
+            crate::submit::Readers {
+                images: &readers,
+                beside_others: false,
+            },
             owned_writes,
             deps,
         )?;
