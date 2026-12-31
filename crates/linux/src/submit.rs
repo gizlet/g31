@@ -2685,12 +2685,12 @@ impl Device {
     /// skips `begin_image_write` for any BO already held in `owned_writes`,
     /// chains `image_read_after(inputs)` for distinct read-only sources, and
     /// submits everything in a single JS1 ioctl without touching `SlotGate`.
+    /// `kept` has what the jobs use besides: the jobs, their code, vertices.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn submit_compute_batch_fast(
         &self,
         jc: u64,
-        job: &Buffer,
-        code: &Buffer,
+        kept: &[&Buffer],
         writers: &[&Buffer],
         readers: &[&Buffer],
         owned_writes: &[crate::ImageWrite],
@@ -2725,19 +2725,14 @@ impl Device {
             }
         }
 
-        let mut buffers = take_buffer_vec(2 + writers.len() + readers.len());
+        let mut buffers = take_buffer_vec(kept.len() + writers.len() + readers.len());
         let mut push_unique = |bo: &Buffer| {
             if !buffers.iter().any(|b| b.handle() == bo.handle()) {
                 buffers.push(bo.clone());
             }
         };
-        push_unique(job);
-        push_unique(code);
-        for &w in writers {
-            push_unique(w);
-        }
-        for &r in readers {
-            push_unique(r);
+        for &buffer in kept.iter().chain(writers).chain(readers) {
+            push_unique(buffer);
         }
         buffers.sort_unstable_by_key(Buffer::handle);
         let bo_count = buffers.len();

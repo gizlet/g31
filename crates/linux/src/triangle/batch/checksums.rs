@@ -198,7 +198,7 @@ mod tests {
                 // Any number does as the handle of the new fence.
                 d.0.syncobj_pool.lock().unwrap().push(9);
                 let (jc, dst, src) = (job.gpu_va(), [&color], [&source]);
-                d.submit_compute_batch_fast(jc, &job, &code, &dst, &src, &leases, &[])
+                d.submit_compute_batch_fast(jc, &[&job, &code], &dst, &src, &leases, &[])
                     .is_err()
             }),
             ("clear", &|| {

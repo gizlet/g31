@@ -2518,7 +2518,7 @@ impl GeneralMesh {
             && p.needs_sampled_image()
             && p.sampler_count() == 1
             && p.sampler_kind(0) == g31_compiler::graphics::SamplerKind::Tex2D
-            && p.feedback().is_none()
+            && p.draws_apart()
             && !p.dual_source()
             && !p.writes_depth()
             && !p.reads_tile()

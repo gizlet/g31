@@ -6,9 +6,11 @@
 use crate::{JobType, double, word};
 
 /// Bytes of a vertex job and the tiler job behind it.
-pub const JOB_PAIR_BYTES: usize = 192 + 256;
+pub const JOB_PAIR_BYTES: usize = VERTEX_JOB_BYTES + 256;
 /// Bytes of a job that shades vertices when the tiler asks for them.
 pub const INDEXED_JOB_BYTES: usize = 384;
+pub const VERTEX_JOB_BYTES: usize = 192;
+pub const STATE_BYTES: usize = 64;
 /// Where a job has the address of the next one.
 pub const NEXT: usize = 24;
 const DRAW_BYTES: usize = 128;
@@ -113,6 +115,51 @@ fn header(out: &mut [u8], kind: JobType, index: u32, dependencies: u32) {
     word(out, 20, dependencies);
 }
 
+/// A vertex shader whose results do not go to the tiler.
+#[derive(Clone, Copy, Debug)]
+pub struct VertexState {
+    pub code: u64,
+    /// Samplers, and textures in the upper half.
+    pub textures: u32,
+    pub attributes: u8,
+    pub outputs: u16,
+    /// Pairs of constants.
+    pub push_pairs: u32,
+    /// The shader has 64 registers instead of 32.
+    pub wide_registers: bool,
+}
+
+/// The descriptor that `Stage::renderer` points to.
+pub fn vertex_state(state: VertexState) -> [u8; STATE_BYTES] {
+    /// The hardware loads the numbers of the vertex and the instance.
+    const NUMBERS: u32 = 3 << 13;
+    let mut out = [0; STATE_BYTES];
+    double(&mut out, 0, state.code);
+    word(&mut out, 8, state.textures);
+    let counts = u32::from(state.outputs) << 16 | u32::from(state.attributes);
+    word(&mut out, 12, counts);
+    word(&mut out, 16, if state.wide_registers { 0 } else { 2 << 12 });
+    word(&mut out, 48, NUMBERS | state.push_pairs << 15);
+    out
+}
+
+/// A vertex job for all vertices. The address of the next one stays zero.
+pub fn vertex_job(
+    out: &mut [u8; VERTEX_JOB_BYTES],
+    index: u32,
+    invocation: Invocation,
+    vertices: u32,
+    stage: &Stage,
+) {
+    out.fill(0);
+    header(out, JobType::Vertex, index, 0);
+    word(out, 32, invocation.0[0]);
+    word(out, 36, invocation.0[1]);
+    let split = if vertices >= 64 { 6 } else { 5 };
+    word(out, 40, split << 26);
+    stage.encode(&mut out[64..64 + DRAW_BYTES]);
+}
+
 /// Both stages of a draw. `next` stays zero, for the end of the chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Draw {
@@ -145,21 +192,18 @@ impl Draw {
     /// A vertex job for all vertices, then the tiler job. `gpu` is where the
     /// first one will be.
     pub fn pair(&self, out: &mut [u8; JOB_PAIR_BYTES], chain: &mut Chain, gpu: u64) {
-        out.fill(0);
         let [vertex, tiler, before] = chain.pair();
-        let (first, second) = out.split_at_mut(192);
-        header(first, JobType::Vertex, vertex, 0);
-        double(first, NEXT, gpu + 192);
-        let split = if self.vertices >= 64 { 6 } else { 5 };
-        word(first, 40, split << 26);
-        self.vertex.encode(&mut first[64..64 + DRAW_BYTES]);
+        let Some((first, second)) = out.split_first_chunk_mut::<VERTEX_JOB_BYTES>() else {
+            return;
+        };
+        vertex_job(first, vertex, self.invocation, self.vertices, &self.vertex);
+        double(first, NEXT, gpu + VERTEX_JOB_BYTES as u64);
+        second.fill(0);
         header(second, JobType::Tiler, tiler, (before << 16) | vertex);
+        word(second, 32, self.invocation.0[0]);
+        word(second, 36, self.invocation.0[1]);
         self.primitive(&mut second[40..80], 0);
         self.fragment.encode(&mut second[128..128 + DRAW_BYTES]);
-        for job in [first, second] {
-            word(job, 32, self.invocation.0[0]);
-            word(job, 36, self.invocation.0[1]);
-        }
     }
 
     /// One job that computes the varyings of visible vertices only.
