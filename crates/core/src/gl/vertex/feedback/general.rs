@@ -1,8 +1,9 @@
 //! Transform feedback of general programs. The GPU reads the arrays where they
 //! are and writes what the program has for the buffers. Nothing goes through
 //! the CPU, and a draw is the same with and without feedback.
+use super::super::{finish_draws, handoff::jobs};
 use super::*;
-use g31_linux::Device;
+use g31_linux::{Device, Fence};
 
 impl Binding {
     /// What the vertices of a draw without geometry shader have for buffers.
@@ -51,8 +52,23 @@ impl Draw {
         let state = c.record_discard()?;
         let plan = c.plan_capture(mode, all, &state.program)?;
         if plan.vertices != 0 {
+            let images = match samples(&state.program) {
+                true => storage::sampled_images(&state),
+                false => Vec::new(),
+            };
+            if !images.is_empty() {
+                finish_draws(c)?;
+            }
+            let leases = jobs::lease(c, &[], &images)?;
+            let numbers = [first, count, instances];
             // SAFETY: the caller has made the same promise.
-            unsafe { capture_vertices(c, mode, [first, count, instances], &state, &plan)? };
+            match unsafe { capture_vertices(c, mode, numbers, &state, &plan, &leases) } {
+                Ok(fence) => leases.submitted(c, fence)?,
+                Err(code) => {
+                    leases.give_back();
+                    return Err(code);
+                }
+            }
             c.inputs.feedback.advance_geometry(plan.vertices)?;
         }
         c.inputs.queries.record(plan.generated, plan.written);
@@ -66,7 +82,8 @@ unsafe fn capture_vertices(
     [first, count, instances]: [usize; 3],
     state: &Recorded,
     plan: &Capture,
-) -> Result<()> {
+    leases: &jobs::Images,
+) -> Result<Fence> {
     // The buffers can have room for a part only.
     let count = if instances == 1 { plan.vertices } else { count };
     let program = &state.program;
@@ -100,8 +117,7 @@ unsafe fn capture_vertices(
         _ => INVALID_OPERATION,
     };
     let form = program.feedback().ok_or(INVALID_OPERATION)?;
-    let samples = form.stage().is_some_and(|stage| stage.samples);
-    let first = state.texture.as_ref().filter(|_| samples);
+    let first = state.texture.as_ref().filter(|_| samples(program));
     let image = first.map(|sample| {
         let (second, more) = (state.second_texture.as_deref(), &state.extra_textures);
         let others = crate::gl::texture::Others::Join;
@@ -118,12 +134,26 @@ unsafe fn capture_vertices(
         code: &code.map_err(failed)?,
     };
     let strides = form.strides();
+    let mut submitted = None;
     storage::capture(
         &mut c.inputs.storage,
         device,
         &plan.targets,
         strides,
         [plan.vertices, count * instances],
-        |targets, before| device.capture(&captured, targets, before),
-    )
+        |targets, before| {
+            let mut waits = leases.waits();
+            waits.extend(before);
+            let fence = device.capture(&captured, targets, leases.all(), &waits)?;
+            submitted = Some(fence.clone());
+            Ok(fence)
+        },
+    )?;
+    submitted.ok_or(INVALID_OPERATION)
+}
+
+/// Whether the vertices of a program need its textures for the buffers.
+fn samples(program: &Program) -> bool {
+    let stage = program.feedback().and_then(|form| form.stage());
+    stage.is_some_and(|stage| stage.samples)
 }

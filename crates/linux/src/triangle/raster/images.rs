@@ -2,7 +2,11 @@
 //! the descriptors, the table of all surfaces and the texels. Views with other
 //! samplers have descriptors of their own and share the table.
 use super::*;
-use g31_bifrost::texture::{HEAD_BYTES, Layered, Layers, SURFACE_BYTES};
+use g31_bifrost::{
+    raster::TargetFormat,
+    texture::{HEAD_BYTES, Layered, Layers, SURFACE_BYTES},
+};
+use std::sync::{Arc, atomic::AtomicUsize};
 
 /// How the texels of an upload are stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,7 +120,7 @@ impl Plan {
 impl TextureInfo {
     pub(super) fn images(self) -> Option<Images> {
         match self.source {
-            TextureSource::Images(_, images) => Some(images),
+            TextureSource::Images(_, images) | TextureSource::Rows(_, images) => Some(images),
             _ => None,
         }
     }
@@ -184,7 +188,112 @@ impl TextureInfo {
     }
 }
 
+/// Where the images of a texture are that passes and compute shaders write. Each
+/// of them has its texels in rows.
+pub struct ImagePlaces(Plan);
+
+impl ImagePlaces {
+    pub fn new(
+        size: [u32; 2],
+        layers: Layers,
+        levels: usize,
+        format: TargetFormat,
+    ) -> io::Result<Self> {
+        let texels = Texels::Rows(format.texture().0);
+        Plan::new(Images { layers, texels }, size, levels).map(Self)
+    }
+
+    /// A level of an image, or of a slice of a volume.
+    pub fn at(&self, image: usize, level: usize) -> LinearMip {
+        let (offset, row_pitch) = match self.0.images.layers {
+            Layers::Volume(_) => {
+                let (first, slice) = self.0.place(0, level);
+                (first + image as u32 * slice.bytes, slice.pitch)
+            }
+            _ => {
+                let (offset, level) = self.0.place(image, level);
+                (offset, level.pitch)
+            }
+        };
+        LinearMip { offset, row_pitch }
+    }
+}
+
 impl Device {
+    /// Memory for the images of a texture that passes and compute shaders write,
+    /// with zeros in all texels. `sample_images` makes views of it for draws.
+    pub fn allocate_images(
+        &self,
+        size: [u32; 2],
+        layers: Layers,
+        levels: usize,
+        format: TargetFormat,
+        budget: &Arc<AtomicUsize>,
+        limit: usize,
+    ) -> io::Result<(Buffer, ImagePlaces)> {
+        let places = ImagePlaces::new(size, layers, levels, format)?;
+        let bytes = places.0.bytes;
+        let charge = crate::TextureCharge::reserve(budget, limit, bytes, self.info().page_size)?;
+        let mut buffer = self.allocate(bytes, MemoryKind::Data)?;
+        buffer.set_target_format(format);
+        buffer.charge_texture(&charge, None)?;
+        let info = TextureInfo {
+            mapping: buffer.mapping(),
+            size,
+            levels: levels as u8,
+            clamped: true,
+            srgb: format.texture().1,
+            sampler: Sampler::NEAREST,
+            params: SamplerParams::default(),
+            source: TextureSource::Images(None, places.0.images),
+        };
+        buffer.write(HEAD_BYTES as u64, &info.table(&places.0)?)?;
+        Ok((buffer, places))
+    }
+
+    /// All images in memory from `allocate_images`, without a copy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_images(
+        &self,
+        source: &Buffer,
+        size: [u32; 2],
+        layers: Layers,
+        levels: usize,
+        format: TargetFormat,
+        sampler: Sampler,
+        params: SamplerParams,
+    ) -> io::Result<SampledImage> {
+        if source.file_id() != self.id() || !source.transfer_data() {
+            return Err(invalid("images in memory of somebody else"));
+        }
+        let (format, srgb) = format.texture();
+        upload::available(self.info(), format, srgb, sampler)?;
+        params
+            .validate()
+            .map_err(|_| invalid("invalid sampler parameters"))?;
+        let texels = Texels::Rows(format);
+        let buffer = self.allocate_unzeroed(TEXTURE_BYTES as u32)?;
+        let info = TextureInfo {
+            mapping: buffer.mapping(),
+            size,
+            levels: u8::try_from(levels).map_err(io::Error::other)?,
+            clamped: true,
+            srgb,
+            sampler,
+            params,
+            source: TextureSource::Rows(source.mapping(), Images { layers, texels }),
+        };
+        let head = info.descriptor_with_features(self.info().texture_features)?;
+        buffer.write(0, &head)?;
+        Ok(SampledImage {
+            second: None,
+            buffer,
+            source: Some(source.clone()),
+            info,
+            attachment_load: false,
+        })
+    }
+
     /// Bytes that `upload_images` allocates.
     pub fn image_bytes(
         size: [u32; 2],

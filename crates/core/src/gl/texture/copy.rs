@@ -434,8 +434,8 @@ pub(super) fn seed(device: &Device, old: &Level, dst: &Plane) -> Result<()> {
         Source::Owned(pixels) => {
             dst.write_linear_rect([0, 0], old.size, &texels::pack(dst.format, &pixels.bytes))
         }
-        Source::Rendered(existing) if raw_target(old.internal).is_some() => {
-            super::super::framebuffer::copy_raw(device, &existing.local(device)?, dst)
+        Source::Rendered(existing) if in_raw_plane(old.internal) => {
+            super::super::framebuffer::copy_bits(device, &existing.local(device)?, dst)
         }
         Source::Rendered(existing) => {
             let src = existing.local(device)?;

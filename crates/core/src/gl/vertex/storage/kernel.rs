@@ -1,7 +1,9 @@
 //! Dispatches of programs from the general compiler. Their shaders read whole
 //! buffers where the GPU has them, and change them in place.
+use super::super::handoff::jobs;
 use super::*;
-use g31_compiler::graphics::DriverWord;
+use crate::gl::texture::image::{Texels, find};
+use g31_compiler::graphics::{DriverWord, Image, ImageWord};
 use g31_linux::BufferTransfer;
 
 /// A shader can read so many bytes from the start of any block, also if there
@@ -211,15 +213,83 @@ fn place<'a>(c: &mut Binding, device: &Device, need: &'a Need) -> Result<Used<'a
     })
 }
 
+/// What a shader finds in its image units.
+pub(in crate::gl) fn find_images(c: &mut Binding, images: &[Image]) -> Result<Vec<Option<Texels>>> {
+    let mut found: Vec<_> = images.iter().map(|_| None).collect();
+    if !images.iter().any(|image| image.used) {
+        return Ok(found);
+    }
+    let device = c.device_for_jobs()?;
+    // Only those that the shader changes can still move to other memory.
+    for changed in [true, false] {
+        for (place, image) in found.iter_mut().zip(images) {
+            if image.used && image.changed == changed {
+                *place = find(c, &device, image)?;
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The textures of a draw or a dispatch that are in memory which passes write.
+pub(in crate::gl::vertex) fn sampled_images(state: &Recorded) -> Vec<&Buffer> {
+    let samples = state.texture.iter().chain(state.second_texture.as_deref());
+    let samples = samples.chain(&state.extra_textures);
+    samples.filter_map(|sample| sample.gpu_buffer()).collect()
+}
+
 /// Run the shader of a program for `groups`, none of which is zero. `state` has
-/// its uniforms and textures.
+/// its uniforms and textures, and `images` what `find_images` has found.
 pub(in crate::gl) fn dispatch_kernel(
     c: &mut Binding,
     state: &Recorded,
     groups: [u32; 3],
+    images: &[Option<Texels>],
 ) -> Result<()> {
     progress(c, false)?;
-    let device = &c.device_for_jobs()?;
+    let kernel = state.program.kernel().ok_or(INVALID_OPERATION)?;
+    let device = c.device_for_jobs()?;
+    let of = |pick: fn(&Image) -> bool| {
+        let known = kernel.images.iter().zip(images);
+        known.filter_map(move |(image, texels)| texels.as_ref().filter(|_| pick(image)))
+    };
+    let changed = of(|image| image.changed).map(|texels| &texels.buffer);
+    let changed: Vec<&Buffer> = changed.collect();
+    let loaded = of(|image| image.read && !image.changed).map(|texels| &texels.buffer);
+    let mut read: Vec<&Buffer> = loaded.collect();
+    let sampled = sampled_images(state);
+    read.extend(&sampled);
+    let leases = jobs::lease(c, &changed, &read)?;
+    read.truncate(read.len() - sampled.len());
+    match submit(
+        c,
+        &device,
+        state,
+        groups,
+        images,
+        [&changed, &read],
+        &leases,
+    ) {
+        Ok(fence) => leases.submitted(c, fence),
+        Err(code) => {
+            leases.give_back();
+            if code == CONTEXT_LOST {
+                super::super::give_up(&mut c.inputs.submission_failed);
+            }
+            Err(code)
+        }
+    }
+}
+
+fn submit(
+    c: &mut Binding,
+    device: &Device,
+    state: &Recorded,
+    groups: [u32; 3],
+    images: &[Option<Texels>],
+    [changed, read]: [&[&Buffer]; 2],
+    leases: &jobs::Images,
+) -> Result<Fence> {
     let program = &state.program;
     let kernel = program.kernel().ok_or(INVALID_OPERATION)?;
 
@@ -249,27 +319,25 @@ pub(in crate::gl) fn dispatch_kernel(
         blocks.push(bound.map(|bound| (bound.store.clone(), bound.span.clone())));
     }
     needs.sort_unstable_by_key(|need| Arc::as_ptr(&need.store));
-    let lost = |c: &mut Binding, code| {
-        if code == CONTEXT_LOST {
-            super::super::give_up(&mut c.inputs.submission_failed);
-        }
-        code
-    };
     let mut used = Vec::with_capacity(needs.len());
     for need in &needs {
         // An empty one is as good as none.
         if lock(&need.store).data.is_empty() {
             continue;
         }
-        match place(c, device, need) {
-            Ok(found) => used.push(found),
-            Err(code) => return Err(lost(c, code)),
-        }
+        used.push(place(c, device, need)?);
     }
 
     // Address and size of each block.
     let mut parts = Vec::with_capacity(blocks.len());
     let mut nothing = None;
+    let mut missing = || -> Result<u64> {
+        if nothing.is_none() {
+            let empty = device.allocate(LEAST as u32, MemoryKind::Data);
+            nothing = Some(empty.map_err(|e| classify(device, e))?);
+        }
+        Ok(nothing.as_ref().map_or(0, Buffer::gpu_va))
+    };
     for block in blocks {
         let found = block.and_then(|(store, span)| {
             let of = used.iter().find(|u| Arc::ptr_eq(u.store, &store))?;
@@ -280,13 +348,7 @@ pub(in crate::gl) fn dispatch_kernel(
         });
         let (address, bytes) = match found {
             Some(found) => found,
-            None => {
-                if nothing.is_none() {
-                    let empty = device.allocate(LEAST as u32, MemoryKind::Data);
-                    nothing = Some(empty.map_err(|e| classify(device, e))?);
-                }
-                (nothing.as_ref().map_or(0, Buffer::gpu_va), 0)
-            }
+            None => (missing()?, 0),
         };
         parts.push((u32::try_from(address).map_err(|_| OUT_OF_MEMORY)?, bytes));
     }
@@ -300,7 +362,11 @@ pub(in crate::gl) fn dispatch_kernel(
             // No access goes over the end of the last whole word.
             DriverWord::Last(k, bytes) => (part(k).1 & !3).saturating_sub(bytes.into()),
             DriverWord::Groups(axis) => groups[usize::from(axis)],
-            DriverWord::Image(..) => return Err(INVALID_OPERATION),
+            DriverWord::Image(k, word) => match (&images[usize::from(k)], word) {
+                (Some(texels), word) => texels.word(word),
+                (None, ImageWord::Address) => missing()? as u32,
+                (None, _) => 0,
+            },
         };
         values[usize::from(word)] = f32::from_bits(number);
     }
@@ -325,18 +391,15 @@ pub(in crate::gl) fn dispatch_kernel(
         groups,
     };
     let buffers = used.iter().map(|u| &u.buffer).chain(&nothing);
-    let buffers: Vec<&Buffer> = buffers.collect();
+    let buffers: Vec<&Buffer> = buffers.chain(changed.iter().copied()).collect();
     let fence = device
-        .dispatch(&[dispatch], &buffers, &[], &[])
-        .map_err(failed);
-    let fence = match fence {
-        Ok(fence) => fence,
-        Err(code) => {
-            drop(used);
-            return Err(lost(c, code));
-        }
-    };
+        .dispatch(&[dispatch], &buffers, read, leases.all(), &leases.waits())
+        .map_err(failed)?;
     let storage = &mut c.inputs.storage;
+    if used.iter().all(|u| u.write.is_none()) {
+        storage.track(Write::nowhere(storage, &code, fence.clone()), None);
+        storage.issued += 1;
+    }
     for mut changed in used {
         let Some((charge, heir)) = changed.write else {
             continue;
@@ -357,5 +420,5 @@ pub(in crate::gl) fn dispatch_kernel(
         storage.track(write, None);
         storage.issued += 1;
     }
-    Ok(())
+    Ok(fence)
 }

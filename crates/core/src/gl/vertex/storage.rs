@@ -10,8 +10,8 @@ mod image;
 pub(in crate::gl) use image::{dispatch_image, dispatch_vector, dispatch_word};
 mod indirect;
 mod kernel;
-pub(in crate::gl) use kernel::dispatch_kernel;
-pub(super) use kernel::write_resident;
+pub(in crate::gl) use kernel::{dispatch_kernel, find_images};
+pub(super) use kernel::{sampled_images, write_resident};
 mod texels;
 pub(super) mod uniform;
 use g31_compiler::ScalarKernel;
@@ -210,6 +210,25 @@ pub(super) struct Write {
     heir: Option<Arc<Heir>>,
     /// The part of the buffer object that has been read back already.
     known: Mutex<Range<usize>>,
+}
+impl Write {
+    /// Stands for a job that leaves nothing in buffer objects, so that whoever
+    /// waits for all jobs waits for it, too.
+    fn nowhere(storage: &Bindings, code: &Buffer, fence: Fence) -> Arc<Self> {
+        Arc::new(Self {
+            projection: None,
+            target: 0..0,
+            buffer: code.clone(),
+            fence,
+            failed: storage.failed.clone(),
+            _charge: Arc::new(Charge {
+                budget: Arc::default(),
+                bytes: 0,
+            }),
+            heir: None,
+            known: Mutex::default(),
+        })
+    }
 }
 /// Hands a buffer on once nothing needs its bytes any more. Writes that follow
 /// each other in the same memory share it.

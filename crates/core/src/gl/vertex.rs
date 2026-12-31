@@ -59,7 +59,7 @@ pub(in crate::gl) use storage::uniform::{
 };
 pub(super) use storage::{
     MAX_BINDINGS, dispatch, dispatch_atomic, dispatch_image, dispatch_indirect, dispatch_kernel,
-    dispatch_vector, dispatch_word, finish, indirect, indirect_groups, retire_images,
+    dispatch_vector, dispatch_word, find_images, finish, indirect, indirect_groups, retire_images,
 };
 pub(super) use vao::{CurrentAttribute, CurrentValues};
 
@@ -1069,6 +1069,13 @@ pub(super) fn flush_copy_target(c: &mut Binding, async_ok: bool) -> Result<()> {
         c.inputs.swap_recording(&mut aside);
     }
     result
+}
+/// Submit all draws into images before a job that may use one of them. Those into
+/// the window stay recorded.
+pub(super) fn finish_draws(c: &mut Binding) -> Result<()> {
+    flush_copy_target(c, true)?;
+    super::framebuffer::finish_draws(c)?;
+    handoff::queue_before_dispatch(c)
 }
 fn submit_copy_target(
     c: &mut Binding,

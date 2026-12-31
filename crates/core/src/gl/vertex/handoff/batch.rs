@@ -149,6 +149,7 @@ impl MeshLane {
             deferred_write: false,
             held_deferred_steal: false,
             superseded: false,
+            job: false,
         })
     }
 }

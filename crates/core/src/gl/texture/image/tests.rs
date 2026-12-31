@@ -82,14 +82,14 @@ fn unit_limits_and_all_query_types_remain_independent_of_active_texture() {
     session(ES, |_| {
         for (key, n) in [
             (0x8f38, 8),
-            (0x8f39, 8),
+            (0x8f39, 32),
             (0x90ca, 0),
             (0x90cb, 0),
             (0x90cc, 0),
             (0x90cd, 0),
             (0x90ce, 0),
-            (0x90cf, 2),
-            (0x91bd, 2),
+            (0x90cf, 8),
+            (0x91bd, 8),
         ] {
             assert_eq!(integer(key), n);
         }

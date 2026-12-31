@@ -8,7 +8,7 @@ mod transfer;
 use super::{region::Region, *};
 use g31_abi::blit::{Request, Target};
 use transfer::{Copy, Keep, LOST};
-pub(in crate::gl) use transfer::{copy_raw, store_cleared_depth};
+pub(in crate::gl) use transfer::{copy_bits, store_cleared_depth};
 
 const COLOR: u32 = 0x4000;
 const Z: u32 = 0x100;

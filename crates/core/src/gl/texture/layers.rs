@@ -53,7 +53,22 @@ pub(super) struct Stack {
     /// All levels of the first image, then those of the next one. A volume has
     /// all slices of its first level, then those of the next one.
     pub images: Vec<Arc<Level>>,
+    /// They are in one piece of memory that passes or shaders write.
+    rows: bool,
     gpu: Mutex<Cache>,
+}
+
+/// The image or slice, and the level, of all that a stack has, in its order.
+fn order(layers: Layers, levels: usize) -> impl Iterator<Item = (usize, usize)> {
+    let volume = matches!(layers, Layers::Volume(_));
+    let outer = if volume { levels } else { layers.surfaces() };
+    (0..outer).flat_map(move |i| {
+        let inner = match volume {
+            true => layers.slices(i) as usize,
+            false => levels,
+        };
+        (0..inner).map(move |k| if volume { (k, i) } else { (i, k) })
+    })
 }
 
 impl Stack {
@@ -77,6 +92,9 @@ impl Stack {
     /// bits if that is enough for all colors.
     fn format(&self, device: &Device, sampler: Sampler) -> io::Result<Option<TextureFormat>> {
         let first = &self.images[0];
+        if self.rows {
+            return Ok(plane_format(first.internal).map(|format| format.texture().0));
+        }
         if let Some(spec) = first.block() {
             let support = device.info().block_support(spec.format, spec.srgb);
             return blocks::gpu::select(spec, sampler, support).map(Some);
@@ -123,6 +141,19 @@ impl Stack {
         params: SamplerParams,
     ) -> io::Result<blocks::gpu::View<SampledImage>> {
         let first = &self.images[0];
+        if self.rows
+            && let Source::Rendered(plane) = &first.source
+            && let Some(format) = plane_format(first.internal)
+        {
+            let (size, layers, levels) = (self.size, self.layers, self.levels);
+            let memory = &plane.buffer;
+            let image =
+                device.sample_images(memory, size, layers, levels, format, sampler, params)?;
+            return Ok(blocks::gpu::View {
+                image,
+                charge: None,
+            });
+        }
         // Blocks that the GPU has no format for.
         let mut decoded = Vec::new();
         if let (Some(spec), Some(format)) = (first.block(), format)
@@ -301,31 +332,75 @@ impl Texture {
             return Ok(None);
         }
         let mut all = Vec::new();
-        let mut add = |image: usize, level: usize| -> Result<bool> {
+        for (image, level) in order(layers, levels) {
             let found = lock(&images[image]).host_level(first + level)?;
-            let found = found.filter(|image| {
+            let fits = |image: &Arc<Level>| {
                 image.size == mip_extent(size, level) && image.same_mip_format(&base)
-            });
-            let fits = found.is_some();
-            all.extend(found);
-            Ok(fits)
-        };
-        let [outer, inner] = if volume { [levels, 0] } else { [count, levels] };
-        for i in 0..outer {
-            for k in 0..if volume { images_of(i) } else { inner } {
-                let [image, level] = if volume { [k, i] } else { [i, k] };
-                if !add(image, level)? {
-                    return Ok(None);
-                }
-            }
+            };
+            let Some(found) = found.filter(fits) else {
+                return Ok(None);
+            };
+            all.push(found);
         }
         Ok(Some(Stack {
             layers,
             size,
             levels,
             images: all,
+            rows: false,
             gpu: Mutex::default(),
         }))
+    }
+
+    /// All images if they are in one piece of memory that draws can read as it
+    /// is, with the levels that a sampler with or without mipmaps needs.
+    fn in_rows(&self, target: u32, mip: bool) -> Option<Stack> {
+        let images = self.images.as_ref()?;
+        let (base, levels) = {
+            let first = lock(images.first()?);
+            let count = (0..).take_while(|&level| first.at(level).is_some()).count();
+            (first.at(0)?.clone(), count)
+        };
+        let Source::Rendered(plane) = &base.source else {
+            return None;
+        };
+        let layers = match target {
+            TEXTURE_CUBE_MAP => Layers::Cube,
+            TEXTURE_3D => Layers::Volume(self.depth(0) as u16),
+            _ => Layers::Array(self.depth(0) as u16),
+        };
+        let (first, last) = self.window();
+        let most = (last + 1).min(most_levels(base.size, layers));
+        if first != 0 || mip && most != levels {
+            return None;
+        }
+        let format = plane_format(base.internal)?;
+        let places = g31_linux::ImagePlaces::new(base.size, layers, levels, format).ok()?;
+        let mut all = Vec::new();
+        for (image, level) in order(layers, levels) {
+            let found = lock(images.get(image)?).at(level)?.clone();
+            let Source::Rendered(own) = &found.source else {
+                return None;
+            };
+            let place = places.at(image, level);
+            if !own.buffer.shares_image(&plane.buffer)
+                || own.samples != 0
+                || [own.offset, own.stride] != [place.offset, place.row_pitch]
+                || found.internal != base.internal
+                || found.size != mip_extent(base.size, level)
+            {
+                return None;
+            }
+            all.push(found);
+        }
+        (!all.is_empty()).then(|| Stack {
+            layers,
+            size: base.size,
+            levels,
+            images: all,
+            rows: true,
+            gpu: Mutex::default(),
+        })
     }
 
     /// All images for a draw. None if the texture is not complete.
@@ -346,7 +421,11 @@ impl Texture {
         let stack = match kept {
             Some((.., stack)) => stack.clone(),
             None => {
-                let Some(stack) = self.gather(target, first, most)? else {
+                let found = match self.in_rows(target, mip) {
+                    Some(stack) => Some(stack),
+                    None => self.gather(target, first, most)?,
+                };
+                let Some(stack) = found else {
                     return Ok(None);
                 };
                 let stack = Arc::new(stack);
@@ -391,14 +470,16 @@ impl Units {
 
     /// Whether `capture_stack` reads images back that passes have written.
     pub(in crate::gl) fn needs_stack_sync(&self, unit: i32, kind: SamplerKind) -> bool {
-        let Some((slot, _)) = self.stacked(unit, kind) else {
+        let Some((slot, target)) = self.stacked(unit, kind) else {
             return false;
         };
         let texture = lock(slot);
         let changes = texture.changes.as_ref().map(|n| n.load(Ordering::Acquire));
         let known = texture.stack.as_ref().map(|(count, ..)| *count);
         let images = texture.images.iter().flat_map(|images| images.iter());
-        (known.is_none() || known != changes) && images.into_iter().any(|i| lock(i).reads_back())
+        (known.is_none() || known != changes)
+            && images.into_iter().any(|i| lock(i).reads_back())
+            && texture.in_rows(target, true).is_none()
     }
 
     pub(super) fn capture_stack(
@@ -477,6 +558,7 @@ impl Units {
             size: [1, 1],
             levels: 1,
             images: vec![level; layers.surfaces()],
+            rows: false,
             gpu: Mutex::default(),
         });
         Ok(stack.sample(Sampler::NEAREST, params))

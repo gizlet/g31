@@ -4,6 +4,8 @@ use super::*;
 use crate::gl::{framebuffer, vertex};
 use std::sync::OnceLock;
 mod load;
+mod texels;
+pub(in crate::gl) use texels::{Texels, find};
 
 pub(in crate::gl) const LIMIT: u32 = 8;
 const READ_ONLY: u32 = 0x88b8;
@@ -15,6 +17,9 @@ pub(super) struct Unit {
     slot: Option<Slot>,
     name: u32,
     level: i32,
+    /// Whether shaders see all layers of the level, or only this one.
+    layered: bool,
+    layer: i32,
     access: u32,
     format: u32,
 }
@@ -24,6 +29,8 @@ impl Default for Unit {
             slot: None,
             name: 0,
             level: 0,
+            layered: false,
+            layer: 0,
             access: READ_ONLY,
             format: R32UI,
         }
@@ -68,7 +75,7 @@ pub(super) extern "C" fn bind(
     unit: u32,
     name: u32,
     level: i32,
-    _layered: u8,
+    layered: u8,
     layer: i32,
     access: u32,
     format: u32,
@@ -85,6 +92,8 @@ pub(super) extern "C" fn bind(
         if unit >= LIMIT || level < 0 || layer < 0 || !legal_format(format) {
             return Err(INVALID_VALUE);
         }
+        // Only a texture with several images keeps which of them the unit has.
+        let mut several = false;
         let slot = if name == 0 {
             None
         } else {
@@ -99,15 +108,20 @@ pub(super) extern "C" fn bind(
                 if !texture.immutable && texture.buffer.is_none() {
                     return Err(INVALID_OPERATION);
                 }
+                several = matches!(
+                    texture.target,
+                    TEXTURE_2D_ARRAY | TEXTURE_3D | TEXTURE_CUBE_MAP
+                );
             }
             Some(tex)
         };
-        // Both supported texture targets are single-layer. Explicit detach
-        // retains level, access and format. Deletion resets the whole unit.
+        // Detaching retains all other state. Deletion resets the whole unit.
         c.textures.images[unit as usize] = Unit {
             slot,
             name,
             level,
+            layered: several && layered != 0,
+            layer: if several { layer } else { 0 },
             access,
             format,
         };
@@ -120,7 +134,8 @@ pub(in crate::gl) fn indexed(c: &Binding, key: u32, index: u32) -> Result<i64> {
     Ok(match key {
         0x8f3a => i64::from(unit.name),
         0x8f3b => i64::from(unit.level),
-        0x8f3c | 0x8f3d => 0,
+        0x8f3c => unit.layered.into(),
+        0x8f3d => unit.layer.into(),
         0x8f3e => i64::from(unit.access),
         0x906e => i64::from(unit.format),
         _ => return Err(INVALID_ENUM),

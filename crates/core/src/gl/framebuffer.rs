@@ -91,6 +91,7 @@ pub(super) fn fourcc_for_gl(format: u32) -> u32 {
         texture::RGB10_A2 => RGB10_A2_FOURCC,
         texture::RG16F => RG16F_FOURCC,
         texture::RGBA16F => RGBA16F_FOURCC,
+        texture::RGB9_E5 => RGB9_E5_FOURCC,
         RGB8 | texture::RGB => u32::from_le_bytes(*b"XB24"),
         _ => match texture::raw_target(format) {
             Some(raw) => g31_linux::raw_fourcc(raw),
@@ -119,6 +120,7 @@ pub(super) fn gl_for_fourcc(fourcc: u32) -> u32 {
         RGB10_A2_FOURCC => texture::RGB10_A2,
         RG16F_FOURCC => texture::RG16F,
         RGBA16F_FOURCC => texture::RGBA16F,
+        RGB9_E5_FOURCC => texture::RGB9_E5,
         _ if matches!(&fourcc.to_le_bytes(), b"XR24" | b"XB24") => RGB8,
         _ => g31_linux::raw_of_fourcc(fourcc)
             .and_then(texture::of_raw_target)
@@ -220,6 +222,8 @@ pub(super) const SRGB8_ALPHA8_FOURCC: u32 = u32::from_le_bytes(*b"SB24");
 pub(super) const RGB10_A2_FOURCC: u32 = u32::from_le_bytes(*b"AB30");
 pub(super) const RG16F_FOURCC: u32 = u32::from_le_bytes(*b"RF16");
 pub(super) const RGBA16F_FOURCC: u32 = u32::from_le_bytes(*b"AB4H");
+/// Only shaders change such a plane, through image units.
+pub(super) const RGB9_E5_FOURCC: u32 = u32::from_le_bytes(*b"BGR9");
 pub(super) const Z24X8_FOURCC: u32 = u32::from_le_bytes(*b"Z24X");
 const MISSING: u32 = 0x8cd7;
 const INCOMPLETE: u32 = 0x8cd6;
@@ -229,7 +233,9 @@ const INCOMPLETE_MULTISAMPLE: u32 = 0x8d56;
 const UNSUPPORTED: u32 = 0x8cdd;
 
 pub(super) use blit::copy::{copy_fbo, direct as direct_copy};
-pub(super) use blit::{copy_raw, is_copy_target, prepare_patch, record_patch, store_cleared_depth};
+pub(super) use blit::{
+    copy_bits, is_copy_target, prepare_patch, record_patch, store_cleared_depth,
+};
 static API: g31_abi::FrameHandoff = g31_abi::FrameHandoff {
     base: g31_abi::FrameReplay {
         base: g31_abi::FrameCopy {
@@ -357,6 +363,17 @@ pub(super) struct Plane {
     pub initialized: Arc<DepthState>,
 }
 impl Plane {
+    /// Whether some memory belongs to both of them.
+    fn overlaps(&self, other: &Self) -> bool {
+        if !self.buffer.shares_image(&other.buffer) {
+            return false;
+        }
+        let whole = |p: &Self| p.samples != 0 || p.buffer.storage_layout() != Default::default();
+        let end = |p: &Self| u64::from(p.offset) + u64::from(p.stride) * u64::from(p.size[1]);
+        whole(self)
+            || whole(other)
+            || u64::from(self.offset) < end(other) && u64::from(other.offset) < end(self)
+    }
     /// Whether a pass that does not use depth or stencil can leave out this
     /// plane. A `cleared` plane has one value everywhere.
     pub(super) fn can_be_left_out(&self, cleared: bool) -> bool {
@@ -374,6 +391,17 @@ pub(super) fn pooled_device(c: &Binding) -> Option<Device> {
             .as_ref()
             .map_or_else(|| dev.clone(), |pool| dev.with_batch_pool(pool)),
     )
+}
+
+/// The memory that a pass writes, each piece once.
+pub(super) fn written_memory<'a>(colors: &'a Colors, depth: Option<&'a Plane>) -> Vec<&'a Buffer> {
+    let mut all: Vec<&Buffer> = Vec::with_capacity(9);
+    for plane in colors.iter().flatten().chain(depth) {
+        if !all.iter().any(|known| known.shares_image(&plane.buffer)) {
+            all.push(&plane.buffer);
+        }
+    }
+    all
 }
 
 pub(super) enum ReadView {
@@ -947,6 +975,13 @@ fn acquire_with<'a>(
         .try_reserve_exact(9)
         .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
     for b in buffers {
+        // Layers of a texture can be in one piece of memory.
+        if leases
+            .iter()
+            .any(|lease: &g31_linux::ImageWrite| lease.owns(b))
+        {
+            continue;
+        }
         match acquire(b) {
             Ok(lease) => leases.push(lease),
             Err(e) => {
@@ -1016,10 +1051,11 @@ enum Attachment {
     Buffer(Shared),
 }
 impl Attachment {
-    fn backing(&self) -> Option<Buffer> {
+    /// The plane that it has already.
+    fn plane(&self) -> Option<Plane> {
         match self {
-            Self::Buffer(b) => lock(b).plane.as_ref().map(|p| p.buffer.clone()),
-            Self::Texture(t, level) => texture::backing(t, *level),
+            Self::Buffer(b) => lock(b).plane.clone(),
+            Self::Texture(t, level) => texture::plane(t, *level),
         }
     }
     fn same_image(&self, other: &Self) -> bool {
@@ -1174,7 +1210,7 @@ impl Frame {
         if slots.count_ones() < 2 {
             return false;
         }
-        let mut seen: [Option<(&Attachment, Option<Buffer>)>; 8] = Default::default();
+        let mut seen: [Option<(&Attachment, Option<Plane>)>; 8] = Default::default();
         for i in 0..8 {
             if slots & (1 << i) == 0 {
                 continue;
@@ -1182,17 +1218,14 @@ impl Frame {
             let Some(a) = self.draw_attachment(i) else {
                 continue;
             };
-            let buffer = a.backing();
+            let plane = a.plane();
             if seen[..i].iter().flatten().any(|(b, other)| {
-                a.same_image(b)
-                    || buffer
-                        .as_ref()
-                        .zip(other.as_ref())
-                        .is_some_and(|(a, b)| a.shares_image(b))
+                let planes = plane.as_ref().zip(other.as_ref());
+                a.same_image(b) || planes.is_some_and(|(a, b)| a.overlaps(b))
             }) {
                 return true;
             }
-            seen[i] = Some((a, buffer));
+            seen[i] = Some((a, plane));
         }
         false
     }

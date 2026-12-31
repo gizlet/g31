@@ -1153,6 +1153,15 @@ impl Leases {
     }
 }
 
+/// Images that compute jobs only read.
+#[derive(Clone, Copy)]
+pub(super) struct Readers<'a> {
+    pub images: &'a [&'a Buffer],
+    /// The caller has submitted all its own jobs that write them. Any other
+    /// writer is somebody else's, and the kernel has the jobs in their order.
+    pub beside_others: bool,
+}
+
 struct RecycledSync {
     render: Arc<Render>,
     handle: u32,
@@ -2681,18 +2690,19 @@ impl Device {
     }
 
     /// Unchecked fast path for multi-BO chained JS1 compute batches (mip
-    /// downsampling and batched buffer transfers). Dedupes/sorts BO handles,
-    /// skips `begin_image_write` for any BO already held in `owned_writes`,
-    /// chains `image_read_after(inputs)` for distinct read-only sources, and
-    /// submits everything in a single JS1 ioctl without touching `SlotGate`.
-    /// `kept` has what the jobs use besides: the jobs, their code, vertices.
+    /// downsampling, batched buffer transfers and dispatches). Dedupes/sorts
+    /// BO handles, skips `begin_image_write` for any BO already held in
+    /// `owned_writes`, chains `image_read_after(inputs)` for distinct read-only
+    /// sources, and submits everything in a single JS1 ioctl without touching
+    /// `SlotGate`. `kept` has what the jobs use besides: the jobs, their code,
+    /// vertices.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn submit_compute_batch_fast(
         &self,
         jc: u64,
         kept: &[&Buffer],
         writers: &[&Buffer],
-        readers: &[&Buffer],
+        readers: Readers<'_>,
         owned_writes: &[crate::ImageWrite],
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
@@ -2725,13 +2735,14 @@ impl Device {
             }
         }
 
-        let mut buffers = take_buffer_vec(kept.len() + writers.len() + readers.len());
+        let count = kept.len() + writers.len() + readers.images.len();
+        let mut buffers = take_buffer_vec(count);
         let mut push_unique = |bo: &Buffer| {
             if !buffers.iter().any(|b| b.handle() == bo.handle()) {
                 buffers.push(bo.clone());
             }
         };
-        for &buffer in kept.iter().chain(writers).chain(readers) {
+        for &buffer in kept.iter().chain(writers).chain(readers.images) {
             push_unique(buffer);
         }
         buffers.sort_unstable_by_key(Buffer::handle);
@@ -2796,12 +2807,16 @@ impl Device {
         }
 
         let mut leases = Leases::default();
-        for &r in readers {
+        for &r in readers.images {
             if writers.iter().any(|w| w.shares_image(r)) || owned_writes.iter().any(|ow| ow.owns(r))
             {
                 continue;
             }
-            match r.image_read_after(inputs) {
+            let read = r.image_read_after(inputs);
+            match read.or_else(|e| match readers.beside_others {
+                true => r.image_read_shared(),
+                false => Err(e),
+            }) {
                 Ok(read) => leases._samples.0.push(read),
                 Err(e) => {
                     leases.release(true);
