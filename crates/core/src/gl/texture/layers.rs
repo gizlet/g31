@@ -55,6 +55,8 @@ pub(super) struct Stack {
     pub images: Vec<Arc<Level>>,
     /// They are in one piece of memory that passes or shaders write.
     rows: bool,
+    /// Lookups find the stencil, not the depth.
+    stencil: bool,
     gpu: Mutex<Cache>,
 }
 
@@ -100,7 +102,10 @@ impl Stack {
             return blocks::gpu::select(spec, sampler, support).map(Some);
         }
         if is_depth_format(first.internal) {
-            return Ok(Some(TextureFormat::Z24X8));
+            return Ok(Some(match self.stencil {
+                true => stencil::FORMAT,
+                false => TextureFormat::Z24X8,
+            }));
         }
         let tiled = tileable(first.internal)
             && !matches!(self.layers, Layers::Volume(_))
@@ -212,6 +217,7 @@ impl Stack {
             texels: None,
             level: self.images[0].clone(),
             chain: None,
+            stencil: self.stencil,
             stack: Some(self),
             sampler,
             params,
@@ -346,6 +352,7 @@ impl Texture {
             layers,
             size,
             levels,
+            stencil: self.shows_stencil(&base),
             images: all,
             rows: false,
             gpu: Mutex::default(),
@@ -399,6 +406,7 @@ impl Texture {
             levels,
             images: all,
             rows: true,
+            stencil: false,
             gpu: Mutex::default(),
         })
     }
@@ -415,8 +423,9 @@ impl Texture {
         // A sampler without mipmaps does not look at the other levels.
         let serves =
             |stack: &Stack| !mip || stack.levels == most.min(most_levels(stack.size, stack.layers));
+        let same_part = |stack: &Stack| stack.stencil == self.shows_stencil(&stack.images[0]);
         let kept = self.stack.as_ref().filter(|(count, base, stack)| {
-            changes == Some(*count) && *base == first && serves(stack)
+            changes == Some(*count) && *base == first && serves(stack) && same_part(stack)
         });
         let stack = match kept {
             Some((.., stack)) => stack.clone(),
@@ -433,12 +442,19 @@ impl Texture {
                 stack
             }
         };
-        if !sampling.fits(stack.images[0].internal) {
+        let texels = match stack.stencil {
+            true => stencil::TEXELS,
+            false => stack.images[0].internal,
+        };
+        if !sampling.fits(texels) {
             return Ok(None);
         }
         let mut params = sampling.params()?;
         params.swizzle = self.params.swizzle;
         params.border = stack.images[0].border(params.border);
+        if stack.stencil {
+            params.swizzle = stencil::channels(params.swizzle);
+        }
         let mut sampler = sampling.sampler(mip && stack.levels > 1);
         match target {
             // Filters go on beyond the edges.
@@ -559,6 +575,7 @@ impl Units {
             levels: 1,
             images: vec![level; layers.surfaces()],
             rows: false,
+            stencil: false,
             gpu: Mutex::default(),
         });
         Ok(stack.sample(Sampler::NEAREST, params))

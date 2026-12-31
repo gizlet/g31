@@ -89,7 +89,7 @@
     X(glTexImage3D, TEXIMAGE3D) X(glTexStorage3D, TEXSTORAGE3D) X(glTexSubImage3D, TEXSUBIMAGE3D) \
     X(glCopyBufferSubData, COPYBUFFERSUBDATA) X(glDispatchComputeIndirect, DISPATCHCOMPUTEINDIRECT) \
     X(glFlushMappedBufferRange, FLUSHMAPPEDBUFFERRANGE) X(glBlendEquation, BLENDEQUATION) \
-    X(glGetProgramInterfaceiv, GETPROGRAMINTERFACEIV) X(glGetProgramResourceIndex, GETPROGRAMRESOURCEINDEX) \
+    X(glGetTexParameteriv, GETTEXPARAMETERIV) X(glGetProgramInterfaceiv, GETPROGRAMINTERFACEIV) X(glGetProgramResourceIndex, GETPROGRAMRESOURCEINDEX) \
     X(glGetProgramResourceName, GETPROGRAMRESOURCENAME) X(glGetProgramResourceiv, GETPROGRAMRESOURCEIV)
 #define DECLARE_EGL(name, NAME) static PFNEGL##NAME##PROC name;
 #define DECLARE_GL(name, NAME) static PFNGL##NAME##PROC name;
@@ -7676,6 +7676,7 @@ static void drawn_in_parts(int arg) {
 #include "vertices_gl.h"
 #include "counters_gl.h"
 #include "layers_gl.h"
+#include "stencil_gl.h"
 
 // ---------------------------------------------------------------------- main
 
@@ -7878,6 +7879,7 @@ int main(int argc, char **argv) {
     add_vertices();
     add_counters();
     add_layers();
+    add_stencils();
     add(facing, 0, "sides");
     add(facing, 1, "sides-clockwise");
     add(facing, 2, "sides-point");

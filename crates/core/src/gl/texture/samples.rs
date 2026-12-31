@@ -22,8 +22,13 @@ impl Units {
             let kind = g31_compiler::graphics::SamplerKind::Tex2DMS;
             return self.missing(kind, texels, None);
         };
+        let stencil = texture.shows_stencil(&level);
         let mut inner = plain_sample(level, false);
         inner.params.swizzle = texture.params.swizzle;
+        if stencil {
+            inner.stencil = true;
+            inner.params.swizzle = stencil::channels(inner.params.swizzle);
+        }
         Ok(Sample::from_inner(inner))
     }
 }

@@ -23,6 +23,7 @@ mod parameter;
 pub(super) mod readback;
 mod sampler;
 mod srgb;
+mod stencil;
 mod ten;
 pub(super) mod texels;
 use super::framebuffer::{Plane, synchronize};
@@ -450,6 +451,8 @@ pub(super) struct SampleInner {
     chain: Option<Arc<Mips>>,
     /// Set for a texture with several images. `level` is the first of them.
     stack: Option<Arc<layers::Stack>>,
+    /// Lookups find the stencil, not the depth.
+    stencil: bool,
     sampler: Sampler,
     params: SamplerParams,
     cached_host: Option<std::sync::OnceLock<(u64, blocks::gpu::View<SampledImage>)>>,
@@ -552,6 +555,7 @@ impl Sample {
         }
         let mut inner = plain_sample(self.level.clone(), false);
         inner.params.swizzle = swizzle;
+        inner.stencil = self.stencil;
         Self::from_inner(inner)
     }
     #[inline]
@@ -560,6 +564,7 @@ impl Sample {
             return self.stack.is_none();
         }
         self.utiled == other.utiled
+            && self.stencil == other.stencil
             && self.texels == other.texels
             && self.sampler == other.sampler
             && self.params == other.params
@@ -785,12 +790,13 @@ impl Sample {
                 blocks::gpu::select(spec, self.sampler, caps)
             })
             .transpose()?;
+        let key = format.or(self.stencil.then_some(stencil::FORMAT));
         let page = device.info().page_size;
         // The recording already owns its levels. Only this generation's
         // descriptor cache is locked here. No texture name or shared GL
         // object lock survives into upload or the subsequent fence wait.
         lock(cache).resolve(
-            (device.id(), format, self.utiled),
+            (device.id(), key, self.utiled),
             page,
             self.sampler,
             self.params,
@@ -912,7 +918,7 @@ impl Sample {
                         &src[..levels.len()],
                         self.sampler,
                         self.params,
-                        g31_linux::TextureFormat::Z24X8,
+                        self.depth_format(),
                         false,
                     );
                 }
@@ -966,13 +972,16 @@ impl Sample {
                     params,
                 );
             }
+            Source::Rendered(p) if self.stencil && p.samples == 0 => {
+                return self.rendered_stencil(device, levels);
+            }
             Source::Rendered(p) if p.samples != 0 => {
                 let local = p.local(device);
                 let local = local.map_err(|_| std::io::ErrorKind::InvalidInput)?;
                 use g31_linux::TextureFormat;
                 // Colors without alpha have some in memory.
                 let format = match level.internal {
-                    format if is_depth_format(format) => TextureFormat::Z24X8,
+                    format if is_depth_format(format) => self.depth_format(),
                     RGB10_A2 => TextureFormat::Rgb10A2Unorm,
                     _ if local.opaque() => TextureFormat::Rgbx8,
                     _ => TextureFormat::Rgba8,
@@ -1287,8 +1296,10 @@ impl Texture {
         let Some(base_ref) = self.at(first) else {
             return Ok(None);
         };
+        let stencil = self.shows_stencil(base_ref);
         if let Some((c_samp, c_swiz, c_first, c_last, c_utiled, c_sample)) = &self.cached_sample
             && *c_first == first
+            && c_sample.stencil == stencil
             && *c_last == last
             && *c_utiled == allow_utiled
             && *c_swiz == self.params.swizzle
@@ -1306,7 +1317,12 @@ impl Texture {
             return Ok(Some(c_sample.clone()));
         }
         let base = base_ref.clone();
-        if base.size.contains(&0) || !sampling.fits(base.internal) {
+        let texels = if stencil {
+            stencil::TEXELS
+        } else {
+            base.internal
+        };
+        if base.size.contains(&0) || !sampling.fits(texels) {
             return Ok(None);
         }
         if base.source.buffer().is_some_and(|b| b.image_failed()) {
@@ -1340,7 +1356,9 @@ impl Texture {
                 }
                 levels.push(level.clone());
             }
-            let shared_rendered_mips = self.is_shared_rendered_mips(first, n);
+            // The GPU reads the stencil where passes have left it.
+            let shared_rendered_mips = self.is_shared_rendered_mips(first, n)
+                || stencil && stencil::in_one_buffer(&levels);
             if !shared_rendered_mips {
                 for level in &mut levels {
                     if !matches!(level.source, Source::Owned(_) | Source::Blocks(_)) {
@@ -1365,6 +1383,9 @@ impl Texture {
         let mut params = sampling.params()?;
         params.swizzle = self.params.swizzle;
         params.border = base.border(params.border);
+        if stencil {
+            params.swizzle = stencil::channels(params.swizzle);
+        }
         let external = matches!(base.source, Source::External(_));
         let level = chain
             .as_ref()
@@ -1376,6 +1397,7 @@ impl Texture {
             level,
             chain,
             stack: None,
+            stencil,
             sampler: sampling.sampler(mip),
             params,
             cached_host: None,
@@ -1694,6 +1716,7 @@ fn plain_sample(level: Arc<Level>, linear: bool) -> SampleInner {
         level,
         chain: None,
         stack: None,
+        stencil: false,
         sampler: Sampler {
             min: filter,
             mag: filter,
@@ -2883,6 +2906,7 @@ impl Units {
                     level: sample.level.clone(),
                     chain: sample.chain.clone(),
                     stack: None,
+                    stencil: false,
                     sampler: sample.sampler,
                     params,
                     cached_host: None,
