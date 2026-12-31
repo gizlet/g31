@@ -184,7 +184,11 @@ impl<'a> Reader<'a> {
             let Some(level) = level else {
                 return self.fetch_from_buffer(unit, position, offset, form.texels, line);
             };
-            return self.fetch(unit, kind, position, level, offset, line);
+            let position = match offset {
+                Some(offset) => self.beside(position, offset, kind, line)?,
+                None => position,
+            };
+            return self.fetch(unit, kind, position, level, form.texels, line);
         }
         if matches!(kind, SamplerKind::Tex2DMS | SamplerKind::Buffer) {
             return Err(wrong);
@@ -284,7 +288,8 @@ impl<'a> Reader<'a> {
             let z = (kind == SamplerKind::Tex3D).then_some([x.idx[2], y.idx[2]]);
             lod = ArrayLod::Steps(lookups::Steps { plane, z });
         }
-        let plain = offset.is_none() && steps.is_none();
+        let floats = form.texels == TexelClass::Float;
+        let plain = offset.is_none() && steps.is_none() && floats;
         let kind = match (kind, lod) {
             (SamplerKind::Tex2D, ArrayLod::Implicit) if plain => LookupKind::Sample2D,
             (SamplerKind::Tex2D, ArrayLod::Bias(bias)) if plain => LookupKind::Bias { bias },
@@ -307,6 +312,7 @@ impl<'a> Reader<'a> {
                     reference,
                     lod,
                     cube: true,
+                    texels: form.texels,
                     ..lookups::Access::PLAIN
                 })
             }
@@ -321,6 +327,7 @@ impl<'a> Reader<'a> {
                 .then_some(third),
                 lod,
                 offset,
+                texels: form.texels,
                 ..lookups::Access::PLAIN
             }),
         };
@@ -474,16 +481,35 @@ impl<'a> Reader<'a> {
         Ok(bytes)
     }
 
+    /// The texel that is so many texels away.
+    fn beside(
+        &mut self,
+        mut position: Value,
+        offset: Value,
+        kind: SamplerKind,
+        line: usize,
+    ) -> Result<Value> {
+        let axes = if kind == SamplerKind::Tex3D { 3 } else { 2 };
+        let samples = kind == SamplerKind::Tex2DMS;
+        if offset.len != axes || !offset.class.is_integer() || samples {
+            return Err(error(line, "wrong type of a texel offset"));
+        }
+        for (lane, by) in position.idx.iter_mut().zip(offset.idx).take(axes) {
+            let moved = Expr::IAdd(*lane, by).fold(&self.p.nodes);
+            *lane = self.p.push(moved, line)?;
+        }
+        Ok(position)
+    }
+
     fn fetch(
         &mut self,
         unit: u8,
         kind: SamplerKind,
-        mut position: Value,
+        position: Value,
         level: Value,
-        offset: Option<Value>,
+        texels: TexelClass,
         line: usize,
     ) -> Result<Value> {
-        let samples = kind == SamplerKind::Tex2DMS;
         let axes = match kind {
             SamplerKind::Tex2D | SamplerKind::Tex2DMS => 2,
             SamplerKind::Tex2DArray | SamplerKind::Tex3D => 3,
@@ -495,36 +521,29 @@ impl<'a> Reader<'a> {
         if level.len != 1 || !level.class.is_integer() {
             return Err(error(line, "texelFetch expects scalar integer lod"));
         }
-        if let Some(offset) = offset {
-            let moved = if kind == SamplerKind::Tex3D { 3 } else { 2 };
-            if offset.len != moved || !offset.class.is_integer() || samples {
-                return Err(error(line, "wrong type of a texel offset"));
-            }
-            for (lane, by) in position.idx.iter_mut().zip(offset.idx).take(moved) {
-                *lane = self
-                    .p
-                    .push(Expr::IAdd(*lane, by).fold(&self.p.nodes), line)?;
-            }
-        }
         let uv = [position.idx[0], position.idx[1]];
-        let lod = level.idx[0];
-        let kind = match kind {
-            SamplerKind::Tex3D => LookupKind::Any(lookups::Access {
-                z: Some(position.idx[2]),
+        let third = position.idx[2];
+        let (lod, layer) = match kind {
+            // The last argument is the number of the sample.
+            SamplerKind::Tex2DMS => {
+                let zero = self.p.push(Expr::Literal(Type::U32, 0), line)?;
+                (zero, Some(level.idx[0]))
+            }
+            SamplerKind::Tex2DArray => (level.idx[0], Some(third)),
+            _ => (level.idx[0], None),
+        };
+        let volume = kind == SamplerKind::Tex3D;
+        let kind = if volume || texels != TexelClass::Float {
+            LookupKind::Any(lookups::Access {
+                z: volume.then_some(third),
+                layer,
                 lod: ArrayLod::Explicit(lod),
                 task: Task::Fetch,
+                texels,
                 ..lookups::Access::PLAIN
-            }),
-            SamplerKind::Tex2DArray => LookupKind::Fetch {
-                lod,
-                layer: Some(position.idx[2]),
-            },
-            // The last argument is the number of the sample.
-            SamplerKind::Tex2DMS => LookupKind::Fetch {
-                lod: self.p.push(Expr::Literal(Type::U32, 0), line)?,
-                layer: Some(lod),
-            },
-            _ => LookupKind::Fetch { lod, layer: None },
+            })
+        } else {
+            LookupKind::Fetch { lod, layer }
         };
         self.emit_general_lookup(unit, uv, kind, line)
     }

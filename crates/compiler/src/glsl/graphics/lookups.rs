@@ -95,7 +95,7 @@ pub(super) struct Access {
     pub z: Option<usize>,
     /// Depth to compare with.
     pub reference: Option<usize>,
-    /// Layer as a floating-point number.
+    /// Layer as a floating-point number, or as an integer to get a texel.
     pub layer: Option<usize>,
     pub lod: ArrayLod,
     /// Whole texels for each axis, a byte each.

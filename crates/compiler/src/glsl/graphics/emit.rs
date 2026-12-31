@@ -3,7 +3,7 @@ use super::{
     BLOCK_INPUT, COLOR_INPUT, DRAW_INPUT, POINT_INPUT, PRIMITIVE_INPUT, Result, Shader, Stage,
     Value, error, reserve,
 };
-use super::{Builtin, Interpolation, Language, SamplerKind, blocks, targets::Slots};
+use super::{Builtin, Interpolation, Language, SamplerKind, TexelClass, blocks, targets::Slots};
 use crate::Expr;
 use std::sync::Arc;
 mod alpha;
@@ -714,7 +714,7 @@ pub struct Program {
     /// How the vectors between the stages of a general program lie in memory.
     varyings: Vec<triangle::Varying>,
     samplers: Vec<String>,
-    sampler_kinds: Vec<SamplerKind>,
+    sampler_kinds: Vec<(SamplerKind, TexelClass)>,
     sampler_places: Vec<SamplerPlace>,
     uniform_locations: bool,
     ubuf_vertex_uniforms: Vec<usize>,
@@ -1076,8 +1076,13 @@ impl Program {
     pub fn sampler_kind(&self, slot: usize) -> SamplerKind {
         self.sampler_kinds
             .get(slot)
-            .copied()
-            .unwrap_or(SamplerKind::Tex2D)
+            .map_or(SamplerKind::Tex2D, |known| known.0)
+    }
+    /// What the shaders expect from the texture of this sampler.
+    pub fn sampler_texels(&self, slot: usize) -> TexelClass {
+        self.sampler_kinds
+            .get(slot)
+            .map_or(TexelClass::Float, |known| known.1)
     }
     pub fn sampler_place(&self, slot: usize) -> SamplerPlace {
         self.sampler_places.get(slot).copied().unwrap_or_default()
