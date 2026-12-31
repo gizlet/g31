@@ -46,6 +46,7 @@ const CLEAR: RenderOp<'static> = RenderOp::Clear(RectClear {
     depth: Some(0.25),
     stencil: None,
     scissor: None,
+    half_floats: 0,
 });
 
 #[test]

@@ -1,4 +1,4 @@
-//! V7 blend shader ABI. The tile holds normalized colors.
+//! V7 blend shader ABI. The tile holds normalized colors or half floats.
 //! r0..3 = source, r4..7 = secondary source, r8..11 = previous color.
 //! r12..15 are scratch. The outer fragment owns r48 (link), r60 (coverage)
 //! and r61 (sample ID). Never write these or consume fragment uniforms.
@@ -115,6 +115,10 @@ impl Shader {
     fn normalized(&mut self, reg: u8) -> Result<(), Error> {
         self.fma(reg, &[reg], ADD | SAT | (3 << 3), None)
     }
+    /// How a sum ends. Floats have no limits.
+    fn clamp(&self) -> u32 {
+        if self.format.half_floats() { 0 } else { SAT }
+    }
 
     /// RSHIFT_AND from one high preloaded register. Port 1 is disabled and
     /// carries the upper bit of port 0 along with the FMA write control.
@@ -219,7 +223,7 @@ impl Shader {
         constant: [u32; 4],
     ) -> Result<u8, Error> {
         use Factor::*;
-        // Keep the two products and the final saturated add separately
+        // Keep the two products and the final add separately
         // rounded. Inputs remain live until the final write to this lane.
         let reg = match factor {
             Zero => {
@@ -272,13 +276,13 @@ impl Shader {
         Ok(dst)
     }
 
-    fn fma_sat_const(&mut self, dst: u8, mul_src: u8, add_src: u8, bits: u32) -> Result<(), Error> {
+    fn fma_const(&mut self, dst: u8, mul_src: u8, add_src: u8, bits: u32) -> Result<(), Error> {
         let (regs, select) = ports(dst, &[mul_src, add_src], false)?;
         let s0 = select & 7;
         let s2 = (select >> 3) & 7;
         self.emit(
             regs,
-            SAT | s0 | (4 << 3) | (s2 << 6),
+            self.clamp() | s0 | (4 << 3) | (s2 << 6),
             ADD_NOP,
             NEXT,
             Some(u64::from(bits)),
@@ -296,7 +300,7 @@ impl Shader {
                 if equation == Min { 0x10000 } else { 0 },
             );
         }
-        // The source is already normalized and the tile load is UNORM.
+        // The source and the tile already have the range of the target.
         if equation == Add {
             let const_bits = |f: Factor| -> Option<u32> {
                 use Factor::*;
@@ -315,10 +319,10 @@ impl Shader {
                 (Factor::One, Factor::Zero) => return Ok(()),
                 (Factor::Zero, Factor::One) => return self.mov(lane, prev),
                 (Factor::One, d) if let Some(bits) = const_bits(d) => {
-                    return self.fma_sat_const(lane, prev, lane, bits);
+                    return self.fma_const(lane, prev, lane, bits);
                 }
                 (s, Factor::One) if let Some(bits) = const_bits(s) => {
-                    return self.fma_sat_const(lane, lane, prev, bits);
+                    return self.fma_const(lane, lane, prev, bits);
                 }
                 _ => (),
             }
@@ -331,7 +335,7 @@ impl Shader {
             ReverseSubtract => 1 << 7,
             _ => unreachable!(),
         };
-        self.fma(lane, &[x, y], ADD | SAT | sign, None)
+        self.fma(lane, &[x, y], ADD | self.clamp() | sign, None)
     }
 }
 
@@ -383,7 +387,7 @@ pub fn compile(
         return Err(Error::InvalidTarget);
     }
     if let BlendMode::Arithmetic(a) = state.blend {
-        a.validate()?;
+        a.validate(format.half_floats())?;
         if a.uses_src1() && target != 0 {
             return Err(Error::InvalidTarget);
         }
@@ -404,15 +408,20 @@ pub fn compile(
         .try_reserve_exact(MAX_BYTES)
         .map_err(|_| Error::InvalidJob)?;
     shader.load(target, multisample)?;
+    if format == TargetFormat::Rg16Float && state.blend.reads_dst_alpha() {
+        shader.literal(11, ONE)?;
+    }
     let inputs = if state.blend.uses_src1() { 8 } else { 4 };
     let used = used_source_mask(state);
+    // The advanced equations only have a meaning for colors up to one.
+    let keep = format.half_floats() && !matches!(state.blend, BlendMode::Advanced(_));
     for reg in 0..inputs {
         if used & (1 << reg) == 0 {
             continue;
         }
         if alpha_to_one && multisample && reg % 4 == 3 {
             shader.literal(reg, ONE)?;
-        } else {
+        } else if !keep {
             shader.normalized(reg)?;
         }
     }

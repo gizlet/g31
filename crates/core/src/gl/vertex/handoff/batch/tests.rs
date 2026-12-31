@@ -107,7 +107,7 @@ fn clear(red: u8) -> RectClear {
         color_mask: 15,
         depth: Some(f32::from(red) / 255.),
         stencil: Some((red, 255)),
-        scissor: None,
+        ..RectClear::default()
     }
 }
 

@@ -889,6 +889,7 @@ impl State {
             } else {
                 0
             },
+            half_floats: 0,
             scissor,
             depth: (zs && mask & 0x100 != 0 && self.depth_test.write).then_some(self.clear_depth),
             stencil: (zs && mask & 0x400 != 0 && self.stencil_test.write_mask != 0)

@@ -299,7 +299,8 @@ impl Pass<'_> {
                             None,
                             patch.state(self.depth.is_some())?,
                         ));
-                        routes.extend([frame.routes(shader.output_mask(), masks, REPLACE); 2]);
+                        let blend = std::array::from_fn(|i| clear.blend(i, masks[i]));
+                        routes.extend([frame.routes(shader.output_mask(), masks, blend); 2]);
                         // A clear affects depth/stencil once, irrespective of
                         // how many outputs need a color-mask equation.
                         patch.depth = None;

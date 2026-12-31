@@ -4828,6 +4828,7 @@ fn submit_pass_inner(
                     scissor: Some(d.scissor),
                     depth: clear_depth,
                     stencil: clear_stencil,
+                    ..Default::default()
                 },
             ));
             continue;
