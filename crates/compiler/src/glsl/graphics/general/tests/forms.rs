@@ -636,7 +636,7 @@ fn shaders_name_the_places_of_uniforms_and_the_units_of_samplers() {
         precision highp float; uniform vec4 both; layout(location = 3) uniform float list[4];
         layout(location = 20, binding = 5) uniform sampler2D images[2];
         layout(binding = 9) uniform sampler2D other; layout(location = 100) uniform float unused;
-        uniform int one; out vec4 color;
+        layout(location = 40) uniform vec4 free; uniform int one; out vec4 color;
         void main() {
             color = both * list[one] + texture(images[1], vec2(0)) + texture(other, vec2(0));
         }";
@@ -652,7 +652,7 @@ fn shaders_name_the_places_of_uniforms_and_the_units_of_samplers() {
     places.sort();
     let expected = [
         ("both", Some(30)),
-        ("free", None),
+        ("free", Some(40)), // which the other stage says without a use
         ("list", Some(3)),
         ("one", None),
         ("s.a", Some(7)),
@@ -687,6 +687,9 @@ fn shaders_name_the_places_of_uniforms_and_the_units_of_samplers() {
         ("location = 3)", "location = 5)", "same location"),
         ("location = 100", "location = 1024", "too large"),
         ("location = 20", "location = 7", "same location"),
+        ("location = 100", "location = 9", "same location"),
+        ("location = 100", "location = 21", "same location"),
+        ("location = 40", "location = 30", "same location"),
         ("binding = 9", "binding = 48", "texture unit"),
         (
             "uniform vec4 both",

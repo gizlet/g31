@@ -113,9 +113,10 @@ pub fn link_compute(shader: &Shader<'_>) -> Result<Program> {
         DriverWord::Image(k, word) => Some((k, word)),
         _ => None,
     }));
-    let places = samplers.places.iter().map(|sampler| sampler.location);
-    let own = images.iter().filter(|image| image.used);
-    check_locations(&uniforms, places.chain(own.map(|image| image.location)))?;
+    let mut locations = Locations::new(&[shader])?;
+    for image in &images {
+        locations.add(&image.name, image.location, 1)?;
+    }
     let thread_words = plan.thread_words;
     let mut code = Vec::new();
     let built = build_general_stage(
