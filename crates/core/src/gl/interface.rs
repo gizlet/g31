@@ -191,17 +191,20 @@ pub(super) fn uniforms(p: &Program) -> impl Iterator<Item = Variable<'_>> {
                 name: Cow::from(name),
                 ty: p.buffer_sampler_type().unwrap_or_else(|| {
                     use g31_compiler::graphics::SamplerKind;
-                    match p.sampler_kind(i) {
-                        SamplerKind::Tex2D => 0x8b5e,
-                        SamplerKind::Tex3D => 0x8b5f,
-                        SamplerKind::Cube => 0x8b60,
-                        SamplerKind::Tex2DShadow => 0x8b62,
-                        SamplerKind::Tex2DArray => 0x8dc1,
-                        SamplerKind::Tex2DArrayShadow => 0x8dc4,
-                        SamplerKind::CubeShadow => 0x8dc5,
-                        SamplerKind::Tex2DMS => 0x9108,
-                        SamplerKind::Buffer => 0x8dc2,
-                    }
+                    // The types for textures of floats and of integers with and
+                    // without a sign.
+                    let types = match p.sampler_kind(i) {
+                        SamplerKind::Tex2D => [0x8b5e, 0x8dca, 0x8dd2],
+                        SamplerKind::Tex3D => [0x8b5f, 0x8dcb, 0x8dd3],
+                        SamplerKind::Cube => [0x8b60, 0x8dcc, 0x8dd4],
+                        SamplerKind::Tex2DShadow => [0x8b62; 3],
+                        SamplerKind::Tex2DArray => [0x8dc1, 0x8dcf, 0x8dd7],
+                        SamplerKind::Tex2DArrayShadow => [0x8dc4; 3],
+                        SamplerKind::CubeShadow => [0x8dc5; 3],
+                        SamplerKind::Tex2DMS => [0x9108, 0x9109, 0x910a],
+                        SamplerKind::Buffer => [0x8dc2, 0x8dd0, 0x8dd8],
+                    };
+                    types[p.sampler_texels(i) as usize]
                 }),
                 index: p.public_uniforms().len() + i,
             })

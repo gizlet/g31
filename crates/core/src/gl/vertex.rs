@@ -4154,8 +4154,11 @@ fn try_submit_bound(
     // fixed-function blends never read destination alpha and scanout ignores X.
     let opaque_needs_mrt =
         dst.opaque() && (cfg!(any(test, debug_assertions)) || c.inputs.any(Fact::Blended));
-    let multi =
-        count > 1 || opaque_needs_mrt || !c.inputs.barriers.is_empty() || c.inputs.any(Fact::Apart);
+    let multi = count > 1
+        || dst.raw()
+        || opaque_needs_mrt
+        || !c.inputs.barriers.is_empty()
+        || c.inputs.any(Fact::Apart);
     let clear_rgba = |v: ClearColor| if dst.opaque() { v.opaque() } else { v };
     let server_waits = if deferred {
         drain_server_waits(c)?;

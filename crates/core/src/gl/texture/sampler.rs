@@ -49,8 +49,11 @@ impl Sampling {
             && self.border.same_key(other.border)
             && self.max_anisotropy.to_bits() == other.max_anisotropy.to_bits()
     }
-    pub(super) fn integer_complete(&self) -> bool {
+    /// Whether these filters go together with a format. Those that make a
+    /// texel of several ones have no use for integers.
+    pub(super) fn fits(&self, internal: u32) -> bool {
         self.mag == NEAREST && matches!(self.min, NEAREST | 0x2700)
+            || Integers::of(internal).is_none()
     }
     pub fn set(&mut self, client: Client, p: u32, value: Value) -> Result<()> {
         let checked = |valid: fn(i32) -> bool| {

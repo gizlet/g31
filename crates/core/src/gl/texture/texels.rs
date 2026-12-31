@@ -38,7 +38,7 @@ pub(super) fn bytes(internal: u32) -> usize {
     match internal {
         R8 => 1,
         RG8 | RGB565 | RGBA4 => 2,
-        _ => half_float_bpp(internal).unwrap_or(4),
+        _ => native_bpp(internal).unwrap_or(4),
     }
 }
 

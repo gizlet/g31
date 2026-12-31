@@ -44,7 +44,7 @@ impl LoadPlan {
                     let Source::Owned(pixels) = &level.source else {
                         unreachable!()
                     };
-                    let plane = Plane::texture_linear(device, level.size, &pixels.budget)?;
+                    let plane = plane_like(device, level, &pixels.budget)?;
                     seed_word(device, level, &plane)?;
                     Ok(plane)
                 })?;
@@ -57,7 +57,7 @@ impl LoadPlan {
             || height == 0
             || plane.size != [width, height]
             || plane.samples != 0
-            || plane.format.to_le_bytes() != *b"AB24"
+            || plane.format != framebuffer::fourcc_for_gl(level.internal)
             || !plane.offset.is_multiple_of(4)
             || !plane.stride.is_multiple_of(4)
             || u64::from(plane.stride) < u64::from(width) * 4

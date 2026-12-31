@@ -145,6 +145,18 @@ pub(super) fn new_level(
     pixels.written = false;
     Ok(pixels)
 }
+/// Whether an offset in a buffer is none that numbers of this type can have.
+pub(super) fn misplaced(c: &Binding, ty: u32, src: *const c_void) -> bool {
+    let size = match ty {
+        BYTE | U8 => 1,
+        0x1402 | U16 | HALF_FLOAT => 2,
+        UNSIGNED_SHORT_4_4_4_4 | UNSIGNED_SHORT_5_5_5_1 | UNSIGNED_SHORT_5_6_5 => 2,
+        FLOAT_32_UNSIGNED_INT_24_8_REV => 8,
+        _ => 4,
+    };
+    vertex::has_unpack(c) && !src.addr().is_multiple_of(size)
+}
+
 /// What texels of the client make of a level.
 #[derive(Clone, Copy)]
 pub(super) struct Definition {
@@ -165,12 +177,8 @@ impl Definition {
             return Err(INVALID_OPERATION);
         }
         let rgtc = blocks::supported(c.client, internal).filter(|_| c.client == Client::Desktop);
-        if (matches!(format, RED_INTEGER | RGBA_INTEGER) || word_type(internal).is_some())
-            && (c.client != Client::Es
-                || word_type(internal) != Some(ty)
-                || format != RED_INTEGER
-                || vertex::has_unpack(c) && !src.addr().is_multiple_of(4))
-        {
+        // Integers do not become colors, nor the other way round.
+        if integers::are_in(format) != Integers::of(internal).is_some() || misplaced(c, ty, src) {
             return Err(INVALID_OPERATION);
         }
         let legacy = legacy_color(internal) || legacy_color(format);
@@ -193,7 +201,6 @@ impl Definition {
         }
         let accepted = legacy
             || rgtc.is_some()
-            || word_type(internal).is_some()
             || is_depth
             || ext_accepted
             || matches!(
@@ -306,7 +313,6 @@ pub(super) unsafe extern "C" fn image(
             && rgtc.is_none()
             && !is_half
             && !is_ext
-            && word_type(internal).is_none()
             && let Some(pixel_len) = small_len
             && pixel_len > 0
             && pixel_len <= 65_536
@@ -508,18 +514,13 @@ pub(super) unsafe extern "C" fn sub(
         }
         let size = extent(w, h)?;
         let at = [x as u32, y as u32];
+        if misplaced(c, ty, src) {
+            return Err(INVALID_OPERATION);
+        }
         if matches!(format, DEPTH_COMPONENT | DEPTH_STENCIL) && !legacy::recording_upload(c) {
             let rows = c.textures.unpack.depth_rows(size, format, ty)?;
             let slot = c.textures.image_target(target)?.clone();
             return depth_sub(c, &slot, level, at, size, rows, ty, src);
-        }
-        if matches!(format, RED_INTEGER | RGBA_INTEGER)
-            && (c.client != Client::Es
-                || format != RED_INTEGER
-                || !matches!(ty, INT | UINT)
-                || vertex::has_unpack(c) && !src.addr().is_multiple_of(4))
-        {
-            return Err(INVALID_OPERATION);
         }
         if legacy_color(format) && c.client != Client::Es {
             return Err(INVALID_ENUM);
@@ -536,6 +537,9 @@ pub(super) unsafe extern "C" fn sub(
             let slot = c.textures.image_target(target)?.clone();
             let input = Input::Client(src, false);
             return patch(c, &slot, level, at, size, rows, input);
+        }
+        if integers::are_in(format) {
+            return Err(INVALID_OPERATION);
         }
         let signed = ty == 0x1400 && c.client == Client::Desktop;
         let rows = c
@@ -851,7 +855,6 @@ fn patch_by_draw(
 ) -> Result<bool> {
     let plain = matches!(input, Input::Saved(_, false) | Input::Client(_, false))
         && !rows.half_float
-        && rows.integer.is_none()
         && rows.raw.is_none();
     if cfg!(any(test, debug_assertions)) || !plain || size.contains(&0) {
         return Ok(false);
@@ -973,7 +976,6 @@ fn patch_level(
     };
     if !raw_matches
         || is_depth_format(old.internal)
-        || word_type(old.internal) != rows.integer
         || half_float_bpp(old.internal).is_some() != rows.half_float
         || (legacy_color(old.internal) || legacy_color(rows.format)) && old.internal != rows.format
     {
@@ -1077,24 +1079,30 @@ fn patch_level(
             None
         };
         // Zero-alloc direct upload into an idle in-place or ping-pong spare linear
-        // GPU plane: direct client-pointer copy for tight R8/RG8/RGBA8, and
-        // thread-local scratch unpack for RGB565/RGBA4/general formats.
+        // GPU plane: direct client-pointer copy for tight R8/RG8/RGBA8 and raw
+        // texels, and thread-local scratch unpack for RGB565/RGBA4/general formats.
+        let as_stored = |bpp| {
+            let width = size[0] as usize * bpp;
+            rows.raw.is_some() && rows.convert.is_none() && rows.row_bytes == width
+        };
         if let Some((dst_plane, using_spare)) = target_plane
-            && !rows.half_float
-            && rows.integer.is_none()
+            && (!rows.half_float || as_stored(dst_plane.bpp()))
         {
             let bpp = dst_plane.bpp();
             let direct_tight = rows.pitch == rows.row_bytes
-                && ((rows.packed16.is_none()
-                    && ((bpp == 1 && rows.format == RED && rows.row_bytes == size[0] as usize)
-                        || (bpp == 2
-                            && dst_plane.format == framebuffer::RG8_FOURCC
-                            && rows.format == RG
-                            && rows.row_bytes == size[0] as usize * 2)
-                        || (bpp == 4
-                            && rows.format == RGBA
-                            && channels == 4
-                            && rows.row_bytes == size[0] as usize * 4)))
+                && (as_stored(bpp)
+                    || (rows.packed16.is_none()
+                        && ((bpp == 1
+                            && rows.format == RED
+                            && rows.row_bytes == size[0] as usize)
+                            || (bpp == 2
+                                && dst_plane.format == framebuffer::RG8_FOURCC
+                                && rows.format == RG
+                                && rows.row_bytes == size[0] as usize * 2)
+                            || (bpp == 4
+                                && rows.format == RGBA
+                                && channels == 4
+                                && rows.row_bytes == size[0] as usize * 4)))
                     || (bpp == 2
                         && dst_plane.format == framebuffer::RGB565_FOURCC
                         && rows.packed16 == Some(UNSIGNED_SHORT_5_6_5)
@@ -1213,11 +1221,7 @@ fn patch_level(
         };
         let replacement = Plane::texture_to_fill(device, full, layout, &budget)?;
         if size != full {
-            if word_type(previous.internal).is_some() {
-                image::seed_word(device, &previous, &replacement)?;
-            } else {
-                copy::seed(device, &previous, &replacement)?;
-            }
+            copy::seed(device, &previous, &replacement)?;
         }
         update(&replacement)?;
         let mut tex = lock(slot);
@@ -1285,7 +1289,7 @@ fn patch_level(
             match l.internal {
                 R8 | RG8 | RGB565 | RGBA4 | RGBA | RGBA8 => size == full || large,
                 RGB | RGB8 | ALPHA | LUMINANCE | LUMINANCE_ALPHA => large,
-                _ => false,
+                internal => raw_target(internal).is_some() && (size == full || large),
             }
         })
         && c.frames.device.is_some();

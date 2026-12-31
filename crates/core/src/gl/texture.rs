@@ -5,8 +5,10 @@ mod blocks;
 mod buffer;
 mod convert;
 pub(super) mod image;
+mod integers;
 mod layers;
 pub(super) use buffer::{TexelCache, capture_texels, texel_extent};
+pub(super) use integers::{Integers, of_raw_target, raw_target};
 pub(super) use layers::{MAX_LAYERS, Place, layer};
 pub(super) mod copy;
 pub(super) fn compressed_formats(client: Client) -> impl Iterator<Item = u32> {
@@ -25,7 +27,9 @@ use super::{
 };
 use crate::interop::{self, Image};
 use g31_linux::ClearColor;
-use g31_linux::{Device, Filter, SampledImage, Sampler, SamplerParams, Wrap};
+use g31_linux::{Device, Filter, SampledImage, Sampler, SamplerParams, TexelClass, Wrap};
+#[cfg(test)]
+use integers::RED_INTEGER;
 use parameter::Params;
 pub(super) use parameter::Value;
 use std::{
@@ -69,8 +73,6 @@ const BYTE: u32 = 0x1400;
 const HALF_FLOAT: u32 = 0x140b;
 const UNSIGNED_INT_2_10_10_10_REV: u32 = 0x8368;
 const UNSIGNED_INT_10F_11F_11F_REV: u32 = 0x8c3b;
-const RED_INTEGER: u32 = 0x8d94;
-const RGBA_INTEGER: u32 = 0x8d99;
 const INT: u32 = 0x1404;
 const UINT: u32 = 0x1405;
 const R8: u32 = 0x8229;
@@ -172,7 +174,6 @@ impl Pixels {
     /// What a level without alpha has before something is written to it.
     fn make_opaque(&mut self, internal: u32) {
         if native_bpp(internal).is_none()
-            && word_type(internal).is_none()
             && !is_depth_format(internal)
             && components(internal) < 4
             && !matches!(internal, ALPHA | LUMINANCE_ALPHA)
@@ -234,7 +235,6 @@ impl Level {
         self.channels() < 4
             && !matches!(self.internal, ALPHA | LUMINANCE_ALPHA)
             && native_bpp(self.internal).is_none()
-            && word_type(self.internal).is_none()
             && !is_depth_format(self.internal)
     }
     /// The color of a border as a texture of this format can have it.
@@ -253,16 +253,12 @@ impl Level {
         }
         color
     }
-    fn color_attachment(&self) -> bool {
-        word_type(self.internal).is_some() || self.renderable()
-    }
     // A mip chain must agree on its component type. Equal byte size
     // permits an image-unit view but does not establish mip completeness.
     fn same_mip_format(&self, other: &Self) -> bool {
         self.channels() == other.channels()
             && (!legacy_color(self.internal) && !legacy_color(other.internal)
                 || self.internal == other.internal)
-            && word_type(self.internal) == word_type(other.internal)
             && half_float_bpp(self.internal) == half_float_bpp(other.internal)
             && is_extended_format(self.internal) == is_extended_format(other.internal)
             && (!is_extended_format(self.internal) || self.internal == other.internal)
@@ -270,11 +266,11 @@ impl Level {
             && self.srgb() == other.srgb()
             && self.block() == other.block()
     }
-    // Normalized drawing and sampling must never treat integer words as
-    // RGBA8 colors. Only integer-aware paths may access those levels.
+    /// Whether a framebuffer takes it as a color.
     fn renderable(&self) -> bool {
         self.block().is_none()
             && ((self.channels() == 4 && !is_extended_format(self.internal))
+                || raw_target(self.internal).is_some()
                 || matches!(
                     self.internal,
                     R8 | RG8 | RGB | RGB8 | RGB565 | SRGB8_ALPHA8 | RGB10_A2 | RG16F | RGBA16F
@@ -285,15 +281,6 @@ impl Level {
     /// framebuffer takes.
     fn drawable(&self) -> bool {
         self.renderable() || legacy_color(self.internal)
-    }
-}
-// Storage determines the signedness of host uploads and readbacks.
-// The independent image-unit format controls shader interpretation.
-pub(super) fn word_type(internal: u32) -> Option<u32> {
-    match internal {
-        R32I => Some(INT),
-        R32UI => Some(UINT),
-        _ => None,
     }
 }
 pub(super) fn half_float_bpp(internal: u32) -> Option<usize> {
@@ -319,7 +306,7 @@ fn raw_layout(internal: u32) -> Option<(u32, u32)> {
         RG8_SNORM => (RG, BYTE),
         RGB8_SNORM => (RGB, BYTE),
         RGBA8_SNORM => (RGBA, BYTE),
-        _ => return None,
+        _ => return Integers::of(internal).map(Integers::client),
     })
 }
 /// Bytes per client texel if a raw format takes this client format and type.
@@ -328,7 +315,10 @@ fn raw_client_bpp(internal: u32, format: u32, ty: u32) -> Option<usize> {
     let floats = components(internal) as usize;
     match ty {
         _ if format != stored_format => None,
-        _ if ty == stored_type => native_bpp(internal),
+        _ if ty == stored_type => match Integers::of(internal) {
+            Some(integers) => Some(integers.client_bytes()),
+            None => native_bpp(internal),
+        },
         HALF_FLOAT if internal == R11F_G11F_B10F => Some(2 * floats),
         FLOAT if matches!(internal, R16F | R11F_G11F_B10F) => Some(4 * floats),
         _ => None,
@@ -350,7 +340,7 @@ pub(super) fn native_bpp(internal: u32) -> Option<usize> {
         RGBA16F | RG32F => Some(8),
         RGB32F => Some(12),
         RGBA32F => Some(16),
-        _ => None,
+        _ => Integers::of(internal).map(|i| i.texture.block_bytes() as usize),
     }
 }
 /// How the GPU samples the texels of a host level.
@@ -370,7 +360,7 @@ fn host_format(internal: u32) -> g31_linux::TextureFormat {
         RG8_SNORM => F::Rg8Snorm,
         RGBA8_SNORM => F::Rgba8Snorm,
         _ if is_depth_format(internal) => F::Z24X8,
-        _ => F::Rgba8,
+        _ => Integers::of(internal).map_or(F::Rgba8, |i| i.texture),
     }
 }
 pub(super) fn is_depth_format(internal: u32) -> bool {
@@ -406,11 +396,11 @@ pub(super) fn copied_channels(internal: u32) -> [u8; 4] {
 }
 fn components(format: u32) -> u32 {
     match format {
-        ALPHA | LUMINANCE | RED | R8 | R8_SNORM | R16F | R32F | R32I | R32UI => 1,
+        ALPHA | LUMINANCE | RED | R8 | R8_SNORM | R16F | R32F => 1,
         LUMINANCE_ALPHA | RG | RG8 | RG8_SNORM | RG16F | RG32F => 2,
         RGB | RGB8 | RGB8_SNORM | SRGB8 | RGB565 | R11F_G11F_B10F | RGB32F => 3,
         _ if is_depth_format(format) => 1,
-        _ => 4,
+        _ => Integers::of(format).map_or(4, |i| i.channels.into()),
     }
 }
 fn blank(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Pixels> {
@@ -1236,50 +1226,10 @@ impl Texture {
     }
 
     fn materialize(&self, image: &Arc<Level>) -> Result<Arc<Level>> {
-        let plane = match &image.source {
-            Source::Owned(_) | Source::Blocks(_) => return Ok(image.clone()),
-            Source::Rendered(plane) => plane.clone(),
-            Source::External(external) => Plane::imported(external)?,
-        };
-        // Passes may only have remembered what they cleared a level to.
-        if is_depth_format(image.internal)
-            && let Some((d, s)) = plane.initialized.uniform_clear()
-        {
-            let budget = self.plane_budget.as_ref().ok_or(INVALID_OPERATION)?;
-            let mut pixels = Pixels::level(budget, plane.size, image.internal)?;
-            let word = packed_depth_clear(d, s).to_le_bytes();
-            pixels.bytes.as_chunks_mut::<4>().0.fill(word);
-            return Ok(Arc::new(Level::new(
-                image.size,
-                image.internal,
-                Source::Owned(pixels),
-            )));
+        if matches!(image.source, Source::Owned(_) | Source::Blocks(_)) {
+            return Ok(image.clone());
         }
-        // A submitted render pass has retired before a mip chain can be
-        // generated or sampled. Prevent shared writers across the entire
-        // read and charge the resulting shadow to the share group.
-        let _pin = plane
-            .buffer
-            .image_read_waiting()
-            .map_err(|_| INVALID_OPERATION)?;
-        let plane = plane.linear_view()?;
-        let budget = self.plane_budget.as_ref().ok_or(INVALID_OPERATION)?;
-        let pixels = readback::copy_plane_fourcc(
-            budget,
-            plane.size,
-            plane.stride,
-            plane.offset,
-            plane.bpp(),
-            plane.format,
-            plane.bgra(),
-            image.opaque(),
-            |offset, dst| plane.read_linear(offset, dst),
-        )?;
-        Ok(Arc::new(Level::new(
-            image.size,
-            image.internal,
-            Source::Owned(pixels),
-        )))
+        in_host_memory(image, self.plane_budget.as_ref().ok_or(INVALID_OPERATION)?)
     }
 
     fn snapshot(
@@ -1311,10 +1261,7 @@ impl Texture {
             return Ok(Some(c_sample.clone()));
         }
         let base = base_ref.clone();
-        if word_type(base.internal).is_some() {
-            return Err(INVALID_OPERATION);
-        }
-        if base.size.contains(&0) {
+        if base.size.contains(&0) || !sampling.fits(base.internal) {
             return Ok(None);
         }
         if base.source.buffer().is_some_and(|b| b.image_failed()) {
@@ -1416,6 +1363,52 @@ impl Texture {
         Ok(Some(sample))
     }
 }
+/// The level with its texels in memory of the CPU.
+fn in_host_memory(image: &Arc<Level>, budget: &Arc<AtomicUsize>) -> Result<Arc<Level>> {
+    let plane = match &image.source {
+        Source::Owned(_) | Source::Blocks(_) => return Ok(image.clone()),
+        Source::Rendered(plane) => plane.clone(),
+        Source::External(external) => Plane::imported(external)?,
+    };
+    // Passes may only have remembered what they cleared a level to.
+    if is_depth_format(image.internal)
+        && let Some((d, s)) = plane.initialized.uniform_clear()
+    {
+        let mut pixels = Pixels::level(budget, plane.size, image.internal)?;
+        let word = packed_depth_clear(d, s).to_le_bytes();
+        pixels.bytes.as_chunks_mut::<4>().0.fill(word);
+        return Ok(Arc::new(Level::new(
+            image.size,
+            image.internal,
+            Source::Owned(pixels),
+        )));
+    }
+    // A submitted render pass has retired before a mip chain can be
+    // generated or sampled. Prevent shared writers across the entire
+    // read and charge the resulting shadow to the share group.
+    let _pin = plane
+        .buffer
+        .image_read_waiting()
+        .map_err(|_| INVALID_OPERATION)?;
+    let plane = plane.linear_view()?;
+    let pixels = readback::copy_plane_fourcc(
+        budget,
+        plane.size,
+        plane.stride,
+        plane.offset,
+        plane.bpp(),
+        plane.format,
+        plane.bgra(),
+        image.opaque(),
+        |offset, dst| plane.read_linear(offset, dst),
+    )?;
+    Ok(Arc::new(Level::new(
+        image.size,
+        image.internal,
+        Source::Owned(pixels),
+    )))
+}
+
 pub(super) type Slot = Arc<Mutex<Texture>>;
 pub(super) fn name(slot: &Slot) -> u32 {
     lock(slot).name
@@ -1566,7 +1559,7 @@ pub(super) fn copy_dst_rgba8(slot: &Slot, level: i32) -> Option<([u32; 2], bool,
 pub(super) fn dimensions(slot: &Slot, level: i32) -> Option<[u32; 2]> {
     let tex = lock(slot);
     let image = tex.at(level as usize)?;
-    image.color_attachment().then_some(image.size)
+    image.renderable().then_some(image.size)
 }
 pub(super) fn blit_source(slot: &Slot, level: i32, device: &Device) -> Result<Plane> {
     let tex = lock(slot);
@@ -1676,7 +1669,8 @@ pub(super) fn blit_sample(
         Source::Owned(_) => true,
         Source::External(_) | Source::Blocks(_) => false,
     };
-    if !local || !image.drawable() {
+    // The program of such a draw has no integers.
+    if !local || !image.drawable() || raw_target(image.internal).is_some() {
         return None;
     }
     let mut inner = plain_sample(image, linear);
@@ -1686,12 +1680,12 @@ pub(super) fn blit_sample(
 }
 
 /// Whether a new plane for a level may be compressed. Image units access
-/// integer words in place, and sRGB planes stay linear.
+/// integers in place, and sRGB planes stay linear.
 fn allow_tiled(internal: u32) -> bool {
     !matches!(
         internal,
         SRGB8 | SRGB8_ALPHA8 | R8 | RG8 | RGB10_A2 | RG16F | RGBA16F
-    ) && word_type(internal).is_none()
+    ) && raw_target(internal).is_none()
 }
 #[test]
 fn integer_and_srgb_levels_never_move_to_a_compressed_plane() {
@@ -2004,7 +1998,6 @@ struct Rows {
     pitch: usize,
     row_bytes: usize,
     format: u32,
-    integer: Option<u32>,
     /// These rows are for a level of half floats.
     half_float: bool,
     /// Type of the client's floats if the level stores smaller ones.
@@ -2082,7 +2075,6 @@ impl Unpack {
             pitch,
             row_bytes,
             format,
-            integer: None,
             half_float: false,
             convert: None,
             packed16: None,
@@ -2136,7 +2128,6 @@ impl Unpack {
             pitch,
             row_bytes,
             format,
-            integer: None,
             half_float: half_float_bpp(internal).is_some(),
             convert: (ty != stored_type).then_some(ty),
             packed16: None,
@@ -2152,9 +2143,7 @@ impl Unpack {
             (RGBA, UNSIGNED_SHORT_5_5_5_1) => Some(UNSIGNED_SHORT_5_5_5_1),
             _ => None,
         };
-        if (format == RED_INTEGER && !matches!(ty, INT | UINT))
-            || (format != RED_INTEGER && ty != U8 && !half_float && packed16.is_none())
-        {
+        if ty != U8 && !half_float && packed16.is_none() {
             return Err(INVALID_ENUM);
         }
         let bpp = if packed16.is_some() {
@@ -2170,7 +2159,7 @@ impl Unpack {
             if ty == FLOAT { 4 * floats } else { 2 * floats }
         } else {
             match format {
-                RED_INTEGER | RGBA | BGRA => 4,
+                RGBA | BGRA => 4,
                 RGB => 3,
                 ALPHA | LUMINANCE | RED => 1,
                 LUMINANCE_ALPHA | RG => 2,
@@ -2184,7 +2173,6 @@ impl Unpack {
             pitch,
             row_bytes,
             format,
-            integer: (format == RED_INTEGER).then_some(ty),
             half_float,
             convert: (ty == FLOAT).then_some(ty),
             packed16,
@@ -2200,8 +2188,8 @@ impl Rows {
         self
     }
 
-    /// Copy tight rows of raw texels (float, snorm, packed 10:10:10:2 / 11:11:10F),
-    /// or convert floats to them.
+    /// Copy tight rows of raw texels, such as integers or floats of 32 bits, or
+    /// convert floats to them.
     /// SAFETY: caller guarantees `base` has the validated unpack span.
     unsafe fn copy_raw(
         &self,
@@ -2226,7 +2214,20 @@ impl Rows {
             let row =
                 unsafe { std::slice::from_raw_parts(base.cast::<u8>().add(from), self.row_bytes) };
             let Some(ty) = self.convert else {
-                output.copy_from_slice(row);
+                if client_bpp == bpp {
+                    output.copy_from_slice(row);
+                    continue;
+                }
+                // The level has a channel more than the program.
+                let one = Integers::of(internal).map_or(&[][..], Integers::fourth);
+                for (texel, out) in row
+                    .chunks_exact(client_bpp)
+                    .zip(output.chunks_exact_mut(bpp))
+                {
+                    let (known, fourth) = out.split_at_mut(client_bpp);
+                    known.copy_from_slice(texel);
+                    fourth.copy_from_slice(one);
+                }
                 continue;
             };
             for (texel, out) in row
@@ -2502,7 +2503,9 @@ pub(super) struct Units {
     cube_ids: [u32; UNITS],
     array_ids: [u32; UNITS],
     samplers: [Option<Arc<sampler::Object>>; UNITS],
-    black: std::sync::OnceLock<Arc<Level>>,
+    /// What a lookup without a texture finds, as floats and as integers with
+    /// and without a sign.
+    black: [std::sync::OnceLock<Arc<Level>>; 3],
     /// The least depth.
     nearest: std::sync::OnceLock<Arc<Level>>,
     default_texture: Slot,
@@ -2651,6 +2654,7 @@ impl Units {
     pub(super) fn capture_tex2d_or_sync(
         &self,
         index: i32,
+        texels: TexelClass,
         check_mip_sync: bool,
     ) -> Result<Option<Sample>> {
         if !(0..UNITS as i32).contains(&index) {
@@ -2789,38 +2793,28 @@ impl Units {
             }
             return Ok(Some(sample));
         }
-        if self.black.get().is_none() {
-            let mut data = Pixels::new(&Arc::default(), [1, 1])?;
-            data.bytes[3] = 255;
-            let _ = self
-                .black
-                .set(Arc::new(Level::new([1, 1], RGBA8, Source::Owned(data))));
-        }
-        Ok(Some(Sample::from_inner(SampleInner {
-            utiled: false,
-            texels: None,
-            level: self.black.get().ok_or(OUT_OF_MEMORY)?.clone(),
-            chain: None,
-            stack: None,
-            sampler: Sampler::NEAREST,
-            params: SamplerParams::default(),
-            cached_host: None,
-        })))
+        let kind = g31_compiler::graphics::SamplerKind::Tex2D;
+        self.missing(kind, texels, None).map(Some)
     }
-    pub(super) fn capture(&self, index: i32) -> Result<Sample> {
-        if let Some(sample) = self.selected(index)? {
-            return Ok(sample);
-        }
-        self.missing(g31_compiler::graphics::SamplerKind::Tex2D, None)
+    #[cfg(test)]
+    fn capture(&self, index: i32) -> Result<Sample> {
+        let kind = g31_compiler::graphics::SamplerKind::Tex2D;
+        self.capture_kind(index, kind, TexelClass::Float)
     }
+    /// The texture that a sampler of this kind reads. If there is none, a
+    /// lookup finds black, as what the sampler has.
     pub(super) fn capture_kind(
         &self,
         index: i32,
         kind: g31_compiler::graphics::SamplerKind,
+        texels: TexelClass,
     ) -> Result<Sample> {
         use g31_compiler::graphics::SamplerKind;
         match kind {
-            SamplerKind::Tex2D => self.capture(index),
+            SamplerKind::Tex2D => match self.selected(index)? {
+                Some(sample) => Ok(sample),
+                None => self.missing(kind, texels, None),
+            },
             SamplerKind::Tex2DShadow => {
                 if !(0..UNITS as i32).contains(&index) {
                     return Err(INVALID_OPERATION);
@@ -2832,7 +2826,7 @@ impl Units {
                 let (sampling, compare) = state.unwrap_or(texture.params.sampling).shadow()?;
                 let Some(sample) = texture.snapshot(Some(sampling), false)? else {
                     drop(texture);
-                    return self.missing(kind, Some(compare));
+                    return self.missing(kind, texels, Some(compare));
                 };
                 if !is_depth_format(sample.level.internal) {
                     return Err(INVALID_OPERATION);
@@ -2850,8 +2844,8 @@ impl Units {
                     cached_host: None,
                 }))
             }
-            SamplerKind::Tex2DMS => self.capture_samples(index),
-            _ => self.capture_stack(index, kind),
+            SamplerKind::Tex2DMS => self.capture_samples(index, texels),
+            _ => self.capture_stack(index, kind, texels),
         }
     }
 }
@@ -3234,7 +3228,7 @@ use upload::{image, sub};
 fn storable(client: Client, format: u32) -> Result<Option<blocks::Spec>> {
     let compressed = blocks::supported(client, format);
     if compressed.is_none()
-        && !(word_type(format).is_some() && client == Client::Es)
+        && Integers::of(format).is_none()
         && !matches!(
             format,
             R8 | RG8
@@ -4076,10 +4070,7 @@ fn fill_mipmaps(c: &mut Binding, texture: &Slot, (first, last): (usize, usize)) 
     let (max, base, immutable, existing_budget) = {
         let tex = lock(texture);
         let base = tex.at(first).ok_or(INVALID_OPERATION)?.clone();
-        if word_type(base.internal).is_some()
-            || (base.block().is_some() && c.client == Client::Es)
-            || !converts(base.internal)
-        {
+        if base.block().is_some() && c.client == Client::Es || !converts(base.internal) {
             return Err(INVALID_OPERATION);
         }
         let max = levels_for(base.size)
@@ -5020,8 +5011,14 @@ mod tests {
         let (slot_a, slot_b, snap_a1, snap_b1) = current(|c| {
             let sa = Arc::as_ptr(c.textures.unit(0)) as usize;
             let sb = Arc::as_ptr(c.textures.unit(1)) as usize;
-            let a = c.textures.capture_tex2d_or_sync(0, false)?.unwrap();
-            let b = c.textures.capture_tex2d_or_sync(1, false)?.unwrap();
+            let a = c
+                .textures
+                .capture_tex2d_or_sync(0, TexelClass::Float, false)?
+                .unwrap();
+            let b = c
+                .textures
+                .capture_tex2d_or_sync(1, TexelClass::Float, false)?
+                .unwrap();
             Ok(Some((sa, sb, a, b)))
         })
         .unwrap();
@@ -5034,8 +5031,14 @@ mod tests {
         let bucket_a_after = TEX_MUT_BUCKETS[slot_mut_bucket(slot_a)].load(Ordering::Acquire);
         assert!(bucket_a_after > bucket_a_before);
         current(|c| {
-            let a2 = c.textures.capture_tex2d_or_sync(0, false)?.unwrap();
-            let b2 = c.textures.capture_tex2d_or_sync(1, false)?.unwrap();
+            let a2 = c
+                .textures
+                .capture_tex2d_or_sync(0, TexelClass::Float, false)?
+                .unwrap();
+            let b2 = c
+                .textures
+                .capture_tex2d_or_sync(1, TexelClass::Float, false)?
+                .unwrap();
             assert_eq!(a2.sampler.mag, Filter::Nearest);
             assert_eq!(b2.sampler.mag, Filter::Linear);
             assert!(Arc::ptr_eq(&b2.0, &snap_b1.0));

@@ -14,7 +14,7 @@ fn each<const N: usize>(row: &[u8], out: &mut [u8], texel: impl Fn([u8; N]) -> [
 /// Bytes of `format` as RGBA8, for a level with so many `channels`.
 pub(super) fn bytes(format: u32, channels: u32, row: &[u8], out: &mut [u8]) {
     match format {
-        RGBA | RED_INTEGER => out.copy_from_slice(row),
+        RGBA => out.copy_from_slice(row),
         RGB => each(row, out, |[r, g, b]| [r, g, b, 255]),
         BGRA => each(row, out, |[b, g, r, a]| [r, g, b, a]),
         RED => each(row, out, |[r]| [r, 0, 0, 255]),
@@ -25,7 +25,7 @@ pub(super) fn bytes(format: u32, channels: u32, row: &[u8], out: &mut [u8]) {
     }
     let given = match format {
         // Those have the channels that the formats of ES 2.0 say already.
-        ALPHA | LUMINANCE | LUMINANCE_ALPHA | RED_INTEGER => 0,
+        ALPHA | LUMINANCE | LUMINANCE_ALPHA => 0,
         RED => 1,
         RGB => 3,
         RGBA | BGRA => 4,
@@ -108,7 +108,6 @@ mod tests {
                 (ALPHA, 1),
                 (LUMINANCE, 1),
                 (LUMINANCE_ALPHA, 2),
-                (RED_INTEGER, 4),
             ];
             for (format, size) in formats {
                 for channels in 1..=4 {
@@ -126,7 +125,7 @@ mod tests {
                             LUMINANCE_ALPHA => [p[0], p[0], p[0], p[1]],
                             _ => [p[0], p[1], p[2], p[3]],
                         };
-                        if channels < 4 && !legacy_color(format) && format != RED_INTEGER {
+                        if channels < 4 && !legacy_color(format) {
                             texel[channels as usize..3].fill(0);
                             texel[3] = 255;
                         }

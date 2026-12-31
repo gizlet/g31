@@ -2649,25 +2649,28 @@ impl Binding {
     pub(super) fn record_discard(&self) -> Result<Recorded> {
         self.capture(true)
     }
-    /// The texture of one sampler, as the draw sees it.
+    /// The texture of a unit for one of the samplers of a program.
     fn capture_unit(
         &self,
         unit: i32,
-        kind: g31_compiler::graphics::SamplerKind,
+        program: &Program,
+        sampler: usize,
     ) -> Result<super::texture::Sample> {
         use super::vertex::handoff;
+        let kind = program.sampler_kind(sampler);
+        let texels = program.sampler_texels(sampler);
         let sample = if kind == g31_compiler::graphics::SamplerKind::Tex2D {
             let pending = handoff::pending(self);
-            match self.textures.capture_tex2d_or_sync(unit, pending)? {
+            match self.textures.capture_tex2d_or_sync(unit, texels, pending)? {
                 Some(sample) => sample,
                 None => {
                     handoff::wait_mip_sync(self)?;
-                    self.textures.capture(unit)?
+                    self.textures.capture_kind(unit, kind, texels)?
                 }
             }
         } else {
             handoff::before_sample(self, unit, kind)?;
-            self.textures.capture_kind(unit, kind)?
+            self.textures.capture_kind(unit, kind, texels)?
         };
         handoff::before_depth_sample(self, &sample)?;
         Ok(sample)
@@ -2738,16 +2741,14 @@ impl Binding {
                     let class = program.buffer_sampler_class().ok_or(INVALID_OPERATION)?;
                     super::texture::capture_texels(self, samplers[0], class)?
                 } else {
-                    self.capture_unit(samplers[0], program.sampler_kind(0))?
+                    self.capture_unit(samplers[0], &program, 0)?
                 };
                 (Some(image), None)
             } else {
                 return Err(INVALID_OPERATION);
             };
             let second_texture = if scount >= 2 {
-                Some(Box::new(
-                    self.capture_unit(samplers[1], program.sampler_kind(1))?,
-                ))
+                Some(Box::new(self.capture_unit(samplers[1], &program, 1)?))
             } else {
                 None
             };
@@ -2757,7 +2758,7 @@ impl Binding {
                     .try_reserve_exact(scount - 2)
                     .map_err(|_| OUT_OF_MEMORY)?;
                 for (offset, &unit) in samplers[2..scount].iter().enumerate() {
-                    extra_textures.push(self.capture_unit(unit, program.sampler_kind(2 + offset))?);
+                    extra_textures.push(self.capture_unit(unit, &program, 2 + offset)?);
                 }
             }
             let source = Source {
@@ -2827,12 +2828,13 @@ impl Binding {
                     // A variant can drop every use of a sampler. The linked
                     // executable still determines which unit values are legal.
                     let active = &src.samplers[..bin.program.sampler_count()];
+                    let kind = |i| (bin.program.sampler_kind(i), bin.program.sampler_texels(i));
                     for (i, &unit) in active.iter().enumerate() {
                         if unit as usize >= super::texture::UNITS
-                            || active[..i].iter().enumerate().any(|(j, &other)| {
-                                unit == other
-                                    && bin.program.sampler_kind(i) != bin.program.sampler_kind(j)
-                            })
+                            || active[..i]
+                                .iter()
+                                .enumerate()
+                                .any(|(j, &other)| unit == other && kind(i) != kind(j))
                         {
                             return Err(INVALID_OPERATION);
                         }
@@ -3010,7 +3012,7 @@ impl Binding {
                 let class = program.buffer_sampler_class().ok_or(INVALID_OPERATION)?;
                 super::texture::capture_texels(self, sampler, class)?
             } else {
-                self.capture_unit(sampler, program.sampler_kind(0))?
+                self.capture_unit(sampler, &program, 0)?
             };
             (Some(image), None)
         } else {
@@ -3019,14 +3021,14 @@ impl Binding {
         // Capture both levels and sampler parameters at the same draw
         // boundary. Later active-unit and uniform changes cannot redirect it.
         let second_texture = if sampled && program.sampler_count() >= 2 {
-            Some(Box::new(self.capture_unit(other, program.sampler_kind(1))?))
+            Some(Box::new(self.capture_unit(other, &program, 1)?))
         } else {
             None
         };
         let mut extra_textures = Vec::new();
         if sampled && program.sampler_count() > 2 {
             for (offset, &unit) in samplers[2..program.sampler_count()].iter().enumerate() {
-                extra_textures.push(self.capture_unit(unit, program.sampler_kind(2 + offset))?);
+                extra_textures.push(self.capture_unit(unit, &program, 2 + offset)?);
             }
         }
         let source = Source {

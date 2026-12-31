@@ -14,12 +14,13 @@ impl Units {
     }
 
     /// The texture that a `sampler2DMS` reads.
-    pub(super) fn capture_samples(&self, unit: i32) -> Result<Sample> {
+    pub(super) fn capture_samples(&self, unit: i32, texels: TexelClass) -> Result<Sample> {
         let unit = usize::try_from(unit).ok().filter(|&unit| unit < UNITS);
         let texture = lock(self.samples_unit(unit.ok_or(INVALID_OPERATION)?));
         let Some(level) = texture.level.clone() else {
             drop(texture);
-            return self.missing(g31_compiler::graphics::SamplerKind::Tex2DMS, None);
+            let kind = g31_compiler::graphics::SamplerKind::Tex2DMS;
+            return self.missing(kind, texels, None);
         };
         let mut inner = plain_sample(level, false);
         inner.params.swizzle = texture.params.swizzle;

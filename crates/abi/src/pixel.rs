@@ -59,7 +59,7 @@ fn channels(format: u32, ty: u32, es: bool) -> Result<&'static [usize]> {
     }
     if ty != 0x1401 {
         return Err(
-            if matches!(ty,0x1400..=0x1406|0x140b|0x8033..=0x8036|0x8363..=0x8368) {
+            if matches!(ty,0x1400..=0x1406|0x140b|0x8033..=0x8036|0x8363..=0x8368|0x8c3b|0x8c3e) {
                 OP
             } else {
                 ENUM
@@ -78,9 +78,29 @@ fn color_channels(format: u32, es: bool) -> Result<&'static [usize]> {
         0x1903 if !es => Ok(&[0]),
         0x1904 if !es => Ok(&[1]),
         0x1905 if !es => Ok(&[2]),
-        0x1901..=0x1903 | 0x1907 | 0x8227 | 0x84f9 | 0x8d94 | 0x8d98 | 0x8d99 => Err(OP),
+        0x1901..=0x1903 | 0x1907 | 0x8227 | 0x8228 | 0x84f9 | 0x8d94 | 0x8d98 | 0x8d99 => Err(OP),
         _ => Err(ENUM),
     }
+}
+
+/// Bytes of a number and of a whole texel. Some types pack a texel into one
+/// number. None if `format` and `ty` do not go together.
+fn texel_bytes(format: u32, ty: u32) -> Option<[usize; 2]> {
+    let channels = match format {
+        0x1903..=0x1905 | 0x8d94 => 1,
+        0x8227 | 0x8228 => 2,
+        0x1907 | 0x80e0 | 0x8d98 => 3,
+        0x1908 | 0x80e1 | 0x8d99 => 4,
+        _ => return None,
+    };
+    let number = match (ty, channels) {
+        (0x1400 | 0x1401, _) => 1,
+        (0x1402 | 0x1403 | 0x140b, _) => 2,
+        (0x1404..=0x1406, _) => 4,
+        (0x8368, 4) | (0x8c3b, 3) => return Some([4, 4]),
+        _ => return None,
+    };
+    Some([number, channels * number])
 }
 
 /// A texture read of normalized components converted by the caller.
@@ -131,30 +151,23 @@ impl Layout {
     fn new(pack: Pack, request: Request, es: bool) -> Result<Self> {
         Self::with_bytes(pack, request, es, 1)
     }
-    fn word(pack: Pack, request: Request) -> Result<Self> {
-        // R32I and R32UI have four source bytes per pixel. Preserve them together,
-        // then expand only when the caller selects RGBA_INTEGER.
-        let scalar = match (request.format, request.ty) {
-            (0x8d94, 0x1404 | 0x1405) => 1, // RED_INTEGER
-            (0x8d99, 0x1404 | 0x1405) => 4, // RGBA_INTEGER
-            _ if matches!(channels(request.format, request.ty, true), Err(ENUM)) => {
-                return Err(ENUM);
-            }
-            _ => return Err(OP),
+    /// For texels of any type, which the caller makes.
+    fn raw(pack: Pack, request: Request) -> Result<Self> {
+        let Some([_, pixel]) = texel_bytes(request.format, request.ty) else {
+            let known = channels(request.format, request.ty, true);
+            return Err(if known == Err(ENUM) { ENUM } else { OP });
         };
-        Self::with_bytes(
-            pack,
-            Request {
-                format: 0x1908,
-                ty: 0x1401,
-                ..request
-            },
-            true,
-            scalar,
-        )
+        Self::sized(pack, request.rect, pixel, &[])
     }
     fn with_bytes(pack: Pack, request: Request, es: bool, scalar: usize) -> Result<Self> {
-        let [_, _, width, height] = request.rect;
+        let channels = channels(request.format, request.ty, es);
+        let pixel = scalar * channels.map_or(1, <[usize]>::len);
+        let mut layout = Self::sized(pack, request.rect, pixel, &[])?;
+        layout.channels = channels?;
+        Ok(layout)
+    }
+    fn sized(pack: Pack, rect: [i32; 4], pixel: usize, channels: &'static [usize]) -> Result<Self> {
+        let [_, _, width, height] = rect;
         if width < 0
             || height < 0
             || !matches!(pack.alignment, 1 | 2 | 4 | 8)
@@ -164,12 +177,11 @@ impl Layout {
         {
             return Err(VALUE);
         }
-        let channels = channels(request.format, request.ty, es)?;
         let (w, h) = (width as usize, height as usize);
         if w == 0 || h == 0 {
             return Ok(Self {
                 channels,
-                pixel: channels.len() * scalar,
+                pixel,
                 stride: 0,
                 start: 0,
                 required: 0,
@@ -180,7 +192,6 @@ impl Layout {
         } else {
             pack.row_length as usize
         };
-        let pixel = channels.len() * scalar;
         let stride = row
             .checked_mul(pixel)
             .and_then(|n| n.checked_next_multiple_of(pack.alignment as usize))
@@ -199,6 +210,16 @@ impl Layout {
             start,
             required,
         })
+    }
+    /// Where the rows go to, for a layout that has some.
+    fn start_of(&self, request: Request, buffer: Option<&mut [u8]>) -> Result<*mut u8> {
+        let base = request.data.addr();
+        let end = base.checked_add(self.required).ok_or(OP)?;
+        match buffer {
+            Some(bytes) => Ok(bytes.get_mut(base..end).ok_or(OP)?.as_mut_ptr()),
+            None if base < 65536 => Err(OP),
+            None => Ok(request.data.cast()),
+        }
     }
     fn clip(&self, rect: [i32; 4], size: [u32; 2]) -> Result<Option<Region>> {
         if self.required == 0 {
@@ -247,6 +268,13 @@ fn span(start: usize, stride: usize, w: usize, h: usize, pixel: usize) -> Result
         .ok_or(OP)
 }
 
+fn zeros(bytes: usize) -> Result<Vec<u8>> {
+    let mut zeros = Vec::new();
+    zeros.try_reserve_exact(bytes).map_err(|_| OOM)?;
+    zeros.resize(bytes, 0);
+    Ok(zeros)
+}
+
 struct Region {
     x: u32,
     y: u32,
@@ -256,6 +284,27 @@ struct Region {
     bytes: usize,
 }
 
+impl Source {
+    /// Whether the rows have room for all texels of so many bytes.
+    fn holds(&self, texel: usize) -> bool {
+        let stride = u64::from(self.stride);
+        stride >= u64::from(self.size[0]) * texel as u64
+            && self
+                .offset
+                .checked_add(u64::from(self.size[1]) * stride)
+                .is_some()
+    }
+    /// Where the texel is, with y from the bottom to the top.
+    fn at(&self, x: u32, y: u32, texel: usize) -> u64 {
+        let y = if self.top_down {
+            self.size[1] - 1 - y
+        } else {
+            y
+        };
+        self.offset + u64::from(y) * u64::from(self.stride) + u64::from(x) * texel as u64
+    }
+}
+
 impl Region {
     fn stage(
         &self,
@@ -263,26 +312,13 @@ impl Region {
         src: Source,
         mut fetch: impl FnMut(u64, &mut [u8]) -> Result<()>,
     ) -> Result<Vec<u8>> {
-        if u64::from(src.stride) < u64::from(src.size[0]) * 4
-            || src
-                .offset
-                .checked_add(u64::from(src.size[1]) * u64::from(src.stride))
-                .is_none()
-        {
+        if !src.holds(4) {
             return Err(OP);
         }
         let pitch = self.w.checked_mul(4).ok_or(OOM)?;
-        let bytes = pitch.checked_mul(self.h).ok_or(OOM)?;
-        let mut staging = Vec::new();
-        staging.try_reserve_exact(bytes).map_err(|_| OOM)?;
-        staging.resize(bytes, 0);
+        let mut staging = zeros(pitch.checked_mul(self.h).ok_or(OOM)?)?;
         for (j, row) in staging.chunks_exact_mut(pitch).enumerate() {
-            let y = self.y + j as u32;
-            let y = if src.top_down { src.size[1] - 1 - y } else { y };
-            fetch(
-                src.offset + u64::from(y) * u64::from(src.stride) + u64::from(self.x) * 4,
-                row,
-            )?;
+            fetch(src.at(self.x, self.y + j as u32, 4), row)?;
             // Compact in place. The output consumes at most four bytes,
             // so earlier converted pixels can never overwrite later inputs.
             let mut next = 0;
@@ -303,17 +339,6 @@ impl Region {
         Ok(staging)
     }
     fn rows(&self, layout: &Layout, staging: &[u8], mut write: impl FnMut(usize, &[u8])) {
-        if layout.pixel == 16 {
-            let mut rgba = [0u8; 16];
-            rgba[12..].copy_from_slice(&1u32.to_ne_bytes());
-            for (j, row) in staging.chunks_exact(self.w * 4).enumerate() {
-                for (i, red) in row.as_chunks::<4>().0.iter().enumerate() {
-                    rgba[..4].copy_from_slice(red);
-                    write(j * layout.stride + i * 16, &rgba);
-                }
-            }
-            return;
-        }
         let width = self.w * layout.channels.len();
         if width == self.w * 4 && width == layout.stride {
             debug_assert_eq!(self.bytes, staging.len());
@@ -377,25 +402,51 @@ pub unsafe fn read_locked(
     unsafe { read_layout(layout, request, src, destination, fetch) }
 }
 
-/// Read a raw single-channel 32-bit integer plane. This is a Rust-only
-/// entry point. The ordinary surface path remains normalized.
+/// Read texels that the caller makes. `fetch` finds a row of them with so many
+/// bytes each, and `convert` writes that row as the request describes it.
 ///
 /// # Safety
-/// Without a PBO, request.data must be writable through the last packed
-/// integer component. The caller must match the type to the attachment signedness.
-pub unsafe fn read_word_locked(
+/// Without a PBO, `request.data` must be writable up to the end of the last row
+/// that the pack state describes.
+pub unsafe fn read_raw_locked(
     pack: Pack,
     request: Request,
     src: Source,
+    stored: usize,
     destination: Option<&mut [u8]>,
-    fetch: impl FnMut(u64, &mut [u8]) -> Result<()>,
+    mut fetch: impl FnMut(u64, &mut [u8]) -> Result<()>,
+    convert: impl Fn(&[u8], &mut [u8]),
 ) -> Result<()> {
-    if src.bgra || src.opaque || destination.is_some() && !request.data.addr().is_multiple_of(4) {
+    let layout = Layout::raw(pack, request)?;
+    let [number, _] = texel_bytes(request.format, request.ty).ok_or(OP)?;
+    let apart = destination.is_some() && !request.data.addr().is_multiple_of(number);
+    if src.bgra || src.opaque || apart || !src.holds(stored) {
         return Err(OP);
     }
-    let layout = Layout::word(pack, request)?;
-    // SAFETY: the caller provides the integer pack destination.
-    unsafe { read_layout(layout, request, src, destination, fetch) }
+    if layout.required == 0 {
+        return Ok(());
+    }
+    let dst = layout.start_of(request, destination)?;
+    let Some(region) = layout.clip(request.rect, src.size)? else {
+        return Ok(());
+    };
+    // Nothing is written before all rows have arrived.
+    let width = region.w * layout.pixel;
+    let mut rows = zeros(width.checked_mul(region.h).ok_or(OOM)?)?;
+    let mut row = zeros(region.w.checked_mul(stored).ok_or(OOM)?)?;
+    for (j, out) in rows.chunks_exact_mut(width).enumerate() {
+        fetch(src.at(region.x, region.y + j as u32, stored), &mut row)?;
+        convert(&row, out);
+    }
+    for (j, row) in rows.chunks_exact(width).enumerate() {
+        // SAFETY: `clip` has checked that the span of the layout, which the
+        // caller provides, has all of these rows.
+        unsafe {
+            let to = dst.add(region.start + j * layout.stride);
+            ptr::copy_nonoverlapping(row.as_ptr(), to, width);
+        }
+    }
+    Ok(())
 }
 
 unsafe fn read_layout(
@@ -408,16 +459,7 @@ unsafe fn read_layout(
     if layout.required == 0 {
         return Ok(());
     }
-    let base = request.data.addr();
-    let end = base.checked_add(layout.required).ok_or(OP)?;
-    let dst = if let Some(data) = destination {
-        data.get_mut(base..end).ok_or(OP)?.as_mut_ptr()
-    } else {
-        if base < 65536 {
-            return Err(OP);
-        }
-        request.data.cast()
-    };
+    let dst = layout.start_of(request, destination)?;
     let Some(region) = layout.clip(request.rect, src.size)? else {
         return Ok(());
     };
@@ -473,13 +515,12 @@ pub unsafe fn check_limit(api: &GlApi, request: Request, es: bool, capacity: i32
     let pack = unsafe { context(api)? };
     // glReadnPixels checks the entire requested destination before
     // resolving the FBO. The attachment still validates the format.
-    let layout =
-        if es && matches!(request.format, 0x8d94 | 0x8d99) && matches!(request.ty, 0x1404 | 0x1405)
-        {
-            Layout::word(pack, request)?
-        } else {
-            Layout::new(pack, request, es)?
-        };
+    let integers = matches!(request.format, 0x8d94 | 0x8228 | 0x8d98 | 0x8d99);
+    let layout = if es && (integers || request.ty != 0x1401) {
+        Layout::raw(pack, request)?
+    } else {
+        Layout::new(pack, request, es)?
+    };
     if layout.required > capacity {
         return Err(OP);
     }
@@ -738,4 +779,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod word;
+mod raw;

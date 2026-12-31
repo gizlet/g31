@@ -62,7 +62,7 @@ fn is_color_renderbuffer(format: u32) -> bool {
             | texture::RGB10_A2
             | texture::RG16F
             | texture::RGBA16F
-    )
+    ) || texture::raw_target(format).is_some()
 }
 fn is_opaque_renderbuffer(format: u32) -> bool {
     matches!(format, RGB8 | RGB565)
@@ -76,7 +76,10 @@ pub(super) fn target_format_for_gl(format: u32) -> g31_linux::TargetFormat {
         texture::RGB10_A2 => g31_linux::TargetFormat::Rgb10A2,
         texture::RG16F => g31_linux::TargetFormat::Rg16Float,
         texture::RGBA16F => g31_linux::TargetFormat::Rgba16Float,
-        _ => g31_linux::TargetFormat::Rgba8,
+        _ => match texture::raw_target(format) {
+            Some(raw) => g31_linux::TargetFormat::Raw(raw),
+            None => g31_linux::TargetFormat::Rgba8,
+        },
     }
 }
 pub(super) fn fourcc_for_gl(format: u32) -> u32 {
@@ -89,7 +92,10 @@ pub(super) fn fourcc_for_gl(format: u32) -> u32 {
         texture::RG16F => RG16F_FOURCC,
         texture::RGBA16F => RGBA16F_FOURCC,
         RGB8 | texture::RGB => u32::from_le_bytes(*b"XB24"),
-        _ => u32::from_le_bytes(*b"AB24"),
+        _ => match texture::raw_target(format) {
+            Some(raw) => g31_linux::raw_fourcc(raw),
+            None => u32::from_le_bytes(*b"AB24"),
+        },
     }
 }
 /// How the plane of an image stores its colors. Passes with samples have no
@@ -114,7 +120,9 @@ pub(super) fn gl_for_fourcc(fourcc: u32) -> u32 {
         RG16F_FOURCC => texture::RG16F,
         RGBA16F_FOURCC => texture::RGBA16F,
         _ if matches!(&fourcc.to_le_bytes(), b"XR24" | b"XB24") => RGB8,
-        _ => RGBA8,
+        _ => g31_linux::raw_of_fourcc(fourcc)
+            .and_then(texture::of_raw_target)
+            .unwrap_or(RGBA8),
     }
 }
 fn lacks_alpha(fourcc: u32) -> bool {
@@ -122,6 +130,20 @@ fn lacks_alpha(fourcc: u32) -> bool {
         fourcc,
         R8_FOURCC | RG8_FOURCC | RGB565_FOURCC | RG16F_FOURCC
     ) || matches!(&fourcc.to_le_bytes(), b"XR24" | b"XB24")
+        || g31_linux::raw_of_fourcc(fourcc).is_some_and(|raw| raw.channels() < 4)
+}
+#[test]
+fn every_raw_target_has_a_plane_format_of_its_own() {
+    for raw in g31_linux::RawFormat::ALL {
+        let fourcc = g31_linux::raw_fourcc(raw);
+        assert_eq!(g31_linux::raw_of_fourcc(fourcc), Some(raw));
+        if let Some(internal) = texture::of_raw_target(raw) {
+            assert_eq!(fourcc_for_gl(internal), fourcc);
+            assert_eq!(gl_for_fourcc(fourcc), internal);
+            let target = g31_linux::TargetFormat::Raw(raw);
+            assert_eq!(target_format_for_gl(internal), target);
+        }
+    }
 }
 #[test]
 fn only_formats_with_alpha_feed_it_to_blending() {
@@ -207,7 +229,7 @@ const INCOMPLETE_MULTISAMPLE: u32 = 0x8d56;
 const UNSUPPORTED: u32 = 0x8cdd;
 
 pub(super) use blit::copy::{copy_fbo, direct as direct_copy};
-pub(super) use blit::{is_copy_target, prepare_patch, record_patch, store_cleared_depth};
+pub(super) use blit::{copy_raw, is_copy_target, prepare_patch, record_patch, store_cleared_depth};
 static API: g31_abi::FrameHandoff = g31_abi::FrameHandoff {
     base: g31_abi::FrameReplay {
         base: g31_abi::FrameCopy {
@@ -422,23 +444,6 @@ impl Plane {
     pub fn allocate(device: &Device, size: [u32; 2]) -> Result<Self> {
         Self::storage_for_format(device, size, 0, false)
     }
-    /// The CPU generation can still be sampled when the plane is created.
-    /// Reserve its replacement separately until the old references retire.
-    pub fn texture_linear(
-        device: &Device,
-        size: [u32; 2],
-        budget: &Arc<std::sync::atomic::AtomicUsize>,
-    ) -> Result<Self> {
-        Self::texture_with_layout(device, size, budget, false)
-    }
-    pub fn texture_with_layout(
-        device: &Device,
-        size: [u32; 2],
-        budget: &Arc<std::sync::atomic::AtomicUsize>,
-        allow_compressed: bool,
-    ) -> Result<Self> {
-        Self::texture_for_format(device, size, RGBA8, budget, allow_compressed)
-    }
     /// A linear plane for a caller that writes every texel of it.
     pub fn texture_to_fill(
         device: &Device,
@@ -448,6 +453,8 @@ impl Plane {
     ) -> Result<Self> {
         Self::texture_with_contents(device, size, internal, budget, false, Contents::Any)
     }
+    /// The CPU generation can still be sampled when the plane is created.
+    /// Reserve its replacement separately until the old references retire.
     pub fn texture_for_format(
         device: &Device,
         size: [u32; 2],
@@ -535,7 +542,7 @@ impl Plane {
             return Ok(plane);
         }
         if samples != 0 {
-            if target_fmt.bytes_per_pixel() > 2 {
+            if target_fmt.bytes_per_pixel() > 2 || target_fmt.raw().is_some() {
                 return Err(INVALID_OPERATION);
             }
             let mut plane = Self::storage_for_format(device, size, samples, true)?;
@@ -766,9 +773,9 @@ impl Plane {
         matches!(&self.format.to_le_bytes(), b"XR24" | b"XB24")
     }
     /// Blending has to read one as the alpha of this target. A draw into half
-    /// floats does so by itself.
+    /// floats and other raw targets does so by itself.
     pub fn lacks_alpha(&self) -> bool {
-        lacks_alpha(self.format) && !self.rg16f()
+        lacks_alpha(self.format) && self.target_format().raw().is_none()
     }
     pub fn bgra(&self) -> bool {
         matches!(&self.format.to_le_bytes(), b"AR24" | b"XR24")
@@ -776,11 +783,17 @@ impl Plane {
     pub fn rg16f(&self) -> bool {
         self.format == RG16F_FOURCC
     }
+    /// Whether passes take the path for several targets even if this is the only
+    /// one. The other path knows only colors and half floats.
+    pub fn raw(&self) -> bool {
+        matches!(self.target_format(), g31_linux::TargetFormat::Raw(_))
+    }
     /// How the plane stores its colors as a target.
     pub fn target_format(&self) -> g31_linux::TargetFormat {
-        match self.rg16f() {
-            true => g31_linux::TargetFormat::Rg16Float,
-            false => self.buffer.target_format(),
+        match g31_linux::raw_of_fourcc(self.format) {
+            Some(raw) => g31_linux::TargetFormat::Raw(raw),
+            None if self.rg16f() => g31_linux::TargetFormat::Rg16Float,
+            None => self.buffer.target_format(),
         }
     }
     pub fn bpp(&self) -> usize {
@@ -788,7 +801,7 @@ impl Plane {
             R8_FOURCC => 1,
             RG8_FOURCC | RGB565_FOURCC | RGBA4_FOURCC => 2,
             RGBA16F_FOURCC => 8,
-            _ => 4,
+            _ => g31_linux::raw_of_fourcc(self.format).map_or(4, |raw| raw.bytes() as usize),
         }
     }
     pub fn read_linear(&self, at: u64, row: &mut [u8]) -> Result<()> {
@@ -1049,7 +1062,9 @@ impl Attachment {
             Self::Buffer(buf) => {
                 let b = lock(buf);
                 let plane = b.plane.as_ref()?.local(device).ok()?;
-                (b.samples == 0 && plane.buffer.private_image())
+                // The program of such a draw has no integers.
+                let floats = texture::raw_target(b.format).is_none();
+                (b.samples == 0 && floats && plane.buffer.private_image())
                     .then(|| texture::plane_sample(plane, b.format, linear))
             }
         }
@@ -1659,10 +1674,9 @@ impl Bindings {
             Attachment::Texture(slot, level) => texture::info(slot, *level)?.1,
             Attachment::Buffer(image) => lock(image).format,
         };
-        const RED_INTEGER: u32 = 0x8d94;
         match internal {
             texture::RGB10_A2 => Some(super::pack::TEN_BITS),
-            _ => Some((RED_INTEGER, texture::word_type(internal)?)),
+            _ => texture::Integers::of(internal).map(texture::Integers::client),
         }
     }
     pub(super) fn require_read(&self) -> Result<()> {
@@ -2072,10 +2086,10 @@ unsafe extern "C" fn read(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, 
             opaque: view.opaque(),
         };
         let format = gl_for_fourcc(plane.format);
-        if super::pack::wants_words(format, request) {
-            let words = |at, row: &mut [u8]| view.read_linear(at, row);
+        if texture::Integers::of(format).is_some() || super::pack::wants_words(format, request) {
+            let texels = |at, row: &mut [u8]| view.read_linear(at, row);
             // SAFETY: this forwards the contract of the destination.
-            return unsafe { super::pack::read_words(c, request, source, words) };
+            return unsafe { super::pack::read_raw(c, request, source, format, texels) };
         }
         if let Some(bytes) = view.contiguous_bytes()
             && unsafe { super::pack::read_contiguous_rgba8(c, request, source, bytes)? }

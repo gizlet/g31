@@ -3,7 +3,12 @@ use g31_compiler::graphics::SamplerKind;
 use g31_linux::Layers;
 
 fn sample(kind: SamplerKind) -> Sample {
-    current(|c| c.textures.capture_kind(0, kind).map(Some)).unwrap()
+    current(|c| {
+        c.textures
+            .capture_kind(0, kind, TexelClass::Float)
+            .map(Some)
+    })
+    .unwrap()
 }
 
 fn layer(s: &Sample, index: usize) -> &[u8] {

@@ -4448,11 +4448,12 @@ pub(in crate::gl) fn submit_switch(
         }
     }
     let active_colors: usize = colors.iter().flatten().count();
-    let multi_rt = colors[1..].iter().any(Option::is_some);
+    let several =
+        colors[1..].iter().any(Option::is_some) || colors[0].as_ref().is_some_and(Plane::raw);
     let opaque_unsupported =
         colors.iter().flatten().any(|p| p.opaque()) && (!release || c.inputs.any(Fact::Blended));
     let bad_color = active_colors == 0
-        || (!release && multi_rt)
+        || (!release && several)
         || opaque_unsupported
         || colors
             .iter()
@@ -4464,7 +4465,7 @@ pub(in crate::gl) fn submit_switch(
     // Only the batch builder and the diagnostic fallback need the
     // host-only test. The paired path collects GPU reads below.
     let single_outputs =
-        if (!release || c.fbo_handoff == Mode::Batch) && !multi_rt && c.inputs.clear.is_some() {
+        if (!release || c.fbo_handoff == Mode::Batch) && !several && c.inputs.clear.is_some() {
             colors[0]
                 .as_ref()
                 .and_then(|color| local_outputs(c, device, color, depth))
@@ -4475,7 +4476,7 @@ pub(in crate::gl) fn submit_switch(
     // pass. Publish its producer through the normal dependency queue now.
     if !shadow
         && c.fbo_handoff == Mode::Batch
-        && !multi_rt
+        && !several
         && c.inputs.server_waits.is_empty()
         && c.inputs.clear.is_some()
         && (depth.is_none() || c.inputs.reset_zs)
@@ -4492,11 +4493,11 @@ pub(in crate::gl) fn submit_switch(
         }
     }
     let switching =
-        next != 0 && c.frames.draw_name() != 0 && c.fbo_handoff == Mode::Pair && !multi_rt;
+        next != 0 && c.frames.draw_name() != 0 && c.fbo_handoff == Mode::Pair && !several;
     if !switching && dispatch_batches(c).is_err() {
         return -1;
     }
-    if !multi_rt
+    if !several
         && colors[0].as_ref().is_some_and(|p| !p.rg16f())
         && let Some(code) =
             try_submit_offload(c, device, colors, depth, if switching { next } else { 0 })
@@ -4506,7 +4507,7 @@ pub(in crate::gl) fn submit_switch(
     if switching && dispatch_batches(c).is_err() {
         return -1;
     }
-    if multi_rt && let Some(code) = try_submit_mrt_offload(c, device, colors, depth) {
+    if several && let Some(code) = try_submit_mrt_offload(c, device, colors, depth) {
         return code;
     }
     if !release && depth.is_some() && !c.inputs.reset_zs {
@@ -5508,9 +5509,6 @@ fn try_submit_mrt_offload(
         .iter()
         .rposition(Option::is_some)
         .map_or(0, |i| i + 1);
-    if count < 2 {
-        return None;
-    }
     let dst = colors.iter().flatten().next()?;
     if dst.samples != 0 {
         return None;

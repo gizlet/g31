@@ -244,8 +244,7 @@ impl Binding {
         for size in &bin.texture_sizes {
             let sampler = usize::from(size.sampler);
             let unit = lock(&bin.values).samplers[sampler];
-            let kind = bin.program.sampler_kind(sampler);
-            let words = self.capture_unit(unit, kind)?.size();
+            let words = self.capture_unit(unit, &bin.program, sampler)?.size();
             let words = words.map(f32::from_bits);
             let mut values = lock(&bin.values);
             let stored = &mut values.numeric[usize::from(size.word)..][..3];
