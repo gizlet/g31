@@ -1063,8 +1063,8 @@ impl Attachment {
                 let b = lock(buf);
                 let plane = b.plane.as_ref()?.local(device).ok()?;
                 // The program of such a draw has no integers.
-                let floats = texture::raw_target(b.format).is_none();
-                (b.samples == 0 && floats && plane.buffer.private_image())
+                let colors = texture::Integers::of(b.format).is_none();
+                (b.samples == 0 && colors && plane.buffer.private_image())
                     .then(|| texture::plane_sample(plane, b.format, linear))
             }
         }
@@ -1676,7 +1676,10 @@ impl Bindings {
         };
         match internal {
             texture::RGB10_A2 => Some(super::pack::TEN_BITS),
-            _ => texture::Integers::of(internal).map(texture::Integers::client),
+            _ => match texture::Floats::of(internal) {
+                Some(floats) => Some(floats.client()),
+                None => texture::Integers::of(internal).map(texture::Integers::client),
+            },
         }
     }
     pub(super) fn require_read(&self) -> Result<()> {
@@ -2086,7 +2089,7 @@ unsafe extern "C" fn read(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, 
             opaque: view.opaque(),
         };
         let format = gl_for_fourcc(plane.format);
-        if texture::Integers::of(format).is_some() || super::pack::wants_words(format, request) {
+        if super::pack::wants_raw(c, format, request) {
             let texels = |at, row: &mut [u8]| view.read_linear(at, row);
             // SAFETY: this forwards the contract of the destination.
             return unsafe { super::pack::read_raw(c, request, source, format, texels) };

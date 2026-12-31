@@ -138,6 +138,7 @@ impl Inputs {
                         let sum = neg(x, 7) + neg(y, 8);
                         match (fma >> 15) & 3 {
                             0 => sum,
+                            2 => sum.clamp(-1., 1.),
                             3 => sum.clamp(0., 1.),
                             _ => panic!("unsupported clamp"),
                         }
@@ -149,6 +150,7 @@ impl Inputs {
                         let res = f32::from_bits(x).mul_add(f32::from_bits(y), f32::from_bits(z));
                         match (fma >> 15) & 3 {
                             0 => res,
+                            2 => res.clamp(-1., 1.),
                             3 => res.clamp(0., 1.),
                             _ => panic!("unsupported FMA clamp"),
                         }

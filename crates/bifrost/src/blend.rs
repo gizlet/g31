@@ -195,7 +195,7 @@ pub struct Arithmetic {
     pub rgb: Channel,
     pub alpha: Channel,
     /// Finite f32 components, kept as bits for stable shader keys. They are
-    /// normalized unless the target has half floats.
+    /// normalized unless the target is a raw one.
     pub constant: [u32; 4],
 }
 impl Arithmetic {
@@ -220,10 +220,10 @@ impl Arithmetic {
     pub fn uses_constant(self) -> bool {
         self.rgb.uses_constant() || self.alpha.uses_constant()
     }
-    pub fn validate(self, half_floats: bool) -> Result<(), Error> {
+    pub fn validate(self, raw: bool) -> Result<(), Error> {
         let valid = |&word: &u32| {
             let v = f32::from_bits(word);
-            v.is_finite() && (half_floats || (0.0..=1.0).contains(&v))
+            v.is_finite() && (raw || (0.0..=1.0).contains(&v))
         };
         if !self.constant.iter().all(valid) {
             return Err(Error::InvalidUniform);

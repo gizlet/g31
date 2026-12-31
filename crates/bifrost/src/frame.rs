@@ -232,6 +232,11 @@ fn scaled(v: f32, most: u16) -> u32 {
     (v.clamp(0., 1.) * f32::from(most)).round_ties_even() as u32
 }
 
+/// A number from −1 to 1 as one from −127 to 127.
+fn signed(v: f32) -> u8 {
+    (v.clamp(-1., 1.) * 127.).round_ties_even() as i8 as u8
+}
+
 /// The nearest half float, or an even one of two.
 fn half(v: f32) -> u16 {
     let sign = (v.to_bits() >> 16) as u16 & 0x8000;
@@ -278,6 +283,7 @@ fn raw_texel(format: RawFormat, clear: ClearColor) -> u128 {
                 let most = (1 << (bits - 1)) - 1;
                 (word as i32).clamp(-most - 1, most) as u32 & ((1 << bits) - 1)
             }
+            (Class::Float, 8) => signed(f32::from_bits(word)).into(),
             (Class::Float, 16) => half(f32::from_bits(word)).into(),
             (Class::Float, _) => unsigned(f32::from_bits(word), u32::from(bits) - 5),
         };
@@ -1169,6 +1175,21 @@ mod tests {
         for byte in 0..=255 {
             assert_eq!(ClearColor::unorm([byte; 4]).to_unorm(), [byte; 4]);
         }
+    }
+
+    #[test]
+    fn a_clear_of_a_raw_target_has_its_texel() {
+        let of = |format, color| Color::of(TargetFormat::Raw(format), false, color);
+        let color = ClearColor::floats([-1., 0.25, -7., 0.9]);
+        assert_eq!(of(RawFormat::R8Snorm, color), Color::Raw8(129));
+        assert_eq!(of(RawFormat::Rg8Snorm, color), Color::Raw16(0x2081));
+        assert_eq!(of(RawFormat::Rgba8Snorm, color), Color::Raw32(0x7281_2081));
+        assert_eq!(of(RawFormat::R16Float, color), Color::Raw16(0xbc00));
+        // The packed floats have no sign.
+        assert_eq!(
+            of(RawFormat::R11fG11fB10f, color),
+            Color::Raw32(0x340 << 11)
+        );
     }
 
     #[test]

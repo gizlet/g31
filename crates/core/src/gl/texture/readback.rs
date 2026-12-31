@@ -82,8 +82,8 @@ unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Re
         None => (None, request.rect),
     };
     let request = Request { rect, ..request };
-    let integers = level.is_some_and(|l| Integers::of(l.internal).is_some());
-    if level.is_some_and(|l| !integers && !converts(l.internal)) {
+    let integers = |internal| Integers::of(internal).is_some();
+    if level.is_some_and(|l| !integers(l.internal) && !converts(l.internal)) {
         return Err(INVALID_OPERATION);
     }
     let stored = match (&plane, level) {
@@ -117,7 +117,7 @@ unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Re
         row.copy_from_slice(src);
         Ok(())
     };
-    if integers || super::super::pack::wants_words(stored, request) {
+    if super::super::pack::wants_raw(c, stored, request) {
         // SAFETY: GL supplies the selected output layout or a pack buffer
         // offset. The same checked staging path is used by framebuffer reads.
         return unsafe { super::super::pack::read_raw(c, request, layout, stored, fetch) };

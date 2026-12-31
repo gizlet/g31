@@ -4,10 +4,15 @@
 mod blocks;
 mod buffer;
 mod convert;
+mod floats;
 pub(super) mod image;
 mod integers;
 mod layers;
 pub(super) use buffer::{TexelCache, capture_texels, texel_extent};
+pub(super) use floats::Floats;
+#[cfg(test)]
+use floats::f16_to_f32;
+use floats::f32_to_f16;
 pub(super) use integers::{Integers, of_raw_target, raw_target};
 pub(super) use layers::{MAX_LAYERS, Place, layer};
 pub(super) mod copy;
@@ -58,6 +63,7 @@ pub(super) const R32I: u32 = 0x8235;
 pub(super) const R32UI: u32 = 0x8236;
 pub(super) const R16F: u32 = 0x822d;
 pub(super) const RG16F: u32 = 0x822f;
+const RGB16F: u32 = 0x881b;
 pub(super) const RGBA16F: u32 = 0x881a;
 pub(super) const R32F: u32 = 0x822e;
 pub(super) const RG32F: u32 = 0x8230;
@@ -65,6 +71,7 @@ pub(super) const RGB32F: u32 = 0x8815;
 pub(super) const RGBA32F: u32 = 0x8814;
 pub(super) const RGB10_A2: u32 = 0x8059;
 pub(super) const R11F_G11F_B10F: u32 = 0x8c3a;
+const RGB9_E5: u32 = 0x8c3d;
 pub(super) const R8_SNORM: u32 = 0x8f94;
 pub(super) const RG8_SNORM: u32 = 0x8f95;
 pub(super) const RGB8_SNORM: u32 = 0x8f96;
@@ -73,6 +80,7 @@ const BYTE: u32 = 0x1400;
 const HALF_FLOAT: u32 = 0x140b;
 const UNSIGNED_INT_2_10_10_10_REV: u32 = 0x8368;
 const UNSIGNED_INT_10F_11F_11F_REV: u32 = 0x8c3b;
+const UNSIGNED_INT_5_9_9_9_REV: u32 = 0x8c3e;
 const INT: u32 = 0x1404;
 const UINT: u32 = 0x1405;
 const R8: u32 = 0x8229;
@@ -287,80 +295,101 @@ pub(super) fn half_float_bpp(internal: u32) -> Option<usize> {
     match internal {
         R16F => Some(2),
         RG16F => Some(4),
-        RGBA16F => Some(8),
+        RGB16F | RGBA16F => Some(8),
         _ => None,
     }
 }
 /// The one client format and type taken by each format whose texels are
-/// stored as uploaded. RGB8_SNORM has no storage yet, see `native_bpp`.
+/// stored as uploaded. Uploads of RG16F and RGBA16F have a way of their own,
+/// which display lists use as well.
 fn raw_layout(internal: u32) -> Option<(u32, u32)> {
     Some(match internal {
-        R16F => (RED, HALF_FLOAT),
-        R32F => (RED, FLOAT),
-        RG32F => (RG, FLOAT),
-        RGB32F => (RGB, FLOAT),
-        RGBA32F => (RGBA, FLOAT),
+        RG16F | RGBA16F => return None,
         RGB10_A2 => (RGBA, UNSIGNED_INT_2_10_10_10_REV),
-        R11F_G11F_B10F => (RGB, UNSIGNED_INT_10F_11F_11F_REV),
-        R8_SNORM => (RED, BYTE),
-        RG8_SNORM => (RG, BYTE),
-        RGB8_SNORM => (RGB, BYTE),
-        RGBA8_SNORM => (RGBA, BYTE),
-        _ => return Integers::of(internal).map(Integers::client),
+        _ => match Floats::of(internal) {
+            Some(floats) => floats.client(),
+            None => return Integers::of(internal).map(Integers::client),
+        },
     })
 }
 /// Bytes per client texel if a raw format takes this client format and type.
 fn raw_client_bpp(internal: u32, format: u32, ty: u32) -> Option<usize> {
     let (stored_format, stored_type) = raw_layout(internal)?;
-    let floats = components(internal) as usize;
-    match ty {
-        _ if format != stored_format => None,
-        _ if ty == stored_type => match Integers::of(internal) {
-            Some(integers) => Some(integers.client_bytes()),
-            None => native_bpp(internal),
-        },
-        HALF_FLOAT if internal == R11F_G11F_B10F => Some(2 * floats),
-        FLOAT if matches!(internal, R16F | R11F_G11F_B10F) => Some(4 * floats),
-        _ => None,
+    if format != stored_format {
+        return None;
+    }
+    if let Some(floats) = Floats::of(internal) {
+        return floats.client_bytes(ty);
+    }
+    (ty == stored_type).then(|| client_bytes(internal))?
+}
+/// Bytes of a texel that a program uploads without a change, for the formats
+/// whose texels are stored that way.
+pub(super) fn client_bytes(internal: u32) -> Option<usize> {
+    if let Some(integers) = Integers::of(internal) {
+        return Some(integers.client_bytes());
+    }
+    if let Some(floats) = Floats::of(internal) {
+        return floats.client_bytes(floats.client().1);
+    }
+    let stored = native_bpp(internal)?;
+    Some(stored - fourth(internal).len())
+}
+/// The bytes of the number one where a level has a channel more than the
+/// program knows.
+fn fourth(internal: u32) -> &'static [u8] {
+    match Floats::of(internal) {
+        Some(floats) => floats.fourth(),
+        None => Integers::of(internal).map_or(&[], Integers::fourth),
     }
 }
 pub(super) fn is_extended_format(internal: u32) -> bool {
     raw_layout(internal).is_some()
 }
 /// Whether the colors of a format can become those of another one. Of the ones
-/// that are stored as uploaded, those can that a pass may have drawn.
+/// that are stored as uploaded, those are floats and the ones that a pass may
+/// have drawn.
 pub(super) fn converts(internal: u32) -> bool {
-    !is_extended_format(internal) || internal == RGB10_A2 || half_float_bpp(internal).is_some()
+    !is_extended_format(internal) || internal == RGB10_A2 || Floats::of(internal).is_some()
+}
+/// Whether a framebuffer can be copied to levels of a format that stores its
+/// texels as uploaded.
+fn takes_copies(internal: u32) -> bool {
+    let floats = Floats::of(internal).is_some_and(Floats::takes_copies);
+    floats || internal == RGB10_A2 || Integers::of(internal).is_some()
+}
+/// Whether no pass can draw into levels of a format, so that copies to them are
+/// made in host memory.
+fn only_on_host(internal: u32) -> bool {
+    is_extended_format(internal) && internal != RGB10_A2 && raw_target(internal).is_none()
+}
+/// Whether a level of this format can get its mipmaps from a command. ES asks
+/// for one that is filtered and that some framebuffer takes. All floats are
+/// filtered with GL_OES_texture_float_linear. With
+/// GL_EXT_color_buffer_half_float, some framebuffer takes RGB16F.
+fn makes_mipmaps(client: Client, internal: u32) -> bool {
+    let unfit = only_on_host(internal) && internal != RGB16F;
+    converts(internal) && !(client == Client::Es && unfit)
 }
 pub(super) fn native_bpp(internal: u32) -> Option<usize> {
     match internal {
-        R8_SNORM => Some(1),
-        RG8_SNORM | R16F => Some(2),
-        RGBA8_SNORM | RGB10_A2 | R11F_G11F_B10F | R32F | RG16F => Some(4),
-        RGBA16F | RG32F => Some(8),
-        RGB32F => Some(12),
-        RGBA32F => Some(16),
-        _ => Integers::of(internal).map(|i| i.texture.block_bytes() as usize),
+        RGB10_A2 => Some(4),
+        _ => match Floats::of(internal) {
+            Some(floats) => Some(floats.bytes()),
+            None => Integers::of(internal).map(|i| i.texture.block_bytes() as usize),
+        },
     }
 }
 /// How the GPU samples the texels of a host level.
 fn host_format(internal: u32) -> g31_linux::TextureFormat {
     use g31_linux::TextureFormat as F;
     match internal {
-        R16F => F::R16Float,
-        RG16F => F::Rg16Float,
-        RGBA16F => F::Rgba16Float,
-        R32F => F::R32Float,
-        RG32F => F::Rg32Float,
-        RGB32F => F::Rgb32Float,
-        RGBA32F => F::Rgba32Float,
         RGB10_A2 => F::Rgb10A2Unorm,
-        R11F_G11F_B10F => F::R11fG11fB10f,
-        R8_SNORM => F::R8Snorm,
-        RG8_SNORM => F::Rg8Snorm,
-        RGBA8_SNORM => F::Rgba8Snorm,
         _ if is_depth_format(internal) => F::Z24X8,
-        _ => Integers::of(internal).map_or(F::Rgba8, |i| i.texture),
+        _ => match Floats::of(internal) {
+            Some(floats) => floats.texture(),
+            None => Integers::of(internal).map_or(F::Rgba8, |i| i.texture),
+        },
     }
 }
 pub(super) fn is_depth_format(internal: u32) -> bool {
@@ -396,11 +425,14 @@ pub(super) fn copied_channels(internal: u32) -> [u8; 4] {
 }
 fn components(format: u32) -> u32 {
     match format {
-        ALPHA | LUMINANCE | RED | R8 | R8_SNORM | R16F | R32F => 1,
-        LUMINANCE_ALPHA | RG | RG8 | RG8_SNORM | RG16F | RG32F => 2,
-        RGB | RGB8 | RGB8_SNORM | SRGB8 | RGB565 | R11F_G11F_B10F | RGB32F => 3,
+        ALPHA | LUMINANCE | RED | R8 => 1,
+        LUMINANCE_ALPHA | RG | RG8 => 2,
+        RGB | RGB8 | SRGB8 | RGB565 => 3,
         _ if is_depth_format(format) => 1,
-        _ => Integers::of(format).map_or(4, |i| i.channels.into()),
+        _ => match Floats::of(format) {
+            Some(floats) => floats.channels.into(),
+            None => Integers::of(format).map_or(4, |i| i.channels.into()),
+        },
     }
 }
 fn blank(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Pixels> {
@@ -1670,7 +1702,7 @@ pub(super) fn blit_sample(
         Source::External(_) | Source::Blocks(_) => false,
     };
     // The program of such a draw has no integers.
-    if !local || !image.drawable() || raw_target(image.internal).is_some() {
+    if !local || !image.drawable() || Integers::of(image.internal).is_some() {
         return None;
     }
     let mut inner = plain_sample(image, linear);
@@ -2002,7 +2034,8 @@ struct Rows {
     half_float: bool,
     /// Type of the client's floats if the level stores smaller ones.
     convert: Option<u32>,
-    packed16: Option<u32>,
+    /// The type of texels that have all channels in one word.
+    packed: Option<u32>,
     /// The raw format of the level that these rows are for.
     raw: Option<u32>,
 }
@@ -2077,7 +2110,7 @@ impl Unpack {
             format,
             half_float: false,
             convert: None,
-            packed16: None,
+            packed: None,
             raw: None,
         })
     }
@@ -2119,7 +2152,6 @@ impl Unpack {
     /// Rows for a level of a raw format.
     fn raw_rows(self, size: [u32; 2], internal: u32, format: u32, ty: u32) -> Result<Rows> {
         let (_, stored_type) = raw_layout(internal).ok_or(INVALID_ENUM)?;
-        native_bpp(internal).ok_or(INVALID_ENUM)?;
         let bpp = raw_client_bpp(internal, format, ty).ok_or(INVALID_OPERATION)?;
         let (span, start, pitch, row_bytes) = self.layout(size, bpp)?;
         Ok(Rows {
@@ -2130,24 +2162,24 @@ impl Unpack {
             format,
             half_float: half_float_bpp(internal).is_some(),
             convert: (ty != stored_type).then_some(ty),
-            packed16: None,
+            packed: None,
             raw: Some(internal),
         })
     }
 
     fn rows(self, size: [u32; 2], format: u32, ty: u32) -> Result<Rows> {
         let half_float = matches!(ty, HALF_FLOAT | FLOAT);
-        let packed16 = match (format, ty) {
-            (RGB, UNSIGNED_SHORT_5_6_5) => Some(UNSIGNED_SHORT_5_6_5),
-            (RGBA, UNSIGNED_SHORT_4_4_4_4) => Some(UNSIGNED_SHORT_4_4_4_4),
-            (RGBA, UNSIGNED_SHORT_5_5_5_1) => Some(UNSIGNED_SHORT_5_5_5_1),
+        let packed = match (format, ty) {
+            (RGB, UNSIGNED_SHORT_5_6_5) => Some(2),
+            (RGBA, UNSIGNED_SHORT_4_4_4_4 | UNSIGNED_SHORT_5_5_5_1) => Some(2),
+            (RGBA, UNSIGNED_INT_2_10_10_10_REV) => Some(4),
             _ => None,
         };
-        if ty != U8 && !half_float && packed16.is_none() {
+        if ty != U8 && !half_float && packed.is_none() {
             return Err(INVALID_ENUM);
         }
-        let bpp = if packed16.is_some() {
-            2
+        let bpp = if let Some(bytes) = packed {
+            bytes
         } else if half_float {
             let floats = match format {
                 RED => 1,
@@ -2175,7 +2207,7 @@ impl Unpack {
             format,
             half_float,
             convert: (ty == FLOAT).then_some(ty),
-            packed16,
+            packed: packed.map(|_| ty),
             raw: None,
         })
     }
@@ -2219,7 +2251,7 @@ impl Rows {
                     continue;
                 }
                 // The level has a channel more than the program.
-                let one = Integers::of(internal).map_or(&[][..], Integers::fourth);
+                let one = fourth(internal);
                 for (texel, out) in row
                     .chunks_exact(client_bpp)
                     .zip(output.chunks_exact_mut(bpp))
@@ -2234,20 +2266,8 @@ impl Rows {
                 .chunks_exact(client_bpp)
                 .zip(output.chunks_exact_mut(bpp))
             {
-                let mut color = [0.0; 3];
-                if ty == FLOAT {
-                    for (v, &bytes) in color.iter_mut().zip(texel.as_chunks().0) {
-                        *v = f32::from_le_bytes(bytes);
-                    }
-                } else {
-                    for (v, &bytes) in color.iter_mut().zip(texel.as_chunks().0) {
-                        *v = f16_to_f32(u16::from_le_bytes(bytes));
-                    }
-                }
-                if internal == R16F {
-                    out.copy_from_slice(&f32_to_f16(color[0]).to_le_bytes());
-                } else {
-                    out.copy_from_slice(&pack_r11g11b10f(color).to_le_bytes());
+                if let Some(floats) = Floats::of(internal) {
+                    floats.store(floats::color_of(ty, texel), out);
                 }
             }
         }
@@ -2362,7 +2382,7 @@ impl Rows {
             // SAFETY: checked end arithmetic, caller guarantees active rows.
             let row =
                 unsafe { std::slice::from_raw_parts(base.cast::<u8>().add(from), self.row_bytes) };
-            match self.packed16 {
+            match self.packed {
                 Some(ty) => convert::packed(ty, channels, row, output),
                 None => convert::bytes(self.format, channels, row, output),
             }
@@ -3229,6 +3249,7 @@ fn storable(client: Client, format: u32) -> Result<Option<blocks::Spec>> {
     let compressed = blocks::supported(client, format);
     if compressed.is_none()
         && Integers::of(format).is_none()
+        && Floats::of(format).is_none()
         && !matches!(
             format,
             R8 | RG8
@@ -3239,19 +3260,7 @@ fn storable(client: Client, format: u32) -> Result<Option<blocks::Spec>> {
                 | RGBA8
                 | SRGB8
                 | SRGB8_ALPHA8
-                | R16F
-                | RG16F
-                | RGBA16F
-                | R32F
-                | RG32F
-                | RGB32F
-                | RGBA32F
                 | RGB10_A2
-                | R11F_G11F_B10F
-                | R8_SNORM
-                | RG8_SNORM
-                | RGB8_SNORM
-                | RGBA8_SNORM
                 | DEPTH16
                 | DEPTH24
                 | DEPTH32F
@@ -3375,61 +3384,6 @@ extern "C" fn image_target(target: u32, key: g31_abi::Handle) {
         Ok(())
     })
 }
-fn f16_to_f32(h: u16) -> f32 {
-    let sign = u32::from(h >> 15) << 31;
-    let exp = (h >> 10) & 0x1f;
-    let mant = u32::from(h & 0x03ff);
-    let bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            let mut m = mant;
-            let mut e: i32 = -14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03ff;
-            sign | (((e + 127) as u32) << 23) | (m << 13)
-        }
-    } else if exp == 31 {
-        sign | 0x7f80_0000 | (mant << 13)
-    } else {
-        sign | ((u32::from(exp) + 112) << 23) | (mant << 13)
-    };
-    f32::from_bits(bits)
-}
-
-/// The nearest half float, or the even one of two.
-fn f32_to_f16(v: f32) -> u16 {
-    let sign = (v.to_bits() >> 16) as u16 & 0x8000;
-    let size = v.to_bits() & 0x7fff_ffff;
-    sign | match size {
-        0x7f80_0001.. => 0x7e00,
-        // 65536 and above.
-        0x4780_0000.. => 0x7c00,
-        // Below the smallest normal value, count in steps of 2^-24.
-        ..0x3880_0000 => (v.abs() * 16_777_216.0).round_ties_even() as u16,
-        _ => {
-            let rebased = size - (112 << 23);
-            ((rebased + 0xfff + (rebased >> 13 & 1)) >> 13) as u16
-        }
-    }
-}
-
-/// Unsigned floats with 6, 6 and 5 bits of fraction. Too large values become
-/// the largest one, as in Mesa.
-fn pack_r11g11b10f(color: [f32; 3]) -> u32 {
-    let [r, g, b] = color.map(|v| {
-        if v.is_nan() || v == f32::INFINITY {
-            u32::from(f32_to_f16(v))
-        } else {
-            u32::from(f32_to_f16(v.max(0.0)).min(0x7bff))
-        }
-    });
-    r >> 4 | (g >> 4) << 11 | (b >> 5) << 22
-}
-
 fn gpu_downsample_shader() -> Result<&'static g31_compiler::graphics::Program> {
     static PROG: std::sync::OnceLock<std::result::Result<g31_compiler::graphics::Program, ()>> =
         std::sync::OnceLock::new();
@@ -3907,36 +3861,26 @@ fn shrink(source: &Level) -> Result<Arc<Level>> {
     let next = mip_extent(source.size, 1);
     let [w, h] = source.size.map(|v| v as usize);
     let [nw, nh] = next.map(|v| v as usize);
-    if let Some(bpp) = half_float_bpp(source.internal) {
-        let ch = bpp / 2;
-        let mut dst = Pixels::allocate(&pixels.budget, nw * nh * bpp)?;
+    if let Some(floats) = Floats::of(source.internal) {
+        let mut dst = Pixels::level(&pixels.budget, next, source.internal)?;
+        let bytes = floats.bytes();
         let total = (w * h) as f32;
-        for y in 0..nh {
-            for x in 0..nw {
-                let (x0, y0) = (x * w, y * h);
-                let (x1, y1) = (x0 + w, y0 + h);
-                let mut sum = [0.0f32; 4];
-                for py in y0 / nh..y1.div_ceil(nh) {
-                    let wy = (y1.min((py + 1) * nh) - y0.max(py * nh)) as f32;
-                    for px in x0 / nw..x1.div_ceil(nw) {
-                        let wx = (x1.min((px + 1) * nw) - x0.max(px * nw)) as f32;
-                        let wt = wy * wx;
-                        let at = (py * w + px) * bpp;
-                        for (c, s) in sum.iter_mut().enumerate().take(ch) {
-                            let bits = u16::from_le_bytes([
-                                pixels.bytes[at + c * 2],
-                                pixels.bytes[at + c * 2 + 1],
-                            ]);
-                            *s += f16_to_f32(bits) * wt;
-                        }
+        for (at, texel) in dst.bytes.chunks_exact_mut(bytes).enumerate() {
+            let (x0, y0) = (at % nw * w, at / nw * h);
+            let (x1, y1) = (x0 + w, y0 + h);
+            let mut sum = [0.0f32; 4];
+            for py in y0 / nh..y1.div_ceil(nh) {
+                let wy = (y1.min((py + 1) * nh) - y0.max(py * nh)) as f32;
+                for px in x0 / nw..x1.div_ceil(nw) {
+                    let wx = (x1.min((px + 1) * nw) - x0.max(px * nw)) as f32;
+                    let from = (py * w + px) * bytes;
+                    let color = floats.load(&pixels.bytes[from..from + bytes]);
+                    for (sum, value) in sum.iter_mut().zip(color) {
+                        *sum += value * wy * wx;
                     }
                 }
-                let at = (y * nw + x) * bpp;
-                for (c, &s) in sum.iter().enumerate().take(ch) {
-                    dst.bytes[at + c * 2..at + c * 2 + 2]
-                        .copy_from_slice(&f32_to_f16(s / total).to_le_bytes());
-                }
             }
+            floats.store(sum.map(|v| v / total), texel);
         }
         return Ok(Arc::new(Level::new(
             next,
@@ -4070,7 +4014,9 @@ fn fill_mipmaps(c: &mut Binding, texture: &Slot, (first, last): (usize, usize)) 
     let (max, base, immutable, existing_budget) = {
         let tex = lock(texture);
         let base = tex.at(first).ok_or(INVALID_OPERATION)?.clone();
-        if base.block().is_some() && c.client == Client::Es || !converts(base.internal) {
+        if base.block().is_some() && c.client == Client::Es
+            || !makes_mipmaps(c.client, base.internal)
+        {
             return Err(INVALID_OPERATION);
         }
         let max = levels_for(base.size)

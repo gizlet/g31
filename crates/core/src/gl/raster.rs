@@ -45,12 +45,19 @@ pub(super) struct Targets {
     pub integers: u8,
     /// No blue either.
     pub narrow: u8,
+    /// Floats of 32 bits, for which a program has to keep all bits of its
+    /// colors.
+    pub wide: u8,
+    /// Numbers from −1 to 1.
+    pub signed: u8,
 }
 impl Targets {
     /// Whether all are alike.
     fn uniform(self) -> bool {
+        let floats = [self.wide, self.signed];
         let all = [self.opaque, self.raw, self.integers, self.narrow];
-        all.iter().all(|bits| matches!(bits, 0 | &u8::MAX))
+        let mut bits = all.iter().chain(&floats);
+        bits.all(|bits| matches!(bits, 0 | &u8::MAX))
     }
     /// Add the target with this number.
     pub fn insert(&mut self, i: usize, format: TargetFormat, opaque: bool) {
@@ -59,6 +66,8 @@ impl Targets {
             self.raw |= 1 << i;
             self.integers |= u8::from(raw.class != TexelClass::Float) << i;
             self.narrow |= u8::from(raw.channels < 3) << i;
+            self.wide |= u8::from(format.has_wide_floats()) << i;
+            self.signed |= u8::from(raw.normalized) << i;
         }
     }
     /// The same for the slots of a draw.
@@ -68,6 +77,8 @@ impl Targets {
             raw: route(self.raw),
             integers: route(self.integers),
             narrow: route(self.narrow),
+            wide: route(self.wide),
+            signed: route(self.signed),
         }
     }
     /// What a blend shader has to know about a target. A single channel is as
@@ -85,6 +96,7 @@ impl Targets {
             } else {
                 TexelClass::Float
             },
+            normalized: has(self.signed),
         })
     }
 }
@@ -166,7 +178,7 @@ pub(super) struct State {
     color0: Color,
     colors_rest: Option<Box<[Color; 7]>>,
     targets: Targets,
-    /// Only targets with half floats take it as it is.
+    /// Only targets with floats take it as it is.
     pub blend_color: [f32; 4],
     logic: LogicOp,
     logic_enabled: bool,
@@ -421,6 +433,7 @@ impl State {
             self.blend_mask = if c.blend { 0xff } else { 0 };
             self.uniform_blend = true;
             self.fp32_blend = self.logic_enabled
+                || self.targets.wide != 0
                 || matches!(
                     first_mode,
                     BlendMode::Logic(_) | BlendMode::Arithmetic(_) | BlendMode::Advanced(_)
@@ -464,7 +477,7 @@ impl State {
         }
         self.blend_mask = mask;
         self.uniform_blend = uniform;
-        self.fp32_blend = self.logic_enabled || any_fp32;
+        self.fp32_blend = self.logic_enabled || self.targets.wide != 0 || any_fp32;
         self.dual_src_blend = any_dual;
         self.advanced_blend_any = any_adv;
     }
@@ -632,7 +645,7 @@ impl State {
         if !self.blend_dirty {
             return self.fp32_blend;
         }
-        if self.logic_enabled {
+        if self.logic_enabled || self.targets.wide != 0 {
             return true;
         }
         let slots = if self.uniform() { 1 } else { 8 };

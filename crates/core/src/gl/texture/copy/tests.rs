@@ -28,10 +28,7 @@ fn request() -> Request {
     }
 }
 fn read() -> Read {
-    Read {
-        image: image([4, 3], RGBA8, 1),
-        top_down: false,
-    }
+    Read::new(image([4, 3], RGBA8, 1), false)
 }
 fn bytes(level: &Arc<Level>) -> &[u8] {
     let Source::Owned(data) = &level.source else {
@@ -217,10 +214,7 @@ fn absent_channels_encoding_and_immutable_subimages_follow_the_selected_api() {
             assert_eq!(bytes(&got), bytes(&image([4, 3], internal, 1)));
             lock(&slot).immutable = false;
         }
-        let rgb = Read {
-            image: image([4, 3], RGB8, 4),
-            top_down: false,
-        };
+        let rgb = Read::new(image([4, 3], RGB8, 4), false);
         let result = Plan::new(&c, request(), rgb);
         if client == Client::Es {
             assert!(matches!(result, Err(INVALID_OPERATION)));
@@ -279,10 +273,7 @@ fn copy_one(internal: u32, old: &[u8], from: Arc<Level>) -> Result<Vec<u8>> {
         sub: true,
         ..request()
     };
-    let source = Read {
-        image: from,
-        top_down: false,
-    };
+    let source = Read::new(from, false);
     let result = Plan::new(&c, req, source).and_then(run);
     let after = lock(&slot).at(1).unwrap().clone();
     assert_eq!(bytes(&before), old);
@@ -319,6 +310,79 @@ fn copies_convert_between_normalized_and_half_float_levels() {
 }
 
 #[test]
+fn copies_convert_to_and_from_all_floats() {
+    let formats = [R16F, RGB16F, R32F, RG32F, RGB32F, RGBA32F, R11F_G11F_B10F];
+    let signed = [R8_SNORM, RG8_SNORM, RGB8_SNORM, RGBA8_SNORM];
+    for internal in formats.into_iter().chain(signed) {
+        let floats = Floats::of(internal).unwrap();
+        let bytes = floats.bytes();
+        let color = [1.0, 0.0, 1.0, 0.0];
+        let from = stored([1, 1], RGBA8, &[255, 0, 255, 0]);
+        let got = copy_one(internal, &vec![7; 4 * bytes], from).unwrap();
+        assert_eq!(got[..3 * bytes], vec![7; 3 * bytes], "{internal:#x}");
+        let mut want = vec![0; bytes];
+        floats.store(color, &mut want);
+        assert_eq!(got[3 * bytes..], want, "{internal:#x}");
+        if raw_target(internal).is_none() {
+            continue; // no framebuffer to read from
+        }
+        // The other way round, as far as a level of bytes can have the colors.
+        floats.store([0.2, 9.0, -1.0, 1.0], &mut want);
+        let red = if floats.signed() { 50 } else { 51 };
+        let got = copy_one(R8, &[7; 16], stored([1, 1], internal, &want)).unwrap();
+        assert_eq!(got[12..], [red, 7, 7, 7], "{internal:#x}");
+    }
+}
+
+#[test]
+fn a_new_level_keeps_the_sizes_of_the_components() {
+    let allowed = |internal, from| {
+        let c = Binding::new(Client::Es, Group::default());
+        let req = Request {
+            internal,
+            ..request()
+        };
+        let source = Read::new(image([4, 3], from, 1), false);
+        match Plan::new(&c, req, source) {
+            Ok(_) => true,
+            Err(error) => {
+                assert_eq!(error, INVALID_OPERATION, "{internal:#x} {from:#x}");
+                false
+            }
+        }
+    };
+    for (internal, from) in [
+        (RGB8, RGBA8),
+        (RGB565, RGB565),
+        (RG16F, RGBA16F),
+        (R32F, RGBA32F),
+        (RGB, RGB565),
+        (RGB10_A2, RGB10_A2),
+        (R8_SNORM, RGBA8_SNORM),
+        (RGB8_SNORM, RGBA8_SNORM),
+    ] {
+        assert!(allowed(internal, from), "{internal:#x} {from:#x}");
+    }
+    for (internal, from) in [
+        (RGB565, RGBA8),
+        (RGBA4, RGBA8),
+        (RGBA16F, RGBA8),
+        (R16F, R32F),
+        (RGBA8, RGB10_A2),
+        (RGBA, RGB10_A2),
+        (RGB9_E5, RGBA16F),
+        (RGBA8, RGB8),
+        (RGBA, RGBA16F),
+        (RGBA, RGBA8_SNORM),
+        (RGBA8, RGBA8_SNORM),
+        (RG8_SNORM, RGBA8),
+        (RG8_SNORM, R8_SNORM),
+    ] {
+        assert!(!allowed(internal, from), "{internal:#x} {from:#x}");
+    }
+}
+
+#[test]
 fn copies_convert_to_and_from_ten_bits() {
     let word = |parts: [u32; 4]| ten::join(parts).to_le_bytes();
     let color = || stored([1, 1], RGB10_A2, &word([1023, 2, 341, 2]));
@@ -352,10 +416,7 @@ fn copies_fill_the_old_formats_as_shaders_see_them() {
             internal,
             ..request()
         };
-        let source = || Read {
-            image: color(),
-            top_down: false,
-        };
+        let source = || Read::new(color(), false);
         let c = Binding::new(Client::Es, Group::default());
         run(Plan::new(&c, req, source()).unwrap()).unwrap();
         let slot = c.textures.active(TARGET).unwrap();
@@ -369,20 +430,7 @@ fn copies_fill_the_old_formats_as_shaders_see_them() {
 
 #[test]
 fn copies_refuse_levels_that_cannot_store_framebuffer_colors() {
-    for (internal, texel) in [
-        (R16F, 2),
-        (R32F, 4),
-        (RG32F, 8),
-        (RGB32F, 12),
-        (RGBA32F, 16),
-        (R11F_G11F_B10F, 4),
-        (R8_SNORM, 1),
-        (RG8_SNORM, 2),
-        (RGBA8_SNORM, 4),
-        (DEPTH16, 4),
-        (DEPTH24, 4),
-        (D24S8, 4),
-    ] {
+    for (internal, texel) in [(RGB9_E5, 4), (DEPTH16, 4), (DEPTH24, 4), (D24S8, 4)] {
         let result = std::panic::catch_unwind(|| {
             copy_one(internal, &vec![7; 4 * texel], image([4, 3], RGBA8, 1))
         });

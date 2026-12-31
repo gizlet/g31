@@ -9,7 +9,10 @@ fn select_source(c: &Binding, source: Side<'_>) -> Result<Read> {
         return Err(INVALID_OPERATION);
     }
     match source {
-        Side::Default { color, .. } => Ok(Read::plane(color, true)),
+        Side::Default { color, .. } => {
+            let format = gl_for_fourcc(color.format);
+            Ok(Read::plane(color, format, true))
+        }
         Side::Object(f) => {
             let (size, samples) = f.extent().ok_or(INVALID_FRAMEBUFFER)?;
             if samples != 0 {
@@ -23,7 +26,11 @@ fn select_source(c: &Binding, source: Side<'_>) -> Result<Read> {
             if plane.size != size || plane.samples != 0 {
                 return Err(INVALID_FRAMEBUFFER);
             }
-            Ok(Read::plane(plane, false))
+            let format = match attachment {
+                Attachment::Buffer(image) => lock(image).image_format(),
+                Attachment::Texture(..) => return Err(INVALID_FRAMEBUFFER),
+            };
+            Ok(Read::plane(plane, format, false))
         }
     }
 }
@@ -93,8 +100,9 @@ fn submit(device: &Device, job: Job) -> Result<()> {
     let mut targets = Vec::new();
     targets.try_reserve_exact(1).map_err(|_| OUT_OF_MEMORY)?;
     targets.push(job.dst);
+    let keep = transfer::Keep::Values;
     let mut copy =
-        Copy::new(job.src, targets, area, false, job.channels, false)?.swizzled(job.swizzle)?;
+        Copy::new(job.src, targets, area, keep, job.channels, false)?.swizzled(job.swizzle)?;
     if job.initialize {
         copy = copy.initialize_texture();
     }

@@ -34,7 +34,7 @@ pub(super) fn bytes(format: u32, channels: u32, row: &[u8], out: &mut [u8]) {
     keep(channels, given, out);
 }
 
-/// Texels of 16 bits as RGBA8.
+/// Texels with all channels in one word as RGBA8.
 pub(super) fn packed(ty: u32, channels: u32, row: &[u8], out: &mut [u8]) {
     let five = |v: u16| (v << 3 | v >> 2) as u8;
     match ty {
@@ -47,6 +47,11 @@ pub(super) fn packed(ty: u32, channels: u32, row: &[u8], out: &mut [u8]) {
         UNSIGNED_SHORT_4_4_4_4 => each(row, out, |texel| {
             let v = u16::from_le_bytes(texel);
             [v >> 12, v >> 8, v >> 4, v].map(|v| (v & 0xf) as u8 * 17)
+        }),
+        UNSIGNED_INT_2_10_10_10_REV => each(row, out, |texel| {
+            let parts = ten::split(u32::from_le_bytes(texel));
+            let near = |i: usize| (parts[i] * 510 + ten::MOST[i]) / (2 * ten::MOST[i]);
+            std::array::from_fn(|i| near(i) as u8)
         }),
         _ => each(row, out, |texel| {
             let v = u16::from_le_bytes(texel);

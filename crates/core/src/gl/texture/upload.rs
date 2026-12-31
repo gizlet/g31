@@ -1091,7 +1091,7 @@ fn patch_level(
             let bpp = dst_plane.bpp();
             let direct_tight = rows.pitch == rows.row_bytes
                 && (as_stored(bpp)
-                    || (rows.packed16.is_none()
+                    || (rows.packed.is_none()
                         && ((bpp == 1
                             && rows.format == RED
                             && rows.row_bytes == size[0] as usize)
@@ -1105,11 +1105,11 @@ fn patch_level(
                                 && rows.row_bytes == size[0] as usize * 4)))
                     || (bpp == 2
                         && dst_plane.format == framebuffer::RGB565_FOURCC
-                        && rows.packed16 == Some(UNSIGNED_SHORT_5_6_5)
+                        && rows.packed == Some(UNSIGNED_SHORT_5_6_5)
                         && rows.row_bytes == size[0] as usize * 2)
                     || (bpp == 2
                         && dst_plane.format == framebuffer::RGBA4_FOURCC
-                        && rows.packed16 == Some(UNSIGNED_SHORT_4_4_4_4)
+                        && rows.packed == Some(UNSIGNED_SHORT_4_4_4_4)
                         && rows.row_bytes == size[0] as usize * 2));
             let write_res = if direct_tight {
                 input.access(c, rows.span, |source| {
