@@ -8,6 +8,8 @@
 #include <vulkan/vulkan.h>
 #include "harness.h"
 #include "shaders.h"
+#include "modules.h"
+#include "glsl/flow.inc"
 
 enum { W = 64, H = 64, CELL = 16 }; // four by four cells
 typedef float color[4];
@@ -3383,6 +3385,47 @@ static void viewport(int arg) {
     if (u) compare(u, "second target");
 }
 
+// Nested statements. Every pixel takes another way through them.
+static void flow_pixel(int x, int y, uint8_t c[4]) {
+    if (x == y) {
+        memcpy(c, (uint8_t[]){0, 255, 0, 255}, 4);
+        return;
+    }
+    int sum = 40;
+    for (int i = 0; i < 8; i++) {
+        sum += i * x;
+        if (sum > 3 * y + 200) {
+            memcpy(c, (uint8_t[]){i, x, y, 255}, 4);
+            return;
+        }
+        if (sum == 3 * y) return;
+    }
+    memcpy(c, (uint8_t[]){found(x, y & 3), section(y % 6, x), rounds(x & 15, y), 255}, 4);
+}
+static void flow(int small) {
+    struct image *t = target(&formats[RGBA8]);
+    struct pass pass = make_pass(t, 0, 0, 0);
+    struct pipe d = PIPE(FLOW_VS, FLOW_FS);
+    if (small & 1) d.fs = FLOW_FSS, d.fs_size = sizeof FLOW_FSS;
+    if (small & 2) d.vs = FLOW_VSS, d.vs_size = sizeof FLOW_VSS;
+    VkPipeline p = build(&d, &pass);
+    begin();
+    enter(&pass);
+    use(p);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    leave();
+    run();
+    struct buffer b = fetch(t);
+    int wrong = 0;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            uint8_t want[4] = {51, 51, 51, 255}, *got = (uint8_t *)b.map + 4 * (y * W + x);
+            flow_pixel(x, y, want);
+            if (memcmp(got, want, 4) && !wrong++) fail("pixel %d,%d is %d %d %d %d, not %d %d %d %d", x, y, got[0], got[1], got[2], got[3], want[0], want[1], want[2], want[3]);
+        }
+    if (wrong > 1) fail("%d pixels are wrong", wrong);
+}
+
 // The limits that Vulkan 1.0 asks of every device. Optional features that the
 // device does not have need no limit.
 struct limit { const char *name; double got, need; int most; };
@@ -3485,6 +3528,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < P_WAYS; i++) add(parted, i, "parts-%s", part_ways[i]);
     for (int i = 1; i < FORMATS; i++) add(parted, i * P_WAYS + P_DRAWN, "parts-%s", formats[i].name);
     for (int i = 1; i < FORMATS; i++) add(parted, i * P_WAYS + P_COPIES, "parts-copies-%s", formats[i].name);
+    for (int i = 0; i < 4; i++) add(flow, i, "flow%s%s", i & 1 ? "-small" : "", i & 2 ? "-smallvertex" : "");
     add(many_indirect, 65, "indirect-65");
     add(many_indirect, 1500, "indirect-1500");
     add(many_indirect, 12000, "indirect-12000");

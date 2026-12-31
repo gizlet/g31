@@ -19,6 +19,7 @@ int section(int kind, int a) {
     case 0:
         if (a > 40) break;
         sum += 1;
+        // falls through
     case 1:
         sum += 10;
         break;
@@ -35,6 +36,7 @@ int section(int kind, int a) {
             if (i == a) break;
             sum += 20;
         }
+        // falls through
     default:
         sum += 5;
     }
