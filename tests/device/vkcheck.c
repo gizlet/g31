@@ -18,6 +18,7 @@ typedef float color[4];
     X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkCreateDevice) X(vkGetDeviceProcAddr) \
     X(vkGetPhysicalDeviceImageFormatProperties)
 #define DEVICE_CALLS(X) \
+    X(vkCmdExecuteCommands) \
     X(vkGetDeviceQueue) X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) \
     X(vkEndCommandBuffer) X(vkResetCommandBuffer) X(vkQueueSubmit) X(vkCreateFence) X(vkWaitForFences) \
     X(vkResetFences) X(vkCreateBuffer) X(vkGetBufferMemoryRequirements) X(vkAllocateMemory) X(vkMapMemory) \
@@ -328,6 +329,27 @@ static struct pass make_pass(struct image *a, struct image *b, struct image *z, 
 }
 static const color GRAY = {0.2f, 0.2f, 0.2f, 1};
 
+// Command buffers with a part of a pass. The option -2 puts the commands of each pass into one.
+static VkCommandBuffer outer;
+static VkCommandBuffer part(void) {
+    VkCommandBufferAllocateInfo a = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_SECONDARY, .commandBufferCount = 1};
+    VkCommandBuffer c;
+    must(vkAllocateCommandBuffers(dev, &a, &c), "vkAllocateCommandBuffers");
+    return c;
+}
+static void go_in(VkCommandBuffer c, struct pass *p, int named, VkCommandBufferUsageFlags flags) {
+    VkCommandBufferInheritanceInfo i = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, .renderPass = p->rp, .framebuffer = named ? p->fb : 0};
+    VkCommandBufferBeginInfo b = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT | flags, .pInheritanceInfo = &i};
+    outer = cmd, cmd = c;
+    must(vkBeginCommandBuffer(cmd, &b), "vkBeginCommandBuffer of a part");
+}
+static VkCommandBuffer go_out(void) {
+    VkCommandBuffer c = cmd;
+    must(vkEndCommandBuffer(cmd), "vkEndCommandBuffer of a part");
+    cmd = outer, outer = 0;
+    return c;
+}
+
 static void enter_with(struct pass *p, const color c, float depth, uint32_t stencil) {
     VkClearValue v[3] = {0};
     for (int i = 0; i < p->colors; i++) {
@@ -340,10 +362,16 @@ static void enter_with(struct pass *p, const color c, float depth, uint32_t sten
     if (p->z) p->z->at = p->z_at;
     VkRenderPassBeginInfo b = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = p->rp, .framebuffer = p->fb, .renderArea = {{0, 0}, {p->w, p->h}},
         .clearValueCount = p->colors + !!p->z, .pClearValues = v};
-    vkCmdBeginRenderPass(cmd, &b, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBeginRenderPass(cmd, &b, split ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
+    static int parts;
+    if (split) go_in(part(), p, parts++ & 1, VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
 }
 static void enter(struct pass *p) { enter_with(p, GRAY, 1, 0); }
 static void leave(void) {
+    if (outer) {
+        VkCommandBuffer c = go_out();
+        vkCmdExecuteCommands(cmd, 1, &c);
+    }
     vkCmdEndRenderPass(cmd);
     sync_all();
 }
@@ -924,6 +952,7 @@ static const char *const pushes[] = {"", "-parts", "-stages", "-array", "-arrays
 // Values that change between draws, a part at a time, and in ranges that the
 // stages share in part. Those of the first pass are still there in the second.
 static void pushed(int arg) {
+    if (split) skip("the constants of one part are not there in the next");
     if (arg == PUSH_ALL) {
         pushed_all(0);
         return;
@@ -1315,6 +1344,7 @@ enum { L_PASSES, L_AGAIN, L_WAIT, L_COPY, L_MANY, L_WAYS };
 static const char *const long_ways[] = {"passes", "again", "wait", "copy", "many"};
 static void counted_long(int how) {
     enum { SLOTS = 600 };
+    if (split && how == L_PASSES) skip("no query goes on in secondary command buffers");
     struct image *t = target(&formats[RGBA8]);
     struct pass first = make_pass(t, 0, 0, 0), next = make_pass(t, 0, 0, 1);
     struct pipe p = PIPE(RECT_VS, COLOR_FS);
@@ -1600,6 +1630,174 @@ static void cleared_depth(int how) {
         run();
         compare(t, "what the tests let through");
     }
+}
+
+// Passes that take their draws from secondary command buffers. Each of these goes
+// to several passes, which are only like the one that it knows.
+enum { G_NAMED = 1, G_DEPTH = 2, G_MRT = 4, G_AREA = 8, G_KINDS = 16 };
+struct step { int kind, box[4]; float z; color c; };
+static void enter_for_parts(struct pass *p, const int in[4]) {
+    VkClearValue v[3] = {0};
+    for (int i = 0; i < p->colors; i++) {
+        memcpy(v[i].color.float32, GRAY, sizeof GRAY);
+        if (!p->load) fill(p->c[i], 0, 0, W, H, GRAY);
+        p->c[i]->at = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    }
+    v[p->colors].depthStencil.depth = 1;
+    if (p->z) p->z->at = p->z_at;
+    VkRenderPassBeginInfo b = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = p->rp, .framebuffer = p->fb,
+        .renderArea = {{in[0], in[1]}, {in[2] - in[0], in[3] - in[1]}}, .clearValueCount = p->colors + !!p->z, .pClearValues = v};
+    vkCmdBeginRenderPass(cmd, &b, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+}
+static void grouped(int arg) {
+    enum { PARTS = 4, STEPS = 5, PLAIN = 0, MASKED, CLEAR, CLEAR_DEPTH, KINDS };
+    static struct step steps[PARTS][STEPS];
+    static float zs[H][W];
+    struct image *t = target(&formats[RGBA8]), *other = arg & G_MRT ? target(&formats[RG16F]) : 0;
+    struct image *z = arg & G_DEPTH ? depth_image(&depth_formats[arg & G_MRT ? 1 : 0], 0) : 0;
+    struct pass first = make_pass(t, other, z, 0), more = make_pass(t, other, z, 1);
+    struct pipe p = PIPE(RECT_VS, COLOR_FS);
+    if (other) p.fs = COLOR2_FS, p.fs_size = sizeof COLOR2_FS;
+    vertex_input(&p);
+    p.ds.depthTestEnable = p.ds.depthWriteEnable = !!z, p.ds.depthCompareOp = VK_COMPARE_OP_LESS;
+    VkPipeline pipes[2] = {build(&p, &first)};
+    p.blend.colorWriteMask = 5;
+    pipes[1] = build(&p, &more);
+    VkCommandBuffer parts[PARTS];
+    for (int i = 0; i < PARTS; i++) parts[i] = part();
+    static const int all[4] = {0, 0, W, H}, area[4] = {8, 16, 48, 56}, *in;
+    in = arg & G_AREA ? area : all;
+    unsigned seed = 5 + arg;
+#define RANDOM(n) (int)((seed = seed * 1103515245 + 12345) / 65536 % (n))
+    begin();
+    enter_for_parts(&first, all); // and nothing in it
+    leave();
+    run();
+    for (int i = 0; i < W * H; i++) zs[i / W][i % W] = 1;
+    for (int round = 0; round < 6; round++) {
+        for (int i = 0; i < PARTS; i++) {
+            if (round && RANDOM(2)) continue; // it stays as it is
+            must(vkResetCommandBuffer(parts[i], 0), "vkResetCommandBuffer");
+            go_in(parts[i], RANDOM(2) ? &first : &more, arg & G_NAMED, VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
+            for (int n = 0; n < STEPS; n++) {
+                struct step *s = &steps[i][n];
+                s->kind = RANDOM(z ? KINDS : KINDS - 1), s->z = RANDOM(16) / 16.f;
+                for (int k = 0; k < 2; k++) {
+                    s->box[k] = in[k] + RANDOM((in[k + 2] - in[k]) / 4 - 1) * 4;
+                    s->box[k + 2] = s->box[k] + 4 + RANDOM((in[k + 2] - s->box[k]) / 4) * 4;
+                }
+                for (int k = 0; k < 4; k++) s->c[k] = k == 3 ? 1 : RANDOM(6) / 5.f;
+                if (s->kind >= CLEAR) {
+                    VkClearRect r = {{{s->box[0], s->box[1]}, {s->box[2] - s->box[0], s->box[3] - s->box[1]}}, 0, 1};
+                    VkClearAttachment a[2] = {{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT}, {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 1}};
+                    for (int k = 0; k < 2; k++) memcpy(a[k].clearValue.color.float32, s->c, sizeof(color));
+                    if (s->kind == CLEAR_DEPTH) a[0] = (VkClearAttachment){.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .clearValue.depthStencil = {s->z, 0}};
+                    vkCmdClearAttachments(cmd, s->kind == CLEAR && other ? 2 : 1, a, 1, &r);
+                } else {
+                    use(pipes[s->kind]);
+                    rect(s->box[0], s->box[1], s->box[2], s->box[3], s->c, s->z);
+                }
+            }
+            go_out();
+        }
+        begin();
+        for (int n = 0; n < 2; n++) {
+            VkCommandBuffer list[4];
+            int count = 1 + RANDOM(4);
+            enter_for_parts(&more, in);
+            for (int k = 0; k < count; k++) {
+                int i = RANDOM(PARTS);
+                list[k] = parts[i];
+                for (int j = 0; j < STEPS; j++) {
+                    const struct step *s = &steps[i][j];
+                    for (int y = s->box[1]; y < s->box[3]; y++)
+                        for (int x = s->box[0]; x < s->box[2]; x++) {
+                            if (s->kind == CLEAR_DEPTH) zs[y][x] = s->z;
+                            if (s->kind == CLEAR_DEPTH || (s->kind < CLEAR && z && !(s->z < zs[y][x]))) continue;
+                            if (s->kind < CLEAR && z) zs[y][x] = s->z;
+                            for (int c = 0; c < 4; c++)
+                                if (s->kind != MASKED || (5 >> c & 1)) {
+                                    t->want[y][x][c] = s->c[c];
+                                    if (other) other->want[y][x][c] = s->c[s->kind < CLEAR && c < 2 ? 1 - c : c]; // as the shader has it
+                                }
+                        }
+                }
+            }
+            if (count > 2) vkCmdExecuteCommands(cmd, 2, list), vkCmdExecuteCommands(cmd, count - 2, list + 2);
+            else vkCmdExecuteCommands(cmd, count, list);
+            leave();
+        }
+        run();
+        compare(t, "what the parts have drawn");
+        if (other) compare(other, "the second target");
+    }
+#undef RANDOM
+}
+
+// Queries in secondary command buffers, and copies in some that are in no pass.
+static void grouped_others(int how) {
+    struct image *t = target(&formats[RGBA8]);
+    struct pass pass = make_pass(t, 0, 0, 0);
+    struct pipe p = PIPE(RECT_VS, COLOR_FS);
+    vertex_input(&p);
+    VkPipeline pipeline = build(&p, &pass);
+    VkCommandBuffer parts[3];
+    for (int i = 0; i < 3; i++) parts[i] = part();
+    if (how) {
+        struct buffer from = buffer(256, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0), to = buffer(256, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0);
+        for (int i = 0; i < 64; i++) ((uint32_t *)from.map)[i] = 77 * i, ((uint32_t *)to.map)[i] = 1;
+        for (int i = 0; i < 3; i++) {
+            VkCommandBufferInheritanceInfo none = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+            must(vkBeginCommandBuffer(parts[i], &(VkCommandBufferBeginInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .pInheritanceInfo = &none}), "vkBeginCommandBuffer");
+            vkCmdCopyBuffer(parts[i], from.b, to.b, 1, &(VkBufferCopy){.srcOffset = 64 * i, .dstOffset = 64 * (3 - i), .size = 64});
+            must(vkEndCommandBuffer(parts[i]), "vkEndCommandBuffer");
+        }
+        begin();
+        vkCmdExecuteCommands(cmd, 3, parts);
+        sync_all();
+        run();
+        for (int i = 0; i < 64; i++) {
+            uint32_t want = i < 16 ? 1 : 77 * (i % 16 + 16 * (3 - i / 16)), got = ((uint32_t *)to.map)[i];
+            if (got != want) return fail("word %d is %u instead of %u", i, got, want);
+        }
+        return;
+    }
+    PFN_vkCreateQueryPool vkCreateQueryPool;
+    PFN_vkCmdResetQueryPool vkCmdResetQueryPool;
+    PFN_vkCmdBeginQuery vkCmdBeginQuery;
+    PFN_vkCmdEndQuery vkCmdEndQuery;
+    PFN_vkGetQueryPoolResults vkGetQueryPoolResults;
+    NEED(vkCreateQueryPool)
+    NEED(vkCmdResetQueryPool)
+    NEED(vkCmdBeginQuery)
+    NEED(vkCmdEndQuery)
+    NEED(vkGetQueryPoolResults)
+    VkQueryPool q;
+    must(vkCreateQueryPool(dev, &(VkQueryPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 6}, 0, &q), "vkCreateQueryPool");
+    int area[6];
+    for (int i = 0; i < 3; i++) {
+        go_in(parts[i], &pass, 1, 0);
+        use(pipeline);
+        for (int k = 0; k < 2; k++) {
+            int w = 4 + 8 * i, h = 8 + 16 * k;
+            area[2 * i + k] = w * h;
+            vkCmdBeginQuery(cmd, q, 2 * i + k, has.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+            rect(0, 0, w, h, GRAY, 0.5f);
+            vkCmdEndQuery(cmd, q, 2 * i + k);
+            rect(0, 0, W, H, GRAY, 0.5f); // does not count
+        }
+        go_out();
+    }
+    begin();
+    vkCmdResetQueryPool(cmd, q, 0, 6);
+    enter_for_parts(&pass, (const int[]){0, 0, W, H});
+    vkCmdExecuteCommands(cmd, 3, parts);
+    leave();
+    run();
+    uint32_t got[6];
+    must(vkGetQueryPoolResults(dev, q, 0, 6, sizeof got, got, 4, 0), "vkGetQueryPoolResults");
+    for (int i = 0; i < 6; i++)
+        if (has.occlusionQueryPrecise ? got[i] != (uint32_t)area[i] : !got[i]) return fail("query %d is %u instead of %d", i, got[i], area[i]);
 }
 
 // Views of buffers.
@@ -3275,6 +3473,9 @@ int main(int argc, char **argv) {
     add(cleared_parts, 0, "clear-parts");
     add(cleared_parts, 1, "clear-large");
     for (int i = 0; i < C_KINDS; i++) add(cleared_depth, i, "clear-%s", zs_clears[i]);
+    for (int i = 0; i < G_KINDS; i++) add(grouped, i, "parted-%s%s%s%s", i & G_NAMED ? "named" : "any", i & G_DEPTH ? "-depth" : "", i & G_MRT ? "-mrt" : "", i & G_AREA ? "-area" : "");
+    add(grouped_others, 0, "parted-queries");
+    add(grouped_others, 1, "parted-copies");
     for (int i = 0; i < ROWS; i++) add(row_formats, i, "texels-%s", rows[i].name);
     for (int i = 0; i < R_WAYS; i++) add(row_uses, i, "texels-%s", row_ways[i]);
     for (int i = 0; i < ROWS; i++) add(input_formats, i, "input-%s", rows[i].name);

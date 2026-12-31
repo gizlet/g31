@@ -22,7 +22,7 @@ static struct entry entries[4000];
 static int count;
 static const struct entry *current;
 
-static int failures, skipped, share;
+static int failures, skipped, share, split;
 static char why[400];
 
 __attribute__((format(printf, 3, 4))) static void add(void (*run)(int), int arg, const char *fmt, ...) {
@@ -83,9 +83,10 @@ static void read_known(const char *file) {
 // after the check.
 static int run_checks(int argc, char **argv, void (*start)(void), void (*end)(void)) {
     int list = 0, total[RESULTS] = {0};
-    for (int c; (c = getopt(argc, argv, "lsk:")) != -1;) {
+    for (int c; (c = getopt(argc, argv, "ls2k:")) != -1;) {
         if (c == 'l') list = 1;
         else if (c == 's') share = 1;
+        else if (c == '2') split = 1;
         else if (c == 'k') read_known(optarg);
         else return 2;
     }

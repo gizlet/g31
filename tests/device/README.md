@@ -26,7 +26,8 @@ export VK_DRIVER_FILES=$PWD/runtime/share/vulkan/icd.d/g31_icd.json
 
 `-l` lists the names, and arguments pick checks by the start of their names:
 `./glcheck stencil- depth`. `./vkcheck -s` puts all buffers and images into one
-allocation, as many games do. Each check runs in a process of its own. The exit
+allocation, as many games do, and `./vkcheck -2` the commands of every pass into
+a secondary command buffer. Each check runs in a process of its own. The exit
 status is 0 when nothing failed or crashed that is not in
 [known-gaps.txt](known-gaps.txt). The kernel log should have no new line from
 panfrost afterwards. The checks submit GPU jobs and some keep the GPU busy on
