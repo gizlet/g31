@@ -2,6 +2,8 @@
 use super::super::general::tests::interp::{Env, outputs};
 use super::*;
 
+mod integers;
+
 // Ids that every module here has.
 const MAIN: u32 = 1;
 const VOID: u32 = 2;
