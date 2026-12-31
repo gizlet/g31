@@ -690,6 +690,14 @@ impl Buffer {
         }
         true
     }
+    /// Write only if that takes no waiting. Returns false if a job has it.
+    pub fn write_idle(&self, offset: u64, src: &[u8]) -> io::Result<bool> {
+        let free = self.is_free(usize::MAX);
+        if free {
+            self.write(offset, src)?;
+        }
+        Ok(free)
+    }
     pub(crate) fn mark_retired(&self) {
         if self.0.dma_buf.is_none() {
             self.0.submitted.store(false, Ordering::Release);

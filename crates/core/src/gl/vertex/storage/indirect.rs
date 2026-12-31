@@ -245,6 +245,7 @@ fn issue(
         failed: buffers.failed.clone(),
         _charge: Arc::new(charge),
         heir: None,
+        known: Mutex::default(),
     });
     if !write.target.is_empty() {
         bytes

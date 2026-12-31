@@ -550,6 +550,7 @@ pub(super) fn issue(
             failed: buffers.failed.clone(),
             _charge: prepared.charge,
             heir: None,
+            known: Mutex::default(),
         });
         if !write.target.is_empty() {
             supersede(&mut b, write.clone());

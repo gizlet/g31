@@ -13,6 +13,8 @@ struct Used<'a> {
     store: &'a Store,
     bytes: StoreGuard<'a>,
     buffer: Buffer,
+    /// Where the bytes start there.
+    at: u64,
     /// What a new write for the buffer takes over. None if nothing changes it.
     write: Option<(Arc<Charge>, Option<Arc<Heir>>)>,
 }
@@ -48,10 +50,15 @@ fn allocate(
     let room = len + LEAST;
     let size = room.next_multiple_of(device.info().page_size as usize);
     let charge = Charge::reserve(&bytes.gpu_budget, size)?;
-    let buffer = match storage.spares.take(device, room as u32) {
+    // To read results from memory without a cache takes ten times as long.
+    let kind = match device.info().drm_version[1] {
+        6.. => MemoryKind::Cached,
+        _ => MemoryKind::Data,
+    };
+    let buffer = match storage.spares.take(device, room as u32, kind) {
         Some(buffer) => buffer,
         None => device
-            .allocate(room as u32, MemoryKind::Data)
+            .allocate(room as u32, kind)
             .map_err(|e| classify(device, e))?,
     };
     Ok((buffer, Arc::new(charge)))
@@ -66,8 +73,67 @@ struct Need {
     start: usize,
 }
 
+/// Change a part of a buffer object that has the newest bytes of a store. It
+/// keeps having them. Returns what stands for its contents then, or None if
+/// that is not possible or no better than to bring all of them back.
+pub(in crate::gl::vertex) fn write_resident(
+    c: &mut Binding,
+    bytes: &Bytes,
+    from: usize,
+    src: &[u8],
+) -> Result<Option<Arc<Write>>> {
+    let Some(write) = bytes.resident() else {
+        return Ok(None);
+    };
+    if src.len() == bytes.data.len()
+        || !(from | src.len()).is_multiple_of(4)
+        || c.draws_from(&write.buffer)
+    {
+        return Ok(None);
+    }
+    if write.failed.load(Ordering::Acquire) {
+        return Err(CONTEXT_LOST);
+    }
+    let device = &c.device_for_jobs()?;
+    if write.buffer.file_id() != device.id() {
+        return Ok(None);
+    }
+    let changed = write.buffer.write_idle(from as u64, src);
+    if changed.map_err(|e| classify(device, e))? {
+        return Ok(Some(write.clone()));
+    }
+    // The GPU is not done with it, so it also makes this change.
+    let Some((slab, offset)) = c.inputs.upload_ring.alloc_write(device, src) else {
+        return Ok(None);
+    };
+    let from_ring = BufferTransfer::Copy {
+        buffer: &slab,
+        offset,
+    };
+    let count = src.len() as u64;
+    let copied = device.transfer_buffer(from_ring, &write.buffer, from as u64, count, &[]);
+    let Ok(fence) = copied else {
+        return Ok(None);
+    };
+    let known = write.known.lock().unwrap_or_else(|e| e.into_inner());
+    let storage = &mut c.inputs.storage;
+    let write = Arc::new(Write {
+        projection: None,
+        target: write.target.clone(),
+        buffer: write.buffer.clone(),
+        fence,
+        failed: storage.failed.clone(),
+        _charge: write._charge.clone(),
+        heir: write.heir.clone(),
+        known: Mutex::new(known.clone()),
+    });
+    storage.track(write.clone(), None);
+    storage.issued += 1;
+    Ok(Some(write))
+}
+
 /// Find the bytes of a store on the GPU, or bring them there.
-fn place<'a>(c: &Binding, device: &Device, need: &'a Need) -> Result<Used<'a>> {
+fn place<'a>(c: &mut Binding, device: &Device, need: &'a Need) -> Result<Used<'a>> {
     let (store, changes) = (&need.store, need.changes);
     let mut bytes = lock(store);
     if bytes.mapping.is_some() {
@@ -82,11 +148,17 @@ fn place<'a>(c: &Binding, device: &Device, need: &'a Need) -> Result<Used<'a>> {
     if found.is_none() {
         bytes.sync_range(0..len)?;
     }
+    let drawn = found.as_ref().is_some_and(|(b, _)| c.draws_from(b));
     let storage = &c.inputs.storage;
-    let roomy = |buffer: &Buffer| (need.start + LEAST) as u64 <= buffer.size();
+    let roomy = |(buffer, at): &(Buffer, u64)| {
+        let end = at + (need.start + LEAST) as u64;
+        end <= buffer.size()
+    };
+    let mut at = 0;
     let (buffer, write) = match found {
-        Some((buffer, _)) if !changes && roomy(&buffer) => (buffer, None),
-        Some((buffer, _)) if roomy(&buffer) && !c.draws_from(&buffer) => {
+        Some(found) if !changes && roomy(&found) => (found.0, None),
+        Some(found) if roomy(&found) && !drawn => {
+            let buffer = found.0;
             let last = bytes.writes.back().ok_or(INVALID_OPERATION)?;
             let write = (last._charge.clone(), last.heir.clone());
             (buffer, Some(write))
@@ -107,9 +179,19 @@ fn place<'a>(c: &Binding, device: &Device, need: &'a Need) -> Result<Used<'a>> {
             (copy, Some((charge, Some(heir))))
         }
         None => {
-            let kept = (!changes).then(|| bytes.gpu_copy(device)).flatten();
+            // What changes for each dispatch goes into the ring.
+            let ring = &mut c.inputs.upload_ring;
+            let kept = match changes {
+                true => None,
+                false => bytes
+                    .on_gpu(device, ring, 0..len)
+                    .or_else(|| Some((bytes.gpu_copy(device)?, 0))),
+            };
             match kept.filter(roomy) {
-                Some(buffer) => (buffer, None),
+                Some((buffer, start)) => {
+                    at = start;
+                    (buffer, None)
+                }
                 None => {
                     let (buffer, charge) = allocate(storage, device, &bytes, len)?;
                     let copied = buffer.write(0, &bytes.data);
@@ -124,6 +206,7 @@ fn place<'a>(c: &Binding, device: &Device, need: &'a Need) -> Result<Used<'a>> {
         store,
         bytes,
         buffer,
+        at,
         write,
     })
 }
@@ -192,7 +275,7 @@ pub(in crate::gl) fn dispatch_kernel(
             let of = used.iter().find(|u| Arc::ptr_eq(u.store, &store))?;
             let len = of.bytes.data.len();
             let span = span.map_or(0..len, |s| s.start.min(len)..s.end.min(len));
-            let start = of.buffer.gpu_va() + span.start as u64;
+            let start = of.buffer.gpu_va() + of.at + span.start as u64;
             (!span.is_empty()).then_some((start, span.len() as u32))
         });
         let (address, bytes) = match found {
@@ -263,6 +346,7 @@ pub(in crate::gl) fn dispatch_kernel(
             failed: storage.failed.clone(),
             _charge: charge,
             heir,
+            known: Mutex::default(),
         });
         // All others are older, and for a part of the same bytes.
         changed.bytes.writes.clear();

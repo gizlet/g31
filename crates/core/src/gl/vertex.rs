@@ -987,11 +987,19 @@ unsafe extern "C" fn subdata(target: u32, offset: isize, size: isize, src: *cons
             if src.is_null() {
                 return Err(INVALID_VALUE);
             }
-            b.sync_range(from..end)?;
-            let gpu = uploads::place(c, &b, target, n);
             // SAFETY: the caller supplied `n` bytes. They are not in the data
             // of the buffer, since a mapping has memory of its own.
-            let src = unsafe { std::slice::from_raw_parts(src.cast(), n) };
+            let src: &[u8] = unsafe { std::slice::from_raw_parts(src.cast(), n) };
+            if let Some(write) = storage::write_resident(c, &b, from, src)? {
+                b.flush_overlays();
+                b.data[from..end].copy_from_slice(src);
+                b.writes.clear();
+                b.writes.push_back(write);
+                b.bump();
+                return Ok(());
+            }
+            b.overwrite(from..end)?;
+            let gpu = uploads::place(c, &b, target, n);
             b.write(from, src, gpu);
             b.bump();
             uploads::written(c, &store, &b);

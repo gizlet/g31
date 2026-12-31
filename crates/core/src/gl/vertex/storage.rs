@@ -11,6 +11,7 @@ pub(in crate::gl) use image::{dispatch_image, dispatch_vector, dispatch_word};
 mod indirect;
 mod kernel;
 pub(in crate::gl) use kernel::dispatch_kernel;
+pub(super) use kernel::write_resident;
 mod texels;
 pub(super) mod uniform;
 use g31_compiler::ScalarKernel;
@@ -207,6 +208,8 @@ pub(super) struct Write {
     failed: Arc<AtomicBool>,
     _charge: Arc<Charge>,
     heir: Option<Arc<Heir>>,
+    /// The part of the buffer object that has been read back already.
+    known: Mutex<Range<usize>>,
 }
 /// Hands a buffer on once nothing needs its bytes any more. Writes that follow
 /// each other in the same memory share it.
@@ -232,6 +235,20 @@ impl Drop for Heir {
     }
 }
 impl Write {
+    /// Bytes from `from` on, of the target.
+    fn read(&self, from: u64, dst: &mut [u8]) -> Result<()> {
+        let copy = match &self.projection {
+            Some(projection) => projection.read(&self.buffer, dst),
+            None => self.buffer.read(from, dst),
+        };
+        copy.map_err(|err| {
+            if err.kind() == std::io::ErrorKind::OutOfMemory {
+                return OUT_OF_MEMORY;
+            }
+            self.failed.store(true, Ordering::Release);
+            CONTEXT_LOST
+        })
+    }
     fn wait(&self, timeout: Duration) -> Result<()> {
         if self.failed.load(Ordering::Acquire) || self.fence.wait(timeout).is_err() {
             self.failed.store(true, Ordering::Release);
@@ -259,6 +276,44 @@ impl Bytes {
         })
     }
 
+    /// The write that has left the newest of all bytes in one buffer object.
+    pub(super) fn resident(&self) -> Option<&Arc<Write>> {
+        let whole = |w: &&Arc<Write>| {
+            self.writes.len() == 1 && w.projection.is_none() && w.target == (0..self.data.len())
+        };
+        self.writes.back().filter(whole)
+    }
+
+    /// Makes the data right in `range` for somebody who only reads them. A
+    /// buffer object that has the newest bytes keeps them.
+    pub(super) fn read_range(&mut self, range: Range<usize>) -> Result<()> {
+        let Some(write) = self.resident().cloned() else {
+            return self.sync_range(range);
+        };
+        let mut known = write.known.lock().unwrap_or_else(|e| e.into_inner());
+        if range.is_empty() || covered(&range, &known) {
+            return Ok(());
+        }
+        write.wait(TIMEOUT)?;
+        let bytes = &mut self.data[range.clone()];
+        write.read(range.start as u64, bytes)?;
+        let apart = known.is_empty() || range.start > known.end || known.start > range.end;
+        *known = match apart {
+            true => range,
+            false => known.start.min(range.start)..known.end.max(range.end),
+        };
+        Ok(())
+    }
+
+    /// The bytes in `range` are about to change, and nobody needs the old ones.
+    /// Those around them can still be with the GPU.
+    pub(super) fn overwrite(&mut self, range: Range<usize>) -> Result<()> {
+        if self.writes.iter().all(|w| covered(&w.target, &range)) {
+            self.writes.clear();
+        }
+        self.sync_range(range)
+    }
+
     pub(super) fn sync_range(&mut self, range: Range<usize>) -> Result<()> {
         if self.writes.is_empty() {
             return Ok(());
@@ -278,17 +333,7 @@ impl Bytes {
                 .ok_or(INVALID_OPERATION)?;
             // The shader cannot read old bytes and writes a tightly packed
             // prefix. The CPU copy preserves both neighbors of that prefix.
-            let copy = match &write.projection {
-                Some(projection) => projection.read(&write.buffer, dst),
-                None => write.buffer.read(0, dst),
-            };
-            if let Err(err) = copy {
-                if err.kind() == std::io::ErrorKind::OutOfMemory {
-                    return Err(OUT_OF_MEMORY);
-                }
-                write.failed.store(true, Ordering::Release);
-                return Err(CONTEXT_LOST);
-            }
+            write.read(0, dst)?;
             self.writes.pop_front();
             self.bump();
         }
@@ -728,7 +773,7 @@ fn arguments(c: &Binding, offset: isize) -> Result<(Store, Range<usize>)> {
 pub(in crate::gl) fn indirect_groups(c: &Binding, offset: isize) -> Result<[u32; 3]> {
     let (store, range) = arguments(c, offset)?;
     let mut bytes = lock(&store);
-    bytes.sync_range(range.clone())?;
+    bytes.read_range(range.clone())?;
     let words = bytes.data[range].as_chunks::<4>().0;
     Ok(std::array::from_fn(|i| u32::from_le_bytes(words[i])))
 }
@@ -894,6 +939,7 @@ pub(in crate::gl) fn dispatch(
         failed: buffers.failed.clone(),
         _charge: Arc::new(charge),
         heir: None,
+        known: Mutex::default(),
     });
     // Discard a superseded readback only after the replacement has been
     // accepted. The dispatching context still observes every fence.
@@ -1023,7 +1069,7 @@ pub(super) fn capture(
                 Charge::reserve(&locked[which(t)].gpu_budget, size)?
             }
         };
-        let bo = match buffers.spares.take(device, len as u32) {
+        let bo = match buffers.spares.take(device, len as u32, MemoryKind::Data) {
             Some(bo) => bo,
             None => device
                 .allocate(len as u32, MemoryKind::Data)
@@ -1058,6 +1104,7 @@ pub(super) fn capture(
             failed: buffers.failed.clone(),
             _charge: Arc::new(charge),
             heir: Some(heir),
+            known: Mutex::default(),
         });
         bytes.writes.retain(|old| !covered(&old.target, &t.range));
         bytes.writes.push_back(w.clone());
