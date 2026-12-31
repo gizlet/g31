@@ -518,10 +518,14 @@ impl Options {
         feedback: &[&str],
         [separate, apart]: [bool; 2],
     ) -> std::result::Result<Program, String> {
-        if apart || feedback.is_empty() && (a.is_empty() || b.is_empty()) {
-            return self.link_separate([a, b], outputs);
+        let lone = a.is_empty() || b.is_empty();
+        if apart || lone && (feedback.is_empty() || self.client == Client::Es) {
+            return self.link_separate([a, b], outputs, feedback, !separate);
         }
         let vertex = self.stage(Stage::Vertex, a)?;
+        if lone && vertex.is_general() {
+            return self.link_separate([a, b], outputs, feedback, !separate);
+        }
         let fragment = (!b.is_empty())
             .then(|| self.stage(Stage::Fragment, b))
             .transpose()?;
@@ -582,6 +586,8 @@ impl Options {
         &self,
         [a, b]: [&str; 2],
         outputs: &[(&str, u32, u32)],
+        feedback: &[&str],
+        interleaved: bool,
     ) -> std::result::Result<Program, String> {
         type Compiled<'a> = std::result::Result<graphics::Shader<'a>, String>;
         fn compile(stage: Stage, source: &str) -> Compiled<'_> {
@@ -591,14 +597,17 @@ impl Options {
             Ok(shader)
         }
         let linked = if b.is_empty() {
-            graphics::link_alone(&compile(Stage::Vertex, a)?, &[])
+            let vertex = compile(Stage::Vertex, a)?;
+            graphics::link_alone(&vertex, &[], feedback, interleaved)
         } else if a.is_empty() {
-            graphics::link_alone(&compile(Stage::Fragment, b)?, outputs)
+            let fragment = compile(Stage::Fragment, b)?;
+            graphics::link_alone(&fragment, outputs, feedback, interleaved)
         } else {
             let vertex = compile(Stage::Vertex, a)?;
             let mut fragment = compile(Stage::Fragment, b)?;
             fragment.keep_apart(&vertex);
-            graphics::link_with_indexed_targets(&vertex, &fragment, 0, outputs, 1)
+            let fragment = Some(&fragment);
+            graphics::link_with_feedback(&vertex, fragment, 0, outputs, 1, feedback, interleaved)
         };
         linked.map_err(|d| d.to_string())
     }
@@ -1267,6 +1276,13 @@ impl Link {
     }
     pub(super) fn local_size(&self) -> Option<[u32; 3]> {
         self.executable.as_ref()?.local_size()
+    }
+    /// The only stage of a program that has one for draws.
+    pub(super) fn alone(&self) -> Option<Stage> {
+        match self.executable.as_ref()? {
+            Installed::Linked(bin) => bin.alone,
+            Installed::Special(_) => None,
+        }
     }
     pub fn attribute(&self, name: &[u8]) -> Result<Option<i32>> {
         if self.local_size().is_some() {
@@ -2298,7 +2314,7 @@ impl Binding {
             // GLES 3.2 §7.3 requires both stages in a non-separable
             // graphics program even if rasterization will be discarded.
             let separable = table.programs[&name].separable;
-            if self.client == Client::Es && program.vertex_only() && !separable {
+            if self.client == Client::Es && stages.sources[1].is_empty() && !separable {
                 return Err("GLES graphics program lacks a fragment shader".into());
             }
             let layout = program.blocks();

@@ -150,14 +150,23 @@ impl Binding {
     /// not, but they are no errors.
     #[inline]
     pub(in crate::gl) fn has_stages(&mut self) -> Result<bool> {
-        if self.pipelines.stale {
-            return self.install_pipeline();
+        if self.pipelines.stale && !self.install_pipeline()? {
+            return Ok(false);
         }
         Ok(match &self.bound {
             // Draws with a compute shader are errors.
             Some((_, Installed::Linked(bin))) => matches!(bin.alone, None | Some(Stage::Compute)),
             _ => true,
         })
+    }
+
+    /// Whether draws have a use without a fragment stage: transform feedback captures
+    /// what comes out of the vertex stage.
+    pub(in crate::gl) fn only_captures(&self) -> bool {
+        let captures =
+            |bin: &Executable| bin.alone == Some(Stage::Vertex) && bin.program.feedback().is_some();
+        self.inputs.feedback_running()
+            && matches!(&self.bound, Some((_, Installed::Linked(bin))) if captures(bin))
     }
 
     fn install_pipeline(&mut self) -> Result<bool> {
@@ -172,7 +181,7 @@ impl Binding {
                 let linked = self.pair(vertex, fragment);
                 linked.map_err(|_| INVALID_OPERATION)?
             }
-            (Some(vertex), None) if vertex.program.vertex_only() => vertex.clone(),
+            (Some(vertex), None) if vertex.program.feedback().is_some() => vertex.clone(),
             _ => return Ok(false),
         };
         self.bound = Some((0, Installed::Linked(bin)));
@@ -216,7 +225,17 @@ impl Binding {
         let targets = fragment.program.indexed_targets();
         let outputs = targets.map(|(slot, index, name)| (name, slot.into(), index.into()));
         let outputs: Vec<_> = outputs.collect();
-        let program = Options::of(self).shared(&sources, &outputs, true)?;
+        let options = Options::of(self);
+        let program = match vertex.program.feedback() {
+            None => options.shared(&sources, &outputs, true)?,
+            Some(form) => {
+                let names = form.varyings().iter().map(|v| v.name.as_str());
+                let names: Vec<_> = names.collect();
+                let how = [!form.interleaved(), true];
+                let sources = sources.each_ref().map(|s| &**s);
+                Arc::new(options.link(sources, &outputs, &names, how)?)
+            }
+        };
         // The application has asked for the locations by the names there.
         let mut locations = [0; MAX_INPUTS];
         let known = vertex.program.general_attributes();

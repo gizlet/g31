@@ -23,6 +23,15 @@ pub const MAX_SHARED: u32 = 32768;
 pub(in crate::glsl::graphics) const GENERAL_THREAD_BASE: u16 =
     acts::GENERAL_ACT_BASE + 4 * acts::MAX_ACTS as u16;
 
+/// What the language has for a thread of a compute shader.
+pub(super) const THREAD_INPUTS: [&str; 5] = [
+    WORKGROUPS,
+    "gl_WorkGroupID",
+    "gl_LocalInvocationID",
+    "gl_GlobalInvocationID",
+    "gl_LocalInvocationIndex",
+];
+
 /// What only compute shaders have.
 #[derive(Clone, Debug, Default)]
 pub(in crate::glsl::graphics) struct Compute<'a> {
@@ -32,6 +41,8 @@ pub(in crate::glsl::graphics) struct Compute<'a> {
     pub shared_bytes: u32,
     shared: Vec<Shared<'a>>,
     pub counters: counters::Counters,
+    /// Those of `THREAD_INPUTS` that the shader names.
+    pub inputs: Vec<&'static str>,
     pub(super) images: Vec<images::Image>,
     pub(super) declared_images: Vec<images::Images<'a>>,
 }

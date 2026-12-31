@@ -1130,7 +1130,7 @@ fn colors_can_be_arrays() {
     expected.extend([1, 7, 0, 1]);
     assert_eq!(words(found[0].as_ref().unwrap()), expected);
     for wrong in [
-        "out vec4 c[2]; void main() { c[0] = c[1] = vec4(1.0); }",
+        "out vec4 c[2]; out vec4 d; void main() { c[0] = c[1] = d = vec4(1.0); }",
         "layout(location = 7) out vec4 c[2]; void main() { c[0] = c[1] = vec4(1.0); }",
     ] {
         let source = format!("#version 300 es\nprecision highp float; {wrong}");

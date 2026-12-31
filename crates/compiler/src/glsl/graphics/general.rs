@@ -17,7 +17,7 @@ mod acts;
 mod builtins;
 mod constructors;
 mod counters;
-mod exports;
+mod exchange;
 mod images;
 mod integers;
 mod interface;
@@ -31,7 +31,7 @@ mod textures;
 pub(super) use acts::{Act, Deed, GENERAL_ACT_BASE};
 pub(super) use counters::FIRST as FIRST_COUNTERS;
 pub use counters::{COUNTER_BUFFERS, COUNTER_BYTES, Counter, CounterBuffer, MAX_COUNTERS};
-pub(super) use exports::Exports;
+pub(super) use exchange::Exchange;
 pub use images::{IMAGE, Image, ImageFormat, ImageShape, ImageWord, MAX_IMAGES};
 pub(super) use loops::Tried;
 pub(super) use memory::{Compute, GENERAL_THREAD_BASE};
@@ -267,7 +267,7 @@ impl Ty {
             array: Lengths::NONE,
         }
     }
-    fn is_array(&self) -> bool {
+    pub(super) fn is_array(&self) -> bool {
         !self.array.is_empty()
     }
     pub(super) fn lanes(self) -> usize {
@@ -356,8 +356,10 @@ pub(super) struct Varying<'a> {
     /// A fragment shader wants no more than the medium precision, for which 16
     /// bits are enough.
     pub coarse: bool,
-    /// What a vertex shader writes, if it does.
+    /// What a vertex shader leaves here at the end of `main`, and whether it has written
+    /// any of it.
     pub value: Option<Value>,
+    pub written: bool,
 }
 
 /// A vector inside of a value.
@@ -506,7 +508,7 @@ fn compile_tokens<'a>(
         general_attrs: Vec::new(),
         general_varyings_in: Vec::new(),
         general_varyings_out: Vec::new(),
-        exports: Default::default(),
+        exchange: Default::default(),
         general_outputs: Vec::new(),
         undefined: [usize::MAX; 2],
         discards: Vec::new(),
@@ -1018,6 +1020,10 @@ impl<'a> Reader<'a> {
         // A counter that only its declaration names is of no use.
         let named = |name: &str| self.p.tokens.iter().filter(|t| t.text == name).count() > 1;
         self.compute.counters.keep(named);
+        if self.stage == Stage::Compute {
+            let named = |name: &&str| self.p.tokens.iter().any(|t| t.text == *name);
+            self.compute.inputs = memory::THREAD_INPUTS.into_iter().filter(named).collect();
+        }
 
         let finished = self.finish_outputs(tail.line)?;
         if fragment && self.outputs.values().next().is_none() {
@@ -1094,7 +1100,7 @@ impl<'a> Reader<'a> {
             general_attrs: self.general_attrs,
             general_varyings_in: self.general_varyings_in,
             general_varyings_out: self.general_varyings_out,
-            exports: self.exports.finish(self.structs),
+            exchange: self.exchange.finish(self.structs),
             general_samplers: self.general_samplers,
             general_uniforms: self.general_uniforms,
             uniform_locations: self.uniform_locations,

@@ -329,7 +329,14 @@ A draw copies them into the pair if that count is not the one of the last draw
 with it. A separable program with one stage is also
 [linked alone](../crates/compiler/src/glsl/graphics/separate.rs), with a partner
 made from its interface. So its uniforms have locations before it meets another
-stage, and queries have answers.
+stage, and queries have answers. The compiler
+[lists what the stage exchanges](../crates/compiler/src/glsl/graphics/variables.rs)
+with others: the names, types and locations of what it reads or writes. Each
+member of a structure is a variable of its own there.
+
+If the program of the vertex stage has captured outputs, the pair has them too.
+Such a program can also run without any fragment stage. Transform feedback then
+captures the vertices, and nothing is drawn.
 
 ## Four vertex attributes and long fragment shaders
 

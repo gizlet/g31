@@ -1,33 +1,33 @@
-//! The outputs of a vertex shader under the names that an application has for
-//! them when it asks for transform feedback.
+//! What a vertex shader gives to the fragment shader, on the side of either of them,
+//! under the names that an application has for it: when it asks for transform feedback,
+//! and in the queries about a program with only one of the stages.
 use super::*;
 
-/// A variable that a vertex shader writes for the next stage, or a block of
-/// them that has a name for its instance.
+/// A variable, or a block of them that has a name for its instance.
 #[derive(Clone, Debug)]
-struct Export<'a> {
+struct Exchanged<'a> {
     name: &'a str,
     ty: Ty,
-    /// Its first vector among those that the shader writes.
+    /// Its first vector among those of the shader.
     first: usize,
 }
 
 #[derive(Clone, Debug, Default)]
-pub(in crate::glsl::graphics) struct Exports<'a> {
-    list: Vec<Export<'a>>,
+pub(in crate::glsl::graphics) struct Exchange<'a> {
+    list: Vec<Exchanged<'a>>,
     structs: Vec<StructDef<'a>>,
 }
 
 /// What a name stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::glsl::graphics) struct Exported {
+pub(in crate::glsl::graphics) struct Found {
     pub ty: Ty,
     pub vectors: (usize, usize),
 }
 
-impl<'a> Exports<'a> {
+impl<'a> Exchange<'a> {
     pub(super) fn add(&mut self, name: &'a str, ty: Ty, first: usize) {
-        self.list.push(Export { name, ty, first });
+        self.list.push(Exchanged { name, ty, first });
     }
 
     /// Keep the structures that a name can lead into.
@@ -51,7 +51,7 @@ impl<'a> Exports<'a> {
 
     /// The variable, element or member `path`. A structure as a whole has no
     /// place in a buffer.
-    pub fn find(&self, path: &str) -> Option<Exported> {
+    pub fn find(&self, path: &str) -> Option<Found> {
         let split = |path: &'_ str| path.find(['.', '[']).unwrap_or(path.len());
         let (name, mut rest) = path.split_at(split(path));
         let export = self.list.iter().find(|e| e.name == name)?;
@@ -76,9 +76,39 @@ impl<'a> Exports<'a> {
                 rest = behind;
             }
         }
-        ty.struct_id.is_none().then(|| Exported {
+        ty.struct_id.is_none().then(|| Found {
             ty,
             vectors: (first, self.count(ty)),
         })
+    }
+
+    /// All variables. The members of a structure are variables of their own, and so are
+    /// the elements of an array with structures.
+    pub fn variables(&self) -> Vec<(String, Found)> {
+        let mut all = Vec::new();
+        for Exchanged { name, ty, first } in &self.list {
+            self.take_apart((*name).to_owned(), *ty, *first, &mut all);
+        }
+        all
+    }
+
+    fn take_apart(&self, name: String, ty: Ty, first: usize, all: &mut Vec<(String, Found)>) {
+        let parts = ty.struct_id.is_some() || ty.element().is_array();
+        if ty.is_array() && parts {
+            let element = ty.element();
+            for k in 0..ty.array.outer() {
+                let first = first + k * self.count(element);
+                self.take_apart(format!("{name}[{k}]"), element, first, all);
+            }
+        } else if let Some(id) = ty.struct_id {
+            let mut first = first;
+            for field in &self.structs[usize::from(id)].fields {
+                self.take_apart(format!("{name}.{}", field.name), field.ty, first, all);
+                first += self.count(field.ty);
+            }
+        } else {
+            let vectors = (first, self.count(ty));
+            all.push((name, Found { ty, vectors }));
+        }
     }
 }

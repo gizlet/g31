@@ -1,6 +1,5 @@
 //! Programs with one stage, and what the vertex stage of one and the fragment
 //! stage of another become when a pipeline uses both.
-use super::emit::link_with_indexed_targets;
 use super::general::{GENERAL_VARYING_BASE, Varying};
 use super::*;
 use std::borrow::Cow;
@@ -42,8 +41,14 @@ impl Shader<'_> {
 }
 
 /// A program with nothing but this stage. It tells what the stage needs, and is
-/// not for draws: the other stage reads everything, or writes zeros.
-pub fn link_alone(shader: &Shader<'_>, bindings: &[(&str, u32, u32)]) -> Result<Program> {
+/// not for draws: the other stage reads everything, or writes zeros. But transform
+/// feedback can capture `names` from a vertex stage, `interleaved` or not.
+pub fn link_alone(
+    shader: &Shader<'_>,
+    bindings: &[(&str, u32, u32)],
+    names: &[&str],
+    interleaved: bool,
+) -> Result<Program> {
     if !shader.general || shader.language == Language::Spirv {
         return Err(error(1, "a separate stage must use the general profile"));
     }
@@ -60,14 +65,22 @@ pub fn link_alone(shader: &Shader<'_>, bindings: &[(&str, u32, u32)]) -> Result<
     };
     other.language = shader.language;
     other.blocks.keep_apart("", shader.language);
+    let link = |vertex, fragment| {
+        link_with_feedback(vertex, Some(fragment), 0, bindings, 1, names, interleaved)
+    };
     match shader.stage {
         Stage::Vertex => {
             other.read_all(&shader.general_varyings_out);
-            link_with_indexed_targets(shader, &other, 0, &[], 1)
+            let mut program = link(shader, &other)?;
+            program.exchange_with_others(Vec::new(), shader.outputs()?);
+            Ok(program)
         }
         Stage::Fragment | Stage::Compute => {
             other.write_all(&shader.general_varyings_in);
-            link_with_indexed_targets(&other, shader, 0, bindings, 1)
+            let mut program = link(&other, shader)?;
+            let outputs = program.outputs().to_vec();
+            program.exchange_with_others(shader.inputs()?, outputs);
+            Ok(program)
         }
     }
 }
@@ -161,7 +174,7 @@ mod tests {
 
     #[test]
     fn one_stage_alone_has_all_that_it_needs() {
-        let program = link_alone(&general(Stage::Vertex, VERTEX), &[]).unwrap();
+        let program = link_alone(&general(Stage::Vertex, VERTEX), &[], &[], true).unwrap();
         assert_eq!(names(&program), ["Light", "map", "size", "view"]);
         let attributes = program.general_attributes().iter();
         let attributes: Vec<_> = attributes.map(|a| a.name.as_str()).collect();
@@ -169,7 +182,7 @@ mod tests {
         assert_eq!(program.targets().len(), 0);
 
         let stage = general(Stage::Fragment, FRAGMENT_STAGE);
-        let program = link_alone(&stage, &[]).unwrap();
+        let program = link_alone(&stage, &[], &[], true).unwrap();
         let size = format!("{TEXTURE_SIZE}second");
         assert_eq!(
             names(&program),
@@ -227,7 +240,7 @@ mod tests {
             fragment.keep_apart(&vertex);
             let linked = link_with_indexed_targets(&vertex, &fragment, 0, &[], 1);
             assert!(linked.is_err(), "{declaration}");
-            assert!(link_alone(&fragment, &[]).is_ok());
+            assert!(link_alone(&fragment, &[], &[], true).is_ok());
         }
     }
 }

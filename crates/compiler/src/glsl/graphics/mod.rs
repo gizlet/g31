@@ -20,6 +20,7 @@ mod spirv;
 mod spirv_glsl;
 mod targets;
 mod terms;
+mod variables;
 pub use blocks::{STAGE_BUFFERS, TRANSLATED_BUFFERS};
 pub use emit::{
     AlphaTest, Attribute, DrawParameters, DriverWord, FeedbackOutput, FeedbackProgram,
@@ -40,6 +41,8 @@ pub use spirv_glsl::{
     SpirvUniformCopy, VERTEX_INDEX, link_spirv_compute, link_spirv_general,
 };
 use targets::{Builtin, Outputs};
+pub use variables::StageVariable;
+use variables::scalar_of;
 
 use super::{MAX_DEPTH, MAX_NODES, Parser, Result, error, lex, reserve};
 use crate::{Expr, Type};
@@ -422,7 +425,7 @@ pub struct Shader<'a> {
     general_attrs: Vec<general::Attribute<'a>>,
     general_varyings_in: Vec<general::Varying<'a>>,
     general_varyings_out: Vec<general::Varying<'a>>,
-    exports: general::Exports<'a>,
+    exchange: general::Exchange<'a>,
     general_samplers: Vec<general::GeneralSampler<'a>>,
     general_uniforms: Vec<general::GeneralUniform<'a>>,
     /// The shader names a location for some uniform.
@@ -646,7 +649,7 @@ struct Reader<'a> {
     general_attrs: Vec<general::Attribute<'a>>,
     general_varyings_in: Vec<general::Varying<'a>>,
     general_varyings_out: Vec<general::Varying<'a>>,
-    exports: general::Exports<'a>,
+    exchange: general::Exchange<'a>,
     /// Variables of outputs, and the nodes of those without a value.
     general_outputs: Vec<general::OutputVariable>,
     undefined: [usize; 2],
@@ -1820,7 +1823,7 @@ impl<'a> Reader<'a> {
             general_attrs: Vec::new(),
             general_varyings_in: Vec::new(),
             general_varyings_out: Vec::new(),
-            exports: Default::default(),
+            exchange: Default::default(),
             general_samplers: Vec::new(),
             general_uniforms: Vec::new(),
             uniform_locations: false,
@@ -2019,7 +2022,7 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         general_attrs: Vec::new(),
         general_varyings_in: Vec::new(),
         general_varyings_out: Vec::new(),
-        exports: Default::default(),
+        exchange: Default::default(),
         general_outputs: Vec::new(),
         undefined: [usize::MAX; 2],
         discards: Vec::new(),

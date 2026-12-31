@@ -2,7 +2,7 @@
 //! dense attribute indices used in the GPU descriptor table.
 use super::{Locations, MAX_ATTRIBS, MAX_INPUTS, VERTEX_NUMBER, objects::*};
 use g31_compiler::graphics::{
-    Counter, Image, ImageShape, NO_ATTRIBUTE, Program, SamplerKind, VERTEX_ID,
+    Counter, Image, ImageShape, NO_ATTRIBUTE, Program, SamplerKind, StageVariable, VERTEX_ID,
     blocks::{Scalar, Shape},
 };
 use std::{borrow::Cow, collections::HashMap};
@@ -176,6 +176,25 @@ pub(super) fn attributes(p: &Program) -> impl Iterator<Item = Variable<'_>> {
         all
     };
     attrs.into_iter().flatten()
+}
+
+/// What a program gives to the framebuffer or, if it has only one stage, exchanges with
+/// another program.
+pub(super) fn exchanged(all: &[StageVariable]) -> impl Iterator<Item = Variable<'_>> {
+    all.iter().enumerate().map(|(index, v)| Variable {
+        name: Cow::from(&v.name),
+        ty: block_type(v.shape),
+        index,
+    })
+}
+
+/// Location and index of a color that a program writes, or of an element of one.
+pub(super) fn color(program: &Program, name: &[u8]) -> Option<(i32, i32)> {
+    let name = std::str::from_utf8(name).ok()?;
+    program.outputs().iter().find_map(|v| {
+        let element = v.element(name)?;
+        Some((i32::from(v.location?) + i32::from(element), v.index.into()))
+    })
 }
 
 /// The type for textures of floats and of integers with and without a sign.

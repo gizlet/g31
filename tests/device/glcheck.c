@@ -68,7 +68,7 @@
     X(glClearBufferfv, CLEARBUFFERFV) X(glClearBufferfi, CLEARBUFFERFI) X(glClearBufferiv, CLEARBUFFERIV) X(glClearBufferuiv, CLEARBUFFERUIV) \
     X(glBindImageTexture, BINDIMAGETEXTURE) X(glCopyTexImage2D, COPYTEXIMAGE2D) X(glGetActiveUniform, GETACTIVEUNIFORM) \
     X(glActiveShaderProgram, ACTIVESHADERPROGRAM) X(glBindProgramPipeline, BINDPROGRAMPIPELINE) \
-    X(glCreateShaderProgramv, CREATESHADERPROGRAMV) X(glDeleteProgram, DELETEPROGRAM) \
+    X(glCreateShaderProgramv, CREATESHADERPROGRAMV) X(glProgramParameteri, PROGRAMPARAMETERI) X(glDeleteProgram, DELETEPROGRAM) \
     X(glDeleteProgramPipelines, DELETEPROGRAMPIPELINES) X(glGenProgramPipelines, GENPROGRAMPIPELINES) \
     X(glGetIntegeri_v, GETINTEGERI_V) X(glGetBooleani_v, GETBOOLEANI_V) X(glGetUniformiv, GETUNIFORMIV) X(glUniform3i, UNIFORM3I) X(glReadBuffer, READBUFFER) \
     X(glGetProgramInfoLog, GETPROGRAMINFOLOG) X(glGetProgramPipelineiv, GETPROGRAMPIPELINEIV) \
@@ -6608,8 +6608,8 @@ static const struct capture {
     {"branches", "out vec4 a;", "a = vec4(0.0); for (int k = 0; k < 4; k++) { if (n % 3 == 1 && k == 2) { a[k] = f(2); continue; } a[k] = f(k); }", "ffff", {"a"}},
 };
 enum { CAPTURES = sizeof captures / sizeof *captures, CAP_FLOATS = 0, CAP_INTEGERS = 1, CAP_TEXTURE = 8, CAP_ATTRIBUTES = 9 };
-enum { CAP_JOINT, CAP_APART, CAP_LINES, CAP_TRIANGLES, CAP_INSTANCES, CAP_FIRST, CAP_RANGE, CAP_FULL, CAP_PAUSED, CAP_TWICE, CAP_OBJECTS, CAP_VISIBLE, CAP_LARGE, CAP_WAYS };
-static const char *const capture_ways[] = {"", "apart", "lines", "triangles", "instances", "first", "range", "full", "paused", "twice", "objects", "visible", "large"};
+enum { CAP_JOINT, CAP_APART, CAP_LINES, CAP_TRIANGLES, CAP_INSTANCES, CAP_FIRST, CAP_RANGE, CAP_FULL, CAP_PAUSED, CAP_TWICE, CAP_OBJECTS, CAP_VISIBLE, CAP_LARGE, CAP_ALONE, CAP_PIPELINE, CAP_WAYS };
+static const char *const capture_ways[] = {"", "apart", "lines", "triangles", "instances", "first", "range", "full", "paused", "twice", "objects", "visible", "large", "alone", "pipeline"};
 #define CAPTURE_NUMBERS "float f(int k) { return float(gl_VertexID * 16 + k + gl_InstanceID * 4096) + 0.25; }\n" \
     "uint w(int k) { return 0x7f800001u + uint(gl_VertexID * 16 + k + gl_InstanceID * 4096) * 8191u; }\n"
 static uint32_t captured_word(char type, int vertex, int instance, int k) {
@@ -6620,10 +6620,11 @@ static uint32_t captured_word(char type, int vertex, int instance, int k) {
     return number;
 }
 
-static GLuint capture_program(const char *vs, const char *fs, const char *const *names, int count, GLenum mode) {
+static GLuint capture_program(const char *vs, const char *fs, const char *const *names, int count, GLenum mode) { // without `fs`, one for a pipeline
     GLuint p = glCreateProgram();
     const char *src[2] = {vs, fs};
-    for (int i = 0; i < 2; i++) {
+    if (!fs) glProgramParameteri(p, GL_PROGRAM_SEPARABLE, 1);
+    for (int i = 0; i < (fs ? 2 : 1); i++) {
         GLuint s = glCreateShader(i ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
         glShaderSource(s, 1, &src[i], 0);
         glCompileShader(s);
@@ -6661,11 +6662,12 @@ static void capture(int which) {
     while (names < 4 && c->names[names]) names++;
     char vs[2500];
     const char *fs = "#version 300 es\nprecision highp float;\nout vec4 o;\nvoid main() { o = vec4(0.0, 1.0, 0.0, 1.0); }\n";
-    int seen = strstr(c->declarations, " seen;") != 0, visible = way == CAP_VISIBLE;
+    int seen = strstr(c->declarations, " seen;") != 0, visible = way == CAP_VISIBLE || way == CAP_PIPELINE;
+    int alone = way == CAP_ALONE || way == CAP_PIPELINE;
     if (seen) fs = "#version 300 es\nprecision highp float;\nin vec4 seen;\nout vec4 o;\nvoid main() { o = seen; }\n";
     snprintf(vs, sizeof vs, "#version 300 es\n%s\n" CAPTURE_NUMBERS "void main() { int n = gl_VertexID; gl_Position = %s; gl_PointSize = 1.0;\n%s }\n", c->declarations,
              visible ? "vec4((vec2(n & 63, n >> 6) + 0.5) / 32.0 - 1.0, 0.0, 1.0)" : "vec4(0.0)", c->body);
-    GLuint p = capture_program(vs, fs, c->names, names, way == CAP_APART ? GL_SEPARATE_ATTRIBS : GL_INTERLEAVED_ATTRIBS);
+    GLuint p = capture_program(vs, alone ? 0 : fs, c->names, names, way == CAP_APART ? GL_SEPARATE_ATTRIBS : GL_INTERLEAVED_ATTRIBS), pipeline = 0;
     GLenum mode = way == CAP_LINES ? GL_LINES : way == CAP_TRIANGLES || way == CAP_FULL ? GL_TRIANGLES : GL_POINTS;
     int vertices = way == CAP_LARGE ? 200000 : visible ? W * H : 300, instances = way == CAP_INSTANCES ? 5 : 1, first = way == CAP_FIRST ? 77 : 0;
     int all = vertices * instances, buffers = way == CAP_APART ? names : 1, corners = mode == GL_LINES ? 2 : mode == GL_TRIANGLES ? 3 : 1;
@@ -6722,6 +6724,13 @@ static void capture(int which) {
         glVertexAttribIPointer(2, 2, GL_UNSIGNED_SHORT, sizeof *in, (void *)8);
         glVertexAttribPointer(3, 3, GL_FLOAT, 0, sizeof *in, (void *)12);
         glVertexAttrib4f(4, 0, 0, 0, 1);
+    }
+    if (way == CAP_PIPELINE) {
+        glUseProgram(0);
+        glGenProgramPipelines(1, &pipeline);
+        glUseProgramStages(pipeline, GL_VERTEX_SHADER_BIT, p);
+        glUseProgramStages(pipeline, GL_FRAGMENT_SHADER_BIT, glCreateShaderProgramv(GL_FRAGMENT_SHADER, 1, &fs));
+        glBindProgramPipeline(pipeline);
     }
     if (!visible) glEnable(GL_RASTERIZER_DISCARD);
     glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, query);

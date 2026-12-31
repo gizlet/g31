@@ -10,6 +10,7 @@ mod alpha;
 pub use alpha::AlphaTest;
 mod feedback;
 mod general;
+pub(super) use general::used_inputs;
 pub use general::{DriverWord, Kernel, link_compute};
 #[cfg(test)]
 pub(super) use general::{TIGHT, VERSIONS};
@@ -721,6 +722,9 @@ pub struct Program {
     samplers: Vec<String>,
     sampler_kinds: Vec<(SamplerKind, TexelClass)>,
     sampler_places: Vec<SamplerPlace>,
+    /// Those that each stage of a general program uses, one bit for each.
+    vertex_samplers: u32,
+    fragment_samplers: u32,
     uniform_locations: bool,
     ubuf_vertex_uniforms: Vec<usize>,
     ubuf_fragment_uniforms: Vec<usize>,
@@ -731,6 +735,10 @@ pub struct Program {
     tile_position: Option<Box<general::TilePosition>>,
     locations: [Option<u8>; 3],
     color: Option<String>,
+    /// What a program with only a fragment stage takes from another one.
+    inputs: Vec<super::StageVariable>,
+    /// What it gives to the framebuffer, or to another program.
+    outputs: Vec<super::StageVariable>,
     targets: Vec<(u8, u8, String)>,
     blend_returns: [usize; 8],
     output_mask: u8,
@@ -904,8 +912,14 @@ impl Program {
             return false;
         }
         let Some(uniform) = self.uniforms.get(index) else {
-            return stage != Stage::Vertex
-                && self.sampler_at(index - self.uniforms.len()).is_some();
+            let sampler = index - self.uniforms.len();
+            return match stage {
+                Stage::Vertex => self.vertex_samplers & (1 << sampler) != 0,
+                Stage::Fragment if self.is_general() => {
+                    self.fragment_samplers & (1 << sampler) != 0
+                }
+                _ => self.sampler_at(sampler).is_some(),
+            };
         };
         let total = u16::from(uniform.components).saturating_mul(uniform.array_len);
         let words = uniform.word..uniform.word.saturating_add(total);
@@ -1025,6 +1039,23 @@ impl Program {
         self.targets
             .iter()
             .map(|(slot, index, name)| (*slot, *index, name.as_str()))
+    }
+    pub(super) fn exchange_with_others(
+        &mut self,
+        inputs: Vec<super::StageVariable>,
+        outputs: Vec<super::StageVariable>,
+    ) {
+        self.inputs = inputs;
+        self.outputs = outputs;
+    }
+    /// What another program has to give to this one, which has no vertex stage. The
+    /// attributes of others are not among them.
+    pub fn inputs(&self) -> &[super::StageVariable] {
+        &self.inputs
+    }
+    /// What the last stage gives to the framebuffer, or to another program.
+    pub fn outputs(&self) -> &[super::StageVariable] {
+        &self.outputs
     }
     pub fn dual_source(&self) -> bool {
         self.dual_source
@@ -3454,16 +3485,17 @@ fn link_bound(
     }
     let mut targets = reserve(8).map_err(|_| error(1, "out of memory"))?;
     for (location, i) in colors.iter() {
-        if let Some(name) = fragment.outputs.entries[i].name {
-            targets.push((location, 0, owned(name)?));
+        if let Some(name) = fragment.outputs.entries[i].full_name() {
+            targets.push((location, 0, owned(&name)?));
         }
     }
     if let Some(i) = colors.secondary {
         let name = fragment.outputs.entries[i]
-            .name
+            .full_name()
             .ok_or(error(1, "unnamed secondary output"))?;
-        targets.push((0, 1, owned(name)?));
+        targets.push((0, 1, owned(&name)?));
     }
+    let outputs = fragment.colors(&colors)?;
     let mut code = Vec::new();
     let mut words = 0;
     let mut uniforms = reserve(112).map_err(|_| error(1, "out of memory"))?;
@@ -3633,12 +3665,16 @@ fn link_bound(
         attribute_active: !attributes.is_empty()
             || position_inputs & ((1 << position.width) - 1) != 0,
         attributes,
+        inputs: Vec::new(),
+        outputs,
         general_attributes: Vec::new(),
         integer_inputs: Integers::default(),
         varyings: Vec::new(),
         samplers: Vec::new(),
         sampler_kinds: Vec::new(),
         sampler_places: Vec::new(),
+        vertex_samplers: 0,
+        fragment_samplers: 0,
         uniform_locations: false,
         ubuf_vertex_uniforms: Vec::new(),
         ubuf_fragment_uniforms: Vec::new(),

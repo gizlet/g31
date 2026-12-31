@@ -1957,7 +1957,8 @@ impl Draw {
         // Feedback and geometry can submit before a deferred color pass.
         // Neither may overtake the preceding desktop timer marker.
         c.inputs.queries.finish_timers()?;
-        if !c.has_stages()? {
+        let complete = c.has_stages()?;
+        if !complete && !c.only_captures() {
             return Ok(());
         }
         if c.compatibility && c.current() == 0 && c.pipelines.bound == 0 {
@@ -2029,9 +2030,12 @@ impl Draw {
         if apart {
             // SAFETY: the caller has made the same promise.
             unsafe { self.capture(c, mode)? };
-            if discard {
+            if discard || !complete {
                 return Ok(());
             }
+        }
+        if !complete {
+            return Err(INVALID_OPERATION);
         }
         let feedback = c.inputs.feedback_running() && !apart;
         let count = if !restart && matches!(mode, 1 | TRIANGLES | PATCHES) {
