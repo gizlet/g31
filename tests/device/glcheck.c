@@ -5521,8 +5521,10 @@ static double slope_value(int form, double x, double y, int axis) {
     #undef F
     return r;
 }
-static void derivatives(int form) {
+enum { SLOPES = 9 };
+static void derivatives(int arg) {
     static struct target t;
+    int form = arg % SLOPES, windowed = arg >= SLOPES; // whose rows can run down
     static const char *const forms[] = {
         "float v = p.x * k.x + p.y * k.y; o = vec4(dFdx(v), dFdy(v), 0.0, 0.0);",
         "float v = length(p - vec2(20.0, 90.0)) * k.w; o = vec4(dFdx(v), dFdy(v), 0.0, 0.0);",
@@ -5539,7 +5541,7 @@ static void derivatives(int form) {
              "void main() { vec2 p = at * 64.0; %s o = vec4(o.rgb * 4.0 + 0.25, 1.0); }\n", forms[form]);
     GLuint p = program("#version 300 es\nlayout(location = 0) in vec2 p;\nuniform vec4 rect;\nuniform float z;\nout vec2 at;\nout vec3 far;\n"
                        "void main() { at = p; far = vec3(p, p.x + 2.0 * p.y) * 64.0; gl_Position = vec4(mix(rect.xy, rect.zw, p), z, 1.0); }\n", fs);
-    if (!make(&t, RGBA8, 0)) return;
+    if (windowed ? !window(&t) : !make(&t, RGBA8, 0)) return;
     clear(&t, D, -1);
     glUseProgram(p);
     glUniform4f(glGetUniformLocation(p, "k"), .013f, .007f, .5f, .02f);
@@ -5562,7 +5564,9 @@ static void derivatives(int form) {
             put(&t, x, y, x + 1, y + 1, c);
         }
     no_error("drawing");
-    check_blended(&t, form == 1 || form == 2 || form == 6 ? 2 : 1, "derivatives");
+    int extra = form == 1 || form == 2 || form == 6 ? 2 : 1;
+    if (windowed) check_window(&t, extra, "derivatives in a window");
+    else check_blended(&t, extra, "derivatives");
 }
 
 // ------------------------------------------------- parts that some pixels skip
@@ -7837,7 +7841,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 3; i++) add(point_size, i, "shader-pointsize%d", i);
     for (int i = 0; i < 4; i++) add(one_level, i, "onelevel-%s-%s", i & 1 ? "smaller" : "larger", i & 2 ? "linear" : "nearest");
     for (int i = 0; i < 13; i++) add(compiles, i, "shader-form%d", i);
-    for (int i = 0; i < 9; i++) add(derivatives, i, "shader-derivative%d", i);
+    for (int i = 0; i < 2 * SLOPES; i++) add(derivatives, i, "%s-derivative%d", i < SLOPES ? "shader" : "window", i % SLOPES);
     for (int i = 0; i < 2 * Z_FORMS; i++) add(spilled, i, "spill-%s-%s", spill_forms[i / 2], i & 1 ? "vertex" : "pixel");
     for (int i = 0; i < 4 * Y_HOWS * Y_KINDS; i++)
         add(large_mesh, i, "largemesh-%s-%s%s%s", large_hows[i / 4 % Y_HOWS], large_kinds[i / 4 / Y_HOWS], i & 1 ? "-culled" : "",

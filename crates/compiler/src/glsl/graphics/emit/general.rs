@@ -17,9 +17,9 @@ use crate::glsl::graphics::{
         ATTRIBUTE_END, Act, GENERAL_ACT_BASE, GENERAL_FACING, GENERAL_FRAG_COORD_W,
         GENERAL_FRAG_COORD_X, GENERAL_FRAG_COORD_Y, GENERAL_FRAG_COORD_Z, GENERAL_INSTANCE_ID,
         GENERAL_LOOKUP_BASE, GENERAL_LOOKUP_END, GENERAL_LOOP_VAR_BASE, GENERAL_POINT_COORD,
-        GENERAL_THREAD_BASE, GENERAL_TILE_BASE, GENERAL_UBO_TAG, GENERAL_VARYING_BASE,
-        GeneralUniform, Lengths, Lookups, MAX_ATTRIBUTES, MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS,
-        MAX_SAMPLERS, MAX_VARYINGS, Varying,
+        GENERAL_ROW_SIGN, GENERAL_THREAD_BASE, GENERAL_TILE_BASE, GENERAL_UBO_TAG,
+        GENERAL_VARYING_BASE, GeneralUniform, Lengths, Lookups, MAX_ATTRIBUTES,
+        MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS, MAX_SAMPLERS, MAX_VARYINGS, Varying,
     },
     lookups,
     terms::Terms,
@@ -2070,6 +2070,15 @@ impl<'a> GenEmitter<'a> {
                 self.free_temp(bias);
                 self.free_temp(scale);
                 self.free_temp(yi);
+                self.bind_node(node, dst);
+                Ok((dst, false))
+            }
+            Expr::Input(_, GENERAL_ROW_SIGN) if self.shader.stage == Stage::Fragment => {
+                let word = self
+                    .frag_coord_y_slot
+                    .ok_or(error(line, "missing push slot for the rows"))?;
+                let dst = self.alloc_reg(pinned, line)?;
+                self.emit(Op::Push { dst, word })?;
                 self.bind_node(node, dst);
                 Ok((dst, false))
             }
@@ -4822,6 +4831,7 @@ struct StageUniformPlan {
     uniform_linked_word: Vec<u16>,
     needs_ubuf: bool,
     needs_frag_pos: bool,
+    /// The words that turn rows of the target into rows of the application.
     needs_frag_y: bool,
     needs_facing: bool,
     reads_instance_id: bool,
@@ -4865,6 +4875,9 @@ fn plan_stage_uniforms(
             }
             Expr::Input(_, GENERAL_FRAG_COORD_Y) if shader.stage == Stage::Fragment => {
                 needs_frag_pos = true;
+                needs_frag_y = true;
+            }
+            Expr::Input(_, GENERAL_ROW_SIGN) if shader.stage == Stage::Fragment => {
                 needs_frag_y = true;
             }
             Expr::Input(_, GENERAL_FACING) if shader.stage == Stage::Fragment => {

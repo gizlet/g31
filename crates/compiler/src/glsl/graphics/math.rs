@@ -1,7 +1,7 @@
 //! Component-wise floating-point, integer, bitcast, packing, and boolean-vector
 //! builtins lowered to explicit FP32/U32 SSA.
 //! Values contain node IDs. Reassigning a local cannot change earlier uses.
-use super::*;
+use super::{general::GENERAL_ROW_SIGN, *};
 mod trig;
 
 pub(super) fn builtin(name: &str) -> bool {
@@ -457,6 +457,8 @@ impl Reader<'_> {
         )
     }
 
+    /// The step to the next column or row of the target, in which windows have
+    /// their rows from the top down.
     fn deriv_scalar(&mut self, v: usize, y_axis: bool, line: usize) -> Result<usize> {
         use g31_bifrost::isa::Bitwise;
         if matches!(self.p.nodes[v], Expr::Literal(..)) {
@@ -554,6 +556,11 @@ impl Reader<'_> {
                     *v = self.p.push(Expr::FAdd(adx, ady), line)?;
                 } else {
                     *v = self.deriv_scalar(*v, name == "dFdy", line)?;
+                    if name == "dFdy" && self.language != Language::Spirv {
+                        let sign = Expr::Input(Type::F32, GENERAL_ROW_SIGN);
+                        let sign = self.p.push(sign, line)?;
+                        *v = self.p.push(Expr::FMul(*v, sign), line)?;
+                    }
                 }
             } else if name == "round" {
                 *v = self.p.push(Expr::RoundEven(*v), line)?;

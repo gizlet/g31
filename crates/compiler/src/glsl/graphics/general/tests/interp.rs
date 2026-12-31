@@ -106,6 +106,7 @@ impl Machine<'_, '_> {
             (_, GENERAL_POINT_COORD..GENERAL_INSTANCE_ID) => {
                 self.env.point[usize::from(slot - GENERAL_POINT_COORD)].to_bits()
             }
+            (Stage::Fragment, GENERAL_ROW_SIGN) => 1.0f32.to_bits(),
             (_, GENERAL_LOOP_VAR_BASE..GENERAL_LOOP_OUT_BASE) => {
                 let mut running = self.carried.iter().rev();
                 let lane = running.find_map(|(id, values)| {
