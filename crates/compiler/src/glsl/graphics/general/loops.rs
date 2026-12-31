@@ -84,9 +84,10 @@ pub(in crate::glsl::graphics) struct Tried {
 }
 
 /// Another plan can avoid these errors. All others are mistakes in the shader.
-const LIMITS: [&str; 3] = [
+const LIMITS: [&str; 4] = [
     TOO_MANY_COPIES,
     TOO_MANY_LOOKUPS,
+    acts::TOO_MANY_ACTS,
     crate::glsl::TOO_MANY_NODES,
 ];
 
@@ -117,6 +118,7 @@ struct Snapshot<'a> {
     bounds: Vec<(usize, i64, i64)>,
     lookups: usize,
     loops: usize,
+    acts: usize,
     trig_ops: usize,
     block_nodes: usize,
 }
@@ -173,22 +175,31 @@ impl Shader<'_> {
         }
     }
 
-    /// Marks the nodes that can change while a loop with these carried values
-    /// runs. A texture result changes with its coordinates. A loop with a
-    /// changing input is nested, and all its values belong to the outer loop.
-    /// Loops that enclose this one carry theirs on after it has ended.
-    pub(in crate::glsl::graphics) fn changes_with(&self, phis: &[usize]) -> Vec<bool> {
+    /// Marks the nodes that can change while the loop `lid` runs with these
+    /// carried values. A texture result changes with its coordinates. So does
+    /// what the loop finds in memory, or at any time if it changes memory. A
+    /// loop with a changing input is nested, and all its values belong to the
+    /// outer loop. Loops that enclose this one carry theirs on after it has
+    /// ended.
+    pub(in crate::glsl::graphics) fn changes_with(&self, phis: &[usize], lid: usize) -> Vec<bool> {
         let mut changes = vec![false; self.nodes.len()];
+        let acts = self.general_loops[lid].acts.clone();
+        let stores = self.has_effects(acts.clone());
+        if stores {
+            for (change, &node) in changes.iter_mut().zip(&self.nodes) {
+                *change = self.act_of(node).is_some_and(|k| acts.contains(&k));
+            }
+        }
         let start = phis.iter().min().copied().unwrap_or(0);
         for &phi in phis {
             changes[phi] = true;
         }
         loop {
             let mut found = false;
-            for l in &self.general_loops {
+            for (id, l) in self.general_loops.iter().enumerate() {
                 if l.phis[0] >= start
                     && !changes[l.outs[0]]
-                    && l.reads(|_| true).any(|s| changes[s])
+                    && (l.reads(|_| true).any(|s| changes[s]) || self.acts_within(id, lid))
                 {
                     for &value in l.outs.iter().chain(&l.phis) {
                         changes[value] = true;
@@ -203,6 +214,9 @@ impl Shader<'_> {
                 let mut any = node.sources().any(|s| changes[s]);
                 if let Some(lookup) = self.lookup_of(node) {
                     lookup.for_each_source(|s| any |= changes[s]);
+                }
+                if let Some(k) = self.act_of(node) {
+                    any |= self.compute.acts[k].sources().any(|s| changes[s]);
                 }
                 if any {
                     changes[i] = true;
@@ -266,6 +280,7 @@ impl<'a> Snapshot<'a> {
             bounds: r.loop_tmp_bounds.clone(),
             lookups: r.lookups.len(),
             loops: r.general_loops.len(),
+            acts: r.compute.acts.len(),
             trig_ops: r.trig_ops.len(),
             block_nodes: r.block_nodes.len(),
         }
@@ -287,6 +302,7 @@ impl<'a> Snapshot<'a> {
         r.loop_tmp_bounds.clone_from(&self.bounds);
         r.lookups.truncate(self.lookups);
         r.general_loops.truncate(self.loops);
+        r.compute.acts.truncate(self.acts);
         r.trig_ops.truncate(self.trig_ops);
         r.block_nodes.truncate(self.block_nodes);
     }
@@ -1130,7 +1146,8 @@ impl<'a> Reader<'a> {
             }
             (None, Some((at, end))) => {
                 let cond = self.loop_test(at, end, depth)?;
-                let mut changed = false;
+                // So does what it finds in memory.
+                let mut changed = self.compute.acts.len() > before.acts;
                 for lane in &lanes {
                     if let Some(place) = lane.place {
                         changed |= *self.slot(place) != lane.phi;
@@ -1277,6 +1294,13 @@ impl<'a> Reader<'a> {
         // Give the changed lanes their final slots, and resolve placeholders
         // that turned out constant.
         let first_lane = self.next_lane();
+        let acts = before.acts..self.compute.acts.len();
+        if !acts.is_empty() && lanes.iter().all(|lane| lane.next == lane.phi) {
+            // Every loop has a value that changes, so that others can tell when
+            // it runs. Nobody reads this one.
+            let one = self.number(1.0, line)?;
+            self.exit_flag(&mut lanes, zero, one, line)?;
+        }
         let mut resolved: Vec<usize> = (0..self.p.nodes.len()).collect();
         let mut kept = Vec::with_capacity(lanes.len());
         for (i, lane) in lanes.iter().enumerate() {
@@ -1307,6 +1331,9 @@ impl<'a> Reader<'a> {
         }
         for nested in &mut self.general_loops[before.loops..] {
             nested.replace(&resolved);
+        }
+        for act in &mut self.compute.acts[before.acts..] {
+            act.map_sources(|s| resolved[s]);
         }
         for (_, argument, _) in &mut self.trig_ops[before.trig_ops..] {
             *argument = resolved[*argument];
@@ -1339,6 +1366,7 @@ impl<'a> Reader<'a> {
             early_break: false,
             outs,
             first_lane,
+            acts,
             line,
         });
 

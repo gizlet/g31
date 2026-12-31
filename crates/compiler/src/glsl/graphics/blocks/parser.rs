@@ -1,7 +1,24 @@
 use super::{
-    BLOCK_BYTES, DEPTH, Declarations, Definition, Language, Node, Packing, Pair, Parser, Precision,
-    Qualifiers, Result, STAGE_BLOCKS, Scalar, Shape, error,
+    Arc, BLOCK_BYTES, DEPTH, Declarations, Definition, Language, Node, Packing, Parser, Precision,
+    Qualifiers, Result, Rule, STAGE_BLOCKS, STAGE_BUFFERS, Scalar, Shape, Storage, Variants, error,
 };
+
+/// What a list of members belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Members {
+    Structure,
+    Uniforms,
+    /// A buffer that a shader can change.
+    Storage,
+}
+
+/// Qualifiers for memory that say nothing about where a member is.
+fn is_access(token: &str) -> bool {
+    matches!(
+        token,
+        "coherent" | "volatile" | "restrict" | "readonly" | "writeonly"
+    )
+}
 
 fn precision(p: &mut Parser<'_>) -> Option<Precision> {
     if p.eat("highp") {
@@ -30,6 +47,17 @@ fn starts_block(p: &Parser<'_>) -> bool {
     tokens.next() == Some(";") || tokens.next() == Some("{")
 }
 
+/// Whether a block with a buffer that the shader can change starts here.
+fn starts_storage(p: &Parser<'_>) -> bool {
+    let mut tokens = p.tokens[p.at..].iter().map(|t| t.text).peekable();
+    while tokens.peek() == Some(&"layout") {
+        if !tokens.by_ref().any(|t| t == ")") {
+            return false;
+        }
+    }
+    tokens.find(|t| !is_access(t)) == Some("buffer")
+}
+
 impl Declarations {
     fn qualifiers(&self, p: &mut Parser<'_>) -> Result<Qualifiers> {
         let mut q = Qualifiers::default();
@@ -40,6 +68,7 @@ impl Declarations {
                 match token.text {
                     "shared" => q.packing = Some(Packing::Shared),
                     "std140" => q.packing = Some(Packing::Std140),
+                    "std430" => q.packing = Some(Packing::Std430),
                     "row_major" => q.row_major = Some(true),
                     "column_major" => q.row_major = Some(false),
                     "binding" if matches!(self.language, Language::Es(310..)) => {
@@ -57,10 +86,14 @@ impl Declarations {
         Ok(q)
     }
 
-    fn dimensions(&self, p: &mut Parser<'_>) -> Result<Vec<u32>> {
+    fn dimensions(&self, p: &mut Parser<'_>, open: bool) -> Result<Vec<u32>> {
         let mut dimensions = Vec::new();
         while p.eat("[") {
             let line = p.current().line;
+            if open && dimensions.is_empty() && p.eat("]") {
+                dimensions.push(0);
+                continue;
+            }
             if dimensions.len() >= usize::from(DEPTH)
                 || (!dimensions.is_empty() && !matches!(self.language, Language::Es(310..)))
             {
@@ -83,7 +116,7 @@ impl Declarations {
         Ok(dimensions)
     }
 
-    fn field_type(&self, p: &mut Parser<'_>) -> Result<Pair> {
+    fn field_type(&self, p: &mut Parser<'_>) -> Result<Variants> {
         let prec = precision(p);
         let t = p.take()?;
         if let Some(shape) = Shape::parse(t.text) {
@@ -121,40 +154,66 @@ impl Declarations {
         ))
     }
 
-    fn fields(&self, p: &mut Parser<'_>, block: bool) -> Result<Vec<(String, Pair)>> {
+    fn fields(&self, p: &mut Parser<'_>, of: Members) -> Result<Vec<(String, Variants)>> {
         p.expect("{")?;
         let mut fields = Vec::new();
+        let mut open = false;
         while !p.eat("}") {
             let line = p.current().line;
-            let q = self.qualifiers(p)?;
-            if q.binding.is_some() || q.packing.is_some() || (!block && q.row_major.is_some()) {
+            let mut q = self.qualifiers(p)?;
+            while of == Members::Storage && is_access(p.current().text) {
+                p.take()?;
+                let more = self.qualifiers(p)?;
+                q.row_major = more.row_major.or(q.row_major);
+            }
+            if q.binding.is_some()
+                || q.packing.is_some()
+                || (of == Members::Structure && q.row_major.is_some())
+            {
                 return Err(error(line, "invalid member layout"));
             }
-            if block {
-                p.eat("uniform");
-            }
-            let mut pair = self.field_type(p)?;
+            match of {
+                Members::Structure => false,
+                Members::Uniforms => p.eat("uniform"),
+                Members::Storage => p.eat("buffer"),
+            };
+            let mut nodes = self.field_type(p)?;
             if let Some(order) = q.row_major {
-                let chosen = &pair[usize::from(order)];
-                pair = [chosen.clone(), chosen.clone()];
+                let [a, b, c, d] = nodes;
+                nodes = match order {
+                    false => [a.clone(), a, c.clone(), c],
+                    true => [b.clone(), b, d.clone(), d],
+                };
             }
-            let dimensions = self.dimensions(p)?;
+            let may_open = of == Members::Storage;
+            let dimensions = self.dimensions(p, may_open)?;
             loop {
                 let field = self.language.identifier(p)?;
                 if fields.iter().any(|(s, _)| s == field) {
                     return Err(error(line, "duplicate uniform member"));
                 }
-                let mut dims = self.dimensions(p)?;
+                // Only the last member can be as long as the buffer.
+                if open {
+                    return Err(error(line, "array without a length before another member"));
+                }
+                let mut dims = self.dimensions(p, may_open)?;
                 dims.extend_from_slice(&dimensions);
                 if dims.len() > 1 && !matches!(self.language, Language::Es(310..)) {
                     return Err(error(line, "unsupported array dimensions"));
                 }
-                let [columns, rows] = &pair;
+                open = dims.first() == Some(&0);
+                if dims.iter().skip(1).any(|&n| n == 0) {
+                    return Err(error(line, "expected a positive array length"));
+                }
+                let array = |node: &Arc<Node>, rule| Node::array(node.clone(), &dims, rule, line);
+                let [a, b, c, d] = &nodes;
                 fields.push((
                     field.to_owned(),
                     [
-                        Node::array(columns.clone(), &dims, line)?,
-                        Node::array(rows.clone(), &dims, line)?,
+                        array(a, Rule::Std140)?,
+                        array(b, Rule::Std140)?,
+                        array(c, Rule::Std430)?,
+                        array(d, Rule::Std430)?,
                     ],
                 ));
                 if !p.eat(",") {
@@ -175,15 +234,82 @@ impl Declarations {
         p.expect("struct")?;
         let ty = self.language.identifier(p)?;
         self.global(ty, line)?;
-        let fields = self.fields(p, false)?;
-        self.structures.push((
-            ty.to_owned(),
-            [
-                Node::record(ty, &fields, 0, line)?,
-                Node::record(ty, &fields, 1, line)?,
-            ],
-        ));
+        let fields = self.fields(p, Members::Structure)?;
+        let records = Node::records(ty, &fields, line)?;
+        self.structures.push((ty.to_owned(), records));
         Ok(())
+    }
+
+    /// A block with a buffer that the shader can change, if one is declared
+    /// here: `layout(std430, binding = 1) readonly buffer Name { .. } name[2];`
+    pub(in super::super) fn storage(&mut self, p: &mut Parser<'_>) -> Result<bool> {
+        let line = p.current().line;
+        if !starts_storage(p) {
+            return Ok(false);
+        }
+        let q = self.qualifiers(p)?;
+        let mut access = [true; 2];
+        while p.current().text != "buffer" {
+            match p.take()?.text {
+                "readonly" => access[1] = false,
+                "writeonly" => access[0] = false,
+                _ => {}
+            }
+        }
+        p.expect("buffer")?;
+        let packing = q.packing.or(self.storage_defaults.packing);
+        let row_major = q.row_major.or(self.storage_defaults.row_major);
+        if p.eat(";") {
+            self.storage_defaults = Qualifiers {
+                packing,
+                row_major,
+                binding: None,
+            };
+            return Ok(true);
+        }
+        let ty = self.language.identifier(p)?;
+        self.global(ty, line)?;
+        let fields = self.fields(p, Members::Storage)?;
+        // Nobody can know the layout of a shared or packed block but from here.
+        let rule = match packing {
+            Some(Packing::Std140) => Rule::Std140,
+            _ => Rule::Std430,
+        };
+        let record = Node::record(ty, &fields, rule, row_major.unwrap_or(false), line)?;
+        let (instance, dimensions) = if p.eat(";") {
+            for (field, _) in &fields {
+                self.global(field, line)?;
+            }
+            (None, Vec::new())
+        } else {
+            let instance = self.language.identifier(p)?;
+            self.global(instance, line)?;
+            let dims = self.dimensions(p, false)?;
+            p.expect(";")?;
+            (Some(instance.to_owned()), dims)
+        };
+        let count = dimensions.iter().fold(1u32, |n, d| n.saturating_mul(*d));
+        let first = self.storage.last().map_or(0, |s| s.block.end());
+        if count > STAGE_BUFFERS.saturating_sub(first as u32) {
+            return Err(error(line, "too many storage blocks"));
+        }
+        let [reads, writes] = access;
+        self.storage.push(Storage {
+            block: Definition {
+                name: ty.to_owned(),
+                instance,
+                dimensions,
+                binding: q.binding,
+                packing: packing.unwrap_or_default(),
+                record,
+                first,
+                count,
+                line,
+            },
+            reads,
+            writes,
+        });
+        Ok(true)
     }
 
     pub(in super::super) fn declaration(&mut self, p: &mut Parser<'_>) -> Result<bool> {
@@ -282,8 +408,12 @@ impl Declarations {
         }
         let ty = self.language.identifier(p)?;
         self.global(ty, line)?;
-        let fields = self.fields(p, true)?;
-        let record = Node::record(ty, &fields, usize::from(row_major.unwrap_or(false)), line)?;
+        let fields = self.fields(p, Members::Uniforms)?;
+        if packing == Some(Packing::Std430) {
+            return Err(error(line, "unsupported uniform block layout"));
+        }
+        let row_major = row_major.unwrap_or(false);
+        let record = Node::record(ty, &fields, Rule::Std140, row_major, line)?;
         if record.bytes > BLOCK_BYTES {
             return Err(error(line, "uniform block size limit"));
         }
@@ -298,7 +428,7 @@ impl Declarations {
             }
             let instance = self.language.identifier(p)?;
             self.global(instance, line)?;
-            let dims = self.dimensions(p)?;
+            let dims = self.dimensions(p, false)?;
             p.expect(";")?;
             (Some(instance.to_owned()), dims)
         };

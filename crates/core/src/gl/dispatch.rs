@@ -721,7 +721,9 @@ fn parameter(t: &Objects, name: u32, pname: u32, is_shader: bool) -> Result<i32>
             0x8b4f => match shader.stage {
                 ShaderKind::Graphics(Stage::Vertex) => 0x8b31,
                 ShaderKind::Graphics(Stage::Fragment) => 0x8b30,
-                ShaderKind::Compute => compute::SHADER as i32,
+                ShaderKind::Compute | ShaderKind::Graphics(Stage::Compute) => {
+                    compute::SHADER as i32
+                }
                 ShaderKind::Geometry => 0x8dd9,
                 ShaderKind::Control => 0x8e88,
                 ShaderKind::Evaluation => 0x8e87,

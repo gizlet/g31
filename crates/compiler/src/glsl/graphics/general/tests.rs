@@ -8,9 +8,11 @@ mod capture;
 mod forms;
 mod integers;
 pub(in crate::glsl::graphics) mod interp;
+mod kernels;
 mod machine;
 mod pairs;
 mod programs;
+mod team;
 mod varyings;
 
 const HEAD: &str = "#version 300 es
@@ -778,7 +780,7 @@ fn check_source(
     let fragment = program.stage == Stage::Fragment;
     let partner = match program.stage {
         Stage::Fragment => Stage::Vertex,
-        Stage::Vertex => Stage::Fragment,
+        _ => Stage::Fragment,
     };
     let partner = compile_general_shader(partner, program.partner())?;
     let shader = compile_general_shader(program.stage, source)?;

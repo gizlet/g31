@@ -307,6 +307,7 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
     let want_model = match stage {
         Stage::Vertex => 0u32,
         Stage::Fragment => 4u32,
+        Stage::Compute => 5u32,
     };
     let mut m = SpvModule {
         stage,

@@ -21,15 +21,15 @@ mod spirv_glsl;
 mod targets;
 mod terms;
 pub use emit::{
-    AlphaTest, Attribute, DrawParameters, FeedbackOutput, FeedbackProgram, FeedbackVarying,
-    PolygonProgram, Program, Uniform, UniformGuard, VsSpecUniform, clear_target, copy_target,
-    depth_only_restore, depth_only_restore_uv, depth_restore, depth_restore_uv, link,
-    link_evaluation, link_geometry, link_with_broadcast, link_with_clip_distances,
-    link_with_feedback, link_with_indexed_targets, link_with_targets,
+    AlphaTest, Attribute, DrawParameters, DriverWord, FeedbackOutput, FeedbackProgram,
+    FeedbackVarying, Kernel, PolygonProgram, Program, Uniform, UniformGuard, VsSpecUniform,
+    clear_target, copy_target, depth_only_restore, depth_only_restore_uv, depth_restore,
+    depth_restore_uv, link, link_compute, link_evaluation, link_geometry, link_with_broadcast,
+    link_with_clip_distances, link_with_feedback, link_with_indexed_targets, link_with_targets,
 };
 pub use general::{
-    MAX_ATTRIBUTES, MAX_SAMPLERS, MAX_VARYINGS, NO_ATTRIBUTE, TEXTURE_SIZE, VERTEX_ID,
-    compile_general_shader,
+    MAX_ATTRIBUTES, MAX_LOCAL, MAX_SAMPLERS, MAX_SHARED, MAX_THREADS, MAX_VARYINGS, NO_ATTRIBUTE,
+    TEXTURE_SIZE, VERTEX_ID, compile_general_shader,
 };
 pub use separate::{link_alone, stage_and_name};
 pub use spirv::{link_spirv, link_spirv_with_draw_parameters};
@@ -83,6 +83,8 @@ impl From<TexelClass> for Class {
 pub enum Stage {
     Vertex,
     Fragment,
+    /// Only the general front end knows it.
+    Compute,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -346,6 +348,7 @@ pub struct Shader<'a> {
     uniform_locations: bool,
     general_ubo_slices: Vec<blocks::Slice>,
     general_loops: Vec<general::GeneralLoop>,
+    compute: general::Compute<'a>,
 }
 
 impl Shader<'_> {
@@ -572,6 +575,7 @@ struct Reader<'a> {
     next_uniform: [Option<u32>; 2],
     general_ubo_slices: Vec<blocks::Slice>,
     general_loops: Vec<general::GeneralLoop>,
+    compute: general::Compute<'a>,
     helpers: Vec<general::HelperFunc<'a>>,
     structs: Vec<general::StructDef<'a>>,
     local_arrays: Vec<general::LocalArray<'a>>,
@@ -1733,6 +1737,7 @@ impl<'a> Reader<'a> {
             uniform_locations: false,
             general_ubo_slices: Vec::new(),
             general_loops: Vec::new(),
+            compute: Default::default(),
         };
         shader.check_integer(tail.line)?;
         if self.profile == Profile::Sampled {
@@ -1935,6 +1940,7 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         next_uniform: [None; 2],
         general_ubo_slices: Vec::new(),
         general_loops: Vec::new(),
+        compute: Default::default(),
         helpers: Vec::new(),
         structs: Vec::new(),
         local_arrays: Vec::new(),

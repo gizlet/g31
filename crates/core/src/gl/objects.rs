@@ -132,6 +132,7 @@ fn compile_stage(
                 .or_else(|_| graphics::compile_sampled_fragment(source))
                 .map_err(|_| initial),
             Stage::Fragment => graphics::compile_sampled_fragment(source).map_err(|_| initial),
+            Stage::Compute => Err(initial),
         })
         .or_else(|initial| {
             graphics::compile_general_shader(stage, source).map_err(|gen_err| {

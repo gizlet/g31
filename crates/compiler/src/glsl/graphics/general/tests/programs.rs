@@ -15,7 +15,7 @@ impl Random {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
-    fn below(&mut self, n: usize) -> usize {
+    pub fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
     fn chance(&mut self, percent: usize) -> bool {
@@ -310,7 +310,7 @@ impl Program {
                 "#version 300 es
                 in vec2 p; void main() { gl_Position = vec4(p, 0.0, 1.0); }"
             }
-            Stage::Vertex => {
+            _ => {
                 "#version 300 es
                 precision highp float;
                 flat in vec4 color; out vec4 result; void main() { result = color; }"
@@ -325,7 +325,7 @@ impl Program {
                 "",
                 ["gl_FragCoord.x", "gl_FragCoord.y"],
             ),
-            Stage::Vertex => (
+            _ => (
                 "uniform sampler2D tex;\nin vec2 p;\nin vec2 at;\nflat out vec4 color;\n",
                 "    gl_Position = vec4(p, 0.0, 1.0);\n",
                 ["at.x", "at.y"],

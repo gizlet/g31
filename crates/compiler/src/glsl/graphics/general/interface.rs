@@ -255,7 +255,7 @@ impl<'a> Reader<'a> {
         let t = self.p.take()?;
         let start = self.p.at;
         self.p.expect("{")?;
-        if (self.stage == Stage::Vertex) == q.input {
+        if (self.stage == Stage::Vertex) == q.input || self.stage == Stage::Compute {
             return Err(error(t.line, "unsupported interface block"));
         }
         if t.text == "gl_PerVertex" {
@@ -352,6 +352,7 @@ impl<'a> Reader<'a> {
                 self.check_varyings(q, first, item.line)
             }
             (Stage::Fragment, ..) => self.color(q, item),
+            (Stage::Compute, ..) => Err(error(item.line, "a compute shader has no such variables")),
         }
     }
 
@@ -639,10 +640,10 @@ impl<'a> Reader<'a> {
             lanes.push(self.p.push(Expr::Literal(Type::U32, number), line)?);
             return Ok(());
         }
-        let budget = if self.stage == Stage::Vertex {
-            MAX_GENERAL_VS_PUSH_WORDS
-        } else {
-            MAX_GENERAL_FS_PUSH_WORDS
+        let budget = match self.stage {
+            Stage::Vertex => MAX_GENERAL_VS_PUSH_WORDS,
+            Stage::Fragment => MAX_GENERAL_FS_PUSH_WORDS,
+            Stage::Compute => MAX_GENERAL_CS_PUSH_WORDS,
         };
         let push_slot = (ty.array <= 1 && self.uniform_words + ty.width <= budget)
             .then_some((4 + self.uniform_words) as u8);

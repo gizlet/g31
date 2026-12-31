@@ -194,7 +194,7 @@ impl Demand {
             if !of.outs.iter().any(|&o| live[o]) {
                 continue;
             }
-            let changes = shader.changes_with(&phis);
+            let changes = shader.changes_with(&phis, id);
             let mut seen = vec![false; shader.nodes.len()];
             let mut stack: Vec<_> = lanes(id).collect();
             while let Some(i) = stack.pop() {
@@ -326,8 +326,31 @@ impl GenEmitter<'_> {
     /// Whether everybody who reads the node knows that the conditions of the
     /// current blocks hold.
     pub(super) fn is_allowed(&self, node: usize) -> bool {
-        self.demand
-            .is_none_or(|demand| self.held & !demand.terms[node] == 0)
+        let demand = self.demand;
+        self.is_ours(node) && demand.is_none_or(|demand| self.held & !demand.terms[node] == 0)
+    }
+
+    /// Between these two are instructions that some threads jump over.
+    pub(super) fn enter_block(&mut self) {
+        // The scheduler waits for all messages where paths part or join.
+        self.pending_tex_dead = [0; MAX_GENERAL_LOOKUPS];
+        self.blocks += 1;
+    }
+
+    pub(super) fn leave_block(&mut self) {
+        self.flush_mat_base_cache();
+        self.leave_refilled();
+        self.end_block();
+    }
+
+    fn end_block(&mut self) {
+        self.blocks -= 1;
+        self.pending_tex_dead = [0; MAX_GENERAL_LOOKUPS];
+        for node in self.owner.into_iter().flatten() {
+            if node != TEMP_SENTINEL {
+                self.bound_in[node] = self.bound_in[node].min(self.blocks);
+            }
+        }
     }
 
     /// Whether a value can get another register. One from outside of a block
@@ -700,14 +723,12 @@ impl GenEmitter<'_> {
                 self.emit(Op::Label(middle))?;
             }
 
-            // The scheduler waits for all messages where paths part or join.
-            self.pending_tex_dead = [0; MAX_GENERAL_LOOKUPS];
             let (held, sure) = (self.held, self.sure);
             self.held |= terms[side];
             if !together {
                 self.sure |= terms[side];
             }
-            self.blocks += 1;
+            self.enter_block();
             let mut arms: Vec<_> = merges
                 .iter_mut()
                 .zip(&inside)
@@ -752,14 +773,8 @@ impl GenEmitter<'_> {
             if first {
                 self.make_room(kept(merges), |_| false)?;
             }
-            self.blocks -= 1;
+            self.end_block();
             (self.held, self.sure) = (held, sure);
-            self.pending_tex_dead = [0; MAX_GENERAL_LOOKUPS];
-            for node in self.owner.into_iter().flatten() {
-                if node != TEMP_SENTINEL {
-                    self.bound_in[node] = self.bound_in[node].min(self.blocks);
-                }
-            }
             // A pixel alone does not need the other block then.
             if first && !together {
                 self.jump(Op::Jump { target: end }, kept(merges))?;
@@ -1081,7 +1096,13 @@ impl GenEmitter<'_> {
     }
 
     /// Jump to `target` if `cond` is not `wanted`, each pixel for itself.
-    fn emit_test(&mut self, cond: usize, wanted: bool, target: u16, kept: u64) -> Result<()> {
+    pub(super) fn emit_test(
+        &mut self,
+        cond: usize,
+        wanted: bool,
+        target: u16,
+        kept: u64,
+    ) -> Result<()> {
         let others = if boolean(&self.shader.nodes, cond, 8) {
             let (reg, temporary) = self.materialize(cond, 0)?;
             Others { reg, temporary }

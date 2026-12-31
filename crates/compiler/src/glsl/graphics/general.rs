@@ -13,6 +13,7 @@ use crate::glsl::Token;
 use g31_bifrost::isa::{Bitwise, DiscardComparison, FloatCmp};
 use std::borrow::Cow;
 
+mod acts;
 mod builtins;
 mod constructors;
 mod exports;
@@ -20,11 +21,15 @@ mod integers;
 mod interface;
 mod loops;
 mod members;
+mod memory;
 mod outputs;
 mod places;
 mod textures;
+pub(super) use acts::{Act, Deed, GENERAL_ACT_BASE};
 pub(super) use exports::Exports;
 pub(super) use loops::Tried;
+pub(super) use memory::{Compute, GENERAL_THREAD_BASE};
+pub use memory::{MAX_LOCAL, MAX_SHARED, MAX_THREADS, STORAGE, WORKGROUPS};
 pub(super) use outputs::OutputVariable;
 use places::{Subscript, Swizzle, Target, assigns, path_end, split};
 #[cfg(test)]
@@ -75,6 +80,8 @@ pub(super) struct GeneralLoop {
     pub outs: Vec<usize>,
     /// Number of its first slot. The loops are in the order of their slots.
     pub first_lane: u8,
+    /// What the body does to memory, with the loops in it.
+    pub acts: std::ops::Range<usize>,
     pub line: usize,
 }
 /// The attribute that carries the vertex number. The number of the hardware is
@@ -104,6 +111,8 @@ pub(super) const GENERAL_UBO_TAG: u16 = 0x8000;
 /// constants in `general::encode`).
 const MAX_GENERAL_VS_PUSH_WORDS: usize = 56;
 const MAX_GENERAL_FS_PUSH_WORDS: usize = 56;
+/// The driver has much to say about buffers, too.
+const MAX_GENERAL_CS_PUSH_WORDS: usize = 40;
 
 #[derive(Clone, Debug)]
 pub(super) struct GeneralUniform<'a> {
@@ -344,7 +353,7 @@ fn compile_tokens<'a>(
     max_names: usize,
 ) -> Result<Shader<'a>> {
     let (p, language, ext_blend_func_extended) = preamble_tokens(stage, tokens, true)?;
-    let default_precision = !matches!(language, Language::Es(_)) || stage == Stage::Vertex;
+    let default_precision = !matches!(language, Language::Es(_)) || stage != Stage::Fragment;
     Reader {
         p,
         stage,
@@ -391,6 +400,7 @@ fn compile_tokens<'a>(
         next_uniform: [None; 2],
         general_ubo_slices: Vec::new(),
         general_loops: Vec::new(),
+        compute: Default::default(),
         helpers: Vec::new(),
         structs: Vec::new(),
         local_arrays: Vec::new(),
@@ -815,6 +825,7 @@ impl<'a> Reader<'a> {
 
     fn parse_general(mut self) -> Result<Shader<'a>> {
         let vertex = self.stage == Stage::Vertex;
+        let fragment = self.stage == Stage::Fragment;
         self.builtin_outputs()?;
 
         // `main` can call functions that follow it.
@@ -845,6 +856,9 @@ impl<'a> Reader<'a> {
                 self.parse_general_const()?;
                 continue;
             }
+            if self.memory_declaration()? {
+                continue;
+            }
             if self.interface_follows() {
                 if !self.blocks.declaration(&mut self.p)? {
                     self.interface_declaration()?;
@@ -868,7 +882,7 @@ impl<'a> Reader<'a> {
             }
         }
 
-        if !vertex && matches!(self.language, Language::Es(_)) {
+        if fragment && matches!(self.language, Language::Es(_)) {
             self.outputs.validate_es(self.ext_blend_func_extended)?;
         }
         self.globals = self.scope();
@@ -881,7 +895,7 @@ impl<'a> Reader<'a> {
         self.close_scope(self.globals);
 
         let finished = self.finish_outputs(tail.line)?;
-        if !vertex && self.outputs.values().next().is_none() {
+        if fragment && self.outputs.values().next().is_none() {
             let zero = self.p.push(Expr::Literal(Type::F32, 0), tail.line)?;
             let mut black = Value::floats(4, 1);
             black.idx[..4].fill(zero);
@@ -889,6 +903,7 @@ impl<'a> Reader<'a> {
         }
         let main = match finished.position.or_else(|| self.outputs.values().next()) {
             Some(value) => value,
+            None if self.stage == Stage::Compute => Value::floats(0, 1),
             // Such vertices are somewhere, and nothing useful can be drawn.
             None => self.zero_value(Ty::plain(Class::Float, 4, 1), tail.line)?,
         };
@@ -955,6 +970,7 @@ impl<'a> Reader<'a> {
             uniform_locations: self.uniform_locations,
             general_ubo_slices: self.general_ubo_slices,
             general_loops: self.general_loops,
+            compute: self.compute,
         })
     }
 
@@ -1880,6 +1896,9 @@ impl<'a> Reader<'a> {
             if let Some(value) = self.texture_call(depth)? {
                 return Ok(value);
             }
+            if let Some(value) = self.memory_call(depth)? {
+                return Ok(value);
+            }
         }
         // Struct constructor `Acc(v, w)`
         if let Some(sid) = self.structs.iter().rposition(|s| s.name == t.text)
@@ -1928,7 +1947,13 @@ impl<'a> Reader<'a> {
         if let Some(value) = self.block_member(depth)? {
             return Ok(value);
         }
+        if let Some(value) = self.memory_value(depth)? {
+            return Ok(value);
+        }
         let t = self.p.take()?;
+        if let Some(value) = self.thread_number(t.text, t.line)? {
+            return Ok(value);
+        }
         Ok(match t.text {
             "true" => Value::boolean(
                 self.p

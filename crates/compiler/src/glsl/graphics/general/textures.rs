@@ -228,10 +228,10 @@ impl<'a> Reader<'a> {
             }
         };
         let mut steps = None;
-        let vertex = self.stage == Stage::Vertex;
+        let pixel = self.stage == Stage::Fragment;
         let mut lod = match form.level {
-            // Vertices have no neighbors that a level could come from.
-            Level::Fitting if vertex => ArrayLod::Zero,
+            // Only pixels have neighbors that a level could come from.
+            Level::Fitting if !pixel => ArrayLod::Zero,
             Level::Fitting => ArrayLod::Implicit,
             Level::Explicit => {
                 let level = number(self, 1)?.idx[0];
@@ -255,7 +255,7 @@ impl<'a> Reader<'a> {
             None
         };
         if form.level == Level::Fitting
-            && !vertex
+            && pixel
             && let Some(bias) = args.next()
         {
             let bias = self.float_operand(vector(Some(bias))?, line)?;
@@ -419,7 +419,7 @@ impl<'a> Reader<'a> {
         if position.len != if cube || volume { 3 } else { 2 } {
             return Err(error(line, "wrong arguments of textureQueryLod"));
         }
-        if self.stage == Stage::Vertex {
+        if self.stage != Stage::Fragment {
             return Err(error(line, "only pixels have a level that fits"));
         }
         let [x, y, third, ..] = position.idx;

@@ -117,6 +117,7 @@ impl Shader<'_> {
             return Ok(());
         }
         let compatible = match self.stage {
+            Stage::Compute => false,
             Stage::Vertex => {
                 self.integer.attribute.is_some_and(|(_, location)| {
                     (location.is_none() || location != self.locations[0].map(u32::from))
