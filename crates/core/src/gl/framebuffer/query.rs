@@ -168,7 +168,38 @@ impl Attached {
     }
 }
 
+/// A buffer of the window, which has no name.
+fn describe_default(c: &Binding, point: u32, pname: u32) -> Result<u32> {
+    const BACK: u32 = 0x0405;
+    const DEFAULT: u32 = 0x8218;
+    let first = match point {
+        BACK => 0,
+        0x1801 => 4,
+        0x1802 => 5,
+        COLOR0..=COLOR31 | DEPTH | STENCIL | DEPTH_STENCIL => return Err(INVALID_OPERATION),
+        _ => return Err(INVALID_ENUM),
+    };
+    let present = first == 0 || c.frames.default_zs;
+    Ok(match pname {
+        OBJECT_TYPE if present => DEFAULT,
+        OBJECT_TYPE => 0,
+        OBJECT_NAME => return Err(INVALID_ENUM),
+        _ if !present => return Err(INVALID_OPERATION),
+        RED_SIZE..=STENCIL_SIZE => match (first, pname - RED_SIZE) {
+            (0, 0..=3) | (5, 5) => 8,
+            (4, 4) => 24,
+            _ => 0,
+        },
+        COMPONENT_TYPE => UNORM,
+        ENCODING => LINEAR,
+        _ => return Err(INVALID_ENUM),
+    })
+}
+
 fn describe(c: &Binding, target: u32, point: u32, pname: u32) -> Result<u32> {
+    if c.client == Client::Es && c.frames.id(target)? == 0 {
+        return describe_default(c, point, pname);
+    }
     // A default surface has no Frame record. Its native format, sample
     // count and read/draw availability cannot be inferred from a user FBO.
     let frame = c.frames.frame(target)?;

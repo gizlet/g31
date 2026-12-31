@@ -371,9 +371,17 @@ fn programs_for_es_can_choose_names() {
 }
 
 #[test]
-fn errors_preserve_outputs_and_do_not_invent_default_surface_state() {
+fn errors_preserve_outputs_and_the_window_has_no_names() {
     let gl = Gl::open(ES, None);
-    assert_eq!(gl.fb(FBO, 0x0405, OBJECT_TYPE), Err(INVALID_OPERATION));
+    const BACK: u32 = 0x0405;
+    assert_eq!(gl.fb(FBO, BACK, OBJECT_TYPE), Ok(0x8218));
+    assert_eq!(gl.fb(FBO, BACK, OBJECT_NAME), Err(INVALID_ENUM));
+    assert_eq!(gl.fb(FBO, BACK, RED_SIZE), Ok(8));
+    assert_eq!(gl.fb(FBO, BACK, STENCIL_SIZE), Ok(0));
+    assert_eq!(gl.fb(FBO, COLOR0, OBJECT_TYPE), Err(INVALID_OPERATION));
+    // This one has no depth.
+    assert_eq!(gl.fb(FBO, 0x1801, OBJECT_TYPE), Ok(0));
+    assert_eq!(gl.fb(FBO, 0x1801, STENCIL_SIZE), Err(INVALID_OPERATION));
     assert_eq!(gl.fb(RBO, COLOR0, OBJECT_TYPE), Err(INVALID_ENUM));
     let [fb] = names::<true, 1>();
     let [rb] = names::<false, 1>();

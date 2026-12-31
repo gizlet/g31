@@ -1007,6 +1007,7 @@ unsafe extern "C" fn matrix4(location: i32, count: i32, transpose: u8, data: *co
 }
 const EXTENSIONS_LIST: &[&std::ffi::CStr] = &[
     c"GL_OES_EGL_image",
+    c"GL_OES_depth_texture",
     c"GL_OES_packed_depth_stencil",
     c"GL_OES_standard_derivatives",
     c"GL_EXT_instanced_arrays",
