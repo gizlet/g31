@@ -198,6 +198,8 @@ impl ColorUpdate {
                     return Ok(());
                 }
                 apply_slots(&mut c.raster, index, uniform_all, |slot| slot.mask = value);
+                // A shader leaves out channels of half floats.
+                c.raster.blend_dirty |= c.raster.targets.half_floats != 0;
             }
             Self::Enable(DITHER, on) if index.is_none() => c.raster.dither = on,
             Self::Enable(LOGIC, on) if index.is_none() && c.client == Client::Desktop => {
@@ -218,11 +220,11 @@ impl ColorUpdate {
                 c.raster.blend_dirty = true;
             }
             Self::Constant(rgba) => {
-                let clamped = rgba.map(|v| if v.is_nan() { 0. } else { v.clamp(0., 1.) });
-                if c.raster.blend_color.map(f32::to_bits) == clamped.map(f32::to_bits) {
+                let color = rgba.map(|v| if v.is_nan() { 0. } else { v });
+                if c.raster.blend_color.map(f32::to_bits) == color.map(f32::to_bits) {
                     return Ok(());
                 }
-                c.raster.blend_color = clamped;
+                c.raster.blend_color = color;
                 c.raster.blend_dirty = true;
             }
             Self::Factors([s, d, a, b]) => {

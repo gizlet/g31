@@ -2814,7 +2814,8 @@ pub(super) fn clear_bound(
     }
     let (depth, stencil) = c.frames.aspects();
     let slots = c.frames.draw_slots();
-    let state = state.routed(if mask & 0x4000 != 0 { slots } else { 0 });
+    let mut state = state.routed(if mask & 0x4000 != 0 { slots } else { 0 });
+    state.draw_into(c.frames.targets());
     let aspects = if slots != 0 { 0x4000 } else { 0 }
         | if depth { 0x100 } else { 0 }
         | if stencil { 0x400 } else { 0 };

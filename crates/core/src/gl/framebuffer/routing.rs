@@ -142,6 +142,7 @@ impl Bindings {
         };
         Targets {
             opaque: routed(held.opaque),
+            half_floats: routed(held.half_floats),
         }
     }
     pub(in crate::gl) fn selected_slots(&self) -> u8 {

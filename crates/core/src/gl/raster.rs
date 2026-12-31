@@ -2,8 +2,8 @@
 //! are needed to convert GL's lower-left rectangles to storage coordinates.
 use super::{dispatch::current, objects::*, queries::Answer};
 use g31_linux::{
-    Advanced, Arithmetic, BlendMode, Channel, Compare, DepthTest, Equation, Factor, LogicOp,
-    RasterState, StencilOp, StencilTest,
+    Advanced, Arithmetic, BlendMode, Channel, ColorState, Compare, DepthTest, Equation, Factor,
+    LogicOp, RasterState, StencilOp, StencilTest, TargetFormat,
 };
 use std::{ffi::c_void, ptr::null};
 
@@ -38,11 +38,24 @@ struct Color {
 pub(super) struct Targets {
     /// Colors without alpha. Blending reads one in its place.
     pub opaque: u8,
+    /// Half floats. The blend unit cannot blend them or leave some of their
+    /// channels as they are, so a shader does that.
+    pub half_floats: u8,
 }
 impl Targets {
     /// Whether all are alike.
     fn uniform(self) -> bool {
-        matches!(self.opaque, 0 | u8::MAX)
+        matches!(self.opaque, 0 | u8::MAX) && matches!(self.half_floats, 0 | u8::MAX)
+    }
+    /// How a target with half floats holds them.
+    fn floats(self, i: usize) -> Option<TargetFormat> {
+        if self.half_floats >> i & 1 == 0 {
+            None
+        } else if self.opaque >> i & 1 != 0 {
+            Some(TargetFormat::Rg16Float)
+        } else {
+            Some(TargetFormat::Rgba16Float)
+        }
     }
 }
 impl Color {
@@ -82,6 +95,21 @@ impl Color {
             constant,
         }
     }
+    /// The same for a target with half floats.
+    fn resolve_floats(
+        self,
+        logic: Option<LogicOp>,
+        constant: [f32; 4],
+        format: TargetFormat,
+    ) -> BlendMode {
+        // Logic operations do nothing to floats and turn blending off.
+        let blend = self.blend && logic.is_none();
+        if let Some(mode) = self.advanced.filter(|_| blend) {
+            return BlendMode::Advanced(mode);
+        }
+        let blend = blend.then(|| self.arithmetic(constant.map(f32::to_bits)));
+        ColorState::for_half_floats(format, blend, self.mask).blend
+    }
 }
 #[derive(Clone, PartialEq)]
 pub(super) struct State {
@@ -108,6 +136,7 @@ pub(super) struct State {
     color0: Color,
     colors_rest: Option<Box<[Color; 7]>>,
     targets: Targets,
+    /// Only targets with half floats take it as it is.
     pub blend_color: [f32; 4],
     logic: LogicOp,
     logic_enabled: bool,
@@ -280,6 +309,13 @@ impl State {
             return c;
         }
         self.colors_rest.as_deref().unwrap()[i - 1]
+    }
+    /// The channels of a target that a draw writes. The ones that it does not
+    /// have count as written if anything is.
+    #[inline]
+    fn mask_at(&self, i: usize) -> u8 {
+        let mask = self.color_at(i).mask;
+        self.targets.floats(i).map_or(mask, |f| f.written(mask))
     }
     /// Whether all targets get the same.
     #[inline]
@@ -474,6 +510,9 @@ impl State {
     }
     #[inline]
     pub(super) fn masks(&self) -> [u8; 8] {
+        if self.targets.half_floats & self.targets.opaque != 0 {
+            return std::array::from_fn(|i| self.mask_at(i));
+        }
         if self.single_slot_routed {
             return [self.color0.mask, 0, 0, 0, 0, 0, 0, 0];
         }
@@ -495,7 +534,7 @@ impl State {
     #[inline]
     pub(super) fn written(&self) -> u8 {
         if self.single_slot_routed {
-            return u8::from(self.color0.mask != 0);
+            return u8::from(self.mask_at(0) != 0);
         }
         self.masks()
             .iter()
@@ -504,7 +543,11 @@ impl State {
     }
     fn blend_mode(&self, i: usize) -> BlendMode {
         let logic = self.logic_enabled.then_some(self.logic);
-        let constant = self.blend_color.map(f32::to_bits);
+        if let Some(format) = self.targets.floats(i) {
+            let color = self.color_at(i);
+            return color.resolve_floats(logic, self.blend_color, format);
+        }
+        let constant = self.blend_color.map(|v| v.clamp(0., 1.).to_bits());
         let color = |i: usize| match self.targets.opaque >> i & 1 {
             0 => self.color_at(i),
             _ => self.color_at(i).for_opaque_target(),
@@ -512,8 +555,9 @@ impl State {
         let mode = |i| color(i).resolve(logic, constant);
         let own = mode(i);
         // The blend unit has one constant for all targets.
+        let by_unit = |i: &usize| self.targets.floats(*i).is_none();
         if let Some(needed) = own.unit_constant()
-            && let Some(first) = (0..i).find_map(|i| mode(i).unit_constant())
+            && let Some(first) = (0..i).filter(by_unit).find_map(|i| mode(i).unit_constant())
             && first != needed
         {
             return BlendMode::Arithmetic(color(i).arithmetic(constant));
@@ -728,12 +772,8 @@ impl State {
             } else {
                 None
             },
-            blend: if self.blend_dirty {
-                self.blend_mode(0)
-            } else {
-                self.slot0_mode
-            },
-            color_mask: self.color0.mask,
+            blend: self.slot0_blend(),
+            color_mask: self.mask_at(0),
             depth_range: self.range,
             depth: (ds && self.depth).then_some(self.depth_test),
             stencil: (ds && self.stencil).then_some(self.stencil_test),
@@ -781,27 +821,13 @@ impl State {
             && self.samples.is_full()
             && slots != 0
             && if self.single_slot_routed {
-                slots == 1
-                    && self.color0.mask == 15
-                    && (if self.blend_dirty {
-                        self.blend_mode(0)
-                    } else {
-                        self.slot0_mode
-                    }) == BlendMode::Replace
-            } else if self.uniform_color_slots {
-                self.color0.mask == 15
-                    && (if self.blend_dirty {
-                        self.blend_mode(0)
-                    } else {
-                        self.slot0_mode
-                    }) == BlendMode::Replace
+                slots == 1 && self.mask_at(0) == 15 && self.slot0_blend() == BlendMode::Replace
+            } else if self.uniform() {
+                self.mask_at(0) == 15 && self.slot0_blend() == BlendMode::Replace
             } else {
                 (0..8).all(|i| {
-                    if slots & (1 << i) == 0 {
-                        true
-                    } else {
-                        self.color_at(i).mask == 15 && self.blend_mode(i) == BlendMode::Replace
-                    }
+                    slots & (1 << i) == 0
+                        || self.mask_at(i) == 15 && self.blend_mode(i) == BlendMode::Replace
                 })
             }
     }
@@ -829,12 +855,12 @@ impl State {
             return false;
         }
         if self.single_slot_routed {
-            return slots == 1 && self.color0.mask == 15;
+            return slots == 1 && self.mask_at(0) == 15;
         }
-        if self.uniform_color_slots {
-            return self.color0.mask == 15;
+        if self.uniform() {
+            return self.mask_at(0) == 15;
         }
-        (0..8).all(|i| slots & (1 << i) == 0 || self.color_at(i).mask == 15)
+        (0..8).all(|i| slots & (1 << i) == 0 || self.mask_at(i) == 15)
     }
     pub(super) fn depth_write(&self) -> bool {
         self.depth_test.write
@@ -846,13 +872,7 @@ impl State {
         if self.scissor_box().is_some() {
             return false;
         }
-        if self.single_slot_routed {
-            return slots == 0 || (slots == 1 && self.color0.mask == 15);
-        }
-        if self.uniform_color_slots {
-            return slots == 0 || self.color0.mask == 15;
-        }
-        (0..8).all(|i| slots & (1 << i) == 0 || self.color_at(i).mask == 15)
+        slots == 0 || self.full_color_mask(slots)
     }
     pub(super) fn initialize(&mut self, w: u32, h: u32) {
         if w > 0 && h > 0 {
@@ -885,11 +905,11 @@ impl State {
         Ok(g31_linux::RectClear {
             color,
             color_mask: if mask & 0x4000 != 0 {
-                self.color0.mask
+                self.mask_at(0)
             } else {
                 0
             },
-            half_floats: 0,
+            half_floats: self.targets.half_floats,
             scissor,
             depth: (zs && mask & 0x100 != 0 && self.depth_test.write).then_some(self.clear_depth),
             stencil: (zs && mask & 0x400 != 0 && self.stencil_test.write_mask != 0)
@@ -1276,6 +1296,17 @@ mod tests {
         gl.ensure_blend_cache();
         assert_eq!(gl.blends(), modes);
         assert!(gl.needs_fp32_blend());
+
+        // A shader blends half floats, so their constant is none for the unit.
+        gl.draw_into(Targets {
+            half_floats: 0b110,
+            opaque: 0b010,
+        });
+        let modes = gl.blends();
+        for mode in &modes[1..3] {
+            assert!(matches!(mode, BlendMode::Arithmetic(_)), "{mode:?}");
+        }
+        assert!(modes[3].unit_constant().is_some_and(|c| Some(c) != first));
     }
 
     #[test]
@@ -1288,14 +1319,20 @@ mod tests {
         let reading = gl.blends()[0];
         assert!(reading.reads_dst_alpha());
         assert!(gl.uniform());
-        gl.draw_into(Targets { opaque: 0b110 });
+        gl.draw_into(Targets {
+            opaque: 0b110,
+            ..Targets::default()
+        });
         assert!(!gl.uniform());
         let modes = gl.blends();
         assert_eq!(
             modes[..4],
             [reading, BlendMode::Replace, BlendMode::Replace, reading]
         );
-        gl.draw_into(Targets { opaque: u8::MAX });
+        gl.draw_into(Targets {
+            opaque: u8::MAX,
+            ..Targets::default()
+        });
         gl.ensure_blend_cache();
         assert!(gl.uniform());
         assert_eq!(gl.blends(), [BlendMode::Replace; 8]);
