@@ -71,6 +71,9 @@ impl Physical {
     pub(super) fn dual_src_blend(&self) -> bool {
         self.graphics() && self.transfers() && self.vk_fast()
     }
+    pub(super) fn counts_samples(&self) -> bool {
+        self.vk_fast() && crate::device::graphics::counts_samples(&self.render)
+    }
     fn transfers(&self) -> bool {
         self.render.api.header.supports(
             g31_abi::MAJOR,
@@ -235,6 +238,7 @@ fn base_features(physical: Option<&Physical>) -> vk::PhysicalDeviceFeatures {
     vk::PhysicalDeviceFeatures::default()
         .robust_buffer_access(physical.is_some())
         .dual_src_blend(physical.is_some_and(Physical::dual_src_blend))
+        .occlusion_query_precise(physical.is_some_and(Physical::counts_samples))
         .multi_draw_indirect(indirect)
         .draw_indirect_first_instance(indirect)
         .shader_int16(physical.is_some())
@@ -388,6 +392,7 @@ unsafe extern "system" fn properties(
                 l.max_per_stage_descriptor_input_attachments = g31_abi::vk::MAX_INPUT_ATTACHMENTS;
                 l.max_descriptor_set_input_attachments = g31_abi::vk::MAX_INPUT_ATTACHMENTS;
             }
+            l.max_texel_buffer_elements = crate::device::texels::MAX_TEXELS;
             l.max_per_stage_descriptor_samplers = 16;
             l.max_per_stage_descriptor_sampled_images = 16;
             l.max_descriptor_set_samplers = 16;
@@ -444,7 +449,7 @@ fn raster_limits(l: &mut vk::PhysicalDeviceLimits) {
     l.line_width_range = [1.; 2];
     l.discrete_queue_priorities = 2;
     // A cache line.
-    l.min_texel_buffer_offset_alignment = 64;
+    l.min_texel_buffer_offset_alignment = crate::device::texels::ALIGNMENT;
     l.optimal_buffer_copy_offset_alignment = 64;
     l.optimal_buffer_copy_row_pitch_alignment = 64;
 }

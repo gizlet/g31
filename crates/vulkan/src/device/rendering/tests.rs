@@ -5,6 +5,7 @@ mod clear;
 mod depth_only;
 mod imageless;
 mod msaa;
+mod queries;
 mod subpass;
 
 const SIZE: vk::Extent2D = vk::Extent2D {
@@ -125,10 +126,12 @@ impl App {
         Self::with_api(format, api)
     }
     fn with_api(format: F, api: ash::Device) -> Self {
+        Self::with_memory(format, api, memory::fixture(4096))
+    }
+    fn with_memory(format: F, api: ash::Device, memory: vk::DeviceMemory) -> Self {
         // SAFETY: all input arrays are valid for the corresponding API call.
         unsafe {
             let image = api.create_image(&image(format), None).unwrap();
-            let memory = memory::fixture(4096);
             api.bind_image_memory(image, memory, 64).unwrap();
             let view = api.create_image_view(&view(image, format), None).unwrap();
             let pass = create_pass(&api, attachment(format), L::COLOR_ATTACHMENT_OPTIMAL).unwrap();

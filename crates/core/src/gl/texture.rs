@@ -2548,7 +2548,7 @@ impl Units {
             SamplerKind::Tex2DArray | SamplerKind::Tex2DArrayShadow => self.array_unit(i),
             SamplerKind::Tex3D => self.volume_unit(i),
             SamplerKind::Tex2DMS => self.samples_unit(i),
-            SamplerKind::Cube | SamplerKind::CubeShadow => return None,
+            SamplerKind::Cube | SamplerKind::CubeShadow | SamplerKind::Buffer => return None,
         };
         let slot = Arc::as_ptr(slot) as usize;
         Some((slot, combined_mut_epoch(slot)))

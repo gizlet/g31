@@ -33,7 +33,7 @@ impl Slot {
     pub fn separate_tex(self) -> bool {
         matches!(
             self.ty,
-            Ty::SAMPLED_IMAGE | Ty::SAMPLER | Ty::INPUT_ATTACHMENT
+            Ty::SAMPLED_IMAGE | Ty::SAMPLER | Ty::INPUT_ATTACHMENT | Ty::UNIFORM_TEXEL_BUFFER
         )
     }
     pub fn range(self) -> std::ops::Range<usize> {
@@ -301,7 +301,7 @@ pub(super) unsafe fn parse_layout(
                 Ty::STORAGE_BUFFER | Ty::STORAGE_BUFFER_DYNAMIC => d.update_after_bind,
                 Ty::COMBINED_IMAGE_SAMPLER if d.sampled => d.sampled_update,
                 Ty::STORAGE_IMAGE if d.vector_ops().is_some() => false,
-                Ty::SAMPLED_IMAGE | Ty::SAMPLER if d.vk_fast => false,
+                Ty::SAMPLED_IMAGE | Ty::SAMPLER | Ty::UNIFORM_TEXEL_BUFFER if d.vk_fast => false,
                 Ty::INPUT_ATTACHMENT if d.input_attachments && s.stages == Stage::FRAGMENT => false,
                 Ty::UNIFORM_BUFFER | Ty::UNIFORM_BUFFER_DYNAMIC => d.uniform_update,
                 Ty::INLINE_UNIFORM_BLOCK if d.inline => d.inline_update,
@@ -329,7 +329,8 @@ pub(super) unsafe fn parse_layout(
                     return Err(UNSUPPORTED);
                 }
             } else if s.ty == Ty::COMBINED_IMAGE_SAMPLER {
-                if s.count != 1 || !s.stages.contains(Stage::FRAGMENT) || storage_buffers != 0 {
+                let draws = Stage::VERTEX | Stage::FRAGMENT;
+                if s.count != 1 || !s.stages.intersects(draws) || storage_buffers != 0 {
                     return Err(UNSUPPORTED);
                 }
                 combined_samplers += 1;

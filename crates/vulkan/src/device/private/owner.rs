@@ -104,6 +104,7 @@ macro_rules! child {
 }
 child!(DeviceMemory, v, v.device);
 child!(Buffer, v, v.device);
+child!(BufferView, v, v.device);
 child!(Image, v, v.device);
 child!(ImageView, v, v.device);
 child!(Sampler, v, v.device);

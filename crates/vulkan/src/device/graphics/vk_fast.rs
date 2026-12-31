@@ -2,7 +2,8 @@
 //! Compiled programs, render-pass batching, texture caching, and async `fs_waits`
 //! chaining all execute inside `g31-core` / `g31-linux`.
 use super::*;
-use g31_abi::{GraphicsVk, GraphicsVkMark, Handle as Token, vk as abi};
+use crate::device::query::samples::{Active, Begun, Samples, Step, Uses};
+use g31_abi::{GraphicsVk, GraphicsVkCount, GraphicsVkMark, Handle as Token, vk as abi};
 use g31_execution::Waker;
 use std::{
     borrow::Cow,
@@ -66,14 +67,56 @@ impl Session {
         Ok(None)
     }
 
+    /// A new counter of samples.
+    pub(crate) fn counter(&self) -> std::result::Result<Counter, Error> {
+        // SAFETY: the core keeps its immutable table for process life, and
+        // the session is live.
+        let (ops, raw) = unsafe {
+            let ops = self.render.api.graphics_vk_count();
+            let ops = ops.ok_or(Error::InvalidSync)?;
+            (ops, (ops.create_vk_counter)(self.raw))
+        };
+        if raw.is_null() {
+            return Err(Error::OutOfMemory);
+        }
+        Ok(Counter {
+            _render: self.render.clone(),
+            ops,
+            raw,
+        })
+    }
+
+    /// `counters` has one entry for each draw if some of them count samples.
     fn submit_pass(
         &self,
         desc: &abi::PassDesc,
         coverage: Option<&[abi::Coverage4]>,
         resolve: Option<&image::Binding>,
         depth_clears: &[abi::DepthClear],
+        counters: &[Token],
     ) -> std::result::Result<bool, Error> {
-        let rc = if !depth_clears.is_empty() {
+        let draws = desc.draw_count as usize;
+        let rc = if !counters.is_empty() {
+            if counters.len() != draws
+                || coverage.is_some_and(|samples| samples.len() != draws)
+                || resolve.is_some()
+            {
+                return Err(Error::InvalidRange);
+            }
+            // SAFETY: the callback only borrows the descriptors and arrays,
+            // whose lengths are the ones that it expects.
+            unsafe {
+                let ops = self.render.api.graphics_vk_count();
+                (ops.ok_or(Error::DeviceLost)?.submit_vk_counted_pass)(
+                    self.raw,
+                    desc,
+                    coverage.map_or(ptr::null(), <[_]>::as_ptr),
+                    depth_clears.as_ptr(),
+                    depth_clears.len() as u32,
+                    counters.as_ptr(),
+                )
+            }
+        } else if !depth_clears.is_empty() {
             if coverage.is_some() || resolve.is_some() || depth_clears.len() > abi::MAX_DEPTH_CLEARS
             {
                 return Err(Error::InvalidRange);
@@ -168,6 +211,36 @@ impl Drop for Session {
     fn drop(&mut self) {
         // SAFETY: sole owner, destroyed before `self.render` drops.
         unsafe { (self.ops.destroy_vk_session)(self.raw) };
+    }
+}
+
+/// Counts the samples of the draws that name it.
+pub(crate) struct Counter {
+    _render: Arc<Render>,
+    ops: &'static GraphicsVkCount,
+    raw: Token,
+}
+
+// SAFETY: the core synchronizes a counter, and allows any thread.
+unsafe impl Send for Counter {}
+unsafe impl Sync for Counter {}
+
+impl Samples for Counter {
+    fn read(&self) -> std::result::Result<Option<u64>, Error> {
+        let mut samples = 0;
+        // SAFETY: the counter is live, and there is room for the number.
+        match unsafe { (self.ops.read_vk_counter)(self.raw, &mut samples) } {
+            0 => Ok(None),
+            1 => Ok(Some(samples)),
+            _ => Err(Error::DeviceLost),
+        }
+    }
+}
+
+impl Drop for Counter {
+    fn drop(&mut self) {
+        // SAFETY: the only reference.
+        unsafe { (self.ops.destroy_vk_counter)(self.raw) };
     }
 }
 
@@ -645,9 +718,13 @@ pub(super) unsafe fn try_compile(
                 {
                     return Err(INVALID);
                 }
-            } else if descriptor.is_some_and(|(ty, ..)| ty == vk::DescriptorType::INPUT_ATTACHMENT)
-            {
-                return Err(INVALID);
+            } else if let Some((ty, ..)) = descriptor {
+                let texels = ty == vk::DescriptorType::UNIFORM_TEXEL_BUFFER;
+                if ty == vk::DescriptorType::INPUT_ATTACHMENT
+                    || texels != (binding.kind == abi::KIND_TEXEL_BUFFER)
+                {
+                    return Err(INVALID);
+                }
             }
         }
         Ok(pipeline::Pipeline::VkGraphics(Arc::new(VkPipeline {
@@ -718,6 +795,7 @@ pub(super) struct RecordedDraw {
     stencil: abi::StencilDesc,
     stencil_back: abi::StencilDesc,
     arguments: Arguments<Weak<memory::Backing>>,
+    query: Option<Arc<Begun>>,
 }
 
 pub(super) enum RecordedItem {
@@ -736,6 +814,7 @@ pub(in crate::device) struct ScopeData {
     depth: Option<DepthTarget>,
     depth_clears: Vec<abi::DepthClear>,
     draws: Vec<RecordedItem>,
+    queries: Vec<Arc<Begun>>,
     pub required: bool,
     pub used: bool,
 }
@@ -759,9 +838,16 @@ impl ScopeData {
             depth,
             depth_clears: Vec::new(),
             draws: Vec::new(),
+            queries: Vec::new(),
             required,
             used: false,
         }
+    }
+
+    /// The result of the query is there once this pass is done.
+    pub(in crate::device) fn end_query(&mut self, query: Arc<Begun>) {
+        self.used = true;
+        self.queries.push(query);
     }
 
     /// A native load op covers the whole framebuffer. A partial pass must
@@ -911,6 +997,7 @@ impl ScopeData {
             depth: self.depth,
             depth_clears: self.depth_clears,
             draws: self.draws,
+            queries: self.queries,
         }
     }
 }
@@ -1038,6 +1125,10 @@ pub(super) fn record_draw(
         stencil,
         stencil_back,
         arguments,
+        query: state
+            .query
+            .as_ref()
+            .map(|Active { begun, .. }| begun.clone()),
     });
     Ok(())
 }
@@ -1051,6 +1142,8 @@ pub(crate) struct RecordedPass {
     depth: Option<DepthTarget>,
     depth_clears: Vec<abi::DepthClear>,
     draws: Vec<RecordedItem>,
+    /// Those that end in this pass.
+    queries: Vec<Arc<Begun>>,
 }
 
 struct ResolvedUbo {
@@ -1061,11 +1154,23 @@ struct ResolvedUbo {
     range: u64,
 }
 
-struct ResolvedTex {
-    image: Arc<image::Binding>,
-    view: Arc<rendering::View>,
-    layout: vk::ImageLayout,
-    sampler: Option<sampling::Settings>,
+enum ResolvedTex {
+    Image {
+        image: Arc<image::Binding>,
+        view: Arc<rendering::View>,
+        layout: vk::ImageLayout,
+        sampler: Option<sampling::Settings>,
+    },
+    Buffer(texels::Resolved),
+}
+
+impl ResolvedTex {
+    fn memory(&self) -> &Arc<memory::Allocation> {
+        match self {
+            Self::Image { image, .. } => &image.backing.memory,
+            Self::Buffer(texels) => &texels.memory,
+        }
+    }
 }
 
 /// Inline-first small list storing up to `N` non-`Copy` values without heap
@@ -1212,6 +1317,7 @@ struct ResolvedDraw {
     stencil: abi::StencilDesc,
     stencil_back: abi::StencilDesc,
     arguments: Arguments<Arc<memory::Allocation>>,
+    counter: Option<Arc<Counter>>,
 }
 
 enum ResolvedItem {
@@ -1228,6 +1334,7 @@ pub(crate) struct ResolvedPass {
     depth: Option<(Arc<image::Binding>, u32, u32, f32, u8)>,
     depth_clears: Vec<abi::DepthClear>,
     draws: Vec<ResolvedItem>,
+    queries: Vec<Step>,
 }
 
 impl RecordedPass {
@@ -1267,7 +1374,11 @@ impl RecordedPass {
         Ok(accesses)
     }
 
-    pub(crate) fn resolve(&self) -> std::result::Result<ResolvedPass, Error> {
+    /// What a submission needs. Without `uses` the draws count nothing.
+    pub(crate) fn resolve(
+        &self,
+        mut uses: Option<&mut Uses>,
+    ) -> std::result::Result<ResolvedPass, Error> {
         let mut colors = SmallList::with_capacity(self.colors.len());
         for c in &self.colors {
             colors.push((c.target.resolve()?, c.load_op, c.clear_rgba));
@@ -1378,9 +1489,14 @@ impl RecordedPass {
             let mut textures = SmallList::with_capacity(pinfo.sampler_count as usize);
             let mut last_smp: Option<(u32, u32, super::super::sampling::Settings)> = None;
             for s in &pinfo.samplers[..pinfo.sampler_count as usize] {
-                let (view, layout) = locked[s.img_set as usize]
-                    .as_ref()
-                    .unwrap()
+                let set = locked[s.img_set as usize].as_ref().unwrap();
+                if s.kind == abi::KIND_TEXEL_BUFFER {
+                    let texels = set.texels(s.img_binding, p.device);
+                    let texels = texels.map_err(|_| Error::StaleObject)?;
+                    textures.push(ResolvedTex::Buffer(texels));
+                    continue;
+                }
+                let (view, layout) = set
                     .image_view(s.img_binding)
                     .map_err(|_| Error::StaleObject)?;
                 let image = if s.kind == abi::KIND_INPUT_ATTACHMENT {
@@ -1432,7 +1548,7 @@ impl RecordedPass {
                 {
                     return Err(Error::InvalidRange);
                 }
-                textures.push(ResolvedTex {
+                textures.push(ResolvedTex::Image {
                     image,
                     view,
                     layout,
@@ -1477,7 +1593,19 @@ impl RecordedPass {
                 stencil: d.stencil,
                 stencil_back: d.stencil_back,
                 arguments: d.arguments.resolve()?,
+                counter: match (&d.query, uses.as_deref_mut()) {
+                    (Some(query), Some(uses)) => Some(uses.counter(query)?),
+                    _ => None,
+                },
             })));
+        }
+        let mut queries = Vec::new();
+        for query in &self.queries {
+            match uses.as_deref_mut() {
+                Some(uses) => queries.push(uses.end(query)?),
+                None if query.live() => (),
+                None => return Err(Error::StaleObject),
+            }
         }
         Ok(ResolvedPass {
             waits: self.slot.waits(read_mask),
@@ -1488,6 +1616,7 @@ impl RecordedPass {
             depth,
             depth_clears: self.depth_clears.clone(),
             draws,
+            queries,
         })
     }
 }
@@ -1516,6 +1645,19 @@ impl ResolvedPass {
             }
         }
         Ok(plan)
+    }
+
+    /// The counter of each draw, or nothing at all if none has one.
+    fn counters(&self, plan: &[(u32, Numbers)]) -> Vec<Token> {
+        let counter = |item: u32| match &self.draws[item as usize] {
+            ResolvedItem::Draw(d) => d.counter.as_ref(),
+            ResolvedItem::Clear(_) => None,
+        };
+        if plan.iter().all(|&(item, _)| counter(item).is_none()) {
+            return Vec::new();
+        }
+        let raw = |&(item, _): &(u32, Numbers)| counter(item).map_or(ptr::null_mut(), |c| c.raw);
+        plan.iter().map(raw).collect()
     }
 
     /// The clears refer to the recorded items. An indirect one can stand for
@@ -1564,12 +1706,14 @@ impl ResolvedPass {
                 ResolvedItem::Clear(_) => None,
             };
             slice.into_iter().flat_map(|textures| {
-                textures.iter().map(|t| {
-                    (
-                        &t.image,
-                        t.view.first..t.view.first + t.view.count,
-                        t.layout,
-                    )
+                textures.iter().filter_map(|t| match t {
+                    ResolvedTex::Image {
+                        image,
+                        view,
+                        layout,
+                        ..
+                    } => Some((image, view.first..view.first + view.count, *layout)),
+                    ResolvedTex::Buffer(_) => None,
                 })
             })
         })
@@ -1588,7 +1732,7 @@ impl ResolvedPass {
                 ResolvedItem::Draw(d) => {
                     d.ubos.iter().all(|u| ok(&u.memory))
                         && d.arguments.memories().all(ok)
-                        && d.textures.iter().all(|t| ok(&t.image.backing.memory))
+                        && d.textures.iter().all(|t| ok(t.memory()))
                         && d.vbs.iter().all(|(_, m, ..)| ok(m))
                         && d.index.as_ref().is_none_or(|(m, ..)| ok(m))
                 }
@@ -1609,7 +1753,7 @@ impl ResolvedPass {
         if self.draws.is_empty()
             || self.draws.iter().any(|item| match item {
                 // The core has to know that there is something to resolve.
-                ResolvedItem::Draw(d) => d.arguments.is_indirect(),
+                ResolvedItem::Draw(d) => d.arguments.is_indirect() || d.counter.is_some(),
                 ResolvedItem::Clear(_) => true,
             })
             || next.region.is_some()
@@ -1624,7 +1768,7 @@ impl ResolvedPass {
             || self.draws.iter().any(|item| match item {
                 ResolvedItem::Clear(_) => false,
                 ResolvedItem::Draw(d) => {
-                    d.textures.iter().any(|t| aliases(&t.image.backing.memory))
+                    d.textures.iter().any(|t| aliases(t.memory()))
                         || d.ubos.iter().any(|u| aliases(&u.memory))
                         || d.vbs.iter().any(|(_, m, ..)| aliases(m))
                         || d.index.as_ref().is_some_and(|(m, ..)| aliases(m))
@@ -1649,9 +1793,13 @@ impl ResolvedPass {
         }
         let plan = self.plan()?;
         let clears = self.place_clears(plan.as_slice());
+        let counters = self.counters(plan.as_slice());
         let resolved = self.with_plan(plan.as_slice(), submit_id, |desc, coverage| {
-            session.submit_pass(desc, coverage, dst, &clears)
+            session.submit_pass(desc, coverage, dst, &clears, &counters)
         })?;
+        for query in &self.queries {
+            query.run()?;
+        }
         if self.waits.1 {
             session.wait()?;
         }
@@ -1776,27 +1924,35 @@ impl ResolvedPass {
             let u1 = all_ubos.len();
             let t0 = all_texs.len();
             for t in d.textures.iter() {
+                let (image, view, sampler) = match t {
+                    ResolvedTex::Image {
+                        image,
+                        view,
+                        sampler,
+                        ..
+                    } => (image, view, sampler),
+                    ResolvedTex::Buffer(texels) => {
+                        all_texs.push(texels.describe());
+                        continue;
+                    }
+                };
                 let mut mip_offsets = [0u64; abi::MAX_MIPS];
                 let mut mip_pitches = [0u32; abi::MAX_MIPS];
-                let cnt = (t.view.count as usize).min(abi::MAX_MIPS);
-                let base_lvl = t
-                    .image
-                    .level(t.view.first)
-                    .map_err(|_| Error::InvalidRange)?;
+                let cnt = (view.count as usize).min(abi::MAX_MIPS);
+                let base_lvl = image.level(view.first).map_err(|_| Error::InvalidRange)?;
                 let base_size = base_lvl.size;
                 if cnt > 0 {
-                    mip_offsets[0] = t.image.backing.offset + base_lvl.offset;
+                    mip_offsets[0] = image.backing.offset + base_lvl.offset;
                     mip_pitches[0] = base_lvl.stride as u32;
                 }
                 for i in 1..cnt {
-                    let lvl = t
-                        .image
-                        .level(t.view.first + i as u32)
+                    let lvl = image
+                        .level(view.first + i as u32)
                         .map_err(|_| Error::InvalidRange)?;
-                    mip_offsets[i] = t.image.backing.offset + lvl.offset;
+                    mip_offsets[i] = image.backing.offset + lvl.offset;
                     mip_pitches[i] = lvl.stride as u32;
                 }
-                let (has_sampler, sampler) = match t.sampler {
+                let (has_sampler, sampler) = match sampler {
                     Some(s) => (
                         1u32,
                         abi::SamplerDesc {
@@ -1805,7 +1961,7 @@ impl ResolvedPass {
                             mipmap_mode: s.mip.as_raw() as u32,
                             address_u: u32::from(s.wrap[0]),
                             address_v: s.wrap[1],
-                            address_w: if t.image.volume_depth.is_some() {
+                            address_w: if image.volume_depth.is_some() {
                                 s.wrap[2]
                             } else {
                                 0
@@ -1821,21 +1977,21 @@ impl ResolvedPass {
                     None => (0u32, abi::SamplerDesc::default()),
                 };
                 all_texs.push(abi::BoundTexture {
-                    bo: t.image.backing.memory.bo,
+                    bo: image.backing.memory.bo,
                     base_offset: mip_offsets[0],
-                    image_uid: t.image.uid,
-                    image_gen: t.image.generation.load(Ordering::Acquire),
+                    image_uid: image.uid,
+                    image_gen: image.generation.load(Ordering::Acquire),
                     width: base_size[0],
                     height: base_size[1],
                     mip_count: cnt as u32,
-                    base_layer: t.view.base_layer,
-                    layer_count: t.image.volume_depth.unwrap_or(t.view.layer_count),
-                    format: t.image.format.as_raw() as u32,
-                    view_type: t.view.view_type.as_raw() as u32,
-                    is_render_target: u32::from(t.image.sample_in_place()),
-                    swizzle: t.view.swizzle,
+                    base_layer: view.base_layer,
+                    layer_count: image.volume_depth.unwrap_or(view.layer_count),
+                    format: image.format.as_raw() as u32,
+                    view_type: view.view_type.as_raw() as u32,
+                    is_render_target: u32::from(image.sample_in_place()),
+                    swizzle: view.swizzle,
                     has_sampler,
-                    layer_stride: t.image.layer_stride,
+                    layer_stride: image.layer_stride,
                     mip_offsets,
                     mip_pitches,
                     sampler,
@@ -2017,6 +2173,144 @@ impl ResolvedPass {
                 .collect::<Vec<_>>()
         });
         submit(&pass_desc, coverage.as_deref())
+    }
+}
+
+/// What a clear outside of a pass writes.
+#[derive(Clone, Copy)]
+pub(in crate::device) enum ClearTo {
+    /// The format to draw in, and the channels in the order of their names.
+    Color(vk::Format, [u8; 4]),
+    /// None leaves a part of the texels as it is.
+    Depth {
+        depth: Option<f32>,
+        stencil: Option<u8>,
+    },
+}
+
+/// A clear of a level of a layer.
+pub(crate) struct Clear<I> {
+    image: I,
+    size: [u32; 2],
+    offset: u64,
+    stride: u32,
+    to: ClearTo,
+}
+pub(crate) type RecordedClear = Clear<Weak<image::Binding>>;
+pub(crate) type ResolvedClear = Clear<Arc<image::Binding>>;
+
+impl RecordedClear {
+    pub(in crate::device) fn new(
+        image: &Arc<image::Binding>,
+        level: image::Level,
+        layer: u32,
+        to: ClearTo,
+    ) -> Self {
+        Self {
+            image: Arc::downgrade(image),
+            size: level.size,
+            offset: image.backing.offset + level.offset + u64::from(layer) * image.layer_stride,
+            stride: level.stride as u32,
+            to,
+        }
+    }
+
+    pub(crate) fn resolve(&self) -> std::result::Result<ResolvedClear, Error> {
+        let image = self.image.upgrade().filter(|i| i.live());
+        Ok(Clear {
+            image: image.ok_or(Error::StaleObject)?,
+            size: self.size,
+            offset: self.offset,
+            stride: self.stride,
+            to: self.to,
+        })
+    }
+}
+
+impl ResolvedClear {
+    pub(crate) fn access(&self) -> Access {
+        let id = Arc::as_ptr(&self.image.backing.memory) as u64;
+        let (stage, mode) = match self.to {
+            ClearTo::Color(..) => (Stage::ColorOutput, Mode::Write),
+            ClearTo::Depth { .. } => (Stage::DepthStencil, Mode::ReadWrite),
+        };
+        let bytes = u64::from(self.stride) * u64::from(self.size[1]);
+        Access {
+            allocation: id,
+            reservation: id,
+            bytes: self.offset..self.offset + bytes,
+            image: None,
+            stage,
+            mode,
+            owner: Some(0),
+        }
+    }
+
+    pub(crate) fn belongs_to(&self, render: &Arc<Render>) -> bool {
+        let owner = self.image.backing.memory.render.as_ref();
+        owner.is_some_and(|r| Arc::ptr_eq(r, render))
+    }
+
+    /// Hand the pass to `submit`, which has it only for the call.
+    fn with_pass<T>(&self, submit: impl FnOnce(&abi::PassDesc) -> T) -> T {
+        let bo = self.image.backing.memory.bo;
+        let mut colors = None;
+        let mut depth = None;
+        match self.to {
+            ClearTo::Color(format, clear_rgba) => {
+                colors = Some(abi::ColorAttachment {
+                    bo,
+                    offset: self.offset,
+                    width: self.size[0],
+                    height: self.size[1],
+                    stride: self.stride,
+                    format: format.as_raw() as u32,
+                    load_op: abi::LOAD_OP_CLEAR,
+                    clear_rgba,
+                    image_uid: self.image.uid,
+                });
+            }
+            ClearTo::Depth { depth: z, stencil } => {
+                let op = |clears: bool| match clears {
+                    true => abi::LOAD_OP_CLEAR,
+                    false => abi::LOAD_OP_LOAD,
+                };
+                let packed = self.image.format == vk::Format::D24_UNORM_S8_UINT;
+                depth = Some(abi::DepthAttachment {
+                    bo,
+                    offset: self.offset,
+                    stride: self.stride,
+                    load_op: op(z.is_some()),
+                    stencil_load_op: match packed {
+                        true => op(stencil.is_some()),
+                        false => abi::LOAD_OP_DONT_CARE,
+                    },
+                    clear_depth: z.unwrap_or(1.0),
+                    clear_stencil: stencil.unwrap_or(0),
+                    format: match packed {
+                        true => abi::DEPTH_D24S8,
+                        false => abi::DEPTH_D16,
+                    },
+                    reserved: [0; 2],
+                });
+            }
+        }
+        submit(&abi::PassDesc {
+            submit_id: 0,
+            width: self.size[0],
+            height: self.size[1],
+            color_count: u32::from(colors.is_some()),
+            draw_count: 0,
+            colors: colors.as_ref().map_or(ptr::null(), ptr::from_ref),
+            depth: depth.as_ref().map_or(ptr::null(), ptr::from_ref),
+            draws: ptr::null(),
+        })
+    }
+
+    pub(crate) fn execute(&self, session: &Session) -> std::result::Result<(), Error> {
+        self.with_pass(|desc| session.submit_pass(desc, None, None, &[], &[]))?;
+        self.image.blit_submitted();
+        Ok(())
     }
 }
 

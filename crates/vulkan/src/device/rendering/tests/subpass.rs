@@ -93,7 +93,7 @@ fn fragment(slot: u32, sample: bool, x: u32) -> Vec<u32> {
     words
 }
 
-fn pipeline(
+pub(super) fn pipeline(
     d: &ash::Device,
     pass: vk::RenderPass,
     subpass: u32,

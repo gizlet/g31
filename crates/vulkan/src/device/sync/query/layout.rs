@@ -1,8 +1,9 @@
-//! Timestamp rows shared by vkGetQueryPoolResults and vkCmdCopyQueryPoolResults.
+//! Rows of results, for vkGetQueryPoolResults and vkCmdCopyQueryPoolResults.
 //! The pool owns synchronization and masks raw ticks to timestampValidBits.
 //! This layout only describes the bytes to write after resolving a slot.
 use crate::device::{INVALID, Result};
 use ash::vk::{self, QueryResultFlags as Flags};
+use g31_execution::Error;
 use std::{ffi::c_void, ptr};
 
 #[cfg(test)]
@@ -16,6 +17,9 @@ pub(crate) struct Layout {
     width: usize,
     availability: bool,
     wait: bool,
+    /// Write a number for queries without a result as well. Zero is right: it
+    /// lies between that and the final result.
+    partial: bool,
 }
 
 /// A single contiguous write relative to pData or dstOffset. When an
@@ -37,7 +41,16 @@ impl Layout {
     pub(crate) fn new(count: u32, stride: u64, flags: Flags) -> Result<Self> {
         // PARTIAL is invalid for timestamps. Status is specific to other
         // query types. Reject unknown bits before looking at any output.
-        if !(Flags::TYPE_64 | Flags::WITH_AVAILABILITY | Flags::WAIT).contains(flags) {
+        if flags.contains(Flags::PARTIAL) {
+            return Err(INVALID);
+        }
+        Self::with_partial(count, stride, flags)
+    }
+
+    /// The same for queries that can have a part of their result.
+    pub(crate) fn with_partial(count: u32, stride: u64, flags: Flags) -> Result<Self> {
+        let known = Flags::TYPE_64 | Flags::WITH_AVAILABILITY | Flags::WAIT | Flags::PARTIAL;
+        if !known.contains(flags) {
             return Err(INVALID);
         }
         let width = if flags.contains(Flags::TYPE_64) { 8 } else { 4 };
@@ -61,6 +74,7 @@ impl Layout {
             width: width as usize,
             availability,
             wait: flags.contains(Flags::WAIT),
+            partial: flags.contains(Flags::PARTIAL),
         })
     }
 
@@ -107,7 +121,8 @@ impl Layout {
             data: [0; 16],
             len: self.width,
         };
-        if let Some(tick) = value {
+        let available = value.is_some();
+        if let Some(tick) = value.or(self.partial.then_some(0)) {
             // For a 32-bit request, use the low bits of the same raw tick.
             if self.width == 8 {
                 row.data[..8].copy_from_slice(&tick.to_ne_bytes());
@@ -117,9 +132,9 @@ impl Layout {
             if self.availability {
                 row.len += self.width;
                 if self.width == 8 {
-                    row.data[8..].copy_from_slice(&1u64.to_ne_bytes());
+                    row.data[8..].copy_from_slice(&u64::from(available).to_ne_bytes());
                 } else {
-                    row.data[4..8].copy_from_slice(&1u32.to_ne_bytes());
+                    row.data[4..8].copy_from_slice(&u32::from(available).to_ne_bytes());
                 }
             }
         } else if self.availability {
@@ -129,6 +144,34 @@ impl Layout {
             return Ok(None);
         }
         Ok(Some(row))
+    }
+
+    /// Hand all rows to `put`, as few pieces without gaps.
+    pub(crate) fn write(
+        self,
+        values: &[Option<u64>],
+        mut put: impl FnMut(u64, &[u8]) -> std::result::Result<(), Error>,
+    ) -> std::result::Result<(), Error> {
+        let mut start = 0;
+        let mut piece: Vec<u8> = Vec::new();
+        for (index, &value) in values.iter().enumerate() {
+            let row = self.row(index as u32, value);
+            let Some(row) = row.map_err(|_| Error::InvalidRange)? else {
+                continue;
+            };
+            if row.offset != start + piece.len() as u64 {
+                if !piece.is_empty() {
+                    put(start, &piece)?;
+                }
+                piece.clear();
+                start = row.offset;
+            }
+            piece.extend_from_slice(row.bytes());
+        }
+        if !piece.is_empty() {
+            put(start, &piece)?;
+        }
+        Ok(())
     }
 
     /// The caller resolves WAIT before passing a snapshot here. Non-waiting

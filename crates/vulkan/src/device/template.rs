@@ -16,6 +16,35 @@ impl Object for Template {
     type Data = Plan;
 }
 
+/// Descriptors that one entry can have, apart from bytes.
+const MOST: usize = 16;
+
+/// What the data of the application consist of.
+enum Source {
+    Bytes,
+    Buffers,
+    Images,
+    Views,
+}
+impl Source {
+    fn of(ty: Ty) -> Option<Self> {
+        Some(match ty {
+            Ty::INLINE_UNIFORM_BLOCK => Self::Bytes,
+            Ty::STORAGE_BUFFER
+            | Ty::STORAGE_BUFFER_DYNAMIC
+            | Ty::UNIFORM_BUFFER
+            | Ty::UNIFORM_BUFFER_DYNAMIC => Self::Buffers,
+            Ty::COMBINED_IMAGE_SAMPLER
+            | Ty::SAMPLED_IMAGE
+            | Ty::SAMPLER
+            | Ty::INPUT_ATTACHMENT
+            | Ty::STORAGE_IMAGE => Self::Images,
+            Ty::UNIFORM_TEXEL_BUFFER => Self::Views,
+            _ => return None,
+        })
+    }
+}
+
 fn check(layout: &binding::Layout, e: &Entry) -> Result {
     if !layout.accepts(
         e.dst_binding,
@@ -26,18 +55,13 @@ fn check(layout: &binding::Layout, e: &Entry) -> Result {
         return Err(INVALID);
     }
     let n = e.descriptor_count as usize;
-    let (stride, size) = match e.descriptor_type {
-        Ty::INLINE_UNIFORM_BLOCK => (0, n),
-        Ty::COMBINED_IMAGE_SAMPLER if n == 1 => (0, size_of::<vk::DescriptorImageInfo>()),
-        Ty::STORAGE_BUFFER
-        | Ty::STORAGE_BUFFER_DYNAMIC
-        | Ty::UNIFORM_BUFFER
-        | Ty::UNIFORM_BUFFER_DYNAMIC
-            if n <= 12 =>
-        {
-            (e.stride, size_of::<vk::DescriptorBufferInfo>())
-        }
-        _ => return Err(UNSUPPORTED),
+    let (stride, size) = match Source::of(e.descriptor_type) {
+        Some(Source::Bytes) => (0, n),
+        Some(_) if n > MOST => return Err(UNSUPPORTED),
+        Some(Source::Buffers) => (e.stride, size_of::<vk::DescriptorBufferInfo>()),
+        Some(Source::Images) => (e.stride, size_of::<vk::DescriptorImageInfo>()),
+        Some(Source::Views) => (e.stride, size_of::<vk::BufferView>()),
+        None => return Err(UNSUPPORTED),
     };
     (n - 1)
         .checked_mul(stride)
@@ -119,11 +143,16 @@ unsafe extern "system" fn apply(
                 .dst_binding(e.dst_binding)
                 .dst_array_element(e.dst_array_element)
                 .descriptor_type(e.descriptor_type);
-            let mut buffers = [vk::DescriptorBufferInfo::default(); 12];
-            let mut image = vk::DescriptorImageInfo::default();
+            let count = e.descriptor_count as usize;
+            let mut buffers = [vk::DescriptorBufferInfo::default(); MOST];
+            let mut images = [vk::DescriptorImageInfo::default(); MOST];
+            let mut views = [vk::BufferView::null(); MOST];
             let mut inline = vk::WriteDescriptorSetInlineUniformBlock::default();
-            let update = match e.descriptor_type {
-                Ty::INLINE_UNIFORM_BLOCK => {
+            let Some(source) = Source::of(e.descriptor_type) else {
+                continue;
+            };
+            let update = match source {
+                Source::Bytes => {
                     // Inline descriptors always consume contiguous bytes.
                     inline.data_size = e.descriptor_count;
                     inline.p_data = src.cast();
@@ -131,25 +160,37 @@ unsafe extern "system" fn apply(
                         .descriptor_count(e.descriptor_count)
                         .push_next(&mut inline)
                 }
-                Ty::COMBINED_IMAGE_SAMPLER => {
-                    let p = src.cast::<vk::DescriptorImageInfo>();
-                    // An immutable sampler permits an uninitialized input field.
-                    if !plan.layout.immutable_sampler() {
-                        image.sampler = ptr::addr_of!((*p).sampler).read_unaligned();
+                Source::Images => {
+                    // Only the fields that such a descriptor has need to be
+                    // initialized. An immutable sampler takes its place.
+                    let ty = e.descriptor_type;
+                    let sampler = ty == Ty::SAMPLER
+                        || ty == Ty::COMBINED_IMAGE_SAMPLER && !plan.layout.immutable_sampler();
+                    for (i, image) in images[..count].iter_mut().enumerate() {
+                        let p = src.add(i * e.stride).cast::<vk::DescriptorImageInfo>();
+                        if sampler {
+                            image.sampler = ptr::addr_of!((*p).sampler).read_unaligned();
+                        }
+                        if ty != Ty::SAMPLER {
+                            image.image_view = ptr::addr_of!((*p).image_view).read_unaligned();
+                            image.image_layout = ptr::addr_of!((*p).image_layout).read_unaligned();
+                        }
                     }
-                    image.image_view = ptr::addr_of!((*p).image_view).read_unaligned();
-                    image.image_layout = ptr::addr_of!((*p).image_layout).read_unaligned();
-                    write.image_info(std::slice::from_ref(&image))
+                    write.image_info(&images[..count])
                 }
-                _ => {
-                    let dst = &mut buffers[..e.descriptor_count as usize];
-                    for (i, slot) in dst.iter_mut().enumerate() {
-                        *slot = src
-                            .add(i * e.stride)
-                            .cast::<vk::DescriptorBufferInfo>()
-                            .read_unaligned();
+                Source::Buffers => {
+                    for (i, slot) in buffers[..count].iter_mut().enumerate() {
+                        let p = src.add(i * e.stride).cast::<vk::DescriptorBufferInfo>();
+                        *slot = p.read_unaligned();
                     }
-                    write.buffer_info(dst)
+                    write.buffer_info(&buffers[..count])
+                }
+                Source::Views => {
+                    for (i, view) in views[..count].iter_mut().enumerate() {
+                        let p = src.add(i * e.stride).cast::<vk::BufferView>();
+                        *view = p.read_unaligned();
+                    }
+                    write.texel_buffer_view(&views[..count])
                 }
             };
             binding::update(device, 1, &update, 0, ptr::null());

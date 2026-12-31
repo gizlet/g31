@@ -377,7 +377,10 @@ impl Units {
     fn stacked(&self, unit: i32, kind: SamplerKind) -> Option<(&Slot, u32)> {
         let unit = usize::try_from(unit).ok().filter(|&unit| unit < UNITS)?;
         Some(match kind {
-            SamplerKind::Tex2D | SamplerKind::Tex2DShadow | SamplerKind::Tex2DMS => return None,
+            SamplerKind::Tex2D
+            | SamplerKind::Tex2DShadow
+            | SamplerKind::Tex2DMS
+            | SamplerKind::Buffer => return None,
             SamplerKind::Cube | SamplerKind::CubeShadow => (self.cube_unit(unit), TEXTURE_CUBE_MAP),
             SamplerKind::Tex2DArray | SamplerKind::Tex2DArrayShadow => {
                 (self.array_unit(unit), TEXTURE_2D_ARRAY)
@@ -449,7 +452,7 @@ impl Units {
             ..Default::default()
         };
         let layers = match kind {
-            SamplerKind::Tex2D | SamplerKind::Tex2DShadow => {
+            SamplerKind::Tex2D | SamplerKind::Tex2DShadow | SamplerKind::Buffer => {
                 let mut inner = plain_sample(level, false);
                 inner.params = params;
                 return Ok(Sample::from_inner(inner));

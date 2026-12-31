@@ -711,6 +711,7 @@ pub enum AttrFormat {
     Rg8Unorm,
     Rgb8Unorm,
     Rgba8Unorm,
+    Bgra8Unorm,
     R8Snorm,
     Rg8Snorm,
     Rgb8Snorm,
@@ -759,6 +760,7 @@ impl AttrFormat {
     pub const fn encode(self) -> (usize, u32, u32, AttrClass) {
         const RGB1: u32 = 16;
         const RGBA: u32 = 0;
+        const BGRA: u32 = 4;
         match self {
             Self::R32F => (4, 167, RGB1, AttrClass::Float),
             Self::Rg32F => (8, 175, RGB1, AttrClass::Float),
@@ -772,6 +774,7 @@ impl AttrFormat {
             Self::Rg8Unorm => (2, 171, RGB1, AttrClass::Float),
             Self::Rgb8Unorm => (3, 179, RGB1, AttrClass::Float),
             Self::Rgba8Unorm => (4, 187, RGBA, AttrClass::Float),
+            Self::Bgra8Unorm => (4, 187, BGRA, AttrClass::Float),
             Self::R8Snorm => (1, 99, RGB1, AttrClass::Float),
             Self::Rg8Snorm => (2, 107, RGB1, AttrClass::Float),
             Self::Rgb8Snorm => (3, 115, RGB1, AttrClass::Float),
@@ -831,6 +834,7 @@ impl AttrFormat {
             | Self::Rg8Unorm
             | Self::Rgb8Unorm
             | Self::Rgba8Unorm
+            | Self::Bgra8Unorm
             | Self::R8Snorm
             | Self::Rg8Snorm
             | Self::Rgb8Snorm

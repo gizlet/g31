@@ -57,7 +57,10 @@ fn device_loss_during_readback_cannot_publish_or_start_a_later_marker() {
         }
     });
     let device = unsafe { d.handle().get().unwrap() };
-    let storage = unsafe { p.get().unwrap().on(&device.queue).unwrap().storage.clone() };
+    let pool = unsafe { p.get().unwrap().on(&device.queue).unwrap().clone() };
+    let super::super::Kind::Timestamps { storage, .. } = &pool.kind else {
+        panic!("another kind of pool");
+    };
     log.hold_read.store(true, SeqCst);
     c.submit(commands).unwrap();
     let start = Instant::now();

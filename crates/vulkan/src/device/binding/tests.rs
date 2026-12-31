@@ -14,6 +14,7 @@ mod ledger;
 mod profile;
 mod sampled;
 mod templates;
+mod texels;
 
 const BLOCK: Ty = Ty::INLINE_UNIFORM_BLOCK;
 const UBO: Ty = Ty::UNIFORM_BUFFER;
@@ -319,6 +320,12 @@ fn vk_fast_accepts_multi_combined_samplers_and_compute_storage_layouts() {
         )
         .unwrap();
     h.pipeline(&[drawengine]).unwrap();
+    // Textures of one stage each, as for terrain with a map of heights.
+    let texture = |slot, stage| bind(slot, Ty::COMBINED_IMAGE_SAMPLER, 1).stage_flags(stage);
+    let heights = [texture(0, Stage::VERTEX), texture(1, Stage::FRAGMENT)];
+    let heights = h.layout(&heights, &[]).unwrap();
+    h.pipeline(&[heights]).unwrap();
+    assert!(h.layout(&[texture(0, Stage::COMPUTE)], &[]).is_err());
     // PPSSPP compute manager layout: 2 storage buffers + 1 UBO (+ storage images when vector enabled).
     let compute = h
         .layout(

@@ -92,7 +92,7 @@ class Shader:
 
     def __init__(self, stage, local=(1, 1, 1)):
         self.stage, self.local = stage, local
-        self.count, self.memo = 0, {}
+        self.count, self.memo, self.capabilities = 0, {}, {1}
         self.decor, self.defs, self.code, self.io = [], [], [], []
         self.main, self.glsl = self.new(), self.new()
         self.void = self.define(("void",), 19)
@@ -123,6 +123,8 @@ class Shader:
         if ty == "float": return self.define(ty, 22, 32)
         if ty == "image2d": return self.define(ty, 25, self.type("float"), 1, 0, 0, 0, 1, 0)
         if ty == "sampler2d": return self.define(ty, 27, self.type("image2d"))
+        if ty[0] == "row": return self.define(ty, 25, self.type(ty[1]), 5, 0, 0, 0, 1, 0)  # texels in a buffer
+        if ty[0] == "rows": return self.define(ty, 27, self.type(("row", ty[1])))
         if ty[0] == "ptr": return self.define(ty, 32, ty[1], self.type(ty[2]))
         if ty[0] == "array": return self.define(ty, 28, self.type(ty[1]), self.const("uint", ty[2]))
         if ty[0] == "runtime": return self.define(ty, 29, self.type(ty[1]))
@@ -250,14 +252,32 @@ class Shader:
     def sample(self, var, uv):
         return self.op(87, ("float", 4), var.load(), uv)
 
+    def sample_level(self, var, uv, lod):
+        return self.op(88, ("float", 4), var.load(), uv, 2, self.wrap(lod, "float"))
+
     def fetch(self, var, xy, lod=0):
         image = self.op(100, "image2d", var.load())
         return self.op(95, ("float", 4), image, xy, 2, self.wrap(lod, "int"))
 
+    def row(self, kind, set, binding):
+        """A samplerBuffer, isamplerBuffer or usamplerBuffer."""
+        self.capabilities.add(46)
+        v = self.variable(("rows", kind), UNIFORM_CONSTANT)
+        self.decor += self.words(71, [v, 34, set]) + self.words(71, [v, 33, binding])
+        return v
+
+    def fetch_texel(self, var, i):
+        image = self.op(100, ("row", var.ty[1]), var.load())
+        return self.op(95, (var.ty[1], 4), image, i)
+
+    def texels(self, var):
+        self.capabilities.add(50)
+        return self.op(104, "int", self.op(100, ("row", var.ty[1]), var.load()))
+
     def finish(self):
         self.type(("float", 4))
         head = [0x07230203, 0x00010000, 0x0008000a, self.count + 1, 0]
-        out = self.words(17, [1])
+        out = [w for c in sorted(self.capabilities) for w in self.words(17, [c])]
         out += self.words(11, [self.glsl, *text("GLSL.std.450")])
         out += self.words(14, [0, 1])
         out += self.words(15, [self.MODEL[self.stage], self.main, *text("main"), *self.io])

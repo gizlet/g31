@@ -30,10 +30,13 @@ enum Job {
 impl Recorded {
     pub(crate) fn resolve(&self) -> Execution<Invocation> {
         let pool = self.pool.upgrade().ok_or(Error::StaleObject)?;
+        let Kind::Timestamps { storage, clock } = &pool.kind else {
+            return Err(Error::InvalidSync);
+        };
         let job = match self.action {
             Action::Reset => Job::Reset,
             Action::Write => {
-                let (render, bits) = pool.clock.clone().ok_or(Error::InvalidSync)?;
+                let (render, bits) = clock.clone().ok_or(Error::InvalidSync)?;
                 Job::Write {
                     render,
                     bits,
@@ -58,7 +61,7 @@ impl Recorded {
         // Pin the payload, never the generation referenced by the
         // recorded handles. A pending submission cannot revive a replay.
         Ok(Invocation {
-            reservation: pool.storage.reserve(self.range.clone(), self.action)?,
+            reservation: storage.reserve(self.range.clone(), self.action)?,
             job,
         })
     }

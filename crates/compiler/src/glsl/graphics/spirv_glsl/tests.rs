@@ -377,3 +377,114 @@ fn logical_vector_guards_lower_per_component() {
         super::super::compile_general_shader(Stage::Fragment, &src).unwrap();
     }
 }
+
+/// A shader that fetches from the buffer at binding 3 of set 1. `kind` has the
+/// types of its numbers and of their vectors, unless they are floats.
+fn row(stage: Stage, kind: Code, vector: u32) -> Vec<u32> {
+    const ROW: u32 = FREE;
+    const ROWS: u32 = FREE + 1;
+    const POINTER: u32 = FREE + 2;
+    const TEXELS: u32 = FREE + 3;
+    let mut constants = kind.to_vec();
+    let number = if kind.is_empty() { FLOAT } else { kind[0].1[0] };
+    let image = [ROW, number, 5, 0, 0, 0, 1, 0];
+    let types: Code = &[
+        (25, &image),
+        (27, &[ROWS, ROW]),
+        (32, &[POINTER, 0, ROWS]),
+        (59, &[POINTER, TEXELS, 0]),
+        (43, &[INT, 30, 7]),
+    ];
+    constants.extend(types);
+    let names: Code = &[(71, &[TEXELS, 34, 1]), (71, &[TEXELS, 33, 3])];
+    let mut body: Vec<(u32, &[u32])> = vec![
+        (61, &[ROWS, 100, TEXELS]),
+        (100, &[ROW, 101, 100]),
+        (104, &[INT, 104, 101]),
+        (111, &[FLOAT, 105, 104]),
+    ];
+    let fetch = [vector, 102, 101, 30];
+    let convert = [VEC4, 103, 102];
+    body.push((95, &fetch));
+    if !kind.is_empty() {
+        body.push((112, &convert));
+    }
+    let scale = [VEC4, 106, if kind.is_empty() { 102 } else { 103 }, 105];
+    body.push((142, &scale));
+    body.push((62, &[OUTPUT, 106]));
+    if stage == Stage::Vertex {
+        body.push((80, &[VEC2, 107, 105, 105]));
+        body.push((62, &[VARYING, 107]));
+    }
+    module(stage, None, names, &constants, &body)
+}
+
+#[test]
+fn buffers_are_rows_of_texels() {
+    let floats = row(Stage::Fragment, &[], VEC4);
+    let unsigned: Code = &[(21, &[40, 32, 0]), (23, &[41, 40, 4])];
+    let integers = row(Stage::Fragment, unsigned, 41);
+    for (code, texels) in [(floats, TexelClass::Float), (integers, TexelClass::Uint)] {
+        let program = link_spirv_general(&vertex(None), "main", &code, "main").unwrap();
+        let [sampler] = &program.samplers[..] else {
+            panic!("{:?}", program.samplers);
+        };
+        assert_eq!((sampler.img_set, sampler.img_binding), (1, 3));
+        assert_eq!(
+            (sampler.kind, sampler.texels),
+            (SamplerKind::Buffer, texels)
+        );
+        let [size] = program.texture_sizes[..] else {
+            panic!("{:?}", program.texture_sizes);
+        };
+        assert_eq!((size.img_set, size.img_binding), (1, 3));
+        assert!(!program.program.samples_in_vertices());
+    }
+}
+
+#[test]
+fn both_stages_share_a_texture() {
+    let vertices = row(Stage::Vertex, &[], VEC4);
+    let floats = row(Stage::Fragment, &[], VEC4);
+    let program = link_spirv_general(&vertices, "main", &floats, "main").unwrap();
+    assert!(program.program.samples_in_vertices());
+    assert_eq!(program.samplers.len(), 1);
+    assert_eq!(program.texture_sizes.len(), 1);
+    // The same buffer with numbers of another kind is another one.
+    let unsigned: Code = &[(21, &[40, 32, 0]), (23, &[41, 40, 4])];
+    let integers = row(Stage::Fragment, unsigned, 41);
+    let program = link_spirv_general(&vertices, "main", &integers, "main").unwrap();
+    assert_eq!(program.samplers.len(), 2);
+}
+
+#[test]
+fn the_size_of_a_texture_that_nobody_reads_comes_with_its_view() {
+    const IMAGE: u32 = FREE;
+    const TYPE: u32 = FREE + 1;
+    const POINTER: u32 = FREE + 2;
+    const PICTURE: u32 = FREE + 3;
+    let constants: Code = &[
+        (25, &[IMAGE, FLOAT, 1, 0, 0, 0, 1, 0]),
+        (27, &[TYPE, IMAGE]),
+        (32, &[POINTER, 0, TYPE]),
+        (59, &[POINTER, PICTURE, 0]),
+        (43, &[INT, 30, 0]),
+    ];
+    let names: Code = &[(71, &[PICTURE, 34, 0]), (71, &[PICTURE, 33, 2])];
+    let body: Code = &[
+        (61, &[TYPE, 100, PICTURE]),
+        (100, &[IMAGE, 101, 100]),
+        (103, &[IVEC2, 102, 101, 30]),
+        (111, &[VEC2, 103, 102]),
+        (80, &[VEC4, 104, 103, 103]),
+        (62, &[OUTPUT, 104]),
+    ];
+    let code = module(Stage::Fragment, None, names, constants, body);
+    let program = link_spirv_general(&vertex(None), "main", &code, "main").unwrap();
+    assert_eq!(program.program.sampler_count(), 0);
+    let [image] = &program.samplers[..] else {
+        panic!("{:?}", program.samplers);
+    };
+    assert_eq!((image.img_set, image.img_binding), (0, 2));
+    assert_eq!((image.kind, image.has_sampler), (SamplerKind::Tex2D, false));
+}

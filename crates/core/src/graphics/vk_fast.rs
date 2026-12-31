@@ -10,11 +10,11 @@ use g31_linux::{
     Arithmetic, BatchDraw, BatchPool, BlendMode, Buffer, Channel, ColorAttachment, ColorLoad,
     Compare, DepthBias, DepthFormat, DepthStencil, DepthTest, Device, DrawState, DrawTarget,
     DrawTargets, Equation, Factor, Fence, Filter, GeneralMesh, ImageWrite, Layers, ListDraw,
-    ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MemoryKind, MrtColor, MrtOp, PassOp,
-    PreparedLists, Primitive, RasterDraw, RasterState, RectClear, RenderOp, SampledImage, Sampler,
-    SamplerParams, Status, StencilOp, StencilTest, StorageLayout, Texels, TextureCharge,
-    TextureFormat, Triangle, TriangleArrays, Wrap, afbc_tiled_layout, clear_quad_program,
-    color_preload_program, depth_restore_program, report, utiled_texture_bytes,
+    ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MemoryKind, MrtColor, MrtOp,
+    Occlusion, PassOp, PreparedLists, Primitive, RasterDraw, RasterState, RectClear, RenderOp,
+    SampledImage, Sampler, SamplerParams, Status, StencilOp, StencilTest, StorageLayout, Texels,
+    TextureCharge, TextureFormat, Triangle, TriangleArrays, Wrap, afbc_tiled_layout,
+    clear_quad_program, color_preload_program, depth_restore_program, report, utiled_texture_bytes,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -124,6 +124,9 @@ const VK_FMT_R8G8B8A8_SINT: u32 = 42;
 const VK_FMT_R8G8B8A8_SRGB: u32 = 43;
 const VK_FMT_B8G8R8A8_UNORM: u32 = 44;
 const VK_FMT_A8B8G8R8_UNORM_PACK32: u32 = 51;
+const VK_FMT_A8B8G8R8_SNORM_PACK32: u32 = 52;
+const VK_FMT_A8B8G8R8_UINT_PACK32: u32 = 55;
+const VK_FMT_A8B8G8R8_SINT_PACK32: u32 = 56;
 const VK_FMT_A2B10G10R10_UNORM_PACK32: u32 = 64;
 const VK_FMT_A2B10G10R10_SNORM_PACK32: u32 = 65;
 const VK_FMT_A2B10G10R10_USCALED_PACK32: u32 = 66;
@@ -171,6 +174,7 @@ const VK_FMT_R32G32B32_SFLOAT: u32 = 106;
 const VK_FMT_R32G32B32A32_UINT: u32 = 107;
 const VK_FMT_R32G32B32A32_SINT: u32 = 108;
 const VK_FMT_R32G32B32A32_SFLOAT: u32 = 109;
+const VK_FMT_B10G11R11_UFLOAT_PACK32: u32 = 122;
 const VK_FMT_D16_UNORM: u32 = 124;
 const VK_FMT_D24_UNORM_S8_UINT: u32 = 129;
 
@@ -1532,6 +1536,54 @@ fn target_tex_format(fmt: u32) -> io::Result<(TextureFormat, bool)> {
     }
 }
 
+/// How a buffer keeps texels of this format.
+fn buffer_format(fmt: u32) -> Option<TextureFormat> {
+    use TextureFormat as F;
+    use g31_linux::TexelFormat as T;
+    Some(match fmt {
+        VK_FMT_R8_UNORM => F::R8Unorm,
+        VK_FMT_R8_SNORM => F::R8Snorm,
+        VK_FMT_R8_UINT => F::Texel(T::R8Uint),
+        VK_FMT_R8_SINT => F::Texel(T::R8Sint),
+        VK_FMT_R8G8_UNORM => F::Rg8Unorm,
+        VK_FMT_R8G8_SNORM => F::Rg8Snorm,
+        VK_FMT_R8G8_UINT => F::Texel(T::Rg8Uint),
+        VK_FMT_R8G8_SINT => F::Texel(T::Rg8Sint),
+        VK_FMT_R8G8B8A8_UNORM | VK_FMT_A8B8G8R8_UNORM_PACK32 => F::Rgba8,
+        VK_FMT_R8G8B8A8_SNORM | VK_FMT_A8B8G8R8_SNORM_PACK32 => F::Rgba8Snorm,
+        VK_FMT_R8G8B8A8_UINT | VK_FMT_A8B8G8R8_UINT_PACK32 => F::Texel(T::Rgba8Uint),
+        VK_FMT_R8G8B8A8_SINT | VK_FMT_A8B8G8R8_SINT_PACK32 => F::Texel(T::Rgba8Sint),
+        VK_FMT_B8G8R8A8_UNORM => F::Bgra8,
+        VK_FMT_A2B10G10R10_UNORM_PACK32 => F::Rgb10A2Unorm,
+        VK_FMT_A2B10G10R10_UINT_PACK32 => F::Rgb10A2Uint,
+        VK_FMT_R16_UNORM => F::R16Unorm,
+        VK_FMT_R16_SNORM => F::R16Snorm,
+        VK_FMT_R16_UINT => F::Texel(T::R16Uint),
+        VK_FMT_R16_SINT => F::Texel(T::R16Sint),
+        VK_FMT_R16_SFLOAT => F::R16Float,
+        VK_FMT_R16G16_UNORM => F::Rg16Unorm,
+        VK_FMT_R16G16_SNORM => F::Rg16Snorm,
+        VK_FMT_R16G16_UINT => F::Texel(T::Rg16Uint),
+        VK_FMT_R16G16_SINT => F::Texel(T::Rg16Sint),
+        VK_FMT_R16G16_SFLOAT => F::Rg16Float,
+        VK_FMT_R16G16B16A16_UNORM => F::Texel(T::Rgba16Unorm),
+        VK_FMT_R16G16B16A16_UINT => F::Texel(T::Rgba16Uint),
+        VK_FMT_R16G16B16A16_SINT => F::Texel(T::Rgba16Sint),
+        VK_FMT_R16G16B16A16_SFLOAT => F::Rgba16Float,
+        VK_FMT_R32_UINT => F::Texel(T::R32Uint),
+        VK_FMT_R32_SINT => F::Texel(T::R32Sint),
+        VK_FMT_R32_SFLOAT => F::R32Float,
+        VK_FMT_R32G32_UINT => F::Texel(T::Rg32Uint),
+        VK_FMT_R32G32_SINT => F::Texel(T::Rg32Sint),
+        VK_FMT_R32G32_SFLOAT => F::Rg32Float,
+        VK_FMT_R32G32B32A32_UINT => F::Texel(T::Rgba32Uint),
+        VK_FMT_R32G32B32A32_SINT => F::Texel(T::Rgba32Sint),
+        VK_FMT_R32G32B32A32_SFLOAT => F::Rgba32Float,
+        VK_FMT_B10G11R11_UFLOAT_PACK32 => F::R11fG11fB10f,
+        _ => return None,
+    })
+}
+
 /// The Vulkan image already contains aligned block rows. Point the v7
 /// descriptor at those same rows, including a possible nonzero base layer.
 /// The image binding supplied the base mip offset but not the layer offset.
@@ -1582,6 +1634,42 @@ fn samples_blocks(tex: &abi::BoundTexture) -> bool {
     )
 }
 
+/// Texels in a buffer, which the GPU reads where they are.
+fn sample_row(
+    device: &Device,
+    st: &mut SessionState,
+    tex: &abi::BoundTexture,
+    bo: &Buffer,
+    format: TextureFormat,
+    (sampler, params, key): (Sampler, SamplerParams, SamplerKey),
+) -> io::Result<SampledImage> {
+    let offset = u32::try_from(tex.mip_offsets[0]).map_err(|_| refused!())?;
+    let key = RtViewKey {
+        bo_gen: bo.generation(),
+        offset,
+        width: tex.width,
+        height: tex.height,
+        stride: tex.mip_pitches[0],
+        mip_count: 1,
+        format: tex.format,
+        layout: bo.storage_layout(),
+        sampler: key,
+    };
+    st.cache_tick = st.cache_tick.wrapping_add(1);
+    if let Some(known) = st.rt_view_cache.get_mut(&key) {
+        known.last_used = st.cache_tick;
+        return Ok(known.view.clone());
+    }
+    let row = g31_linux::LinearMip {
+        offset,
+        row_pitch: tex.mip_pitches[0],
+    };
+    let size = [tex.width, tex.height];
+    let view = device.sample_mips(bo, size, &[row], format, false, sampler, params)?;
+    st.insert_rt_view(key, view.clone());
+    Ok(view)
+}
+
 fn resolve_single_texture(
     device: &Device,
     budget: &Arc<AtomicUsize>,
@@ -1610,6 +1698,11 @@ fn resolve_single_texture(
         image: ikey,
         sampler: skey,
     };
+    if tex.view_type == abi::VIEW_TYPE_BUFFER {
+        let format = buffer_format(tex.format).ok_or_else(|| unsupported!())?;
+        let view = sample_row(device, st, tex, bo, format, (sampler, params, skey))?;
+        return Ok((view, key, Some(bo.mapping().reservation)));
+    }
     let rt_direct = (tex.is_render_target != 0
         || matches!(tex.format, VK_FMT_D16_UNORM | VK_FMT_D24_UNORM_S8_UINT))
         && (tex.view_type == abi::VIEW_TYPE_2D
@@ -2138,11 +2231,11 @@ fn vk_attr_to_raw_fmt(fmt: u32, is_int: bool) -> Option<g31_linux::RawAttrFmt> {
             VK_FMT_R8_UINT => F::U8I1,
             VK_FMT_R8G8_UINT => F::U8I2,
             VK_FMT_R8G8B8_UINT => F::U8I3,
-            VK_FMT_R8G8B8A8_UINT => F::U8I4,
+            VK_FMT_R8G8B8A8_UINT | VK_FMT_A8B8G8R8_UINT_PACK32 => F::U8I4,
             VK_FMT_R8_SINT => F::I8I1,
             VK_FMT_R8G8_SINT => F::I8I2,
             VK_FMT_R8G8B8_SINT => F::I8I3,
-            VK_FMT_R8G8B8A8_SINT => F::I8I4,
+            VK_FMT_R8G8B8A8_SINT | VK_FMT_A8B8G8R8_SINT_PACK32 => F::I8I4,
             VK_FMT_R16_UINT => F::U16I1,
             VK_FMT_R16G16_UINT => F::U16I2,
             VK_FMT_R16G16B16_UINT => F::U16I3,
@@ -2176,11 +2269,12 @@ fn vk_attr_to_raw_fmt(fmt: u32, is_int: bool) -> Option<g31_linux::RawAttrFmt> {
             VK_FMT_R8_UNORM => F::U8N1,
             VK_FMT_R8G8_UNORM => F::U8N2,
             VK_FMT_R8G8B8_UNORM => F::U8N3,
-            VK_FMT_R8G8B8A8_UNORM => F::U8N4,
+            VK_FMT_R8G8B8A8_UNORM | VK_FMT_A8B8G8R8_UNORM_PACK32 => F::U8N4,
+            VK_FMT_B8G8R8A8_UNORM => F::Bgra8Unorm,
             VK_FMT_R8_SNORM => F::I8N1,
             VK_FMT_R8G8_SNORM => F::I8N2,
             VK_FMT_R8G8B8_SNORM => F::I8N3,
-            VK_FMT_R8G8B8A8_SNORM => F::I8N4,
+            VK_FMT_R8G8B8A8_SNORM | VK_FMT_A8B8G8R8_SNORM_PACK32 => F::I8N4,
             VK_FMT_R8_USCALED => F::U8S1,
             VK_FMT_R8G8_USCALED => F::U8S2,
             VK_FMT_R8G8B8_USCALED => F::U8S3,
@@ -2622,6 +2716,8 @@ struct PreparedDraw<'a> {
     masks: [u8; 8],
     mesh: Option<Arc<GeneralMesh>>,
     coverage: Option<keep::Coverage>,
+    /// Where the samples of the draw are counted.
+    counter: Option<&'a Occlusion>,
 }
 
 fn validate_snapshot(
@@ -2657,9 +2753,13 @@ fn validate_snapshot(
     true
 }
 
+mod count;
 mod keep;
 mod mark;
 mod whole;
+pub(super) use count::{
+    create_vk_counter, destroy_vk_counter, read_vk_counter, submit_vk_counted_pass,
+};
 pub(super) use mark::{destroy_vk_mark, mark_vk_session, poll_vk_mark};
 use whole::Whole;
 
@@ -4201,7 +4301,9 @@ fn packed_draws<'a>(
     depth: bool,
     prior: Option<&'a SampledImage>,
 ) -> Option<PreparedLists<'a>> {
-    if prepared.len() + usize::from(prior.is_some()) > MAX_PACKED_DRAWS {
+    if prepared.len() + usize::from(prior.is_some()) > MAX_PACKED_DRAWS
+        || prepared.iter().any(|p| p.counter.is_some())
+    {
         return None;
     }
     let list_draws = list_of(prepared, prior)?;
@@ -4306,9 +4408,11 @@ impl VkSession {
         coverage: Option<&[abi::Coverage4]>,
         resolve: Option<&abi::ColorAttachment>,
         clears: &[abi::DepthClear],
+        counters: &[Option<&Occlusion>],
     ) -> i32 {
-        let result =
-            self.attempt(|again| submit_pass_inner(self, pass, coverage, resolve, clears, again));
+        let result = self.attempt(|again| {
+            submit_pass_inner(self, pass, coverage, resolve, clears, counters, again)
+        });
         match result {
             Ok(false) if resolve.is_some() => return g31_abi::VK_RESOLVE_LAYERED,
             Ok(_) => return 0,
@@ -4322,7 +4426,8 @@ impl VkSession {
             draws: std::ptr::null(),
             ..*pass
         };
-        let _ = submit_pass_inner(self, &empty, coverage.map(|_| &[][..]), None, &[], true);
+        let samples = coverage.map(|_| &[][..]);
+        let _ = submit_pass_inner(self, &empty, samples, None, &[], &[], true);
         match self.health() {
             0 if resolve.is_some() => g31_abi::VK_RESOLVE_LAYERED,
             health => health,
@@ -4330,13 +4435,15 @@ impl VkSession {
     }
 }
 
-/// `again` marks the second attempt after memory ran out.
+/// `counters` has one entry for each draw if some of them count samples, else
+/// none at all. `again` marks the second attempt after memory ran out.
 fn submit_pass_inner(
     session: &VkSession,
     pass: &abi::PassDesc,
     coverage: Option<&[abi::Coverage4]>,
     resolve: Option<&abi::ColorAttachment>,
     clears: &[abi::DepthClear],
+    counters: &[Option<&Occlusion>],
     again: bool,
 ) -> io::Result<bool> {
     let depth_only = pass.color_count == 0;
@@ -4369,6 +4476,10 @@ fn submit_pass_inner(
     };
     let size = [pass.width, pass.height];
     let msaa = coverage.is_some();
+    let counted = !counters.is_empty();
+    if counted && (counters.len() != draws.len() || resolve.is_some()) {
+        return Err(refused!());
+    }
     let mut depth_clears = DepthClears::new(clears, size, pass.draw_count, d16)?;
     if d16 && draws.iter().any(|draw| draw.stencil_test != 0) {
         return Err(refused!());
@@ -4550,6 +4661,9 @@ fn submit_pass_inner(
         }
         let (shader, sampler_map, new_len) = prog.inner.select_fragment_in_place(&mut uniforms);
         uniforms.truncate(new_len);
+        // The last ones are there for their size only.
+        let count = prog.inner.program.sampler_count().min(tex_slice.len());
+        let tex_slice = &tex_slice[..count];
         let texture = or_without!(resolve_draw_texture(
             &session.device,
             &session.budget,
@@ -4631,8 +4745,10 @@ fn submit_pass_inner(
             d.scissor[3].max(0),
         ];
         let primitive = primitive_of(d.topology);
+        let counter = counters.get(index).copied().flatten();
         let state = RasterState {
             primitive,
+            counter: counter.map_or(0, Occlusion::address),
             flip_y: false,
             front_ccw: d.front_face == 0,
             cull_front: (d.cull_mode & 1) != 0,
@@ -4712,6 +4828,7 @@ fn submit_pass_inner(
             masks,
             mesh,
             coverage,
+            counter,
         });
     }
 
@@ -4918,10 +5035,13 @@ fn submit_pass_inner(
     let pooled = &session.pooled_fpk;
     let owned_writes = &st.active_writes;
     let mut extra_fences: Vec<Fence> = Vec::new();
+    let mut queries: Vec<&Occlusion> = prepared.iter().filter_map(|p| p.counter).collect();
+    queries.dedup_by_key(|counter| counter.address());
     let whole = Whole {
         device: pooled,
         waits: wait_refs,
         writes: owned_writes,
+        queries: &queries,
     };
     // Reading depth and stencil back restores both.
     let half_clear = depth
@@ -4936,7 +5056,8 @@ fn submit_pass_inner(
         });
 
     let fence_res = 'pass: {
-        if color_count == 1 && colors[0].format != VK_FMT_R16G16_SFLOAT {
+        // The ways that only a single image can go do not count samples.
+        if color_count == 1 && colors[0].format != VK_FMT_R16G16_SFLOAT && (msaa || !counted) {
             let c = &colors[0];
             let target = ColorAttachment {
                 buffer: color_bos[0],
@@ -5422,7 +5543,7 @@ fn submit_pass_inner(
                         for ti in 0..ex.points.len() {
                             ops.push(RenderOp::Draw(RasterDraw {
                                 extra: has_extra.then(|| &ex.extra[ti]),
-                                occlusion: None,
+                                occlusion: p.counter,
                                 draw: BatchDraw {
                                     program: p.shader,
                                     uniforms: &p.uniforms,
@@ -5544,7 +5665,7 @@ fn submit_pass_inner(
                     ops.push(MrtOp::Draw {
                         draw: RasterDraw {
                             extra: has_extra.then(|| &ex.extra[ti]),
-                            occlusion: None,
+                            occlusion: p.counter,
                             draw: BatchDraw {
                                 program: p.shader,
                                 uniforms: &p.uniforms,
@@ -6456,10 +6577,11 @@ pub(super) unsafe extern "C" fn program_vk_info(
                     SamplerKind::Cube => 2,
                     SamplerKind::Tex3D => 3,
                     SamplerKind::Tex2DShadow => 4,
-                    SamplerKind::Tex2DArrayShadow => 5,
-                    SamplerKind::CubeShadow => 6,
-                    // No Vulkan program can have one so far.
-                    SamplerKind::Tex2DMS => 7,
+                    SamplerKind::Tex2DArrayShadow => 6,
+                    SamplerKind::CubeShadow => 7,
+                    SamplerKind::Buffer => abi::KIND_TEXEL_BUFFER,
+                    // `compile_vk` gives no program with one.
+                    SamplerKind::Tex2DMS => u32::MAX,
                 }
             },
         };
@@ -6547,7 +6669,7 @@ pub(super) unsafe extern "C" fn submit_vk_pass(session: Handle, pass: *const abi
     }
     let s = unsafe { &*session.cast::<VkSession>() };
     let p = unsafe { &*pass };
-    s.submit(p, None, None, &[])
+    s.submit(p, None, None, &[], &[])
 }
 
 pub(super) unsafe extern "C" fn submit_vk_depth_clears(
@@ -6575,7 +6697,7 @@ pub(super) unsafe extern "C" fn submit_vk_depth_clears(
             std::slice::from_raw_parts(clears, count as usize),
         )
     };
-    s.submit(p, None, None, ops)
+    s.submit(p, None, None, ops, &[])
 }
 
 pub(super) unsafe extern "C" fn submit_vk_pass_msaa4(
@@ -6623,7 +6745,7 @@ unsafe fn submit_msaa4(
     } else {
         unsafe { std::slice::from_raw_parts(coverage, p.draw_count as usize) }
     };
-    s.submit(p, Some(samples), dst, &[])
+    s.submit(p, Some(samples), dst, &[], &[])
 }
 
 pub(super) unsafe extern "C" fn blit_vk_image(session: Handle, blit: *const abi::BlitDesc) -> i32 {

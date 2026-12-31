@@ -203,11 +203,7 @@ pub(super) struct Level {
     pub bytes: u32,
 }
 pub(super) fn layout([w, h]: [u32; 2], mip: usize, format: Format) -> io::Result<Level> {
-    if mip >= MAX_MIPS
-        || !(1..=16384).contains(&w)
-        || !(1..=16384).contains(&h)
-        || !format.valid(false)
-    {
+    if mip >= MAX_MIPS || !format.fits([w, h]) || !format.valid(false) {
         return Err(invalid("invalid texture format, extent or mip"));
     }
     let [bw, bh] = format.dimensions();
@@ -231,11 +227,7 @@ pub(super) fn layout([w, h]: [u32; 2], mip: usize, format: Format) -> io::Result
 /// Byte span of a contiguous mip chain with the paired texture/sampler
 /// descriptors. Round the result up to the device page size for GEM.
 pub fn texture_bytes(size: [u32; 2], levels: usize, format: Format) -> io::Result<u32> {
-    if size.contains(&0)
-        || size.iter().any(|&d| d > 16384)
-        || levels == 0
-        || levels > size[0].max(size[1]).ilog2() as usize + 1
-    {
+    if !format.fits(size) || levels == 0 || levels > size[0].max(size[1]).ilog2() as usize + 1 {
         return Err(invalid("invalid texture extent or mip count"));
     }
     (0..levels).try_fold(sampled::PIXELS as u32, |bytes, i| {

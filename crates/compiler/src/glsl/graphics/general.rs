@@ -215,7 +215,7 @@ impl Attribute<'_> {
             _ if matches!(self.decl.name, VERTEX_ID | NO_ATTRIBUTE) => None,
             Class::Sint => Some(true),
             Class::Uint => Some(false),
-            Class::Float | Class::Bool | Class::Sampler(_) => None,
+            Class::Float | Class::Bool | Class::Sampler(..) => None,
         }
     }
 }
@@ -316,7 +316,13 @@ pub(super) struct CtrlFlow {
 
 /// Compile a vertex or fragment shader with the general GLSL frontend.
 pub fn compile_general_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
-    compile_tokens(stage, lex(source)?, 1024)
+    let shader = compile_tokens(stage, lex(source)?, 1024)?;
+    // Only Vulkan has something to give to them.
+    let buffer = |s: &GeneralSampler<'_>| s.kind == SamplerKind::Buffer;
+    if shader.general_samplers.iter().any(buffer) {
+        return Err(error(1, "a texture in a buffer"));
+    }
+    Ok(shader)
 }
 
 /// The SPIR-V translator names individual SSA values and snapshots loads.
@@ -433,8 +439,8 @@ impl<'a> Reader<'a> {
         if let Some((class, width, columns)) = parse_type_spec(ty) {
             return Some(Ty::plain(class, width, columns));
         }
-        if let Some(kind) = interface::sampler_kind(ty) {
-            return Some(Ty::plain(Class::Sampler(kind), 1, 1));
+        if let Some(class) = interface::sampler(ty, self.language) {
+            return Some(Ty::plain(class, 1, 1));
         }
         let id = self.structs.iter().rposition(|s| s.name == ty)?;
         Some(Ty {

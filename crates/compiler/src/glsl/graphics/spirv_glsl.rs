@@ -4,7 +4,9 @@
 //! Keeps zero external dependencies and reuses the entire general Bifrost v7
 //! compiler backend (fast-opt, `GeneralLoop`, dual-issue scheduler, IDVS, `LD_VAR`
 //! preload, and affine fullscreen-clear detection).
-use super::{NO_ATTRIBUTE, Program, Result, SamplerKind, Stage, VERTEX_ID, emit, error};
+use super::{
+    NO_ATTRIBUTE, Program, Result, SamplerKind, Stage, TexelClass, VERTEX_ID, emit, error,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 mod variants;
@@ -29,6 +31,7 @@ pub struct SpirvSampler {
     /// Fragment input slot from the InputAttachmentIndex decoration.
     pub input_attachment: Option<u32>,
     pub kind: SamplerKind,
+    pub texels: TexelClass,
     pub name: String,
 }
 
@@ -58,7 +61,8 @@ pub struct SpirvTextureSize {
 #[derive(Debug)]
 pub struct SpirvProgram {
     pub program: Program,
-    /// Sampler descriptor mappings ordered by `Program::sampler_at(slot)`.
+    /// Sampler descriptor mappings ordered by `Program::sampler_at(slot)`. The
+    /// images behind them have only their size read.
     pub samplers: Vec<SpirvSampler>,
     /// Coalesced uniform word copies from Vulkan UBOs into `Program` uniform words.
     pub uniform_copies: Vec<SpirvUniformCopy>,
@@ -958,6 +962,15 @@ impl SpvModule {
         }
     }
 
+    /// What lookups with such a result give.
+    fn texels(&self, ty_id: u32) -> TexelClass {
+        match self.is_int_or_ivec(ty_id) {
+            None => TexelClass::Float,
+            Some(true) => TexelClass::Sint,
+            Some(false) => TexelClass::Uint,
+        }
+    }
+
     fn vec_len(&self, ty_id: u32) -> u32 {
         match self.types.get(&ty_id) {
             Some(Ty::Vec(_, n)) => *n,
@@ -1008,6 +1021,11 @@ impl SpvModule {
                 arrayed: false,
                 ms: false,
             }) => Ok(SamplerKind::Cube),
+            Some(Ty::Image {
+                dim: 5,
+                arrayed: false,
+                ms: false,
+            }) => Ok(SamplerKind::Buffer),
             _ => Err(error(1, "unsupported SPIR-V image dimension")),
         }
     }
@@ -1113,29 +1131,22 @@ struct Emitter<'a> {
     structs: StructDecls,
     ubo_plans: BTreeMap<u32, UboPlan>, // global var_id -> plan
     samplers: Vec<SpirvSampler>,
-    sampler_map: HashMap<(u32, u32, SampleSource, u8), usize>,
-    tex_sizes: BTreeSet<(u32, u32)>,
+    /// The images with the kinds of those whose size is read.
+    tex_sizes: BTreeMap<(u32, u32), SamplerKind>,
     next_call_id: u32,
     next_tmp: u32,
     body: String,
     local_decls: String,
 }
 
-fn kind_tag(k: SamplerKind) -> u8 {
-    match k {
-        SamplerKind::Tex2D => 0,
-        SamplerKind::Tex2DArray => 1,
-        SamplerKind::Cube => 2,
-        SamplerKind::Tex3D => 3,
-        SamplerKind::Tex2DShadow => 4,
-        SamplerKind::Tex2DArrayShadow => 5,
-        SamplerKind::CubeShadow => 6,
-        SamplerKind::Tex2DMS => 7,
-    }
-}
-
-fn kind_glsl(k: SamplerKind) -> &'static str {
-    match k {
+/// The GLSL type of a sampler.
+fn sampler_type(kind: SamplerKind, texels: TexelClass) -> String {
+    let sign = match texels {
+        TexelClass::Float => "",
+        TexelClass::Sint => "i",
+        TexelClass::Uint => "u",
+    };
+    let name = match kind {
         SamplerKind::Tex2D => "sampler2D",
         SamplerKind::Tex2DArray => "sampler2DArray",
         SamplerKind::Cube => "samplerCube",
@@ -1144,7 +1155,9 @@ fn kind_glsl(k: SamplerKind) -> &'static str {
         SamplerKind::Tex2DArrayShadow => "sampler2DArrayShadow",
         SamplerKind::CubeShadow => "samplerCubeShadow",
         SamplerKind::Tex2DMS => "sampler2DMS",
-    }
+        SamplerKind::Buffer => "samplerBuffer",
+    };
+    format!("{sign}{name}")
 }
 
 const COMP_CHARS: [char; 4] = ['x', 'y', 'z', 'w'];
@@ -1235,8 +1248,7 @@ impl<'a> Emitter<'a> {
             structs: StructDecls::default(),
             ubo_plans,
             samplers: Vec::new(),
-            sampler_map: HashMap::new(),
-            tex_sizes: BTreeSet::new(),
+            tex_sizes: BTreeMap::new(),
             next_call_id: 0,
             next_tmp: 0,
             body: String::new(),
@@ -1263,35 +1275,41 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// The name of a sampler. Both stages have the same one for the same
+    /// descriptors, so that they share it.
     fn get_sampler(
         &mut self,
         img_set: u32,
         img_binding: u32,
         source: SampleSource,
         kind: SamplerKind,
+        texels: TexelClass,
     ) -> String {
-        let key = (img_set, img_binding, source, kind_tag(kind));
+        let mut name = format!("_{}_{img_set}_{img_binding}", sampler_type(kind, texels));
         let (smp_set, smp_binding, has_sampler, input_attachment) = match source {
-            SampleSource::Sampler(set, binding) => (set, binding, true, None),
+            SampleSource::Sampler(set, binding) => {
+                let _ = write!(name, "_{set}_{binding}");
+                (set, binding, true, None)
+            }
             SampleSource::Fetch => (0, 0, false, None),
-            SampleSource::Input(index) => (0, 0, false, Some(index)),
+            SampleSource::Input(index) => {
+                let _ = write!(name, "_i{index}");
+                (0, 0, false, Some(index))
+            }
         };
-        if let Some(&idx) = self.sampler_map.get(&key) {
-            return self.samplers[idx].name.clone();
+        if !self.samplers.iter().any(|s| s.name == name) {
+            self.samplers.push(SpirvSampler {
+                img_set,
+                img_binding,
+                smp_set,
+                smp_binding,
+                has_sampler,
+                input_attachment,
+                kind,
+                texels,
+                name: name.clone(),
+            });
         }
-        let idx = self.samplers.len();
-        let name = format!("_s{idx}");
-        self.samplers.push(SpirvSampler {
-            img_set,
-            img_binding,
-            smp_set,
-            smp_binding,
-            has_sampler,
-            input_attachment,
-            kind,
-            name: name.clone(),
-        });
-        self.sampler_map.insert(key, idx);
         name
     }
 
@@ -3037,7 +3055,7 @@ impl<'a> Emitter<'a> {
                         } => (img_set, img_binding, kind),
                         _ => return Err(error(1, "expected image in OpImageQuerySize")),
                     };
-                    self.tex_sizes.insert((set, binding));
+                    self.tex_sizes.insert((set, binding), kind);
                     let ts = format!("_ts{set}_{binding}");
                     let signed = self.m.is_int_or_ivec(ty_id) != Some(false);
                     let lod_expr = if ins.op == 103 && w.len() >= 4 {
@@ -3123,6 +3141,7 @@ impl<'a> Emitter<'a> {
                                 img_binding,
                                 SampleSource::Sampler(smp_set, smp_binding),
                                 kind,
+                                self.m.texels(ty_id),
                             );
                             (sname, kind)
                         }
@@ -3233,6 +3252,7 @@ impl<'a> Emitter<'a> {
                         input.binding,
                         SampleSource::Input(input.index),
                         SamplerKind::Tex2D,
+                        TexelClass::Float,
                     );
                     let t = self.fresh_tmp("tx");
                     let _ = writeln!(
@@ -3244,9 +3264,11 @@ impl<'a> Emitter<'a> {
                 95 if w.len() >= 4 => {
                     // OpImageFetch
                     let (ty_id, res, img_id, coord_id) = (w[0], w[1], w[2], w[3]);
-                    let sname = match self.resolve_val(img_id, &ctx.env)? {
+                    let texels = self.m.texels(ty_id);
+                    let (sname, kind) = match self.resolve_val(img_id, &ctx.env)? {
                         Val::Image { set, binding, kind } => {
-                            self.get_sampler(set, binding, SampleSource::Fetch, kind)
+                            let source = SampleSource::Fetch;
+                            (self.get_sampler(set, binding, source, kind, texels), kind)
                         }
                         Val::Sampled {
                             img_set,
@@ -3254,29 +3276,43 @@ impl<'a> Emitter<'a> {
                             smp_set,
                             smp_binding,
                             kind,
-                        } => self.get_sampler(
-                            img_set,
-                            img_binding,
-                            SampleSource::Sampler(smp_set, smp_binding),
-                            kind,
-                        ),
+                        } => {
+                            let source = SampleSource::Sampler(smp_set, smp_binding);
+                            let name = self.get_sampler(img_set, img_binding, source, kind, texels);
+                            (name, kind)
+                        }
                         _ => return Err(error(1, "expected image in OpImageFetch")),
                     };
                     let (coord, _) = self.val_expr(coord_id, &ctx.env)?;
                     let mask = *w.get(4).unwrap_or(&0);
-                    let lod = if mask & 0x2 != 0
-                        && let Some(&lid) = w.get(5)
-                    {
-                        self.val_expr(lid, &ctx.env)?.0
-                    } else {
-                        "0".into()
+                    let mut operands = w.get(5..).unwrap_or(&[]).iter();
+                    let mut operand = |bit: u32| {
+                        let id = (mask & bit != 0).then(|| operands.next());
+                        id.map(|id| id.ok_or_else(|| error(1, "missing SPIR-V image operand")))
+                            .transpose()
+                    };
+                    // A level, and texels that never change.
+                    let (lod, offset) = (operand(0x2)?, operand(0x8)?);
+                    if mask & !0xa != 0 {
+                        return Err(error(1, "unsupported operands of OpImageFetch"));
+                    }
+                    let lod = match lod {
+                        Some(&id) => self.val_expr(id, &ctx.env)?.0,
+                        None => "0".into(),
                     };
                     let t = self.fresh_tmp("tx");
                     let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
-                    let _ = writeln!(
-                        self.body,
-                        "{indent}{dt} {t} = texelFetch({sname}, {coord}, {lod});"
-                    );
+                    let call = match offset {
+                        _ if kind == SamplerKind::Buffer => {
+                            format!("texelFetch({sname}, {coord})")
+                        }
+                        Some(&id) => {
+                            let (offset, _) = self.val_expr(id, &ctx.env)?;
+                            format!("texelFetchOffset({sname}, {coord}, {lod}, {offset})")
+                        }
+                        None => format!("texelFetch({sname}, {coord}, {lod})"),
+                    };
+                    let _ = writeln!(self.body, "{indent}{dt} {t} = {call};");
                     ctx.env.insert(res, Val::Expr(t, ty_id));
                 }
                 81 if w.len() >= 4 => {
@@ -4155,13 +4191,14 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// The shader without the line that has its version.
     #[allow(clippy::type_complexity)]
     fn finish(
         mut self,
     ) -> Result<(
         String,
         Vec<SpirvSampler>,
-        BTreeMap<u32, UboPlan>,
+        BTreeMap<(u32, u32), SamplerKind>,
         Vec<(u32, u8, bool)>,
     )> {
         // Initialize all Private globals as `main()` locals.
@@ -4190,7 +4227,6 @@ impl<'a> Emitter<'a> {
         self.emit_call(self.m.entry_id, &[], &empty, None, "    ", false)?;
 
         let mut out = String::new();
-        out.push_str("#version 300 es\n");
         if self.m.stage == Stage::Fragment
             && self
                 .m
@@ -4201,9 +4237,6 @@ impl<'a> Emitter<'a> {
             out.push_str("#extension GL_EXT_blend_func_extended : require\n");
         }
         out.push_str("precision highp float;\nprecision highp int;\n");
-        if self.m.stage == Stage::Fragment {
-            out.push_str("precision highp sampler2D;\nprecision highp sampler2DArray;\nprecision highp samplerCube;\nprecision highp sampler3D;\nprecision highp sampler2DShadow;\n");
-        }
         for s in self.structs.mat_structs.values() {
             out.push_str(s);
         }
@@ -4211,7 +4244,7 @@ impl<'a> Emitter<'a> {
             out.push_str(s);
         }
         // Emit texture-size sysval uniforms for OpImageQuerySizeLod / OpImageQuerySize.
-        for &(set, binding) in &self.tex_sizes {
+        for &(set, binding) in self.tex_sizes.keys() {
             let _ = writeln!(out, "uniform uvec3 _ts{set}_{binding};");
         }
         // Emit UBO declarations.
@@ -4240,7 +4273,8 @@ impl<'a> Emitter<'a> {
         }
         // Emit sampler declarations.
         for s in &self.samplers {
-            let _ = writeln!(out, "uniform {} {};", kind_glsl(s.kind), s.name);
+            let ty = sampler_type(s.kind, s.texels);
+            let _ = writeln!(out, "uniform highp {ty} {};", s.name);
         }
         // Emit inputs and outputs.
         let mut inputs = Vec::new();
@@ -4299,7 +4333,7 @@ impl<'a> Emitter<'a> {
         }
         out.push_str("}\n");
         inputs.sort_by_key(|&(loc, _, _)| loc);
-        Ok((out, self.samplers, self.ubo_plans, inputs))
+        Ok((out, self.samplers, self.tex_sizes, inputs))
     }
 }
 
@@ -4573,8 +4607,18 @@ pub fn link_spirv_general(
     let mut vertex = Emitter::new(&vm)?;
     let mut fragment = Emitter::new(&fm)?;
     vertex.share_blocks(&mut fragment);
-    let (vs_glsl, _, _vs_ubos, raw_inputs) = vertex.finish()?;
-    let (fs_glsl, fs_samplers, _fs_ubos, _) = fragment.finish()?;
+    let (vs_glsl, mut declared, mut sized, raw_inputs) = vertex.finish()?;
+    let (fs_glsl, fs_samplers, fs_sized, _) = fragment.finish()?;
+    declared.extend(fs_samplers);
+    sized.extend(fs_sized);
+    // Only the last version has textures in buffers.
+    let buffers = |s: &SpirvSampler| s.kind == SamplerKind::Buffer;
+    let version = if declared.iter().any(buffers) {
+        320
+    } else {
+        300
+    };
+    let [vs_glsl, fs_glsl] = [vs_glsl, fs_glsl].map(|s| format!("#version {version} es\n{s}"));
 
     let mut vs = super::general::compile_translated(Stage::Vertex, &vs_glsl)?;
     let mut fs = super::general::compile_translated(Stage::Fragment, &fs_glsl)?;
@@ -4583,11 +4627,6 @@ pub fn link_spirv_general(
 
     // Link with all 8 MRT slots enabled so `layout(location = k)` outputs bind cleanly.
     let program = emit::link_with_indexed_targets(&vs, &fs, 0, &[], 0xff)?;
-    // Both stages number their samplers from zero, and nobody looks at the
-    // descriptors of the first one yet.
-    if program.samples_in_vertices() {
-        return Err(error(1, "textures in vertex shaders"));
-    }
 
     // Build uniform copy table from reflected push uniforms (`_u{s}_{b}_{slot}`)
     // and `std140` uniform block declarations (`_U{s}_{b}`).
@@ -4673,12 +4712,32 @@ pub fn link_spirv_general(
         let sname = program
             .sampler_at(slot)
             .ok_or_else(|| error(1, "missing linked sampler slot"))?;
-        let found = fs_samplers
+        let found = declared
             .iter()
             .find(|s| s.name == sname)
             .ok_or_else(|| error(1, "unmatched linked SPIR-V sampler"))?
             .clone();
         ordered_samplers.push(found);
+    }
+    // The size of an image that no lookup reads comes with its view as well.
+    for size in &texture_sizes {
+        let place = (size.img_set, size.img_binding);
+        let same = |s: &SpirvSampler| (s.img_set, s.img_binding) == place;
+        if !ordered_samplers.iter().any(same)
+            && let Some(&kind) = sized.get(&place)
+        {
+            ordered_samplers.push(SpirvSampler {
+                img_set: size.img_set,
+                img_binding: size.img_binding,
+                smp_set: 0,
+                smp_binding: 0,
+                has_sampler: false,
+                input_attachment: None,
+                kind,
+                texels: TexelClass::Float,
+                name: String::new(),
+            });
+        }
     }
 
     // Map vertex inputs `(location, comps, is_int)` to hardware stream indices.

@@ -190,6 +190,94 @@ def TEXTURE_FS(s):
     s.output(("float", 4), 0).store(s.sample(t, s.input(("float", 2), 0)))
 
 
+@shader("vertex")
+def TEXTURE_VS(s):
+    """The color of each cell comes from a texture."""
+    v = s.builtin("int", VERTEX)
+    cell = v // 6
+    place(s, cell, *square(v % 6))
+    middle = s.vec(((cell % 4).to("float") + 0.5) / 4.0, ((cell // 4).to("float") + 0.5) / 4.0)
+    s.output(("float", 4), 0).store(s.sample_level(s.texture(0, 0), middle, 0.0))
+
+
+@shader("fragment")
+def SHADE_FS(s):
+    """The color of the vertices times a texture."""
+    c = s.builtin(("float", 4), FRAG_COORD)
+    shade = s.sample(s.texture(0, 1), s.vec(c.x / 64.0, c.y / 64.0))
+    s.output(("float", 4), 0).store(s.input(("float", 4), 0) * shade)
+
+
+def first_texel(s):
+    return s.member(s.block("Row", ["int"], [0], PUSH), 0, "int").load()
+
+
+def texel_of_pixel(s):
+    c = s.builtin(("float", 4), FRAG_COORD)
+    return first_texel(s) + c.x.to("int") + c.y.to("int") * 64
+
+
+@shader("fragment")
+def ROW_FS(s):
+    """Each pixel shows a texel of a buffer."""
+    s.output(("float", 4), 0).store(s.fetch_texel(s.row("float", 0, 0), texel_of_pixel(s)))
+
+
+@shader("fragment")
+def ROW_INT_FS(s):
+    v = s.fetch_texel(s.row("int", 0, 0), texel_of_pixel(s))
+    s.output(("float", 4), 0).store((v & 255).to("float") / 255.0)
+
+
+@shader("fragment")
+def ROW_UINT_FS(s):
+    v = s.fetch_texel(s.row("uint", 0, 0), texel_of_pixel(s))
+    s.output(("float", 4), 0).store((v & 255).to("float") / 255.0)
+
+
+@shader("fragment")
+def ROW_TWO_FS(s):
+    n = texel_of_pixel(s)
+    a, b = s.fetch_texel(s.row("float", 0, 0), n), s.fetch_texel(s.row("uint", 0, 1), n)
+    s.output(("float", 4), 0).store(s.vec(a.x, a.y, b.x.to("float") / 255.0, b.y.to("float") / 255.0))
+
+
+@shader("fragment")
+def ROW_SIZE_FS(s):
+    n = s.texels(s.row("float", 0, 0))
+    s.output(("float", 4), 0).store(s.vec(*[((n >> k) & 255).to("float") / 255.0 for k in (0, 8, 16)], 1.0))
+
+
+@shader("vertex")
+def ROW_VS(s):
+    """Place and color of each vertex come from a buffer that is no vertex buffer."""
+    t, n = s.row("float", 0, 0), first_texel(s) + s.builtin("int", VERTEX) * 2
+    p = s.fetch_texel(t, n)
+    s.set_position(s.vec(p.x * 2.0 - 1.0, p.y * 2.0 - 1.0, 0.5, 1.0))
+    s.output(("float", 4), 0).store(s.fetch_texel(t, n + 1))
+
+
+def vertex_with(s, color):
+    p = s.input(("float", 2), 0)
+    s.set_position(s.vec(p.x * 2.0 - 1.0, p.y * 2.0 - 1.0, 0.5, 1.0))
+    s.output(("float", 4), 0).store(color)
+
+
+@shader("vertex")
+def INPUT_VS(s):
+    vertex_with(s, s.input(("float", 4), 1))
+
+
+@shader("vertex")
+def INPUT_INT_VS(s):
+    vertex_with(s, (s.input(("int", 4), 1) & 255).to("float") / 255.0)
+
+
+@shader("vertex")
+def INPUT_UINT_VS(s):
+    vertex_with(s, (s.input(("uint", 4), 1) & 255).to("float") / 255.0)
+
+
 @shader("fragment")
 def SPEC_FS(s):
     r, g, b = s.spec("float", 0.25, 0), s.spec("int", 1, 1), s.spec("bool", False, 2)

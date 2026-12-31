@@ -61,6 +61,8 @@ pub(super) struct Access {
     pub fetch: bool,
     /// The first coordinate has the side of a cube in its upper three bits.
     pub cube: bool,
+    /// What the registers get.
+    pub texels: TexelClass,
 }
 impl Access {
     /// Nothing but two coordinates.
@@ -72,6 +74,7 @@ impl Access {
         offset: None,
         fetch: false,
         cube: false,
+        texels: TexelClass::Float,
     };
     fn nodes(&mut self) -> impl Iterator<Item = &mut usize> {
         let lod = match &mut self.lod {
@@ -92,6 +95,7 @@ pub(super) struct Operation {
     pub shadow: bool,
     pub offset: bool,
     pub lod: ArrayLod,
+    pub texels: TexelClass,
 }
 impl Operation {
     /// Whether the level depends on the neighbors of a pixel.
@@ -116,6 +120,12 @@ impl Operation {
             (_, true) => 3,
             _ => 2,
         };
+        // Mesa pan_nir_lower_tex.c, bi_texture_format.
+        let number = match self.texels {
+            TexelClass::Float => 4,
+            TexelClass::Uint => 14,
+            TexelClass::Sint => 15,
+        };
         // A comparison has only one result.
         let mask = if self.shadow { 1 } else { 15 };
         unit | unit << 4
@@ -126,7 +136,7 @@ impl Operation {
             | u32::from(self.array) << 17
             | dimension << 18
             | level << 20
-            | 4 << 24
+            | number << 24
             | mask << 28
     }
 }
@@ -142,6 +152,7 @@ fn operations_have_the_words_of_the_other_lookups() {
             shadow,
             offset: false,
             lod,
+            texels: TexelClass::Float,
         };
         operation.encode(0)
     };
@@ -163,8 +174,18 @@ fn operations_have_the_words_of_the_other_lookups() {
         shadow: true,
         offset: false,
         lod: Explicit(0),
+        texels: TexelClass::Float,
     };
     assert_eq!(cube.encode(3), 0x1441_7833);
+    let numbers = |texels| Operation {
+        fetch: true,
+        cube: false,
+        shadow: false,
+        texels,
+        ..cube
+    };
+    assert_eq!(numbers(TexelClass::Uint).encode(0), 0xfe18_6800);
+    assert_eq!(numbers(TexelClass::Sint).encode(0), 0xff18_6800);
 }
 
 #[derive(Debug, Clone, Copy)]

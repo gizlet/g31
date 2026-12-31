@@ -561,3 +561,32 @@ fn dependencies_validate_both_scopes_and_bound_buffer_ranges() {
         memory.release();
     }
 }
+
+#[test]
+fn binds_of_nothing_take_their_turn() {
+    let mut s = Session::new(true);
+    let (gate, end) = (s.sem(Some(0)), s.sem(None));
+    let [bound, done] = [(); 2].map(|()| s.fence(false));
+    let (waits, signals) = ([gate], [end]);
+    // SAFETY: all handles live until the device is idle.
+    unsafe {
+        let bind = resolve!(s.d, c"vkQueueBindSparse", PFN_vkQueueBindSparse);
+        let mut times = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&[5]);
+        let info = vk::BindSparseInfo::default()
+            .wait_semaphores(&waits)
+            .signal_semaphores(&signals)
+            .push_next(&mut times);
+        assert_eq!(bind(s.q, 1, &info, bound), OK);
+        let next = vk::SubmitInfo::default()
+            .wait_semaphores(&signals)
+            .wait_dst_stage_mask(&[vk::PipelineStageFlags::TRANSFER]);
+        assert_eq!(submit::legacy(s.q, 1, &next, done), OK);
+        assert_eq!(wait(s.d, 1, &done, 1, 0), R::TIMEOUT);
+        let host = vk::SemaphoreSignalInfo::default().semaphore(gate).value(5);
+        assert_eq!(signal(s.d, &host), OK);
+        assert_eq!(wait(s.d, 2, [bound, done].as_ptr(), 1, TIME), OK);
+        let buffers = [vk::SparseBufferMemoryBindInfo::default()];
+        let info = vk::BindSparseInfo::default().buffer_binds(&buffers);
+        assert_eq!(bind(s.q, 1, &info, vk::Fence::null()), UNSUPPORTED);
+    }
+}

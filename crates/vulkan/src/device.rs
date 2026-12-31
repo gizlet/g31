@@ -31,6 +31,7 @@ pub(super) mod subgroup;
 pub(crate) mod swapchain;
 mod sync;
 mod template;
+pub(crate) mod texels;
 pub(crate) use sync::{event, query};
 #[cfg(test)]
 mod tests;
@@ -501,7 +502,9 @@ pub(super) unsafe extern "system" fn open(
         if enabled.zero_workgroup && !physical.workgroup() {
             return Err(UNSUPPORTED);
         }
-        if enabled.dual_src_blend && !physical.dual_src_blend() {
+        if enabled.dual_src_blend && !physical.dual_src_blend()
+            || enabled.precise_queries && !physical.counts_samples()
+        {
             return Err(UNSUPPORTED);
         }
         if (enabled.dynamic_rendering
@@ -695,6 +698,7 @@ pub(super) fn lookup(command: &[u8]) -> vk::PFN_vkVoidFunction {
             .or_else(|| transfer::lookup(command))
             .or_else(|| binding::lookup(command))
             .or_else(|| template::lookup(command))
+            .or_else(|| texels::lookup(command))
             .or_else(|| sampling::lookup(command))
             .or_else(|| pipeline::lookup(command))
             .or_else(|| command::lookup(command))

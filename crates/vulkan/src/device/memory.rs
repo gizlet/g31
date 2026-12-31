@@ -57,6 +57,22 @@ impl Allocation {
     }
 }
 
+impl Allocation {
+    /// Change what the memory holds. No job may use it at the moment.
+    pub(super) fn write(&self, offset: u64, bytes: &[u8]) -> std::result::Result<(), Error> {
+        let render = self.render.as_ref().ok_or(Error::DeviceLost)?;
+        let data = bytes.as_ptr().cast_mut();
+        // SAFETY: the allocation owns the BO, and the core checks the range. It
+        // only reads the bytes.
+        let status = unsafe { (render.api.transfer)(self.bo, offset, data, bytes.len(), true) };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(Error::DeviceLost)
+        }
+    }
+}
+
 impl Drop for Allocation {
     fn drop(&mut self) {
         if let Some(render) = &self.render {
@@ -312,9 +328,14 @@ impl Buffer {
     }
 
     pub(super) fn requirements(&self) -> vk::MemoryRequirements {
+        let texels = vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER;
         vk::MemoryRequirements {
             size: self.size,
-            alignment: 4,
+            alignment: if self.usage.contains(texels) {
+                super::texels::ALIGNMENT
+            } else {
+                4
+            },
             memory_type_bits: 1,
         }
     }
@@ -397,12 +418,12 @@ impl Buffer {
             | vk::BufferUsageFlags::VERTEX_BUFFER
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST;
-        if info
-            .usage
-            .contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
-            && unsafe { device.get()? }.addresses.is_some()
-        {
+        let logical = unsafe { device.get()? };
+        if logical.addresses.is_some() {
             supported |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        }
+        if logical.vk_fast {
+            supported |= vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER;
         }
         if info.s_type != vk::StructureType::BUFFER_CREATE_INFO {
             return Err(INVALID);
@@ -414,7 +435,7 @@ impl Buffer {
             || !supported.contains(info.usage)
             || !info.flags.is_empty()
             || info.sharing_mode != vk::SharingMode::EXCLUSIVE
-            || info.size > unsafe { device.get()? }.max_buffer_size
+            || info.size > logical.max_buffer_size
         {
             return Err(UNSUPPORTED);
         }
@@ -571,6 +592,23 @@ unsafe extern "system" fn unmap(device: vk::Device, memory: vk::DeviceMemory) {
     }
 }
 
+/// No memory waits for its first use to get pages, so all of it counts.
+unsafe extern "system" fn commitment(
+    device: vk::Device,
+    memory: vk::DeviceMemory,
+    out: *mut vk::DeviceSize,
+) {
+    if out.is_null() || !out.is_aligned() {
+        return;
+    }
+    // SAFETY: the application provides the memory and room for one number.
+    unsafe {
+        let memory = memory.get().ok();
+        let memory = memory.filter(|m| m.device.is_null() || m.device == device);
+        out.write(memory.map_or(0, |m| m.size));
+    }
+}
+
 unsafe extern "system" fn coherent(
     device: vk::Device,
     n: u32,
@@ -598,12 +636,21 @@ unsafe extern "system" fn coherent(
 #[cfg(test)]
 pub(super) fn fixture(size: u64) -> vk::DeviceMemory {
     // Recorder-only backing for bounds tests. It has no API and cannot submit.
+    fixture_of(None, ptr::null_mut(), size)
+}
+/// Memory of a provider that the test makes up.
+#[cfg(test)]
+pub(super) fn fixture_of(
+    render: Option<Arc<Render>>,
+    bo: g31_abi::Handle,
+    size: u64,
+) -> vk::DeviceMemory {
     vk::DeviceMemory::new_handle(
         Arc::new(Allocation {
             device: vk::Device::null(),
             live: AtomicBool::new(true),
-            render: None,
-            bo: ptr::null_mut(),
+            render,
+            bo,
             size,
             address: 0,
             mapped: AtomicBool::new(false),
@@ -632,6 +679,7 @@ pub(super) fn lookup(cmd: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkFreeMemory" => entry!(free_memory, vk::PFN_vkFreeMemory),
         b"vkMapMemory" => entry!(map, vk::PFN_vkMapMemory),
         b"vkUnmapMemory" => entry!(unmap, vk::PFN_vkUnmapMemory),
+        b"vkGetDeviceMemoryCommitment" => entry!(commitment, vk::PFN_vkGetDeviceMemoryCommitment),
         b"vkFlushMappedMemoryRanges" => entry!(coherent, vk::PFN_vkFlushMappedMemoryRanges),
         b"vkInvalidateMappedMemoryRanges" => {
             entry!(coherent, vk::PFN_vkInvalidateMappedMemoryRanges)

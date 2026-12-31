@@ -107,6 +107,20 @@ pub(crate) fn sampled_vk(format: F) -> bool {
         )
 }
 
+/// Whether vertex shaders can get their inputs in this format. The numbers are
+/// in groups: normalized, scaled and whole ones with one to four components of
+/// 8, 16 and 32 bits.
+fn feeds_vertices(format: F) -> bool {
+    matches!(
+        format,
+        F::B8G8R8A8_UNORM
+            | F::A8B8G8R8_UNORM_PACK32
+            | F::A8B8G8R8_SNORM_PACK32
+            | F::A8B8G8R8_UINT_PACK32
+            | F::A8B8G8R8_SINT_PACK32
+    ) || matches!(format.as_raw(), 9..=14 | 16..=21 | 23..=28 | 37..=42 | 64..=109)
+}
+
 pub(crate) fn formats_vk(format: F, volume: bool, d16: bool) -> vk::FormatProperties {
     let mut result = formats(format);
     let transfer = Feature::TRANSFER_SRC | Feature::TRANSFER_DST;
@@ -161,35 +175,11 @@ pub(crate) fn formats_vk(format: F, volume: bool, d16: bool) -> vk::FormatProper
         }
         _ => {}
     }
-    if matches!(
-        format,
-        F::R8_UNORM
-            | F::R8_SNORM
-            | F::R8G8_UNORM
-            | F::R8G8_SNORM
-            | F::R8G8B8A8_UNORM
-            | F::R8G8B8A8_SNORM
-            | F::R16_UNORM
-            | F::R16_SNORM
-            | F::R16_SFLOAT
-            | F::R16G16_UNORM
-            | F::R16G16_SNORM
-            | F::R16G16_SFLOAT
-            | F::R16G16B16A16_UNORM
-            | F::R16G16B16A16_SNORM
-            | F::R16G16B16A16_SFLOAT
-            | F::R32_UINT
-            | F::R32_SINT
-            | F::R32_SFLOAT
-            | F::R32G32_UINT
-            | F::R32G32_SINT
-            | F::R32G32_SFLOAT
-            | F::R32G32B32_SFLOAT
-            | F::R32G32B32A32_UINT
-            | F::R32G32B32A32_SINT
-            | F::R32G32B32A32_SFLOAT
-    ) {
+    if feeds_vertices(format) {
         result.buffer_features |= Feature::VERTEX_BUFFER;
+    }
+    if super::texels::bytes(format).is_some() {
+        result.buffer_features |= Feature::UNIFORM_TEXEL_BUFFER;
     }
     result
 }

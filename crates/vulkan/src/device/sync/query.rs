@@ -1,12 +1,14 @@
-//! Timestamp query pools on the single ordered graphics/compute queue.
-//! A recording only names a weak generation. Admission reserves transitions
-//! in stream order and execution publishes values after confirmed GPU writes.
+//! Query pools on the single ordered graphics/compute queue.
+//! A recording only names a weak generation. For timestamps, admission
+//! reserves transitions in stream order and execution publishes values after
+//! confirmed GPU writes. `samples` is for the other kind of queries.
 use super::*;
 use std::{ops::Range, sync::Weak};
 use vk::{PipelineStageFlags2 as Stage, QueryResultFlags as Flags};
 
 mod execution;
 mod layout;
+pub(crate) mod samples;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -17,8 +19,15 @@ type Execution<T> = std::result::Result<T, Error>;
 
 pub(crate) struct Pool {
     count: u32,
-    storage: Arc<Storage>,
-    clock: Option<(Arc<queue::Render>, u32)>,
+    kind: Kind,
+}
+
+enum Kind {
+    Timestamps {
+        storage: Arc<Storage>,
+        clock: Option<(Arc<queue::Render>, u32)>,
+    },
+    Samples(Arc<samples::Counts>),
 }
 
 impl Object for vk::QueryPool {
@@ -32,6 +41,14 @@ impl Pool {
             return Err(INVALID);
         }
         Ok(first as usize..end as usize)
+    }
+
+    /// How the results lie in memory.
+    fn layout(&self, count: u32, stride: u64, flags: Flags) -> Result<Layout> {
+        match self.kind {
+            Kind::Timestamps { .. } => Layout::new(count, stride, flags),
+            Kind::Samples(_) => Layout::with_partial(count, stride, flags),
+        }
     }
 }
 
@@ -52,27 +69,32 @@ unsafe extern "system" fn make(
         if info.s_type != vk::StructureType::QUERY_POOL_CREATE_INFO || info.query_count == 0 {
             return Err(INVALID);
         }
-        // pipelineStatistics is ignored for timestamp pools.
-        if !info.p_next.is_null()
-            || !info.flags.is_empty()
-            || info.query_type != vk::QueryType::TIMESTAMP
-        {
+        // pipelineStatistics is ignored for these pools.
+        if !info.p_next.is_null() || !info.flags.is_empty() {
             return Err(UNSUPPORTED);
         }
         if info.query_count as usize > queue::MAX_OPS {
             return Err(OOM);
         }
-        let clock = dev
-            .queue
-            .backend
-            .render
-            .clone()
-            .filter(|_| (36..=64).contains(&dev.timestamp_bits))
-            .map(|r| (r, dev.timestamp_bits));
+        let render = &dev.queue.backend.render;
+        let kind = match info.query_type {
+            vk::QueryType::TIMESTAMP => Kind::Timestamps {
+                storage: Storage::new(info.query_count as usize)?,
+                clock: render
+                    .clone()
+                    .filter(|_| (36..=64).contains(&dev.timestamp_bits))
+                    .map(|r| (r, dev.timestamp_bits)),
+            },
+            vk::QueryType::OCCLUSION
+                if render.as_ref().is_some_and(|r| graphics::counts_samples(r)) =>
+            {
+                Kind::Samples(samples::Counts::new(info.query_count as usize)?)
+            }
+            _ => return Err(UNSUPPORTED),
+        };
         let pool = Pool {
             count: info.query_count,
-            storage: Storage::new(info.query_count as usize)?,
-            clock,
+            kind,
         };
         create(out, alloc, Owned::new(&dev.queue, Arc::new(pool)))
     })
@@ -86,7 +108,14 @@ unsafe extern "system" fn host_reset(d: vk::Device, h: vk::QueryPool, first: u32
             return Err(UNSUPPORTED);
         }
         let pool = h.get()?.on(&dev.queue)?;
-        pool.storage.reset(pool.range(first, count)?)
+        let range = pool.range(first, count)?;
+        match &pool.kind {
+            Kind::Timestamps { storage, .. } => storage.reset(range),
+            Kind::Samples(counts) => {
+                counts.reset(range);
+                Ok(())
+            }
+        }
     });
 }
 
@@ -105,11 +134,13 @@ unsafe extern "system" fn get(
         let queue = &d.get()?.queue;
         let pool = h.get()?.on(queue)?;
         let range = pool.range(first, count)?;
-        let layout = Layout::new(count, stride, flags)?;
+        let layout = pool.layout(count, stride, flags)?;
         layout.check_host(data, size)?;
-        let values = pool
-            .storage
-            .snapshot(range, layout.wait(), || queue.check_live())?;
+        let live = || queue.check_live();
+        let values = match &pool.kind {
+            Kind::Timestamps { storage, .. } => storage.snapshot(range, layout.wait(), live)?,
+            Kind::Samples(counts) => counts.snapshot(range, layout.wait(), live)?,
+        };
         layout.write_host(data, size, &values)
     })
 }
@@ -158,9 +189,16 @@ unsafe extern "system" fn reset(cmd: vk::CommandBuffer, h: vk::QueryPool, first:
             if range.is_empty() {
                 return Ok(());
             }
-            stream
-                .query(Recorded::new(pool, range, Action::Reset), &[])
-                .map_err(error)
+            match pool.kind {
+                Kind::Timestamps { .. } => {
+                    stream.query(Recorded::new(pool, range, Action::Reset), &[])
+                }
+                Kind::Samples(_) => {
+                    let command = samples::Command::Reset(Arc::downgrade(pool), range);
+                    stream.samples(command, &[])
+                }
+            }
+            .map_err(error)
         })
     }
 }
@@ -196,8 +234,10 @@ unsafe fn record_timestamp(
             }
             let dev = command.device.get()?;
             let pool = h.get()?.on(&dev.queue)?;
-            if pool.clock.is_none() {
-                return Err(UNSUPPORTED);
+            match pool.kind {
+                Kind::Timestamps { clock: Some(_), .. } => (),
+                Kind::Timestamps { clock: None, .. } => return Err(UNSUPPORTED),
+                Kind::Samples(_) => return Err(INVALID),
             }
             let range = pool.range(index, 1)?;
             if let Some(scope) = scope {
@@ -245,10 +285,35 @@ unsafe extern "system" fn copy(
             let range = pool.range(first, count)?;
             let buffer = dst.get()?;
             let binding = buffer.backing(d, vk::BufferUsageFlags::TRANSFER_DST)?;
-            let layout = Layout::new(count, stride, flags)?;
+            let layout = pool.layout(count, stride, flags)?;
             layout.check_copy(offset, buffer.size)?;
             let base = binding.offset.checked_add(offset).ok_or(INVALID)?;
             let id = Arc::as_ptr(&binding.memory) as u64;
+            let access = |bytes| g31_execution::Access {
+                allocation: id,
+                reservation: id,
+                bytes,
+                image: None,
+                stage: g31_execution::Stage::Transfer,
+                mode: g31_execution::Mode::Write,
+                owner: Some(0),
+            };
+            if matches!(pool.kind, Kind::Samples(_)) {
+                let end = base.checked_add(layout.bytes()).ok_or(INVALID)?;
+                if end > binding.memory.size {
+                    return Err(INVALID);
+                }
+                if range.is_empty() {
+                    return Ok(());
+                }
+                let to = samples::Rows {
+                    memory: Arc::downgrade(binding),
+                    offset: base,
+                    layout,
+                };
+                let command = samples::Command::Copy(Arc::downgrade(pool), range, to);
+                return stream.samples(command, &[access(base..end)]).map_err(error);
+            }
             // Each row is an independent GPU update. Never mark padding as
             // written and never capture a timestamp value during recording.
             for (row, slot) in range.enumerate() {
@@ -266,16 +331,7 @@ unsafe extern "system" fn copy(
                     layout,
                     row,
                 });
-                let access = g31_execution::Access {
-                    allocation: id,
-                    reservation: id,
-                    bytes: at..end,
-                    image: None,
-                    stage: g31_execution::Stage::Transfer,
-                    mode: g31_execution::Mode::Write,
-                    owner: Some(0),
-                };
-                stream.query(op, &[access]).map_err(error)?;
+                stream.query(op, &[access(at..end)]).map_err(error)?;
             }
             Ok(())
         })
@@ -292,6 +348,6 @@ pub(super) fn lookup(name: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkCmdWriteTimestamp" => entry!(write, vk::PFN_vkCmdWriteTimestamp),
         b"vkCmdWriteTimestamp2" => entry!(write2, vk::PFN_vkCmdWriteTimestamp2),
         b"vkCmdCopyQueryPoolResults" => entry!(copy, vk::PFN_vkCmdCopyQueryPoolResults),
-        _ => None,
+        _ => samples::lookup(name),
     }
 }

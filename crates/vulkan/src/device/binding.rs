@@ -31,6 +31,7 @@ enum Value {
     StorageImage(std::sync::Weak<rendering::View>),
     SampledImage(std::sync::Weak<rendering::View>, vk::ImageLayout),
     Sampler(std::sync::Weak<sampling::Sampler>),
+    Texels(std::sync::Weak<texels::View>),
 }
 
 struct Contents {
@@ -217,6 +218,7 @@ impl Bound {
                     Value::Texture(v) => v.resolve().is_ok(),
                     Value::SampledImage(v, _) | Value::StorageImage(v) => v.upgrade().is_some(),
                     Value::Sampler(v) => v.upgrade().is_some(),
+                    Value::Texels(v) => v.upgrade().is_some(),
                 })
         })
     }
@@ -366,6 +368,13 @@ impl LockedBound<'_> {
         match &self.data.values[usize::from(s.first)] {
             Some(Value::SampledImage(v, layout)) => Ok((v.upgrade().ok_or(INVALID)?, *layout)),
             Some(Value::Texture(t)) => t.view_and_layout(),
+            _ => Err(INVALID),
+        }
+    }
+    pub(super) fn texels(&self, binding: u32, device: vk::Device) -> Result<texels::Resolved> {
+        let s = self.layout.slot(binding).ok_or(INVALID)?;
+        match &self.data.values[usize::from(s.first)] {
+            Some(Value::Texels(view)) => view.upgrade().ok_or(INVALID)?.resolve(device),
             _ => Err(INVALID),
         }
     }

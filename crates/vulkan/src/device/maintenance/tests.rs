@@ -344,6 +344,11 @@ fn sparse_queries_return_zero_without_reading_count_or_writing_any_array_element
         assert_eq!(count, 0);
         assert_eq!(one.memory_requirements.image_mip_tail_size, u64::MAX);
         f(api.handle(), &ask, ptr::null_mut(), ptr::null_mut());
+        let f = api.fp_v1_0().get_image_sparse_memory_requirements;
+        count = 1;
+        let mut one = one.memory_requirements;
+        f(api.handle(), vk::Image::null(), &mut count, &mut one);
+        assert_eq!((count, one.image_mip_tail_size), (0, u64::MAX));
         assert!(
             proc_addr(
                 api.handle(),
@@ -351,6 +356,28 @@ fn sparse_queries_return_zero_without_reading_count_or_writing_any_array_element
             )
             .is_none()
         );
+        api.destroy_device(None);
+    }
+}
+
+#[test]
+fn every_command_of_the_first_version_is_there() {
+    let api = fixture(4096, false, true);
+    let mut missing = Vec::new();
+    let _ = ash::DeviceFnV1_0::load(|name| {
+        // SAFETY: a live device and a name that ends.
+        let command = unsafe { proc_addr(api.handle(), name.as_ptr()) };
+        if command.is_none() {
+            missing.push(name.to_owned());
+        }
+        command.map_or(ptr::null(), |p| p as *const c_void)
+    });
+    assert!(missing.is_empty(), "{missing:?}");
+    // SAFETY: nothing else belongs to the device.
+    unsafe {
+        let memory = memory::fixture(12_345);
+        assert_eq!(api.get_device_memory_commitment(memory), 12_345);
+        api.free_memory(memory, None);
         api.destroy_device(None);
     }
 }

@@ -4,19 +4,29 @@ use super::*;
 use lookups::{ArrayLod, LookupKind};
 
 /// What a function does besides `texture(sampler, position)`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Form {
     /// The last coordinate divides the others.
     project: bool,
     level: Level,
     offset: bool,
     fetch: bool,
+    /// What the sampler gives, which the name does not say.
+    texels: TexelClass,
+}
+impl Form {
+    const PLAIN: Self = Self {
+        project: false,
+        level: Level::Fitting,
+        offset: false,
+        fetch: false,
+        texels: TexelClass::Float,
+    };
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Level {
     /// The level that fits, moved by an optional bias.
-    #[default]
     Fitting,
     Explicit,
     Gradient,
@@ -25,7 +35,7 @@ enum Level {
 /// What a name such as `texture2DProjLodEXT` stands for, with the only kinds of
 /// samplers that the older functions take.
 fn form(name: &str, language: Language) -> Option<(Form, Option<&'static [SamplerKind]>)> {
-    let mut form = Form::default();
+    let mut form = Form::PLAIN;
     if let Some(rest) = name.strip_prefix("texelFetch") {
         form.fetch = true;
         form.level = Level::Explicit;
@@ -95,12 +105,13 @@ impl<'a> Reader<'a> {
             args.push(self.general_expr(0, depth + 1)?);
         }
         self.p.expect(")")?;
-        let Class::Sampler(kind) = sampler.class else {
+        let Class::Sampler(kind, texels) = sampler.class else {
             return Err(error(t.line, "expected a sampler"));
         };
         if sampler.len != 1 || kinds.is_some_and(|kinds| !kinds.contains(&kind)) {
             return Err(error(t.line, "wrong kind of sampler"));
         }
+        let form = Form { texels, ..form };
         let result = self.lookup_in(sampler.idx[0], form, kind, &args, t.line)?;
         if kinds.is_none() || kind != SamplerKind::Tex2DShadow || t.text.ends_with("EXT") {
             return Ok(Some(result));
@@ -151,14 +162,19 @@ impl<'a> Reader<'a> {
         };
         let position = vector(args.next())?;
         if form.fetch {
-            let level = vector(args.next())?;
+            // A buffer has only one level.
+            let level = (kind != SamplerKind::Buffer).then(|| vector(args.next()));
+            let level = level.transpose()?;
             let offset = form.offset.then(|| vector(args.next())).transpose()?;
             if args.next().is_some() {
                 return Err(wrong);
             }
+            let Some(level) = level else {
+                return self.fetch_from_buffer(unit, position, offset, form.texels, line);
+            };
             return self.fetch(unit, kind, position, level, offset, line);
         }
-        if kind == SamplerKind::Tex2DMS {
+        if matches!(kind, SamplerKind::Tex2DMS | SamplerKind::Buffer) {
             return Err(wrong);
         }
         let mut position = self.float_operand(position, line)?;
@@ -365,17 +381,41 @@ impl<'a> Reader<'a> {
         self.emit_general_lookup(unit, uv, kind, line)
     }
 
+    /// A buffer is a texture with a single row.
+    fn fetch_from_buffer(
+        &mut self,
+        unit: u8,
+        position: Value,
+        offset: Option<Value>,
+        texels: TexelClass,
+        line: usize,
+    ) -> Result<Value> {
+        if position.len != 1 || !position.class.is_integer() || offset.is_some() {
+            return Err(error(line, "wrong arguments of texelFetch for a buffer"));
+        }
+        let zero = self.p.push(Expr::Literal(Type::U32, 0), line)?;
+        let uv = [position.idx[0], zero];
+        let access = lookups::Access {
+            lod: ArrayLod::Explicit(zero),
+            fetch: true,
+            texels,
+            ..lookups::Access::PLAIN
+        };
+        self.emit_general_lookup(unit, uv, LookupKind::Any(access), line)
+    }
+
     /// `textureSize(sampler, level)`. The draw provides the size of level 0.
     fn texture_size(&mut self, depth: usize, line: usize) -> Result<Value> {
         self.p.expect("(")?;
         let sampler = self.general_expr(0, depth + 1)?;
-        let Class::Sampler(kind) = sampler.class else {
+        let Class::Sampler(kind, _) = sampler.class else {
             return Err(error(line, "expected a sampler"));
         };
-        if kind == SamplerKind::Tex2DMS && sampler.len == 1 {
+        let without_levels = matches!(kind, SamplerKind::Tex2DMS | SamplerKind::Buffer);
+        if without_levels && sampler.len == 1 {
             self.p.expect(")")?;
             let mut size = self.size_of(sampler.idx[0], line)?;
-            size.len = 2;
+            size.len = kind.coordinates();
             return Ok(size);
         }
         self.p.expect(",")?;
@@ -502,31 +542,28 @@ impl<'a> Reader<'a> {
         kind: lookups::LookupKind,
         line: usize,
     ) -> Result<Value> {
-        if let Some(existing_idx) = self
-            .lookups
-            .iter()
-            .position(|l| l.unit == unit && l.uv == uv && l.kind == kind)
-        {
-            let base = GENERAL_LOOKUP_BASE + 4 * existing_idx as u16;
-            let mut out = Value::floats(4, 1);
-            for (lane, dst) in out.idx.iter_mut().enumerate().take(4) {
-                *dst = self
-                    .p
-                    .push(Expr::Input(Type::F32, base + lane as u16), line)?;
-            }
-            return Ok(out);
-        }
-        let idx = self.lookups.len();
+        let class = match kind {
+            LookupKind::Any(access) => access.texels.into(),
+            _ => Class::Float,
+        };
+        let same = |l: &lookups::Lookup| l.unit == unit && l.uv == uv && l.kind == kind;
+        let existing = self.lookups.iter().position(same);
+        let idx = existing.unwrap_or(self.lookups.len());
         if idx >= MAX_GENERAL_LOOKUPS {
             return Err(error(line, TOO_MANY_LOOKUPS));
         }
         let base = GENERAL_LOOKUP_BASE + 4 * idx as u16;
         let first = self.p.nodes.len();
-        let mut out = Value::floats(4, 1);
+        let mut out = Value {
+            class,
+            ..Value::floats(4, 1)
+        };
         for (lane, dst) in out.idx.iter_mut().enumerate().take(4) {
-            *dst = self
-                .p
-                .push(Expr::Input(Type::F32, base + lane as u16), line)?;
+            let result = Expr::Input(class.node(), base + lane as u16);
+            *dst = self.p.push(result, line)?;
+        }
+        if existing.is_some() {
+            return Ok(out);
         }
         self.lookups.push(lookups::Lookup {
             unit,
