@@ -1612,7 +1612,9 @@ brings just below 0 at an edge, and the GPU then hangs until the kernel ends the
 pass.
 
 If a pass has drawn to one of the images, the next draw that samples the texture
-waits for that pass and reads the image back.
+waits for that pass and reads the image back. This is not so for a texture that a
+shader has used [as an image](#images-of-a-dispatch), because all of it is in one
+piece of memory already.
 
 ### Textures of integers
 
@@ -2419,9 +2421,9 @@ interfaces remain unsupported. There is no Vulkan tessellation claim.
 ## GLES compute
 
 A compute shader goes to the [general compiler](#general-shaders) first. It
-takes storage blocks, shared variables, atomic functions, barriers, textures and
-uniform blocks, with any control flow. It refuses images and atomic counters.
-Shaders with one of those can still have one of a
+takes storage blocks, shared variables, images, atomic functions, barriers,
+textures and uniform blocks, with any control flow. It refuses atomic counters.
+What it refuses can still have one of a
 [few forms](#compute-shaders-of-a-few-forms).
 
 ### General compute shaders
@@ -2481,6 +2483,42 @@ shader only reads takes the way of vertices, so that small changes go through th
 ring.
 
 The checks `compute-*` of `glcheck` cover all this.
+
+### Images of a dispatch
+
+A shader has up to eight images: flat ones, arrays, cubes and volumes in the 13
+formats of GLSL ES 3.10. Their texels are ordinary memory for it. The driver puts
+six numbers for each image into the uniforms: where its first texel is, the
+length of the three axes, and how far rows and layers are apart. The
+[front end](../crates/compiler/src/glsl/graphics/general/images.rs) computes the
+address of a texel with them and converts the texel. A load outside of the image
+finds zeros, and a store there does nothing. An image unit without a usable
+texture has an image without texels. The atomic functions of
+`GL_OES_shader_image_atomic` are those of buffers.
+
+The images and levels of a texture usually have memory of their own, with tiles
+or compressed. At the first use as an image, they all
+[move](../crates/core/src/gl/texture/image/texels.rs) into one piece of memory
+where texels are in rows. In front of them is the table of surfaces that
+[textures of several images](#textures-of-several-images) need. So shaders
+change the texture where passes draw to it and where draws and dispatches sample
+it, without a copy. The texture stays there. It only moves on if a shader changes
+it while a draw that is still to be submitted samples it.
+
+An image unit takes any texture whose texels have as many bytes as those of its
+format. Copies between such formats keep all bits, for which a
+[compute job](../crates/linux/src/blit/rows.rs) moves words.
+
+The kernel runs jobs that use the same memory in the order of their submission.
+All passes before a dispatch are therefore submitted first, and the dispatch
+[takes over](../crates/core/src/gl/vertex/handoff/jobs.rs) their leases on the
+images that it changes. Dispatches in a row are one entry in the queue of passes,
+which is done when the last one of them is. `glMemoryBarrier` has nothing to do,
+because every job writes its caches back.
+
+The checks `image-*` of `glcheck` compare loads, stores and atomic functions in
+all formats and kinds with a model on the CPU, look at the results with draws,
+dispatches, framebuffers and copies, and change images in turns with all of these.
 
 ### Compute shaders of a few forms
 
@@ -2765,9 +2803,7 @@ snapshot before any waits for earlier writes. Both support the integer
 expressions used for [SSBO atomics](#gles-storage-buffer-atomics).
 Invocation-dependent addresses are outside this subset.
 A standalone atomic keeps its side effect. Reading the red component
-with imageLoad is available in this subset in ESSL 3.10 and 3.20.
-This implementation does not advertise GL_OES_shader_image_atomic
-for 3.1. See [ESSL 3.20 §8.12](https://registry.khronos.org/OpenGL/specs/es/3.2/GLSL_ES_Specification_3.20.pdf#page=168).
+with imageLoad is available in this subset in ESSL 3.10 and 3.20. See [ESSL 3.20 §8.12](https://registry.khronos.org/OpenGL/specs/es/3.2/GLSL_ES_Specification_3.20.pdf#page=168).
 
 Immutable R32I, R32UI and RGBA8 textures retain their original storage
 format when written through a compatible four-byte image view, following
