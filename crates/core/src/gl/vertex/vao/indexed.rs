@@ -944,10 +944,6 @@ impl Arrays {
                         })
                     });
                 if let Some(direct) = &mut direct
-                    && (!el_static
-                        || !super::handoff::mt_app_heavy()
-                        || width != 2
-                        || count > LARGE)
                     && (any_gpu_overlay || width == 4 || width == 1 || count > LARGE)
                     && whole
                     && let Some(found) =
