@@ -86,7 +86,7 @@ impl Inputs {
         let commands = self.pending.len() + self.clears.len();
         let small = commands + LOADS <= g31_linux::MAX_PACKED_DRAWS
             && self.budget.small()
-            && !self.has_wide_general;
+            && !self.any(Fact::Wide);
         if small
             || commands < 2
             || audited()
@@ -146,7 +146,7 @@ impl Recording {
         i.discard_zs = last && self.discard_zs;
         i.depth = self.depth;
         i.stencil = self.stencil;
-        i.recompute_pending_flags();
+        i.find_facts();
         i.recount();
         last
     }
@@ -159,7 +159,7 @@ impl Recording {
         i.clears
             .extend(clears.map(|(at, state, mask, color)| (at + draws, state, mask, color)));
         i.discard_zs |= self.discard_zs;
-        i.recompute_pending_flags();
+        i.find_facts();
         i.recount();
     }
 }

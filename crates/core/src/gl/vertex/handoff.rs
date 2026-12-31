@@ -3,7 +3,7 @@
 //! pass or publishes a sync marker before the previous result is known.
 use super::super::framebuffer::{Colors, Plane, acquire_writes, acquire_writes_waiting};
 use super::super::raster::State;
-use super::super::texture::Others;
+use super::super::texture::{Others, Sample};
 use super::*;
 use g31_linux::Device;
 use std::collections::VecDeque;
@@ -637,18 +637,19 @@ impl Drop for SubmittedHookGuard {
 
 /// The images that the draws of a pass sample, each of them once.
 #[derive(Default)]
-struct PreparedReads {
+pub(super) struct PreparedReads {
     items: Vec<super::super::texture::Prepared>,
     /// The number of the images of each draw.
     of: Vec<Option<usize>>,
 }
 
 impl PreparedReads {
-    fn new(
+    pub(super) fn new(
         device: &Device,
         pending: &[Packet],
         owned_writes: &[g31_linux::ImageWrite],
         skip_ids: &[u64],
+        others: Others,
     ) -> io::Result<Self> {
         let mut all = Self::default();
         if all.of.try_reserve_exact(pending.len()).is_err() {
@@ -671,10 +672,8 @@ impl PreparedReads {
             };
             let single = source.second_texture.is_none() && source.extra_textures.is_empty();
             let slot = first.single_cache_slot() % RECENT;
-            if single
-                && let Some((sample, i)) = recent[slot]
-                && first.same_single_key(sample)
-            {
+            let mut found = [recent[slot], recent[slot ^ 1]].into_iter().flatten();
+            if single && let Some((_, i)) = found.find(|(old, _)| first.same_single_key(old)) {
                 all.of.push(Some(i));
                 continue;
             }
@@ -684,19 +683,25 @@ impl PreparedReads {
                 &source.extra_textures,
                 owned_writes,
                 skip_ids,
-                Others::Join,
+                others,
             )?);
             let i = all.items.len() - 1;
             if single {
-                recent[slot] = Some((first, i));
+                // Two images with the same slot have to be found both.
+                let free = slot ^ usize::from(recent[slot].is_some());
+                recent[free] = Some((first, i));
             }
             all.of.push(Some(i));
         }
         Ok(all)
     }
     #[inline]
-    fn as_list(&self) -> stream::ImageList<'_> {
+    pub(super) fn as_list(&self) -> stream::ImageList<'_> {
         stream::ImageList::Unique(&self.items, &self.of)
+    }
+    /// Whether no draw samples any.
+    pub(super) fn is_empty(&self) -> bool {
+        self.items.is_empty()
     }
 }
 
@@ -909,7 +914,6 @@ impl Drop for FastJobBox {
 enum WorkerMsg {
     Submit(FboWorkBox),
     SubmitMrt(Box<MrtWork>),
-    DropPackets(Vec<Packet>),
 }
 
 static PENDING_POOL: std::sync::Mutex<Vec<Vec<Packet>>> = std::sync::Mutex::new(Vec::new());
@@ -1201,21 +1205,6 @@ fn put_rasters_buf(mut v: stream::Rasters) {
     }
 }
 
-pub(super) fn offload_drop(pending: Vec<Packet>) {
-    if let Some(workers) = fbo_workers() {
-        let mut best_lane = 0usize;
-        let mut best_load = LANE_PENDING_DRAWS[0].load(std::sync::atomic::Ordering::Relaxed);
-        for cand in [2usize, 3] {
-            let load = LANE_PENDING_DRAWS[cand].load(std::sync::atomic::Ordering::Relaxed);
-            if load < best_load {
-                best_load = load;
-                best_lane = cand;
-            }
-        }
-        let _ = workers[best_lane].send(WorkerMsg::DropPackets(pending));
-    }
-}
-
 /// The async pass was admitted with space for one preload list. Its shape
 /// may grow to MAX_PACKED_TRIANGLES, but never past the unscissored limit.
 /// Internal copies are the only packets guaranteeing opaque replacement.
@@ -1433,6 +1422,7 @@ fn prepare_fbo_work(
             &work.pending,
             owned_writes,
             &work.deferred_skip_ids,
+            Others::Join,
         )?
     };
     let ds = if work.elide_zs {
@@ -2041,6 +2031,7 @@ fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedRea
         &work.pending,
         owned_writes,
         &work.deferred_skip_ids,
+        Others::Join,
     )?;
     let ds = if work.elide_zs {
         None
@@ -2234,6 +2225,7 @@ fn execute_mrt_work(work: &MrtWork) -> io::Result<(g31_linux::Fence, PreparedRea
         &work.pending,
         owned_writes,
         &work.deferred_skip_ids,
+        Others::Join,
     )?;
     let dst = work
         .colors
@@ -2414,10 +2406,6 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
                 };
                 let work = match msg {
-                    WorkerMsg::DropPackets(packets) => {
-                        put_pending_buf(packets);
-                        continue;
-                    }
                     WorkerMsg::SubmitMrt(work) => {
                         reset_fast_streak();
                         let work = *work;
@@ -4461,8 +4449,8 @@ pub(in crate::gl) fn submit_switch(
     }
     let active_colors: usize = colors.iter().flatten().count();
     let multi_rt = colors[1..].iter().any(Option::is_some);
-    let opaque_unsupported = colors.iter().flatten().any(|p| p.opaque())
-        && (!release || c.inputs.has_logic_or_advanced_blend);
+    let opaque_unsupported =
+        colors.iter().flatten().any(|p| p.opaque()) && (!release || c.inputs.any(Fact::Blended));
     let bad_color = active_colors == 0
         || (!release && multi_rt)
         || opaque_unsupported
@@ -5959,16 +5947,13 @@ fn submit_default_async_single(
     } else {
         MAX_CHAINED_INFLIGHT + 4
     };
+    // Most passes sample no image that another one has drawn.
+    let samples_drawn = c.inputs.any(Fact::Drawn);
     let mut sampled_ids = Vec::new();
-    for p in &c.inputs.pending {
-        for s in [p.state.texture.as_ref(), p.state.second_texture.as_deref()]
-            .into_iter()
-            .flatten()
-            .chain(p.state.extra_textures.iter())
-        {
-            if let Some(id) = s.gpu_reservation()
-                && !sampled_ids.contains(&id)
-            {
+    if samples_drawn {
+        let samples = c.inputs.pending.iter().flat_map(|p| p.state.textures());
+        for id in samples.filter_map(Sample::gpu_reservation) {
+            if !sampled_ids.contains(&id) {
                 sampled_ids.push(id);
             }
         }
@@ -6069,34 +6054,32 @@ fn submit_default_async_single(
     // Claim idle private FBO textures sampled by the default pass via an
     // owned `ImageWrite` lease so a subsequent frame's FBO write can WAR-chain
     // onto this pass's `fs_wait` instead of stalling on `ImageRead` retirement.
-    for p in &c.inputs.pending {
-        for s in [p.state.texture.as_ref(), p.state.second_texture.as_deref()]
-            .into_iter()
-            .flatten()
-            .chain(p.state.extra_textures.iter())
-        {
-            if let Some(buf) = s.gpu_buffer()
-                && !buf.is_imported()
+    let sampling = if samples_drawn {
+        &c.inputs.pending[..]
+    } else {
+        &[]
+    };
+    for p in sampling {
+        for buf in p.state.textures().filter_map(Sample::gpu_buffer) {
+            let id = buf.mapping().reservation;
+            if !buf.is_imported()
                 && buf.file_id() == device.id()
+                && id != next_outputs.color
+                && next_outputs.depth != Some(id)
+                && !extra_held.contains(&id)
+                && !deferred_skip.contains(&id)
+                && !c.inputs.detached.0.iter().any(|dp| {
+                    dp.extra_held.contains(&id)
+                        || dp.reads.contains(&id)
+                        || (!dp.leases_transferred && dp.outputs_contain(id))
+                })
+                && let Ok(lease) = buf.begin_image_write(None)
             {
-                let id = buf.mapping().reservation;
-                if id != next_outputs.color
-                    && next_outputs.depth != Some(id)
-                    && !extra_held.contains(&id)
-                    && !deferred_skip.contains(&id)
-                    && !c.inputs.detached.0.iter().any(|dp| {
-                        dp.extra_held.contains(&id)
-                            || dp.reads.contains(&id)
-                            || (!dp.leases_transferred && dp.outputs_contain(id))
-                    })
-                    && let Ok(lease) = buf.begin_image_write(None)
-                {
-                    match &mut chained {
-                        Some(ch) => ch.add_read_owned(lease),
-                        None => chained = Some(ChainedWrite::new_read_only(vec![lease])),
-                    }
-                    extra_held.push(id);
+                match &mut chained {
+                    Some(ch) => ch.add_read_owned(lease),
+                    None => chained = Some(ChainedWrite::new_read_only(vec![lease])),
                 }
+                extra_held.push(id);
             }
         }
     }

@@ -17,19 +17,45 @@ pub(in crate::gl) struct Repeat {
     changes: u8,
 }
 
+/// Textures, and the changes that they had seen when a draw took them.
+type Seen = [(usize, u64); MAX_SAMPLERS];
+/// The first two of them, which is all that most programs have.
+type Pair = [(usize, u64); 2];
+
 pub(in crate::gl) struct Last {
     pub source: Arc<Source>,
     /// The state for points, lines and triangles, as far as there were some.
     rasters: [Option<Arc<Captured>>; 3],
     /// Inputs of the vertex shader.
     pub attributes: u8,
-    /// Texture units of the samplers that the program has.
+    /// Samplers of the program, and their texture units.
+    samplers: u8,
     units: SamplerUnits,
-    /// These textures, and the changes that they had seen by then.
-    textures: [(usize, u64); MAX_SAMPLERS],
+    textures: Seen,
     /// The program can take other textures without more changes.
     exchangeable: bool,
     variant: Option<(SpecKey, Option<SpecVariant>)>,
+    /// Programs go back and forth between a few textures. These are the sources
+    /// of draws before the last one, with one or two other textures.
+    others: [Option<(Pair, Arc<Source>)>; 4],
+    next: u8,
+}
+
+impl Last {
+    /// Go on with the source of an earlier draw. False if none of the last few
+    /// had these textures.
+    fn go_back(&mut self, seen: &Pair) -> bool {
+        let known = |other: &&mut Option<(Pair, Arc<Source>)>| {
+            other.as_ref().is_some_and(|(pair, _)| pair == seen)
+        };
+        let Some(Some((pair, source))) = self.others.iter_mut().find(known) else {
+            return false;
+        };
+        *pair = [self.textures[0], self.textures[1]];
+        std::mem::swap(source, &mut self.source);
+        self.textures[..2].copy_from_slice(seen);
+        true
+    }
 }
 
 impl Repeat {
@@ -130,10 +156,13 @@ impl Binding {
             source: source.clone(),
             rasters,
             attributes,
+            samplers: count as u8,
             units,
             textures,
             exchangeable,
             variant,
+            others: Default::default(),
+            next: 0,
         }))
     }
 
@@ -154,42 +183,18 @@ impl Binding {
     }
 
     /// Textures and uniforms of a draw that is like `last` otherwise. None if
-    /// the program takes another form with them.
+    /// the program takes another form with them. `last` is of no use then, or
+    /// after an error.
     pub(in crate::gl) fn repeat(&self, last: &mut Last) -> Result<Option<Recorded>> {
         let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
         let bin = bin.graphics()?;
         bin.refresh();
-        let count = bin.program.sampler_count();
-        if lock(&bin.values).samplers[..count] != last.units[..count] {
-            return Ok(None);
-        }
-        let mut textures = last.textures;
-        for (i, seen) in textures[..count].iter_mut().enumerate() {
-            let kind = bin.program.sampler_kind(i);
-            let Some(now) = self.textures.changes(last.units[i], kind) else {
-                return Ok(None);
-            };
-            *seen = now;
-        }
-        if textures != last.textures {
-            if !last.exchangeable {
-                return Ok(None);
-            }
-            let take = |i: usize| self.capture_unit(last.units[i], bin.program.sampler_kind(i));
-            let source = Source {
-                program: last.source.program.clone(),
-                locations: last.source.locations,
-                all_locations: last.source.all_locations,
-                texture: Some(take(0)?),
-                second_texture: (count > 1).then(|| take(1).map(Box::new)).transpose()?,
-                extra_textures: (2..count).map(take).collect::<Result<_>>()?,
-                texel_extent: None,
-            };
-            last.source = self.inputs.share_source(source);
-            last.textures = textures;
-        }
+        let count = usize::from(last.samplers);
         let gathers = !bin.gather.is_empty();
         let mut src = lock(&bin.values);
+        if src.samplers[..count] != last.units[..count] {
+            return Ok(None);
+        }
         let mut values = match &last.variant {
             Some((key, variant)) => {
                 if bin.specialization(&src.numeric) != Some(*key) {
@@ -202,9 +207,13 @@ impl Binding {
             }
             None => src.capture(bin.program.uniform_words(), gathers)?,
         };
-        if gathers {
-            let bindings = src.bindings;
-            drop(src);
+        let bindings = gathers.then(|| src.bindings);
+        // No texture may be waited for while the program is locked.
+        drop(src);
+        if count != 0 && !self.repeat_textures(bin, last, count)? {
+            return Ok(None);
+        }
+        if let Some(bindings) = bindings {
             let base = values.len();
             let program = &last.source.program;
             values.resize(program.uniform_words(), 0.);
@@ -214,5 +223,46 @@ impl Binding {
             source: last.source.clone(),
             values,
         }))
+    }
+
+    /// Give `last` the textures that the units have now. False if the program
+    /// cannot take them.
+    fn repeat_textures(&self, bin: &Executable, last: &mut Last, count: usize) -> Result<bool> {
+        let kind = |i: usize| bin.program.sampler_kind(i);
+        let mut seen: Seen = [(0, 0); MAX_SAMPLERS];
+        for i in 0..count {
+            let Some(now) = self.textures.changes(last.units[i], kind(i)) else {
+                return Ok(false);
+            };
+            seen[i] = now;
+        }
+        if seen[..count] == last.textures[..count] {
+            return Ok(true);
+        }
+        if !last.exchangeable {
+            return Ok(false);
+        }
+        let few = count <= 2;
+        if few && last.go_back(&[seen[0], seen[1]]) {
+            return Ok(true);
+        }
+        let take = |i: usize| self.capture_unit(last.units[i], kind(i));
+        let source = self.inputs.share_source(Source {
+            program: last.source.program.clone(),
+            locations: last.source.locations,
+            all_locations: last.source.all_locations,
+            texture: Some(take(0)?),
+            second_texture: (count > 1).then(|| take(1).map(Box::new)).transpose()?,
+            extra_textures: (2..count).map(take).collect::<Result<_>>()?,
+            texel_extent: None,
+        });
+        let before = std::mem::replace(&mut last.source, source);
+        if few {
+            let pair = [last.textures[0], last.textures[1]];
+            last.others[usize::from(last.next)] = Some((pair, before));
+            last.next = (last.next + 1) % last.others.len() as u8;
+        }
+        last.textures = seen;
+        Ok(true)
     }
 }

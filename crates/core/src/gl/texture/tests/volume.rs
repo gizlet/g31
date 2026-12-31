@@ -114,7 +114,7 @@ fn immutable_volume_and_depth_comparison_are_distinct_sampler_types() {
     let changed = sample(SamplerKind::Tex2DShadow);
     assert_eq!(changed.params.compare, Some(g31_linux::Compare::Greater));
     assert!(Arc::ptr_eq(&shadow.level, &changed.level));
-    assert!(!changed.same_host_key(&shadow));
+    assert!(!changed.same_single_key(&shadow));
     // A shader that does not compare reads the depth.
     let depth = sample(SamplerKind::Tex2D);
     assert_eq!(depth.params.compare, None);

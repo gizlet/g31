@@ -2020,7 +2020,7 @@ pub struct Source {
 }
 
 impl Source {
-    fn textures(&self) -> impl Iterator<Item = &super::texture::Sample> {
+    pub(super) fn textures(&self) -> impl Iterator<Item = &super::texture::Sample> {
         let second = self.second_texture.as_deref();
         self.texture
             .iter()
@@ -2029,10 +2029,9 @@ impl Source {
     }
     pub(super) fn hash(&self) -> usize {
         let program = Arc::as_ptr(&self.program) as usize >> 4;
-        let mixed = self.textures().fold(program, |h, sample| {
+        self.textures().fold(program, |h, sample| {
             h.wrapping_mul(0x9e37_79b1) ^ sample.address() >> 4
-        });
-        mixed ^ mixed >> 15
+        })
     }
     pub(super) fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.program, &other.program)

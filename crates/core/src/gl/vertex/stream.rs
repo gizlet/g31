@@ -667,6 +667,23 @@ impl<'a> ImageList<'a> {
     }
 }
 
+#[inline]
+fn mesh_draw<'a>(
+    packet: &'a Packet,
+    state: &'a g31_linux::RasterState,
+    image: Option<&'a g31_linux::SampledImage>,
+) -> Option<g31_linux::ListDraw<'a>> {
+    let mesh = &*packet.general_mesh.as_ref()?.mesh;
+    let Recorded { source, values } = &packet.state;
+    Some(g31_linux::ListDraw::GeneralMesh {
+        mesh,
+        program: &source.program,
+        uniforms: values,
+        texture: image,
+        state: state.into(),
+    })
+}
+
 impl Layout {
     /// A packet as one draw with all of its vertices. None if another job has
     /// to make them.
@@ -677,17 +694,11 @@ impl Layout {
         image: Option<&'a g31_linux::SampledImage>,
         size: [u32; 2],
     ) -> Result<Option<g31_linux::ListDraw<'a>>> {
+        if let Some(draw) = mesh_draw(packet, state, image) {
+            return Ok(Some(draw));
+        }
         let program = &packet.state.program;
         let uniforms = &packet.state.values;
-        if let Some(gm) = &packet.general_mesh {
-            return Ok(Some(g31_linux::ListDraw::GeneralMesh {
-                mesh: &gm.mesh,
-                program,
-                uniforms,
-                texture: image,
-                state: state.into(),
-            }));
-        }
         let (mut state, external) = polygon::state_for(packet, *state, 0, 0, size, self.has_depth)?;
         if external {
             return Ok(None);
@@ -832,8 +843,13 @@ impl Layout {
             let Some(packet) = packets.get(idx) else {
                 break;
             };
-            let state = rasters.get(idx);
-            let Some(draw) = self.list_draw(packet, state, images.get(idx), size)? else {
+            let (state, image) = (rasters.get(idx), images.get(idx));
+            // Most draws are meshes. Do not move them more than once.
+            if let Some(draw) = mesh_draw(packet, state, image) {
+                draws.push(draw);
+                continue;
+            }
+            let Some(draw) = self.list_draw(packet, state, image, size)? else {
                 return Ok(None);
             };
             draws.push(draw);
@@ -1029,7 +1045,7 @@ struct Batch {
     clears: Vec<Clear>,
     barriers: Vec<usize>,
     expanded: polygon::Prepared,
-    images: Vec<Option<Prepared>>,
+    images: handoff::PreparedReads,
     cursor: g31_linux::StreamCursor,
     raster: bool,
 }
@@ -1069,7 +1085,7 @@ impl Batch {
                 dst,
                 &self.packets,
                 &self.clears,
-                ImageList::Slice(&self.images),
+                self.images.as_list(),
                 &self.expanded,
             )
             .map_err(invalid)?;
@@ -1144,7 +1160,7 @@ pub(super) fn color(plane: &Plane) -> ColorAttachment<'_> {
 pub(super) struct Submission {
     pub permit: g31_linux::StreamPermit,
     pub expanded: polygon::Prepared,
-    pub images: Vec<Option<Prepared>>,
+    pub images: handoff::PreparedReads,
     pub write: Vec<g31_linux::ImageWrite>,
     pub colors: Colors,
     pub depth: Option<Plane>,
