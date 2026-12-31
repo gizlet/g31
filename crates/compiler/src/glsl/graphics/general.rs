@@ -15,6 +15,7 @@ use std::borrow::Cow;
 
 mod builtins;
 mod constructors;
+mod integers;
 mod interface;
 mod loops;
 mod members;
@@ -1867,6 +1868,9 @@ impl<'a> Reader<'a> {
                 return self.math_call(t.text, depth, t.line);
             }
             if let Some(value) = self.builtin(depth)? {
+                return Ok(value);
+            }
+            if let Some(value) = self.integer_builtin(depth)? {
                 return Ok(value);
             }
             if let Some(value) = self.texture_call(depth)? {

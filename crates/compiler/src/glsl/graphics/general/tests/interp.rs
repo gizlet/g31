@@ -223,6 +223,10 @@ impl Machine<'_, '_> {
                 .mul_add(f(self.node(b)), f(self.node(c)))
                 .to_bits(),
             Expr::FAbs(a) => f(self.node(a)).abs().to_bits(),
+            Expr::Bits(bits, a) => bits.of(self.node(a)),
+            Expr::Scale(a, exponent) => {
+                scaled(f(self.node(a)), self.node(exponent) as i32).to_bits()
+            }
             Expr::Floor(a) => f(self.node(a)).floor().to_bits(),
             Expr::RoundEven(a) => f(self.node(a)).round_ties_even().to_bits(),
             Expr::Reciprocal(a) => f(self.node(a)).recip().to_bits(),
@@ -308,6 +312,10 @@ impl Machine<'_, '_> {
 pub(super) fn split(number: f32) -> (f32, i32) {
     let e = (number / 0.75).log2().floor() as i32;
     (number / (e as f32).exp2(), e)
+}
+
+pub(super) fn scaled(number: f32, exponent: i32) -> f32 {
+    (f64::from(number) * f64::from(exponent.clamp(-300, 300)).exp2()) as f32
 }
 
 /// The table holds a full turn in 64 steps.

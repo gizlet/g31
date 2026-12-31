@@ -1194,6 +1194,7 @@ struct Emitter<'a> {
     tex_levels: BTreeMap<(u32, u32), SamplerKind>,
     next_call_id: u32,
     next_tmp: u32,
+    next_id: u32,
     body: String,
     local_decls: String,
 }
@@ -1311,6 +1312,7 @@ impl<'a> Emitter<'a> {
             tex_levels: BTreeMap::new(),
             next_call_id: 0,
             next_tmp: 0,
+            next_id: m.next_id,
             body: String::new(),
             local_decls: String::new(),
         })
@@ -1672,6 +1674,12 @@ impl<'a> Emitter<'a> {
             }
             _ => Err(error(1, "expected value expression for SPIR-V id")),
         }
+    }
+
+    /// An id that the module does not have.
+    fn fresh_id(&mut self) -> u32 {
+        self.next_id += 1;
+        self.next_id - 1
     }
 
     fn fresh_tmp(&mut self, prefix: &str) -> String {
@@ -2743,38 +2751,35 @@ impl<'a> Emitter<'a> {
                 62 if w.len() >= 2 => {
                     // OpStore
                     let (ptr_id, obj_id) = (w[0], w[1]);
-                    match self.resolve_val(ptr_id, &ctx.env)? {
-                        Val::Addr(Addr::Expr(name, _)) => {
-                            if name == "gl_FragDepth"
-                                && self.m.is_depth_unchanged()
-                                && ctx.frag_coord_z_ids.contains(&obj_id)
-                            {
-                                // Elide redundant `gl_FragDepth = gl_FragCoord.z;` under DepthUnchanged.
-                                continue;
-                            }
-                            let (ve, _) = self.val_expr(obj_id, &ctx.env)?;
-                            let _ = writeln!(self.body, "{indent}{name} = {ve};");
-                        }
-                        Val::Addr(Addr::NonSquareDynCol {
-                            base,
-                            cols,
-                            idx_expr,
-                            lane,
-                            ..
-                        }) => {
-                            let (ve, _) = self.val_expr(obj_id, &ctx.env)?;
-                            let suffix = lane.as_ref().map(|(l, _)| l.as_str()).unwrap_or("");
-                            for c in 0..cols {
-                                let kw = if c == 0 { "if" } else { "} else if" };
-                                let _ =
-                                    writeln!(self.body, "{indent}{kw} (int({idx_expr}) == {c}) {{");
-                                let _ =
-                                    writeln!(self.body, "{indent}    {base}._c{c}{suffix} = {ve};");
-                            }
-                            let _ = writeln!(self.body, "{indent}}}");
-                        }
-                        _ => return Err(error(1, "unsupported OpStore pointer")),
+                    let to = self.resolve_val(ptr_id, &ctx.env)?;
+                    if matches!(&to, Val::Addr(Addr::Expr(name, _)) if name == "gl_FragDepth")
+                        && self.m.is_depth_unchanged()
+                        && ctx.frag_coord_z_ids.contains(&obj_id)
+                    {
+                        // Elide redundant `gl_FragDepth = gl_FragCoord.z;` under DepthUnchanged.
+                        continue;
                     }
+                    let (value, _) = self.val_expr(obj_id, &ctx.env)?;
+                    self.store(to, &value, indent)?;
+                }
+                63 if w.len() >= 2 => {
+                    // OpCopyMemory: a load and a store
+                    let Val::Addr(Addr::Expr(_, ty) | Addr::Ubo { pointee_ty: ty, .. }) =
+                        self.resolve_val(w[1], &ctx.env)?
+                    else {
+                        return Err(error(1, "unsupported OpCopyMemory pointer"));
+                    };
+                    let copy = self.fresh_id();
+                    let insn = |op, words| Insn { op, words };
+                    let both = Block {
+                        insns: vec![insn(61, vec![ty, copy, w[1]]), insn(62, vec![w[0], copy])],
+                        ..blk.clone()
+                    };
+                    self.emit_block_insns(ctx, &both, indent)?;
+                }
+                149..=152 if w.len() == 4 => self.emit_two_results(ins, ctx, indent)?,
+                12 if has_two_results(ins) && Some(w[2]) == self.m.glsl450 => {
+                    self.emit_two_results(ins, ctx, indent)?;
                 }
                 65 | 66 if w.len() >= 3 => {
                     // OpAccessChain / OpInBoundsAccessChain
@@ -3385,6 +3390,125 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    fn store(&mut self, to: Val, value: &str, indent: &str) -> Result<()> {
+        match to {
+            Val::Addr(Addr::Expr(name, _)) => {
+                let _ = writeln!(self.body, "{indent}{name} = {value};");
+            }
+            Val::Addr(Addr::NonSquareDynCol {
+                base,
+                cols,
+                idx_expr,
+                lane,
+                ..
+            }) => {
+                let suffix = lane.as_ref().map(|(l, _)| l.as_str()).unwrap_or("");
+                for c in 0..cols {
+                    let kw = if c == 0 { "if" } else { "} else if" };
+                    let _ = writeln!(self.body, "{indent}{kw} (int({idx_expr}) == {c}) {{");
+                    let _ = writeln!(self.body, "{indent}    {base}._c{c}{suffix} = {value};");
+                }
+                let _ = writeln!(self.body, "{indent}}}");
+            }
+            _ => return Err(error(1, "unsupported OpStore pointer")),
+        }
+        Ok(())
+    }
+
+    /// An integer, or a vector of them, with or without a sign as `signed` says.
+    fn integers(&mut self, id: u32, signed: bool, env: &HashMap<u32, Val>) -> Result<String> {
+        let (value, ty) = self.val_expr(id, env)?;
+        Ok(match self.m.is_int_or_ivec(ty) == Some(signed) {
+            true => value,
+            false => int_cast(&value, self.m.vec_len(ty), signed),
+        })
+    }
+
+    /// Such integers as a value of type `ty`.
+    fn to_integers(&self, value: String, signed: bool, ty: u32) -> String {
+        match self.m.is_int_or_ivec(ty) {
+            Some(wanted) if wanted != signed => int_cast(&value, self.m.vec_len(ty), wanted),
+            _ => value,
+        }
+    }
+
+    /// OpIAddCarry, OpISubBorrow, OpUMulExtended, OpSMulExtended (149..=152), and
+    /// Modf, ModfStruct, Frexp and FrexpStruct of GLSL.std.450. The second result
+    /// is in the same structure, or it goes to a pointer.
+    fn emit_two_results(&mut self, ins: &Insn, ctx: &mut Ctx<'_>, indent: &str) -> Result<()> {
+        let w = &ins.words;
+        let (ty, res) = (w[0], w[1]);
+        let operands = if ins.op == 12 { &w[4..] } else { &w[2..] };
+        let (_, from) = self.val_expr(operands[0], &ctx.env)?;
+        let n = self.m.vec_len(from);
+        let [first, second] = [self.fresh_tmp("p"), self.fresh_tmp("p")];
+        // The class of the operands, if they are integers, and of the second
+        // result.
+        let signed = (ins.op != 12).then_some(ins.op == 152);
+        let exponent = ins.op == 12 && matches!(w[3], 51 | 52);
+        let kind = |signed: Option<bool>| match (signed, n) {
+            (None, 1) => "float".into(),
+            (None, n) => format!("vec{n}"),
+            (Some(signed), n) => String::from(int_cast("", n, signed).trim_end_matches("()")),
+        };
+        let of_second = if exponent { Some(true) } else { signed };
+        let mut args = Vec::with_capacity(2);
+        for &id in operands {
+            match signed {
+                Some(signed) => args.push(self.integers(id, signed, &ctx.env)?),
+                None if args.is_empty() => args.push(self.val_expr(id, &ctx.env)?.0),
+                // The pointer.
+                None => {}
+            }
+        }
+        let args = args.join(", ");
+        let _ = writeln!(self.body, "{indent}{} {first};", kind(signed));
+        let _ = writeln!(self.body, "{indent}{} {second};", kind(of_second));
+        let call = match ins.op {
+            149 => format!("{first} = uaddCarry({args}, {second})"),
+            150 => format!("{first} = usubBorrow({args}, {second})"),
+            // The low half comes first in the structure.
+            151 => format!("umulExtended({args}, {second}, {first})"),
+            152 => format!("imulExtended({args}, {second}, {first})"),
+            _ if exponent => format!("{first} = frexp({args}, {second})"),
+            _ => format!("{first} = modf({args}, {second})"),
+        };
+        let _ = writeln!(self.body, "{indent}{call};");
+        let cast = |this: &Self, value: String, class: Option<bool>, ty| match class {
+            Some(signed) => this.to_integers(value, signed, ty),
+            None => value,
+        };
+        if let Some(&pointer) = operands.get(1).filter(|_| ins.op == 12) {
+            let to = self.resolve_val(pointer, &ctx.env)?;
+            let Val::Addr(Addr::Expr(_, pointee)) = to else {
+                return Err(error(1, "unsupported pointer for a second result"));
+            };
+            let value = cast(self, second, of_second, pointee);
+            self.store(to, &value, indent)?;
+            ctx.env.insert(res, Val::Expr(first, ty));
+            return Ok(());
+        }
+        let Some(Ty::Struct(members)) = self.m.types.get(&ty).cloned() else {
+            return Err(error(1, "expected a structure for two results"));
+        };
+        let [a, b] = members[..] else {
+            return Err(error(1, "expected a structure for two results"));
+        };
+        let values = [
+            cast(self, first, signed, a),
+            cast(self, second, of_second, b),
+        ];
+        let both = self.fresh_tmp("p");
+        let ty_name = self.m.glsl_type(ty, &mut self.structs)?;
+        let _ = writeln!(
+            self.body,
+            "{indent}{ty_name} {both} = {ty_name}({});",
+            values.join(", ")
+        );
+        ctx.env.insert(res, Val::Expr(both, ty));
+        Ok(())
+    }
+
     /// The name and the kind of the sampler for an OpSampledImage, whose texels
     /// have the type `ty`.
     fn sampler_of(
@@ -3551,6 +3675,10 @@ impl<'a> Emitter<'a> {
                     16 => format!("asin({})", args[0]),
                     17 => format!("acos({})", args[0]),
                     18 => format!("atan({})", args[0]),
+                    19..=24 => {
+                        let name = ["sinh", "cosh", "tanh", "asinh", "acosh", "atanh"];
+                        format!("{}({})", name[ext as usize - 19], args[0])
+                    }
                     25 => format!("atan({}, {})", args[0], args[1]),
                     26 => format!("pow({}, {})", args[0], args[1]),
                     27 => format!("exp({})", args[0]),
@@ -3568,35 +3696,19 @@ impl<'a> Emitter<'a> {
                     48 => format!("step({}, {})", args[0], args[1]),
                     49 => format!("smoothstep({}, {}, {})", args[0], args[1], args[2]),
                     50 => format!("((({}) * ({})) + ({}))", args[0], args[1], args[2]),
-                    54 => {
-                        // PackSnorm4x8
-                        let v = &args[0];
-                        format!(
-                            "((uint(int(round(clamp({v}.x, -1.0, 1.0) * 127.0))) & 255u) | ((uint(int(round(clamp({v}.y, -1.0, 1.0) * 127.0))) & 255u) << 8u) | ((uint(int(round(clamp({v}.z, -1.0, 1.0) * 127.0))) & 255u) << 16u) | ((uint(int(round(clamp({v}.w, -1.0, 1.0) * 127.0))) & 255u) << 24u))"
-                        )
+                    53 => {
+                        let exponent = self.integers(w[5], true, env)?;
+                        format!("ldexp({}, {exponent})", args[0])
                     }
-                    55 => {
-                        // PackUnorm4x8
-                        let v = &args[0];
-                        format!(
-                            "(uint(round(clamp({v}.x, 0.0, 1.0) * 255.0)) | (uint(round(clamp({v}.y, 0.0, 1.0) * 255.0)) << 8u) | (uint(round(clamp({v}.z, 0.0, 1.0) * 255.0)) << 16u) | (uint(round(clamp({v}.w, 0.0, 1.0) * 255.0)) << 24u))"
-                        )
-                    }
+                    54 => format!("packSnorm4x8({})", args[0]),
+                    55 => format!("packUnorm4x8({})", args[0]),
+                    56 => format!("packSnorm2x16({})", args[0]),
                     57 => format!("packUnorm2x16({})", args[0]),
-                    61 => format!("unpackUnorm2x16({})", args[0]),
-                    63 => {
-                        // UnpackSnorm4x8
-                        let u = &args[0];
-                        format!(
-                            "clamp(vec4(float((int({u}) << 24) >> 24), float((int({u}) << 16) >> 24), float((int({u}) << 8) >> 24), float(int({u}) >> 24)) * 0.007874015748031496, -1.0, 1.0)"
-                        )
-                    }
-                    64 => {
-                        // UnpackUnorm4x8
-                        let u = &args[0];
-                        format!(
-                            "(vec4(float({u} & 255u), float(({u} >> 8u) & 255u), float(({u} >> 16u) & 255u), float(({u} >> 24u) & 255u)) * 0.003921568859368563)"
-                        )
+                    58 => format!("packHalf2x16({})", args[0]),
+                    60..=64 => {
+                        let name = ["Snorm2x16", "Unorm2x16", "Half2x16", "Snorm4x8", "Unorm4x8"];
+                        let word = self.integers(w[4], false, env)?;
+                        format!("unpack{}({word})", name[ext as usize - 60])
                     }
                     66 => format!("length({})", args[0]),
                     67 => format!("distance({}, {})", args[0], args[1]),
@@ -3608,6 +3720,12 @@ impl<'a> Emitter<'a> {
                     ),
                     71 => format!("(({0}) - (2.0 * dot({1}, {0}) * ({1})))", args[0], args[1]),
                     72 => format!("refract({}, {}, {})", args[0], args[1], args[2]),
+                    73..=75 => {
+                        // FindILsb, FindSMsb and FindUMsb
+                        let bits = self.integers(w[4], ext == 74, env)?;
+                        let name = if ext == 73 { "findLSB" } else { "findMSB" };
+                        self.to_integers(format!("{name}({bits})"), true, ty_id)
+                    }
                     _ => return Err(error(ext as usize, "unsupported GLSL.std.450 opcode")),
                 }
             }
@@ -3718,6 +3836,23 @@ impl<'a> Emitter<'a> {
                     })
                     .collect();
                 format!("{dt}({})", out_cols.join(", "))
+            }
+            116 if w.len() == 3 => {
+                // OpQuantizeToF16. What is too small for a normal number is zero.
+                let (x, _) = self.val_expr(w[2], env)?;
+                let one = |x: &str| {
+                    let half = format!("unpackHalf2x16(packHalf2x16(vec2({x}, 0.0))).x");
+                    let zero = format!("uintBitsToFloat(floatBitsToUint({x}) & 0x80000000u)");
+                    format!("((abs({x}) < 6.103515625e-5) ? {zero} : {half})")
+                };
+                match self.m.vec_len(ty_id) {
+                    1 => one(&x),
+                    n => {
+                        let lanes = COMP_CHARS[..n as usize].iter();
+                        let lanes: Vec<_> = lanes.map(|c| one(&format!("({x}).{c}"))).collect();
+                        format!("vec{n}({})", lanes.join(", "))
+                    }
+                }
             }
             109..=112 => {
                 let (x, _) = self.val_expr(w[2], env)?;
@@ -4165,53 +4300,32 @@ impl<'a> Emitter<'a> {
                 }
             }
             201 if w.len() == 6 => {
-                // OpBitFieldInsert [ty, res, base, insert, offset, count]
-                let (base, _) = self.val_expr(w[2], env)?;
-                let (insert, _) = self.val_expr(w[3], env)?;
-                let (offset, _) = self.val_expr(w[4], env)?;
-                let (count, _) = self.val_expr(w[5], env)?;
+                // OpBitFieldInsert
                 let signed = self.m.is_int_or_ivec(ty_id) == Some(true);
-                let n = self.m.vec_len(ty_id);
-                let c_off = self.m.const_u32(w[4]);
-                let c_cnt = self.m.const_u32(w[5]);
-                let scalar_fn = |b: &str, ins_v: &str| {
-                    bitfield_insert_scalar(b, ins_v, &offset, &count, c_off, c_cnt, signed)
-                };
-                if n == 1 {
-                    scalar_fn(&base, &insert)
-                } else {
-                    let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
-                    let parts: Vec<String> = (0..n as usize)
-                        .map(|k| {
-                            let ch = COMP_CHARS[k];
-                            scalar_fn(&format!("({base}).{ch}"), &format!("({insert}).{ch}"))
-                        })
-                        .collect();
-                    format!("{dt}({})", parts.join(", "))
-                }
+                let base = self.integers(w[2], signed, env)?;
+                let insert = self.integers(w[3], signed, env)?;
+                let offset = self.integers(w[4], true, env)?;
+                let count = self.integers(w[5], true, env)?;
+                format!("bitfieldInsert({base}, {insert}, {offset}, {count})")
             }
             202 | 203 if w.len() == 5 => {
-                // OpBitFieldSExtract (202) / OpBitFieldUExtract (203) [ty, res, base, offset, count]
-                let (base, _) = self.val_expr(w[2], env)?;
-                let (offset, _) = self.val_expr(w[3], env)?;
-                let (count, _) = self.val_expr(w[4], env)?;
-                let sign_ext = ins.op == 202;
-                let dst_signed = self.m.is_int_or_ivec(ty_id) == Some(true);
-                let n = self.m.vec_len(ty_id);
-                let c_off = self.m.const_u32(w[3]);
-                let c_cnt = self.m.const_u32(w[4]);
-                let scalar_fn = |b: &str| {
-                    bitfield_extract_scalar(b, &offset, &count, c_off, c_cnt, sign_ext, dst_signed)
-                };
-                if n == 1 {
-                    scalar_fn(&base)
-                } else {
-                    let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
-                    let parts: Vec<String> = (0..n as usize)
-                        .map(|k| scalar_fn(&format!("({base}).{}", COMP_CHARS[k])))
-                        .collect();
-                    format!("{dt}({})", parts.join(", "))
-                }
+                // OpBitFieldSExtract, OpBitFieldUExtract
+                let signed = ins.op == 202;
+                let base = self.integers(w[2], signed, env)?;
+                let offset = self.integers(w[3], true, env)?;
+                let count = self.integers(w[4], true, env)?;
+                let bits = format!("bitfieldExtract({base}, {offset}, {count})");
+                self.to_integers(bits, signed, ty_id)
+            }
+            204 if w.len() == 3 => {
+                // OpBitReverse
+                let signed = self.m.is_int_or_ivec(ty_id) == Some(true);
+                format!("bitfieldReverse({})", self.integers(w[2], signed, env)?)
+            }
+            205 if w.len() == 3 => {
+                // OpBitCount
+                let count = format!("bitCount({})", self.integers(w[2], false, env)?);
+                self.to_integers(count, true, ty_id)
             }
             // Four pixels at a time have their differences, each row and column
             // its own. That is fine enough for OpDPdxFine (210) and the others,
@@ -4471,9 +4585,14 @@ fn is_pure_cond_block(b: &Block) -> bool {
     b.insns.iter().all(|ins| {
         !matches!(
             ins.op,
-            57 | 62 | 87..=98 | 105 | 207..=215 | 252 | 4416 | 5380
-        )
+            57 | 62 | 63 | 87..=98 | 105 | 149..=152 | 207..=215 | 252 | 4416 | 5380
+        ) && !has_two_results(ins)
     })
+}
+
+/// Modf, ModfStruct, Frexp and FrexpStruct, if this is one of GLSL.std.450.
+fn has_two_results(ins: &Insn) -> bool {
+    ins.op == 12 && matches!(ins.words.get(3), Some(35 | 36 | 51 | 52))
 }
 
 fn cond_block_results_only_local(f: &Function, cond_blk: &Block) -> bool {
@@ -4538,118 +4657,6 @@ fn int_cast(expr: &str, len: u32, signed: bool) -> String {
         (1, false) => format!("uint({expr})"),
         (n, true) => format!("ivec{n}({expr})"),
         (n, false) => format!("uvec{n}({expr})"),
-    }
-}
-
-fn bitfield_extract_scalar(
-    base: &str,
-    offset: &str,
-    count: &str,
-    c_off: Option<u32>,
-    c_cnt: Option<u32>,
-    sign_ext: bool,
-    dst_signed: bool,
-) -> String {
-    if let Some(c) = c_cnt {
-        if c == 0 {
-            return if dst_signed { "0" } else { "0u" }.into();
-        }
-        if c >= 32 {
-            let shifted = if c_off == Some(0) {
-                format!("uint({base})")
-            } else {
-                format!("(uint({base}) >> uint({offset}))")
-            };
-            return if dst_signed {
-                format!("int({shifted})")
-            } else {
-                shifted
-            };
-        }
-        if !sign_ext {
-            let mask = (1u32 << c) - 1;
-            let raw = if c_off == Some(0) {
-                format!("(uint({base}) & {mask}u)")
-            } else {
-                format!("((uint({base}) >> uint({offset})) & {mask}u)")
-            };
-            return if dst_signed {
-                format!("int({raw})")
-            } else {
-                raw
-            };
-        }
-        let sh_r = 32 - c;
-        let sh_l = if let Some(o) = c_off {
-            format!("{}u", 32u32.saturating_sub(c + o))
-        } else {
-            format!("(32u - {c}u - uint({offset}))")
-        };
-        let raw = format!("(int(uint({base}) << {sh_l}) >> {sh_r}u)");
-        return if dst_signed {
-            raw
-        } else {
-            format!("uint({raw})")
-        };
-    }
-    let sh_l = format!("(32u - uint({count}) - uint({offset}))");
-    let sh_r = format!("(32u - uint({count}))");
-    if sign_ext {
-        let extracted =
-            format!("((int({count}) <= 0) ? 0 : (int(uint({base}) << {sh_l}) >> {sh_r}))");
-        if dst_signed {
-            extracted
-        } else {
-            format!("uint({extracted})")
-        }
-    } else {
-        let extracted =
-            format!("((int({count}) <= 0) ? 0u : ((uint({base}) << {sh_l}) >> {sh_r}))");
-        if dst_signed {
-            format!("int({extracted})")
-        } else {
-            extracted
-        }
-    }
-}
-
-fn bitfield_insert_scalar(
-    base: &str,
-    insert: &str,
-    offset: &str,
-    count: &str,
-    c_off: Option<u32>,
-    c_cnt: Option<u32>,
-    dst_signed: bool,
-) -> String {
-    let raw = if let Some(c) = c_cnt {
-        if c == 0 {
-            format!("uint({base})")
-        } else if c >= 32 {
-            format!("uint({insert})")
-        } else {
-            let mask = (1u32 << c) - 1;
-            if let Some(o) = c_off {
-                let inv_mask = !(mask.wrapping_shl(o));
-                format!("((uint({base}) & {inv_mask}u) | ((uint({insert}) & {mask}u) << {o}u))")
-            } else {
-                format!(
-                    "((uint({base}) & (({mask}u << uint({offset})) ^ 0xFFFFFFFFu)) | ((uint({insert}) & {mask}u) << uint({offset})))"
-                )
-            }
-        }
-    } else {
-        let mask = format!(
-            "((int({count}) >= 32) ? 0xFFFFFFFFu : ((int({count}) <= 0) ? 0u : ((1u << uint({count})) - 1u)))"
-        );
-        format!(
-            "((uint({base}) & (({mask} << uint({offset})) ^ 0xFFFFFFFFu)) | ((uint({insert}) & {mask}) << uint({offset})))"
-        )
-    };
-    if dst_signed {
-        format!("int({raw})")
-    } else {
-        raw
     }
 }
 

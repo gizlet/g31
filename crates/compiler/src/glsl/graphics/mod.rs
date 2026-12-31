@@ -106,7 +106,8 @@ impl Language {
     fn locations(self) -> bool {
         matches!(self, Self::Es(300..) | Self::Desktop(330))
     }
-    fn gathers(self) -> bool {
+    /// Whether it has the functions that came with GLSL ES 3.10.
+    fn es310(self) -> bool {
         matches!(self, Self::Es(310..) | Self::Desktop(400..))
     }
 }

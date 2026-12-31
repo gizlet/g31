@@ -237,6 +237,10 @@ shader once and makes a graph of scalar values of it.
   the direction become [steps on the side](../crates/compiler/src/glsl/graphics/general/textures.rs)
   that it meets. The checks `images-*` of `glcheck` and `lookup-*` of `vkcheck`
   look for that.
+- The hardware reverses the bits of a word, counts its ones and finds the highest
+  one. The [functions on bits](../crates/compiler/src/glsl/graphics/general/integers.rs)
+  of GLSL ES 3.10, such as `findLSB`, `bitfieldInsert` and `umulExtended`, are a
+  few instructions around that. The checks `bits-*` of `glcheck` cover them.
 - Up to 56 words of uniforms are constants of the draw. The shader loads the
   others from memory, as it does with uniform blocks.
 - A shader gets 28 registers, or 60 if those are not enough. If those are not
