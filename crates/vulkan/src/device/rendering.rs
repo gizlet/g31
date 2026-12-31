@@ -526,11 +526,9 @@ impl Scope {
         if !self.partial() {
             return Ok(());
         }
-        if let Some(batch) = &mut self.vk
-            && batch.partial_load(self.area)?
-        {
+        if let Some(batch) = &mut self.vk {
             self.clear = None;
-            return Ok(());
+            return batch.partial_load(self.area);
         }
         if let Some(word) = self.clear.take() {
             let Some(render) = device.queue.backend.render.as_ref() else {

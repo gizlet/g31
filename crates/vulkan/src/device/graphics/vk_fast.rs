@@ -1045,6 +1045,31 @@ impl Inside {
         Ok(())
     }
 
+    /// What is in the pass if that is only clears of the first color, for a
+    /// draw that cannot be in this list.
+    pub(in crate::device) fn color_clears(
+        &self,
+        samples: u32,
+    ) -> Option<Vec<g31_abi::AttachmentClear>> {
+        let clear = |item: &RecordedItem| match item {
+            RecordedItem::Clear(InlineClear {
+                rect,
+                color: Some((0, color)),
+                depth: None,
+                stencil: None,
+            }) => Some(g31_abi::AttachmentClear {
+                rect: *rect,
+                color: clear_bytes(*color),
+                samples,
+            }),
+            _ => None,
+        };
+        let nothing_else = self.depth_clears.is_empty() && self.queries.is_empty();
+        nothing_else
+            .then(|| self.draws.iter().map(clear).collect())
+            .flatten()
+    }
+
     /// Draws without a change of the state between them become one item.
     fn push_draw(&mut self, state: Captured<'_>, arguments: Arguments<Weak<memory::Backing>>) {
         self.used = true;
@@ -1093,9 +1118,8 @@ impl ScopeData {
 
     /// A native load op covers the whole framebuffer. A partial pass must
     /// keep untouched pixels, even when the application discards the area, and
-    /// clears it with the first commands. False if a clear of the color is
-    /// left to the caller, which can do that without this pass.
-    pub(in crate::device) fn partial_load(&mut self, area: [u32; 4]) -> Result<bool> {
+    /// clears it with the first commands.
+    pub(in crate::device) fn partial_load(&mut self, area: [u32; 4]) -> Result {
         let taken = |op: &mut u32| std::mem::replace(op, abi::LOAD_OP_LOAD) == abi::LOAD_OP_CLEAR;
         let colors: Vec<_> = self
             .colors
@@ -1108,9 +1132,6 @@ impl ScopeData {
         if let Some(d) = &mut self.depth {
             depth = taken(&mut d.load_op).then_some(d.clear_depth);
             stencil = taken(&mut d.stencil_load_op).then_some(d.clear_stencil);
-        }
-        if !self.required && depth.is_none() && stencil.is_none() {
-            return Ok(false);
         }
         if depth.is_some() && self.inside.depth_format() == Some(vk::Format::D16_UNORM) {
             self.inside
@@ -1133,7 +1154,7 @@ impl ScopeData {
                 stencil,
             })?;
         }
-        Ok(true)
+        Ok(())
     }
 
     #[cfg(test)]

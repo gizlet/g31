@@ -90,11 +90,21 @@ unsafe fn record(
             let rendering::Place::Pass(scope) = place else {
                 return Err(UNSUPPORTED);
             };
-            if scope.vk.as_ref().is_some_and(|v| v.inside.used) {
-                return Err(UNSUPPORTED);
-            }
+            let samples = scope.target.samples.as_raw();
+            let clears = match &scope.vk {
+                Some(list) => list.inside.color_clears(samples).ok_or(UNSUPPORTED)?,
+                None => Vec::new(),
+            };
             let (p, active_stride, rect) = state.draw_state(scope)?;
             scope.vk = None;
+            if !clears.is_empty() {
+                scope.flush_load(stream)?;
+            }
+            for clear in clears {
+                stream
+                    .graphics(Recorded::attachment_clear(scope, clear))
+                    .map_err(error)?;
+            }
             // Validate against the full command, including any unused last
             // elements. Only complete triangles become physical batches.
             let index = base

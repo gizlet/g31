@@ -515,8 +515,8 @@ fn general_graphics_preserves_viewport_and_intersects_render_area_for_every_draw
             [(viewport, [3, 1, 9, 2]), (viewport, [6, 1, 6, 1])]
         );
         drop(jobs);
-        // A partial CLEAR uses one independent rectangle. Subsequent general
-        // draws must not turn it into a second, full-target native clear.
+        // A partial CLEAR is the first command of the pass. The draws after it
+        // must not turn it into a second one of the whole target.
         let clears = [COLOR];
         let clear = app.begin().render_area(area).clear_values(&clears);
         let mut scope = pass::scope(d.handle(), &clear, Contents::INLINE).unwrap();
@@ -525,29 +525,24 @@ fn general_graphics_preserves_viewport_and_intersects_render_area_for_every_draw
         })
         .unwrap();
         assert!(scope.clear.is_none());
-        assert_eq!(
-            scope.vk.as_ref().unwrap().color_load(),
-            g31_abi::vk::LOAD_OP_LOAD
-        );
-        assert_eq!(queue::inspect_graphics(stream).unwrap().len(), 1);
-        // With depth, or for a format that only the general pass has, the
-        // clear is the first command of the pass.
-        let mut required = pass::scope(d.handle(), &clear, Contents::INLINE).unwrap();
-        required.vk.as_mut().unwrap().required = true;
-        required
-            .begin_load(stream, d.handle().get().unwrap())
-            .unwrap();
-        assert!(required.clear.is_none());
-        assert_eq!(queue::inspect_graphics(stream).unwrap().len(), 1);
-        let batch = required.vk.unwrap();
+        assert_eq!(queue::inspect_graphics(stream).unwrap().len(), 0);
+        let batch = scope.vk.unwrap();
         assert_eq!(batch.color_load(), g31_abi::vk::LOAD_OP_LOAD);
         let [cleared] = batch.inline_clears()[..] else {
             panic!("one clear")
         };
-        assert_eq!(cleared.rect, required.area);
+        assert_eq!(cleared.rect, scope.area);
         let color = clear_words(COLOR);
         assert_eq!(cleared.color, Some((0, color)));
         assert_eq!((cleared.depth, cleared.stencil), (None, None));
+        // Before a draw that cannot be in the list it is an operation alone.
+        let alone = batch.inside.color_clears(1).unwrap();
+        let clear = g31_abi::AttachmentClear {
+            rect: scope.area,
+            color: clear_word(COLOR).unwrap().to_le_bytes(),
+            samples: 1,
+        };
+        assert_eq!(alone, [clear]);
         d.destroy_buffer(vb, None);
         for pipe in pipes {
             d.destroy_pipeline(pipe, None);

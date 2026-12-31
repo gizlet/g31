@@ -110,7 +110,8 @@ fn between(inside: &mut Inside, atts: &[vk::ClearAttachment], rects: &[[u32; 4]]
     Ok(())
 }
 
-/// The other path clears a color of eight bits and one or four samples.
+/// Without a list of what is in the pass, a clear is an operation of its own.
+/// The color has eight bits then.
 unsafe fn alone(
     cmd: vk::CommandBuffer,
     stream: &queue::Buffer,
@@ -118,26 +119,17 @@ unsafe fn alone(
     a: &vk::ClearAttachment,
     regions: &[vk::ClearRect],
 ) -> Result<bool> {
-    let vk_active = scope
-        .vk
-        .as_ref()
-        .is_some_and(|v| v.required || v.should_emit());
-    let logical = unsafe { cmd.get()?.device.get()? };
-    let render = logical.queue.backend.render.as_ref();
-    // SAFETY: the render connection retains the root ABI table.
-    let supported = render.is_some_and(|r| unsafe { r.api.graphics_clear() }.is_some());
-    if a.aspect_mask != vk::ImageAspectFlags::COLOR
-        || vk_active
+    if scope.vk.is_some()
+        || a.aspect_mask != vk::ImageAspectFlags::COLOR
         || !scope.target.usage.contains(U::COLOR_ATTACHMENT)
-        || !supported && scope.vk.is_some()
     {
         return Ok(false);
     }
-    if !supported {
+    let logical = unsafe { cmd.get()?.device.get()? };
+    let render = logical.queue.backend.render.as_ref();
+    // SAFETY: the render connection retains the root ABI table.
+    if render.is_none_or(|r| unsafe { r.api.graphics_clear() }.is_none()) {
         return Err(UNSUPPORTED);
-    }
-    if scope.target.samples == Samples::TYPE_4 {
-        scope.vk = None;
     }
     let area = scope.area;
     let samples = scope.target.samples.as_raw();
