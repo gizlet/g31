@@ -1721,6 +1721,7 @@ impl<'a> Emitter<'a> {
                             15 => "gl_FragCoord".into(),
                             16 => "gl_PointCoord".into(),
                             17 => "gl_FrontFacing".into(),
+                            23 => "gl_HelperInvocation".into(),
                             42 if unsigned => "uint(gl_VertexID)".into(),
                             42 => "gl_VertexID".into(),
                             43 if unsigned => "uint(gl_InstanceID)".into(),

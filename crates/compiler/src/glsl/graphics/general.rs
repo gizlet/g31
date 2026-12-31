@@ -70,7 +70,9 @@ pub(super) const MAX_GENERAL_LOOPS: usize = 8;
 /// Values that all loops of a shader together carry from one iteration to the
 /// next. Each one has a slot in the loop and a slot for its final value.
 pub(super) const MAX_LOOP_LANES: usize = 36;
-pub(super) const GENERAL_LOOP_VAR_BASE: u16 = GENERAL_TILE_BASE + 4;
+/// The samples of the pixel that the primitive covers, in the lower half. Fragments only.
+pub(super) const GENERAL_COVERAGE: u16 = GENERAL_TILE_BASE + 4;
+pub(super) const GENERAL_LOOP_VAR_BASE: u16 = GENERAL_COVERAGE + 1;
 pub(super) const GENERAL_LOOP_OUT_BASE: u16 = GENERAL_LOOP_VAR_BASE + MAX_LOOP_LANES as u16;
 /// Any carried value of a loop that is still being parsed.
 pub(super) const GENERAL_LOOP_PLACEHOLDER: u16 = GENERAL_LOOP_OUT_BASE + MAX_LOOP_LANES as u16;
@@ -2132,6 +2134,23 @@ impl<'a> Reader<'a> {
                 Value::boolean(
                     self.p
                         .push(Expr::FCompare(FloatCmp::IEq, facing, zero), t.line)?,
+                )
+            }
+            // A pixel beside the primitive, which is there for derivatives.
+            "gl_HelperInvocation"
+                if self.stage == Stage::Fragment
+                    && matches!(self.language, Language::Es(310..) | Language::Spirv) =>
+            {
+                let covered = Expr::Input(Type::U32, GENERAL_COVERAGE);
+                let covered = self.p.push(covered, t.line)?;
+                let low = self.p.push(Expr::Literal(Type::U32, 0xffff), t.line)?;
+                let covered = self
+                    .p
+                    .push(Expr::Bitwise(Bitwise::And, covered, low), t.line)?;
+                let zero = self.p.push(Expr::Literal(Type::U32, 0), t.line)?;
+                Value::boolean(
+                    self.p
+                        .push(Expr::FCompare(FloatCmp::IEq, covered, zero), t.line)?,
                 )
             }
             VERTEX_ID if self.stage == Stage::Vertex => {

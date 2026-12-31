@@ -14,11 +14,11 @@ mod varyings;
 use crate::glsl::graphics::{
     ATTRIBUTE_BASE, SamplerKind,
     general::{
-        ATTRIBUTE_END, Act, GENERAL_ACT_BASE, GENERAL_FACING, GENERAL_FRAG_COORD_W,
-        GENERAL_FRAG_COORD_X, GENERAL_FRAG_COORD_Y, GENERAL_FRAG_COORD_Z, GENERAL_INSTANCE_ID,
-        GENERAL_LOOKUP_BASE, GENERAL_LOOKUP_END, GENERAL_LOOP_VAR_BASE, GENERAL_POINT_COORD,
-        GENERAL_ROW_SIGN, GENERAL_THREAD_BASE, GENERAL_TILE_BASE, GENERAL_UBO_TAG,
-        GENERAL_VARYING_BASE, GeneralUniform, Lengths, Lookups, MAX_ATTRIBUTES,
+        ATTRIBUTE_END, Act, GENERAL_ACT_BASE, GENERAL_COVERAGE, GENERAL_FACING,
+        GENERAL_FRAG_COORD_W, GENERAL_FRAG_COORD_X, GENERAL_FRAG_COORD_Y, GENERAL_FRAG_COORD_Z,
+        GENERAL_INSTANCE_ID, GENERAL_LOOKUP_BASE, GENERAL_LOOKUP_END, GENERAL_LOOP_VAR_BASE,
+        GENERAL_POINT_COORD, GENERAL_ROW_SIGN, GENERAL_THREAD_BASE, GENERAL_TILE_BASE,
+        GENERAL_UBO_TAG, GENERAL_VARYING_BASE, GeneralUniform, Lengths, Lookups, MAX_ATTRIBUTES,
         MAX_DECLARED_ATTRIBUTES, MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS, MAX_SAMPLERS,
         MAX_VARYINGS, Varying,
     },
@@ -2094,9 +2094,12 @@ impl<'a> GenEmitter<'a> {
                 self.bind_node(node, dst);
                 Ok((dst, false))
             }
-            Expr::Input(_, GENERAL_FACING) if self.shader.stage == Stage::Fragment => {
+            Expr::Input(_, slot @ (GENERAL_FACING | GENERAL_COVERAGE))
+                if self.shader.stage == Stage::Fragment =>
+            {
+                let src = if slot == GENERAL_FACING { 58 } else { 61 };
                 let dst = self.alloc_reg(pinned, line)?;
-                self.emit(Op::Move { dst, src: 58 })?;
+                self.emit(Op::Move { dst, src })?;
                 self.bind_node(node, dst);
                 Ok((dst, false))
             }
@@ -4835,6 +4838,7 @@ struct StageUniformPlan {
     /// The words that turn rows of the target into rows of the application.
     needs_frag_y: bool,
     needs_facing: bool,
+    needs_coverage: bool,
     reads_instance_id: bool,
     /// The registers from r55 on that a compute shader reads, one bit for each.
     thread_words: u8,
@@ -4853,6 +4857,7 @@ fn plan_stage_uniforms(
     let mut needs_frag_pos = false;
     let mut needs_frag_y = false;
     let mut needs_facing = false;
+    let mut needs_coverage = false;
     let mut reads_instance_id = false;
     let mut thread_words = 0;
     for (i, &e) in shader.nodes.iter().enumerate() {
@@ -4883,6 +4888,9 @@ fn plan_stage_uniforms(
             }
             Expr::Input(_, GENERAL_FACING) if shader.stage == Stage::Fragment => {
                 needs_facing = true;
+            }
+            Expr::Input(_, GENERAL_COVERAGE) if shader.stage == Stage::Fragment => {
+                needs_coverage = true;
             }
             Expr::UniformLoad { base_word, .. } => {
                 if base_word < GENERAL_UBO_TAG {
@@ -4919,6 +4927,7 @@ fn plan_stage_uniforms(
         needs_frag_pos,
         needs_frag_y,
         needs_facing,
+        needs_coverage,
         reads_instance_id,
         thread_words,
     })
@@ -5261,6 +5270,7 @@ fn try_build_general_var_tex_fp16(
             fp16_blend: true,
             preload_frag_pos: false,
             preload_facing: false,
+            preload_coverage: false,
             frag_coord_y_slot: None,
             vs_wide_regs: false,
             fs_wide_regs: enc.wide_regs,
@@ -5303,6 +5313,7 @@ fn build_general_stage(
         && !plan.needs_ubuf
         && !plan.needs_frag_pos
         && !plan.needs_facing
+        && !plan.needs_coverage
         && !plan.live_push_slots.iter().any(|&b| b)
         && let Some(built) = try_build_general_var_tex_fp16(
             shader,
@@ -5606,6 +5617,7 @@ fn build_general_stage(
             // The hardware loads these registers before the shader starts.
             reserved_mask: u64::from(plan.needs_frag_pos) << 59
                 | u64::from(plan.needs_facing) << 58
+                | u64::from(plan.needs_coverage) << 61
                 | u64::from(plan.thread_words) << 55,
             frag_coord_y_slot,
             instance_id_slot,
@@ -5969,6 +5981,7 @@ fn build_general_stage(
                 fp16_blend: false,
                 preload_frag_pos: plan.needs_frag_pos,
                 preload_facing: plan.needs_facing,
+                preload_coverage: plan.needs_coverage,
                 frag_coord_y_slot,
                 vs_wide_regs: false,
                 fs_wide_regs: enc.wide_regs,

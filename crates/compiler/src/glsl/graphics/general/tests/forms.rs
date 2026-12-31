@@ -358,6 +358,26 @@ fn pixels_know_their_place() {
 }
 
 #[test]
+fn pixels_know_whether_they_are_only_there_for_derivatives() {
+    let source = "#version 310 es
+        precision highp float;
+        out vec4 color;
+        void main() {
+            color = vec4(gl_HelperInvocation, !gl_HelperInvocation, 2, 3);
+        }";
+    let env = |helper| Env {
+        helper,
+        ..Env::default()
+    };
+    let found = outputs(Stage::Fragment, source, &[env(false), env(true)]);
+    let expected = [[0., 1., 2., 3.], [1., 0., 2., 3.]].map(|v| Some(v.to_vec()));
+    assert_eq!(found, expected);
+    let old = source.replace("310", "300");
+    let refused = compile_general_shader(Stage::Fragment, &old);
+    refused.map(drop).unwrap_err();
+}
+
+#[test]
 #[allow(clippy::approx_constant, reason = "the results have few digits")]
 fn builtin_functions_of_es_300() {
     let k = "float k = float(one);";
