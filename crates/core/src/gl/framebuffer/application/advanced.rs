@@ -311,7 +311,7 @@ fn barriers_survive_failed_flush_and_follow_load_clear_and_rect_clear_positions(
     current(|c| {
         assert!(c.inputs.barriers.is_empty());
         assert_eq!(c.inputs.operation_count(), 0);
-        assert_eq!(c.inputs.clear, Some(2));
+        assert_eq!(c.inputs.clear, Some([2, 0, 0, 0].into()));
         Ok(())
     });
 }

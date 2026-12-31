@@ -27,6 +27,7 @@ pub use address::MAX_ADDRESS_BUFFERS;
 pub use blit::{BatchCopy, BufferTransfer};
 pub use countdown::Countdown;
 pub use feedback::{MAX_FEEDBACK_VERTICES, Vertex};
+pub use g31_bifrost::ClearColor;
 pub use g31_bifrost::Dispatch1D;
 pub use g31_bifrost::Samples;
 pub use g31_bifrost::address::Operation as AddressOperation;

@@ -1,10 +1,8 @@
 //! The framebuffer metadata is shared by all draws in one chain. A hole
 //! consumes a hardware location, with no color BO or writeback address.
 use super::*;
-use crate::triangle::{
-    Addresses, Mapping, ptr,
-    raster::{DepthInfo, pack_rgb10a2},
-};
+use crate::ClearColor;
+use crate::triangle::{Addresses, Mapping, ptr, raster::DepthInfo};
 use g31_bifrost::{
     Color, MAX_CLEAR_BYTES, MrtPass, Surface, Target, raster::ColorState, triangle::CONTEXT,
 };
@@ -19,7 +17,7 @@ pub(in crate::triangle) struct Plane {
     pub opaque: bool,
     pub format: crate::TargetFormat,
     pub layout: crate::StorageLayout,
-    pub clear: [u8; 4],
+    pub clear: ClearColor,
 }
 #[derive(Clone, Copy)]
 pub(in crate::triangle) struct Frame {
@@ -36,47 +34,13 @@ pub(in crate::triangle) struct Batch<'a> {
     pub polygons: crate::triangle::polygon::Streams<'a>,
 }
 
-fn f32_to_f16(v: f32) -> u16 {
-    let bits = v.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32 - 127;
-    let mant = bits & 0x007f_ffff;
-    if exp > 15 {
-        sign | 0x7c00
-    } else if exp < -14 {
-        if exp < -24 {
-            sign
-        } else {
-            let shift = (-14 - exp) as u32;
-            sign | (((mant | 0x0080_0000) >> (shift + 13)) as u16)
-        }
-    } else {
-        sign | (((exp + 15) as u16) << 10) | ((mant >> 13) as u16)
-    }
-}
-
-fn pack_rg16f_clear(clear: [u8; 4]) -> u32 {
-    let r = f32_to_f16(f32::from(clear[0]) / 255.0);
-    let g = f32_to_f16(f32::from(clear[1]) / 255.0);
-    u32::from(r) | (u32::from(g) << 16)
-}
-
-fn pack_rgba16f_clear(clear: [u8; 4]) -> [u16; 4] {
-    [
-        f32_to_f16(f32::from(clear[0]) / 255.0),
-        f32_to_f16(f32::from(clear[1]) / 255.0),
-        f32_to_f16(f32::from(clear[2]) / 255.0),
-        f32_to_f16(f32::from(clear[3]) / 255.0),
-    ]
-}
-
 impl Plane {
-    pub(super) fn clear_color(self) -> [u8; 4] {
-        let mut color = self.clear;
+    pub(super) fn clear_color(self) -> ClearColor {
         if self.opaque {
-            color[3] = 255;
+            self.clear.opaque()
+        } else {
+            self.clear
         }
-        color
     }
     /// Bytes of all samples.
     fn bytes(self, size: [u32; 2], mode: SampleMode) -> io::Result<u64> {
@@ -109,22 +73,7 @@ impl Plane {
             .gpu_va
             .checked_add(u64::from(self.offset))
             .ok_or(invalid("MRT address overflow"))?;
-        let clear = match self.format {
-            crate::TargetFormat::Rg16Float => Color::Raw32(pack_rg16f_clear(self.clear)),
-            crate::TargetFormat::R8 => Color::R8(self.clear[0]),
-            crate::TargetFormat::Rg8 => Color::Rg8([self.clear[0], self.clear[1]]),
-            crate::TargetFormat::Rgb565 => Color::Rgb565(self.clear),
-            crate::TargetFormat::Rgb10A2 => Color::Rgb10A2(pack_rgb10a2(self.clear_color())),
-            crate::TargetFormat::Srgb8Alpha8 => Color::Srgb8Alpha8(self.clear_color()),
-            crate::TargetFormat::Rgba16Float => Color::Rgba16Float(pack_rgba16f_clear(self.clear)),
-            crate::TargetFormat::Rgba8 => {
-                if self.bgra {
-                    Color::Bgra8(self.clear_color())
-                } else {
-                    Color::Rgba8(self.clear_color())
-                }
-            }
-        };
+        let clear = Color::of(self.format, self.bgra, self.clear_color());
         Ok(Target {
             surface: Surface {
                 gpu,

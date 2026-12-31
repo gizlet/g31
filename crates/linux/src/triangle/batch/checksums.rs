@@ -1,6 +1,7 @@
 //! Tile checksums. The GPU keeps one per tile of a color image and skips
 //! writing a tile whose checksum did not change since the pass before.
 use super::*;
+use crate::ClearColor;
 use crate::ColorAttachment;
 use crate::memory::CrcShape;
 
@@ -20,7 +21,7 @@ impl Checksums {
         color: ColorAttachment<'_>,
         format: crate::TargetFormat,
         offset: u32,
-        clear: [u8; 4],
+        clear: ClearColor,
     ) -> Option<Self> {
         // This GPU supports up to four bytes per pixel, as Mesa states for v7
         // in `panfrost_should_checksum`. Another process may write an image
@@ -140,11 +141,12 @@ mod tests {
         let d = fixture();
         let [color] = images(&d);
         let dst = target(&color);
-        let new = |dst, format, offset| Checksums::new(dst, format, offset, [10, 20, 30, 40]);
+        let new =
+            |dst, format, offset| Checksums::new(dst, format, offset, [10, 20, 30, 40].into());
         for (format, clear) in [
             (F::Rgba8, Color::Rgba8([10, 20, 30, 40])),
-            (F::Srgb8Alpha8, Color::Srgb8Alpha8([10, 20, 30, 40])),
-            (F::Rgb565, Color::Rgb565([10, 20, 30, 40])),
+            (F::Srgb8Alpha8, Color::Srgb8Alpha8([56, 79, 96, 40])),
+            (F::Rgb565, Color::Rgb565([1, 5, 4])),
             (F::Rg8, Color::Rg8([10, 20])),
             (F::R8, Color::R8(10)),
         ] {
@@ -165,7 +167,8 @@ mod tests {
     fn a_frame_compares_checksums_only_after_a_pass_that_kept_them() {
         let d = fixture();
         let [color, table] = images(&d);
-        let checksums = Checksums::new(target(&color), F::Rgba8, 0, [10, 20, 30, 40]).unwrap();
+        let checksums =
+            Checksums::new(target(&color), F::Rgba8, 0, [10, 20, 30, 40].into()).unwrap();
         color.crc_fixture(table.clone(), checksums.shape);
         // Four flags: compare and write, for all tiles and for empty ones.
         let bind = || {

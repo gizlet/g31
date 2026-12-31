@@ -1057,7 +1057,7 @@ vec4 expand_outline(vec4 c, vec4 c2, float width) {
         let tri = Triangle {
             size: [448, 336],
             stride: 448 * 4,
-            clear: [0; 4],
+            clear: [0; 4].into(),
             color: [255; 4],
             points: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
         };

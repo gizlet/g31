@@ -1,5 +1,6 @@
 //! A packed list keeps each draw's ordering and frozen state.
 use super::*;
+use crate::ClearColor;
 use crate::{ColorAttachment, ColorLoad, RenderOp};
 
 impl Device {
@@ -367,7 +368,14 @@ impl Device {
             return Err(invalid("invalid transient resolve attachment or lease"));
         }
         let from = u32::try_from(src_offset).map_err(|_| invalid("MSAA source offset overflow"))?;
-        pass::msaa::validate(self, src, from, ColorLoad::Clear([0; 4]), &[], depth)?;
+        pass::msaa::validate(
+            self,
+            src,
+            from,
+            ColorLoad::Clear(ClearColor::default()),
+            &[],
+            depth,
+        )?;
         for draw in &batch.draws {
             if draw.draw.program.restores_depth() || draw.occlusion.is_some() {
                 return Err(invalid("cannot discard restored depth or query results"));
@@ -450,7 +458,14 @@ impl Device {
             {
                 return Err(invalid("invalid layered list attachments or operations"));
             }
-            pass::msaa::validate(self, dst, offset, ColorLoad::Clear([0; 4]), &[], depth)?;
+            pass::msaa::validate(
+                self,
+                dst,
+                offset,
+                ColorLoad::Clear(ClearColor::default()),
+                &[],
+                depth,
+            )?;
             for view in draws
                 .iter()
                 .filter_map(|d| d.texture)
@@ -1292,7 +1307,7 @@ fn matches(
 fn capture<'a>(
     size: [u32; 2],
     stride: u32,
-    color: [u8; 4],
+    color: ClearColor,
     mut ops: &[RenderOp<'a>],
     sizes: &[usize],
     depth: bool,
@@ -1320,7 +1335,7 @@ fn capture<'a>(
 fn pack<'a>(
     size: [u32; 2],
     stride: u32,
-    color: [u8; 4],
+    color: ClearColor,
     groups: &[Group<'_, 'a>],
     sizes: &[usize],
     depth: bool,

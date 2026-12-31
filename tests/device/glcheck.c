@@ -65,6 +65,7 @@
     X(glVertexAttribIPointer, VERTEXATTRIBIPOINTER) X(glVertexAttribI4ui, VERTEXATTRIBI4UI) X(glProgramUniform1i, PROGRAMUNIFORM1I) X(glProgramUniform4f, PROGRAMUNIFORM4F) X(glProgramUniformMatrix4fv, PROGRAMUNIFORMMATRIX4FV)
 // A driver without one of these fails the checks that call it.
 #define MORE_GL_CALLS(X) \
+    X(glClearBufferfv, CLEARBUFFERFV) \
     X(glActiveShaderProgram, ACTIVESHADERPROGRAM) X(glBindProgramPipeline, BINDPROGRAMPIPELINE) \
     X(glCreateShaderProgramv, CREATESHADERPROGRAMV) X(glDeleteProgram, DELETEPROGRAM) \
     X(glDeleteProgramPipelines, DELETEPROGRAMPIPELINES) X(glGenProgramPipelines, GENPROGRAMPIPELINES) \
@@ -4201,8 +4202,8 @@ static void float_mix(int arg) {
             glUseProgram(p);
             glUniform4fv(glGetUniformLocation(p, "color"), 2, c[0]);
             draw_rect(p, box[0], box[1], box[2], box[3], 0);
-        } else { // colors that eight bits have
-            for (int k = 0; k < 4; k++) c[0][k] = c[1][k] = RANDOM(2);
+        } else {
+            memcpy(c[1], c[0], sizeof *c);
             glClearColor(c[0][0], c[0][1], c[0][2], c[0][3]);
             glColorMask(m.mask & 1, m.mask >> 1 & 1, m.mask >> 2 & 1, m.mask >> 3 & 1);
             glEnable(GL_SCISSOR_TEST);
@@ -4241,6 +4242,61 @@ static void float_mix(int arg) {
     }
     no_error("blending");
 #undef RANDOM
+}
+
+// A clear gives a target the color that is nearest among those it can hold.
+static void clear_color(int i) {
+    static const color colors[] = {{.002f, .0031f, .01f, .5f}, {.1f, .333f, .9f, .25f}, {1.5f, -2, 1000, .75f}, {.0004f, .6004f, .75f, 1}};
+    static const char *const ways[] = {"by glClear", "in a rectangle", "with a mask", "by glClearBufferfv"};
+    static struct target t;
+    static unsigned char bytes[H][W][4];
+    static GLuint words[H][W];
+    static color got[H][W];
+    if (!make(&t, i, 0)) return;
+    const struct format *f = t.f;
+    int floats = f->type == GL_FLOAT;
+    for (int turn = 0; turn < 16; turn++) {
+        const float *c = colors[turn / 4];
+        color want, before = {1, 0, 1, 0};
+        int way = turn % 4;
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        glClearColor(before[0], before[1], before[2], before[3]);
+        glClear(GL_COLOR_BUFFER_BIT);
+        if (way == 1) glEnable(GL_SCISSOR_TEST), glScissor(0, 0, W, H - 8);
+        if (way == 2) glColorMask(1, 0, 1, 1), glFlush();
+        glClearColor(c[0], c[1], c[2], c[3]);
+        if (way == 3) glClearBufferfv(GL_COLOR, 0, c); else glClear(GL_COLOR_BUFFER_BIT);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(1, 1, 1, 1);
+        no_error("glClear");
+        for (int k = 0; k < 4; k++) want[k] = k >= f->parts ? k == 3 : way == 2 && k == 1 ? before[k] : c[k];
+        if (floats) {
+            read_floats(t.tex, got);
+        } else {
+            glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, bytes);
+            if (i == TEN) glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, words);
+        }
+        for (int k = 0; k < 4; k++) {
+            float v = want[k], have = floats ? got[9][11][k] : bytes[9][11][k], off = 0;
+            if (floats) {
+                if (f->internal == GL_R11F_G11F_B10F) v = fmaxf(v, 0);
+                off = fabsf(v) / (f->internal == GL_R11F_G11F_B10F ? 32 : 1000) + 1e-6f;
+            } else {
+                int most = i == TEN ? k == 3 ? 3 : 1023 : f->tol == 5 && k < 3 ? f->internal == GL_RGB565 && k == 1 ? 63 : 31 : f->tol == 9 ? 15 : 255;
+                if (f->internal == GL_RGB5_A1 && k == 3) continue;
+                v = fminf(fmaxf(v, 0), 1);
+                if (f->srgb && k < 3) v = to_srgb(v);
+                v *= most;
+                float step = i == TEN ? 1 : 255.f / most;
+                // What is halfway between two numbers can become either of them.
+                off = (step > 1 ? f->tol : 0) + (fabsf(v - floorf(v) - .5f) < .01f ? step : 0);
+                if (i == TEN) have = words[9][11] >> 10 * k & 1023;
+                v = roundf(roundf(v) * step);
+            }
+            if (!(fabsf(have - v) <= off)) return fail("part %d is %g instead of %g after a clear %s", k, have, v, ways[way]);
+        }
+    }
+    no_error("clearing");
 }
 
 // Smaller levels of a texture that a pass has drawn. 1: it has had them before,
@@ -7657,6 +7713,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < TEN_WAYS; i++) add(ten_bits, i, "ten-%s", ten_ways[i]);
     for (int i = 0; i < 4 * FORMATS; i++) add(drawn_mipmap, i, "drawnmipmap-%s%s%s", formats[i / 4].name, i & 1 ? "-again" : "", i & 2 ? "-left" : "");
     for (int i = 0; i < 8 * FM_KINDS; i++) add(float_mix, i, "floatmix-%s-%d", mix_kinds[i % FM_KINDS], i / FM_KINDS);
+    for (int i = 0; i < FORMATS; i++) add(clear_color, i, "clearcolor-%s", formats[i].name);
     for (int i = 0; i < R_FORMS * R_WAYS * R_SIZES; i++)
         add(rows, i, "row-%s-%s-%d%s%s%s", i & R_FAN ? "fan" : "strip", row_ways[i / R_FORMS % R_WAYS], row_sizes[i / R_FORMS / R_WAYS],
             i & R_FIRST ? "-first" : "", i & R_INSTANCES ? "-instances" : "", i & R_NUMBER ? "-number" : "");

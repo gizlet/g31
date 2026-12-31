@@ -60,7 +60,7 @@ fn triangle(id: u64) -> Triangle {
         stride: (WIDTH * 4) as u32,
         points: [[-0.75, -0.75], [0.75, -0.75], [-0.75, 0.25]],
         color: [lo, hi, 211, 255],
-        clear: [!lo, !hi, 37, 255],
+        clear: [!lo, !hi, 37, 255].into(),
     }
 }
 
@@ -78,7 +78,7 @@ fn check(bytes: &[u8], id: u64) -> io::Result<usize> {
             covered += 1;
             draw.color
         } else {
-            draw.clear
+            draw.clear.to_unorm()
         };
         if pixel != expected {
             return Err(io::Error::other(format!(

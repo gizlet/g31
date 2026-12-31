@@ -1503,6 +1503,54 @@ static void cleared_parts(int kind) { // levels and layers, or a large target
         }
 }
 
+// A clear gives a target the color that is nearest among those it can hold.
+enum { BY_LOAD, BY_LOAD_OF_TWO, IN_PASS, IN_PART, OF_IMAGE, CLEAR_WAYS };
+static const char *const clear_ways[CLEAR_WAYS] = {"load", "two", "inpass", "part", "image"};
+static void exact(struct image *t) {
+    static const int halves[] = {31, 63, 31}, tens[] = {1023, 1023, 1023, 3};
+    struct buffer b = fetch(t);
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            color got;
+            decode(t->f, (uint8_t *)b.map + (y * W + x) * t->f->bytes, got);
+            for (int k = 0; k < t->f->parts; k++) {
+                float w = t->want[y][x][k], off;
+                if (t->f->f == VK_FORMAT_R16G16_SFLOAT || t->f->f == VK_FORMAT_R16G16B16A16_SFLOAT) {
+                    off = fmaxf(fabsf(w), 1 / 16384.f) / 1024; // rounded either way
+                } else {
+                    w = fminf(fmaxf(w, 0), 1);
+                    if (t->f->srgb && k < 3) w = to_srgb(w);
+                    off = 0.52f / (t->f->f == VK_FORMAT_R5G6B5_UNORM_PACK16 ? halves[k] : t->f->f == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? tens[k] : t->f->f == VK_FORMAT_R4G4B4A4_UNORM_PACK16 ? 15 : 255);
+                }
+                if (!(fabsf(got[k] - w) <= off)) return fail("%s: part %d of pixel %d,%d is %.7g instead of %.7g", t->f->name, k, x, y, got[k], w);
+            }
+        }
+}
+static void exact_clear(int arg) {
+    static const color colors[] = {{0.002f, 0.0031f, 0.01f, 0.5001f}, {0.1f, 0.333f, 0.9f, 0.25f}, {1.5f, -2, 1000, 0.75f}, {0.0004f, 0.6004f, 0.75f, 1}};
+    int way = arg % CLEAR_WAYS, rows = way == IN_PART ? H - 8 : H;
+    struct image *t = target(&formats[arg / CLEAR_WAYS]), *other = way == BY_LOAD_OF_TWO ? target(&formats[SRGB]) : 0;
+    struct pass pass = make_pass(t, other, 0, 0);
+    for (int i = 0; i < 4; i++) {
+        VkClearValue v;
+        memcpy(v.color.float32, colors[i], sizeof(color));
+        begin();
+        enter_with(&pass, way <= BY_LOAD_OF_TWO ? colors[i] : GRAY, 1, 0);
+        if (way == IN_PASS || way == IN_PART)
+            vkCmdClearAttachments(cmd, 1, &(VkClearAttachment){VK_IMAGE_ASPECT_COLOR_BIT, 0, v}, 1, &(VkClearRect){{{0, 0}, {W, rows}}, 0, 1});
+        leave();
+        if (way == OF_IMAGE) {
+            move(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            vkCmdClearColorImage(cmd, t->i, t->at, &v.color, 1, &(VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1});
+            move(t, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        }
+        fill(t, 0, 0, W, rows, colors[i]);
+        run();
+        exact(t);
+        if (other) exact(other);
+    }
+}
+
 enum { C_BOTH, C_DEPTH, C_STENCIL, C_D16, C_KINDS };
 static const char *const zs_clears[] = {"d24s8", "d24s8-depth", "d24s8-stencil", "d16"};
 static void cleared_depth(int how) {
@@ -3223,6 +3271,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < QUERIES; i++) add(counted, i, "query-%s", queries[i]);
     for (int i = 0; i < L_WAYS; i++) add(counted_long, i, "query-%s", long_ways[i]);
     for (int i = 0; i < 2 * FORMATS; i++) add(cleared, i, "clear-%s%s", formats[i % FORMATS].name, i < FORMATS ? "" : "-target");
+    for (int i = 0; i < CLEAR_WAYS * FORMATS; i++) add(exact_clear, i, "exactclear-%s-%s", formats[i / CLEAR_WAYS].name, clear_ways[i % CLEAR_WAYS]);
     add(cleared_parts, 0, "clear-parts");
     add(cleared_parts, 1, "clear-large");
     for (int i = 0; i < C_KINDS; i++) add(cleared_depth, i, "clear-%s", zs_clears[i]);

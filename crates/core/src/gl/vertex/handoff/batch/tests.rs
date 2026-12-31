@@ -103,7 +103,7 @@ fn only_a_successful_continuation_can_carry_history_across_a_capacity_split() {
 
 fn clear(red: u8) -> RectClear {
     RectClear {
-        color: [red, 0, 0, 255],
+        color: [red, 0, 0, 255].into(),
         color_mask: 15,
         depth: Some(f32::from(red) / 255.),
         stencil: Some((red, 255)),
@@ -148,7 +148,7 @@ fn each_intermediate_clear_precedes_its_draws_and_keeps_depth_and_stencil() {
             let RenderOp::Clear(rect) = o else {
                 panic!("sentinel missing")
             };
-            let n = rect.color[0];
+            let n = rect.color.to_unorm()[0];
             assert_eq!(rect.depth, clear(n).depth);
             assert_eq!(rect.stencil, Some((n, 255)));
             n
@@ -179,7 +179,7 @@ fn budget_declines_without_consuming_the_current_pass() {
         assert!(!draws.accepts([16, 16], &c.inputs));
         assert_eq!(c.inputs.pending.len(), 1);
         assert_eq!(c.inputs.operation_count(), 2);
-        assert_eq!(c.inputs.clear, Some(0xff000001));
+        assert_eq!(c.inputs.clear, Some([1, 0, 0, 255].into()));
         Ok(())
     });
 }
@@ -321,8 +321,8 @@ fn repeated_texture_draws_keep_their_clears_and_bound_the_recording_window() {
                     out.push(red);
                     for (i, (at, r)) in draws.clears.iter().enumerate() {
                         assert_eq!(*at, (i + 1) * 2);
-                        assert_eq!(r.stencil, clear(r.color[0]).stencil);
-                        out.push(r.color[0]);
+                        assert_eq!(r.stencil, clear(r.color.to_unorm()[0]).stencil);
+                        out.push(r.color.to_unorm()[0]);
                     }
                 }
             };

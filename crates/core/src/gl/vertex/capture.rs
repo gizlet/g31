@@ -791,7 +791,7 @@ fn full_instanced_draw(indexed: bool) {
                 .lists(
                     [640, 480],
                     2560,
-                    [0; 4],
+                    [0; 4].into(),
                     &c.inputs.pending,
                     &images,
                     &rasters

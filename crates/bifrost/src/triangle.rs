@@ -3,9 +3,10 @@
 //! executable code. Each draw owns fresh tiler context, heap and writebacks.
 pub mod list;
 pub mod native;
+use crate::raster::TargetFormat;
 use crate::{
-    CLEAR_BYTES, ClearPass, Color, Error, JobType, Layout, Samples, Surface, Target, Tiler, double,
-    end, isa, single, word,
+    CLEAR_BYTES, ClearColor, ClearPass, Color, Error, JobType, Layout, Samples, Surface, Target,
+    Tiler, double, end, isa, single, word,
 };
 
 /// Order in the backing plane. Tile storage and shader results stay RGBA.
@@ -346,7 +347,7 @@ pub struct Triangle {
     /// the finite attribute pair in object space before its transforms.
     pub points: [[f32; 2]; 3],
     pub color: [u8; 4],
-    pub clear: [u8; 4],
+    pub clear: ClearColor,
 }
 
 fn validate(
@@ -480,10 +481,7 @@ impl Triangle {
                 bytes: target_bytes,
                 layout: Layout::Linear { pitch: self.stride },
             },
-            clear: match order {
-                StoreOrder::Rgba => Color::Rgba8(self.clear),
-                StoreOrder::Bgra => Color::Bgra8(self.clear),
-            },
+            clear: Color::of(TargetFormat::Rgba8, order == StoreOrder::Bgra, self.clear),
             resolve: mode.resolve(),
         };
         ClearPass {
@@ -1203,7 +1201,7 @@ mod opt_tests {
             stride: 512,
             points: [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]],
             color: [10, 20, 30, 255],
-            clear: [0; 4],
+            clear: ClearColor::default(),
         };
         let addrs = Addresses {
             geometry: 0x0200_0000,

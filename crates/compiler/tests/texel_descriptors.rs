@@ -88,7 +88,7 @@ fn draw(code: &[u8], view: &Prepared, index: u32) -> [u8; GEOMETRY_BYTES] {
         stride: 128,
         points: [[-1., -1.], [0., -1.], [-1., 1.]],
         color: [0; 4],
-        clear: [0; 4],
+        clear: [0; 4].into(),
     };
     let vp = [16f32, 16., 16., 16., 0.5, 0.5].map(f32::to_bits);
     let mut job = t

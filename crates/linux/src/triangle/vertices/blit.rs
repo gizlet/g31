@@ -1,6 +1,7 @@
 //! Texture-unit format conversion for single-layer Vulkan blits. Preserve
 //! color outside a partial rectangle through the same ordered Keep pass.
 use super::*;
+use crate::ClearColor;
 use g31_compiler::graphics;
 use std::sync::OnceLock;
 
@@ -83,12 +84,18 @@ impl Device {
         let program = shader()?;
         let full = states[0].viewport == Some([0, 0, target.size[0] as i32, target.size[1] as i32]);
         let load = if full {
-            ColorLoad::Clear([0; 4])
+            ColorLoad::Clear(ClearColor::default())
         } else {
             ColorLoad::Keep
         };
-        let mut draws =
-            super::super::pass::quad(target, [0; 4], program, &[], Some(image), states[0]);
+        let mut draws = super::super::pass::quad(
+            target,
+            ClearColor::default(),
+            program,
+            &[],
+            Some(image),
+            states[0],
+        );
         draws[1].state = states[1];
         self.owned_pass(
             target,

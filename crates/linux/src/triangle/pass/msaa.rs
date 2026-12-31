@@ -8,6 +8,7 @@ use super::{
     SampleMode, SampledImage, copy_shader, footprint, invalid, quad, restore_shader,
     stream::attachment_offset,
 };
+use crate::ClearColor;
 use crate::{submit::RenderWrite, triangle::vertices::External};
 use g31_execution::Mapping;
 pub use region::ResolveRegion;
@@ -168,7 +169,14 @@ fn append<'a>(
     };
     ops.try_reserve(RESTORE_DRAWS).map_err(io::Error::other)?;
     for (i, image) in layers.iter().enumerate() {
-        let draw = quad(dst, [0; 4], shader, &[], Some(image), layer_state(i, depth));
+        let draw = quad(
+            dst,
+            ClearColor::default(),
+            shader,
+            &[],
+            Some(image),
+            layer_state(i, depth),
+        );
         ops.extend(draw.map(RenderOp::Draw));
     }
     Ok(())
@@ -225,7 +233,7 @@ pub(in crate::triangle) fn submit(
     if matches!(load, ColorLoad::Keep) {
         color = snapshot(device, dst, offset, false, deps, pin)?;
         append(&mut combined, dst, &color.0, false)?;
-        load = ColorLoad::Clear([0; 4]);
+        load = ColorLoad::Clear(ClearColor::default());
         color_wait = [&color.1];
         deps = &color_wait;
     }
@@ -416,7 +424,7 @@ impl Device {
         self.render_pass_inner(
             dst,
             dst_offset,
-            ColorLoad::Clear([0; 4]),
+            ColorLoad::Clear(ClearColor::default()),
             &draws,
             None,
             deps,

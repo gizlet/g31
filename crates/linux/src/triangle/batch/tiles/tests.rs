@@ -226,7 +226,7 @@ fn cost_and_admission_are_bounded_before_a_submit() {
         bgra: false,
     };
     let ops = [RenderOp::Draw(draw)];
-    let clear = ColorLoad::Clear([0; 4]);
+    let clear = ColorLoad::Clear([0; 4].into());
     let busy = crate::submit::faults::test_fence(&d, crate::Status::Active);
     for (restore, load, prior) in [
         (true, clear, false),

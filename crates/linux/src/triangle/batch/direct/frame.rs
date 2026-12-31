@@ -1,5 +1,6 @@
 //! What a pass draws into.
 use super::*;
+use crate::ClearColor;
 use crate::triangle::mrt;
 use g31_bifrost::raster::ForwardPixels;
 
@@ -21,7 +22,7 @@ pub(super) struct Frame {
 enum Kind {
     One {
         stride: u32,
-        clear: [u8; 4],
+        clear: ClearColor,
         order: StoreOrder,
         layout: crate::StorageLayout,
         bytes: u64,

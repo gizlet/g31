@@ -111,7 +111,7 @@ impl Device {
                     result[case as usize] += 1;
                     [255, 0, 0, 255]
                 } else {
-                    super::INPUT.clear
+                    super::INPUT.clear.to_unorm()
                 };
                 if *actual != expected {
                     return Err(io::Error::other(format!(

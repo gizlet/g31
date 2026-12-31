@@ -468,7 +468,7 @@ fn diagonal_and_overlapping_masks_keep_the_scissored_zs_clear() {
         patch(&scene, true);
         current(|c| {
             let i = &c.inputs;
-            assert_eq!(i.clear.map(u32::to_le_bytes), Some(color("background")));
+            assert_eq!(i.clear, Some(color("background").into()));
             assert!(i.load_dirty && i.reset_zs);
             assert_eq!((i.depth, i.stencil), (1., 0));
             let &[(at, ref state, mask, rgba)] = i.clears.as_slice() else {
@@ -477,7 +477,7 @@ fn diagonal_and_overlapping_masks_keep_the_scissored_zs_clear() {
             assert_eq!(at, 0);
             let rect = state.rect_clear(16, false, true, mask, rgba)?;
             assert_eq!(rect.scissor, Some([2, 2, 10, 11]));
-            assert_eq!(rect.color, color("local"));
+            assert_eq!(rect.color, color("local").into());
             assert_eq!(rect.color_mask, 15);
             assert_eq!(rect.depth, Some(0.25));
             assert_eq!(rect.stencil, Some((3, 255)));

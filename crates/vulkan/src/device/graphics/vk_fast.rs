@@ -82,6 +82,17 @@ impl Session {
         })
     }
 
+    /// The colors that the attachments of the next pass start with.
+    fn clear_to(&self, colors: &[[u32; 4]]) {
+        // SAFETY: the core keeps its immutable table for process life, and
+        // only borrows the colors.
+        unsafe {
+            if let Some(ops) = self.render.api.graphics_vk_clear_words() {
+                (ops.set_vk_clear_words)(self.raw, colors.as_ptr(), colors.len() as u32);
+            }
+        }
+    }
+
     /// `counters` has one entry for each draw if some of them count samples.
     fn submit_pass(
         &self,
@@ -308,11 +319,17 @@ pub(super) struct BindingInfo {
 
 pub(crate) const INLINE_CLEAR_TOPOLOGY: u32 = 0x7FFF_0001;
 
+/// Eight bits of each number of a color, for a core that takes no more.
+fn clear_bytes(words: [u32; 4]) -> [u8; 4] {
+    words.map(|v| (f32::from_bits(v).clamp(0., 1.) * 255.).round_ties_even() as u8)
+}
+
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(in crate::device) struct InlineClear {
     pub rect: [u32; 4],
-    pub color: Option<(u32, [u8; 4])>,
+    /// The attachment and all bits of its color.
+    pub color: Option<(u32, [u32; 4])>,
     pub depth: Option<f32>,
     pub stencil: Option<u8>,
 }
@@ -761,7 +778,7 @@ pub(in crate::device) struct ColorTarget {
     pub target: rendering::Target,
     pub tile_resolve: Option<u64>,
     pub load_op: u32,
-    pub clear_rgba: [u8; 4],
+    pub clear: [u32; 4],
 }
 
 pub(in crate::device) struct DepthTarget {
@@ -932,7 +949,7 @@ impl ScopeData {
             .colors
             .iter_mut()
             .zip(0..)
-            .map(|(c, slot)| taken(&mut c.load_op).then_some((slot, c.clear_rgba)))
+            .map(|(c, slot)| taken(&mut c.load_op).then_some((slot, c.clear)))
             .collect();
         let mut depth = None;
         let mut stencil = None;
@@ -1402,7 +1419,7 @@ pub(crate) struct ResolvedPass {
     tile_resolve: Option<u64>,
     size: [u32; 2],
     samples: vk::SampleCountFlags,
-    colors: SmallList<(Arc<image::Binding>, u32, [u8; 4]), 1>,
+    colors: SmallList<(Arc<image::Binding>, u32, [u32; 4]), 1>,
     depth: Option<(Arc<image::Binding>, u32, u32, f32, u8)>,
     depth_clears: Vec<abi::DepthClear>,
     draws: Vec<ResolvedItem>,
@@ -1453,7 +1470,7 @@ impl RecordedPass {
     ) -> std::result::Result<ResolvedPass, Error> {
         let mut colors = SmallList::with_capacity(self.colors.len());
         for c in &self.colors {
-            colors.push((c.target.resolve()?, c.load_op, c.clear_rgba));
+            colors.push((c.target.resolve()?, c.load_op, c.clear));
         }
         let depth = if let Some(d) = &self.depth {
             Some((
@@ -1888,6 +1905,13 @@ impl ResolvedPass {
         let clears = self.place_clears(plan.as_slice());
         let counters = self.counters(plan.as_slice());
         let resolved = self.with_plan(plan.as_slice(), submit_id, |desc, coverage| {
+            if self.colors.iter().any(|c| c.1 == abi::LOAD_OP_CLEAR) {
+                let mut colors = [[0; 4]; abi::MAX_COLOR_ATTACHMENTS];
+                for (color, (_, _, words)) in colors.iter_mut().zip(self.colors.iter()) {
+                    *color = *words;
+                }
+                session.clear_to(&colors);
+            }
             session.submit_pass(desc, coverage, dst, &clears, &counters)
         })?;
         for query in &self.queries {
@@ -1926,7 +1950,7 @@ impl ResolvedPass {
     ) -> std::result::Result<T, Error> {
         let mut color_descs: InlineVec<abi::ColorAttachment, 2> =
             InlineVec::with_cap(self.colors.len());
-        for (img, load_op, clear_rgba) in self.colors.iter() {
+        for (img, load_op, clear) in self.colors.iter() {
             color_descs.push(abi::ColorAttachment {
                 bo: img.backing.memory.bo,
                 offset: img.backing.offset,
@@ -1935,7 +1959,7 @@ impl ResolvedPass {
                 stride: img.stride as u32,
                 format: img.format.as_raw() as u32,
                 load_op: *load_op,
-                clear_rgba: *clear_rgba,
+                clear_rgba: clear_bytes(*clear),
                 image_uid: img.uid,
             });
         }
@@ -2121,9 +2145,11 @@ impl ResolvedPass {
             let d = match &self.draws[i as usize] {
                 ResolvedItem::Clear(c) => {
                     let mut blends = [abi::BlendDesc::default(); abi::MAX_COLOR_ATTACHMENTS];
-                    let blend_count = if let Some((idx, rgba)) = c.color {
+                    let words = c.color.map_or([0; 4], |(_, words)| words);
+                    let blend_count = if let Some((idx, _)) = c.color {
+                        let rgba = clear_bytes(words);
                         blends[0] = abi::BlendDesc {
-                            enable: 1,
+                            enable: abi::CLEAR_WORDS,
                             src_rgb: rgba[0],
                             dst_rgb: rgba[1],
                             op_rgb: rgba[2],
@@ -2176,7 +2202,7 @@ impl ResolvedPass {
                         stencil_back: abi::StencilDesc::default(),
                         blend_count,
                         blends,
-                        blend_constants: [0.0; 4],
+                        blend_constants: words.map(f32::from_bits),
                     });
                     continue;
                 }
@@ -2292,8 +2318,8 @@ impl ResolvedPass {
 /// What a clear outside of a pass writes.
 #[derive(Clone, Copy)]
 pub(in crate::device) enum ClearTo {
-    /// The format to draw in, and the channels in the order of their names.
-    Color(vk::Format, [u8; 4]),
+    /// The format to draw in, and all bits of the color.
+    Color(vk::Format, [u32; 4]),
     /// None leaves a part of the texels as it is.
     Depth {
         depth: Option<f32>,
@@ -2370,7 +2396,7 @@ impl ResolvedClear {
         let mut colors = None;
         let mut depth = None;
         match self.to {
-            ClearTo::Color(format, clear_rgba) => {
+            ClearTo::Color(format, words) => {
                 colors = Some(abi::ColorAttachment {
                     bo,
                     offset: self.offset,
@@ -2379,7 +2405,7 @@ impl ResolvedClear {
                     stride: self.stride,
                     format: format.as_raw() as u32,
                     load_op: abi::LOAD_OP_CLEAR,
-                    clear_rgba,
+                    clear_rgba: clear_bytes(words),
                     image_uid: self.image.uid,
                 });
             }
@@ -2421,6 +2447,9 @@ impl ResolvedClear {
     }
 
     pub(crate) fn execute(&self, session: &Session) -> std::result::Result<(), Error> {
+        if let ClearTo::Color(_, words) = self.to {
+            session.clear_to(&[words]);
+        }
         self.with_pass(|desc| session.submit_pass(desc, None, None, &[], &[]))?;
         self.image.blit_submitted();
         Ok(())

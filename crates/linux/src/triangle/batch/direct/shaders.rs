@@ -124,7 +124,7 @@ impl<'a> Shaders<'a> {
             stride: 0,
             points: [[0.; 2]; 3],
             color: [0; 4],
-            clear: [0; 4],
+            clear: ClearColor::default(),
         }
         .encode_linked_geometry_into_opt(
             &mut record,

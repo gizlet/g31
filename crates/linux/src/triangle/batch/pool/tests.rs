@@ -393,7 +393,7 @@ fn a_warm_submission_rebuilds_both_address_graphs_and_rewinds_the_tiler() {
         let values = [1., 1., n as f32, 1., 1., 1.];
         let mut next = INPUT;
         next.points[0][0] += 0.5 * n as f32;
-        next.clear[0] = n as u8;
+        next.clear = ClearColor::unorm([n as u8, 19, 27, 255]);
         let draws = [BatchDraw {
             program: &program,
             uniforms: &values,
@@ -974,7 +974,7 @@ fn a_pooled_frame_writes_the_format_of_its_target() {
             encode_frame(
                 dst,
                 depth,
-                [10, 20, 30, 255],
+                [10, 20, 30, 255].into(),
                 ADDRESSES,
                 &mut frame[..bytes],
             )
@@ -1098,7 +1098,7 @@ fn a_pooled_pass_without_checksums_drops_the_old_ones() {
         assert!(image.has_valid_crc());
     }
     let mut frame = [0; CLEAR_BYTES + 64];
-    let bound = bind_checksums(&d, dst, 0, [0; 4], Some(zs), &mut frame).unwrap();
+    let bound = bind_checksums(&d, dst, 0, [0; 4].into(), Some(zs), &mut frame).unwrap();
     assert!(bound.is_none());
     assert!(!color.has_valid_crc() && !depth.has_valid_crc());
 }

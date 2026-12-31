@@ -250,7 +250,7 @@ impl Device {
         let clears: Vec<[f32; 4]> = ops
             .iter()
             .map(|op| match op {
-                PassOp::Clear { clear, .. } => clear.color.map(|v| f32::from(v) / 255.),
+                PassOp::Clear { clear, .. } => clear.color.to_floats(),
                 PassOp::Draw { .. } => [0.; 4],
             })
             .collect();

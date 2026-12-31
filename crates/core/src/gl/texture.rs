@@ -24,6 +24,7 @@ use super::{
     objects::*,
 };
 use crate::interop::{self, Image};
+use g31_linux::ClearColor;
 use g31_linux::{Device, Filter, SampledImage, Sampler, SamplerParams, Wrap};
 use parameter::Params;
 pub(super) use parameter::Value;
@@ -3769,7 +3770,7 @@ fn generate_mips_gpu(
         match dev.try_submit_fast_draws(
             dst_size,
             dst_mip.row_pitch,
-            [0; 4],
+            ClearColor::default(),
             std::slice::from_ref(&draw),
             target,
             u64::from(dst_mip.offset),
@@ -3786,7 +3787,7 @@ fn generate_mips_gpu(
                 let batch = g31_linux::PreparedLists::prepare_draws(
                     dst_size,
                     dst_mip.row_pitch,
-                    [0; 4],
+                    ClearColor::default(),
                     std::slice::from_ref(&draw),
                     false,
                 )

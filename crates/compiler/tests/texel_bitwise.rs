@@ -134,7 +134,7 @@ fn draw(code: &[u8], fragment_push: &[u32]) -> [u8; GEOMETRY_BYTES] {
         stride: 128,
         points: [[-1., -1.], [0., -1.], [-1., 1.]],
         color: [0; 4],
-        clear: [0; 4],
+        clear: [0; 4].into(),
     };
     let vertex_push = [16f32, 16., 16., 16., 0.5, 0.5].map(f32::to_bits);
     t.encode_linked(

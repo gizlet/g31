@@ -545,7 +545,7 @@ fn general_graphics_preserves_viewport_and_intersects_render_area_for_every_draw
             panic!("one clear")
         };
         assert_eq!(cleared.rect, required.area);
-        let color = clear_word(COLOR).unwrap().to_le_bytes();
+        let color = clear_words(COLOR);
         assert_eq!(cleared.color, Some((0, color)));
         assert_eq!((cleared.depth, cleared.stencil), (None, None));
         d.destroy_buffer(vb, None);

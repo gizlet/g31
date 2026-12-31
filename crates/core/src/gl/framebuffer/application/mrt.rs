@@ -180,7 +180,8 @@ fn sparse_clear_cannot_discard_an_unrelated_draw_or_change_a_pending_route() {
             assert_eq!(c.inputs.pending[0].raster.written(), 1);
             assert_eq!(c.inputs.clears.len(), 1);
             let (i, ref s, _, color) = c.inputs.clears[0];
-            assert_eq!((i, s.written(), color), (1, 128, [255, 0, 255, 0]));
+            assert_eq!((i, s.written()), (1, 128));
+            assert_eq!(color.to_floats(), [1., 0., 1., 0.]);
             assert_eq!(written_slots(c), 129);
             Ok(())
         });
@@ -195,7 +196,8 @@ fn sparse_clear_cannot_discard_an_unrelated_draw_or_change_a_pending_route() {
         assert_eq!(clear_mask(0x4500, 0x12345678), 0);
         current(|c| {
             assert!(c.inputs.pending.is_empty() && c.inputs.clears.is_empty());
-            assert_eq!((written_slots(c), c.inputs.clear), (255, Some(0x12345678)));
+            let color = [0x78, 0x56, 0x34, 0x12].into();
+            assert_eq!((written_slots(c), c.inputs.clear), (255, Some(color)));
             Ok(())
         });
     }

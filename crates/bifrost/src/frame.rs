@@ -2,7 +2,10 @@
 //! depth/stencil target and a common sample count. Partial clears that need
 //! old tile contents must use a separate draw or preload pass.
 
-use crate::{Error, JobType, MAX_COLORS, Samples, TileLayout, double, end, single, word};
+use crate::{
+    Error, JobType, MAX_COLORS, Samples, TileLayout, double, end, raster::TargetFormat, single,
+    word,
+};
 
 pub const MAX_CLEAR_BYTES: usize = 64 + 128 + 64 + 64 * MAX_COLORS + 256;
 
@@ -184,20 +187,89 @@ impl Plane {
     }
 }
 
+/// What a clear writes, as a shader has it in its registers. These are numbers
+/// of 32 bits, whose sign and range only the format of a target can limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ClearColor([u32; 4]);
+
+impl ClearColor {
+    pub const fn words(words: [u32; 4]) -> Self {
+        Self(words)
+    }
+    pub const fn floats([r, g, b, a]: [f32; 4]) -> Self {
+        Self([r.to_bits(), g.to_bits(), b.to_bits(), a.to_bits()])
+    }
+    /// Eight bits for each number from zero to one.
+    pub const fn unorm([r, g, b, a]: [u8; 4]) -> Self {
+        let floats = [r as f32, g as f32, b as f32, a as f32];
+        let [r, g, b, a] = floats;
+        Self::floats([r / 255., g / 255., b / 255., a / 255.])
+    }
+    pub fn to_floats(self) -> [f32; 4] {
+        self.0.map(f32::from_bits)
+    }
+    pub fn to_unorm(self) -> [u8; 4] {
+        self.to_floats().map(|v| scaled(v, 255) as u8)
+    }
+    /// For a target whose alpha is always one.
+    pub fn opaque(self) -> Self {
+        let [r, g, b, _] = self.0;
+        Self([r, g, b, 1f32.to_bits()])
+    }
+}
+
+impl From<[u8; 4]> for ClearColor {
+    fn from(bytes: [u8; 4]) -> Self {
+        Self::unorm(bytes)
+    }
+}
+
+/// A number from zero to one as one from zero to `most`.
+fn scaled(v: f32, most: u16) -> u32 {
+    (v.clamp(0., 1.) * f32::from(most)).round_ties_even() as u32
+}
+
+/// The nearest half float, or an even one of two.
+fn half(v: f32) -> u16 {
+    let sign = (v.to_bits() >> 16) as u16 & 0x8000;
+    if v.is_nan() {
+        return sign | 0x7e00;
+    }
+    if v.abs() >= 65520. {
+        return sign | 0x7c00;
+    }
+    // The exponent of the product differs from that of a half float by nothing
+    // but its place.
+    const BIAS: f32 = f32::from_bits((127 - 112) << 23);
+    let bits = (v.abs() * BIAS).to_bits();
+    sign | ((bits + 0xfff + (bits >> 13 & 1)) >> 13) as u16
+}
+
+fn srgb(linear: f32) -> f32 {
+    let c = linear.clamp(0., 1.);
+    if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1. / 2.4) - 0.055
+    }
+}
+
+/// What the tiles of a target hold after a clear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Color {
     /// Clear bytes are always supplied in logical r,g,b,a order.
     Rgba8([u8; 4]),
     Bgra8([u8; 4]),
-    /// Linear bytes for an sRGB target. Its tile buffer holds encoded colors:
-    /// the blend unit encodes what is drawn, but nothing encodes a clear.
+    /// Encoded bytes. The blend unit encodes what is drawn, but nothing encodes
+    /// a clear.
     Srgb8Alpha8([u8; 4]),
     /// Single-channel 8-bit UNORM writeback (v7 `Color Format::R8` = 16).
     R8(u8),
     /// Two-channel 8-bit UNORM writeback (v7 `Color Format::R8G8` = 17).
     Rg8([u8; 2]),
     /// Packed 16-bit RGB565 writeback (v7 `Internal::R5G6B5A0`=5, `Color::R5G6B5`=21).
-    Rgb565([u8; 4]),
+    /// The numbers have five, six and five bits.
+    Rgb565([u8; 3]),
     /// Red in the lowest ten bits, alpha in the two highest.
     Rgb10A2(u32),
     /// Four-channel IEEE-754 binary16 writeback (v7 `RAW64` = 35/5).
@@ -216,17 +288,35 @@ pub struct Target {
     pub resolve: bool,
 }
 
-fn srgb_encode(linear: u8) -> u8 {
-    let c = f32::from(linear) / 255.0;
-    let c = if c <= 0.003_130_8 {
-        12.92 * c
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
-    };
-    (c * 255.0).round() as u8
-}
-
 impl Color {
+    /// The color `clear` in a target. With `bgra` its bytes start with blue.
+    pub fn of(format: TargetFormat, bgra: bool, clear: ClearColor) -> Self {
+        let color = clear.to_floats();
+        let bytes = clear.to_unorm();
+        match format {
+            TargetFormat::Rgba8 if bgra => Self::Bgra8(bytes),
+            TargetFormat::Rgba8 => Self::Rgba8(bytes),
+            TargetFormat::R8 => Self::R8(bytes[0]),
+            TargetFormat::Rg8 => Self::Rg8([bytes[0], bytes[1]]),
+            TargetFormat::Srgb8Alpha8 => {
+                let [r, g, b, a] = color;
+                Self::Srgb8Alpha8(ClearColor::floats([srgb(r), srgb(g), srgb(b), a]).to_unorm())
+            }
+            TargetFormat::Rgb565 => {
+                let most = [31, 63, 31];
+                Self::Rgb565(std::array::from_fn(|i| scaled(color[i], most[i]) as u8))
+            }
+            TargetFormat::Rgb10A2 => {
+                let most = [1023, 1023, 1023, 3];
+                let parts: [u32; 4] = std::array::from_fn(|i| scaled(color[i], most[i]));
+                Self::Rgb10A2(parts[0] | parts[1] << 10 | parts[2] << 20 | parts[3] << 30)
+            }
+            TargetFormat::Rg16Float => {
+                Self::Raw32(u32::from(half(color[0])) | u32::from(half(color[1])) << 16)
+            }
+            TargetFormat::Rgba16Float => Self::Rgba16Float(color.map(half)),
+        }
+    }
     fn cpp(self) -> u32 {
         match self {
             Self::R8(_) => 1,
@@ -252,20 +342,15 @@ impl Color {
         const RGBA: u32 = 0x688;
         const BGRA: u32 = 0x60a;
         match self {
-            Self::Rgba8(bytes) => (1, 19, RGBA, [u32::from_le_bytes(bytes); 4]),
-            Self::Srgb8Alpha8([r, g, b, a]) => {
-                let bytes = [srgb_encode(r), srgb_encode(g), srgb_encode(b), a];
+            Self::Rgba8(bytes) | Self::Srgb8Alpha8(bytes) => {
                 (1, 19, RGBA, [u32::from_le_bytes(bytes); 4])
             }
             Self::Bgra8(bytes) => (1, 19, BGRA, [u32::from_le_bytes(bytes); 4]),
             Self::R8(v) => (1, 16, RGBA, [u32::from_le_bytes([v, 0, 0, 255]); 4]),
             Self::Rg8([r, g]) => (1, 17, RGBA, [u32::from_le_bytes([r, g, 0, 255]); 4]),
-            Self::Rgb565([r, g, b, _]) => {
-                let r5 = (u32::from(r) * 31 + 127) / 255;
-                let g6 = (u32::from(g) * 63 + 127) / 255;
-                let b5 = (u32::from(b) * 31 + 127) / 255;
-                let w = (r5 << 5) | (g6 << 14) | (b5 << 25);
-                (5, 21, BGRA, [w; 4])
+            Self::Rgb565(parts) => {
+                let [r, g, b] = parts.map(u32::from);
+                (5, 21, BGRA, [r << 5 | g << 14 | b << 25; 4])
             }
             Self::Rgb10A2(x) => (2, 24, RGBA, [x; 4]),
             Self::Rgba16Float([r, g, b, a]) => {
@@ -976,10 +1061,55 @@ mod tests {
     }
 
     #[test]
-    fn an_srgb_target_is_cleared_to_the_encoded_color() {
-        let word = |bytes| Color::Srgb8Alpha8(bytes).fields().3[0].to_le_bytes();
-        assert_eq!(word([51, 153, 102, 51]), [124, 203, 170, 51]);
-        assert_eq!(word([0, 1, 255, 255]), [0, 13, 255, 255]);
+    fn a_target_is_cleared_to_the_nearest_color_that_it_can_hold() {
+        use TargetFormat as F;
+        let of = |format, color| Color::of(format, false, ClearColor::floats(color));
+        let wide = [0.1, -1., 2., f32::NAN];
+        assert_eq!(of(F::Rgba8, wide), Color::Rgba8([26, 0, 255, 0]));
+        assert_eq!(of(F::R8, wide), Color::R8(26));
+        assert_eq!(of(F::Rg8, wide), Color::Rg8([26, 0]));
+        let bytes = [51, 153, 102, 51];
+        let color = ClearColor::unorm(bytes);
+        assert_eq!(Color::of(F::Rgba8, true, color), Color::Bgra8(bytes));
+        let encoded = Color::Srgb8Alpha8([124, 203, 170, 51]);
+        assert_eq!(Color::of(F::Srgb8Alpha8, false, color), encoded);
+        // Eight linear bits would make 13 of both dark colors.
+        let dark = of(F::Srgb8Alpha8, [0.002, 0.0031, 1., 0.5]);
+        assert_eq!(dark, Color::Srgb8Alpha8([7, 10, 255, 128]));
+        let small = [1., 0.5, 0.1, 0.4];
+        assert_eq!(of(F::Rgb565, small), Color::Rgb565([31, 32, 3]));
+        let ten = 1023 | 512 << 10 | 102 << 20 | 1 << 30;
+        assert_eq!(of(F::Rgb10A2, small), Color::Rgb10A2(ten));
+        let floats = [1., -2.5, 65504., 1e9];
+        let halves = [0x3c00, 0xc100, 0x7bff, 0x7c00];
+        assert_eq!(of(F::Rgba16Float, floats), Color::Rgba16Float(halves));
+        assert_eq!(of(F::Rg16Float, floats), Color::Raw32(0xc100_3c00));
+    }
+
+    #[test]
+    fn half_floats_are_the_nearest_ones() {
+        for (v, bits) in [
+            (0., 0),
+            (-0., 0x8000),
+            (0.1, 0x2e66),
+            (1. / 3., 0x3555),
+            (65519.996, 0x7bff),
+            (65520., 0x7c00),
+            (f32::NEG_INFINITY, 0xfc00),
+            (2f32.powi(-14), 0x0400),
+            (2f32.powi(-24), 1),
+            (2f32.powi(-25), 0),
+            (2f32.powi(-25) * 1.01, 1),
+            // Halfway between two of them, and a little more.
+            (1. + 2f32.powi(-11), 0x3c00),
+            (1. + 3. * 2f32.powi(-11), 0x3c02),
+            (1. + 2f32.powi(-11) + 2f32.powi(-20), 0x3c01),
+        ] {
+            assert_eq!(half(v), bits, "{v}");
+        }
+        for byte in 0..=255 {
+            assert_eq!(ClearColor::unorm([byte; 4]).to_unorm(), [byte; 4]);
+        }
     }
 
     #[test]
@@ -994,7 +1124,7 @@ mod tests {
             Color::Srgb8Alpha8([1, 2, 3, 4]),
             Color::R8(9),
             Color::Rg8([9, 8]),
-            Color::Rgb565([90, 80, 70, 60]),
+            Color::Rgb565([11, 20, 9]),
             Color::Raw32(0x1234_5678),
         ] {
             let value = crc_clear_color(clear).unwrap();

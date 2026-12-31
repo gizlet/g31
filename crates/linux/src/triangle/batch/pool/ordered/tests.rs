@@ -44,7 +44,7 @@ fn depth(buffer: &Buffer) -> DepthStencil<'_> {
 }
 fn clear(n: u8) -> RectClear {
     RectClear {
-        color: [n, 5, 7, 255],
+        color: [n, 5, 7, 255].into(),
         color_mask: 15,
         depth: Some(f32::from(n) / 255.),
         stencil: Some((n, 255)),
@@ -62,7 +62,7 @@ fn joining_respects_the_existing_row_limit_and_declines_before_submission() {
     let image = d.sample_pair(&texture(&d, 12), &texture(&d, 13)).unwrap();
     let pair = pass::quad(
         dst,
-        [0; 4],
+        [0; 4].into(),
         &p,
         &[1.; 4],
         Some(&image),
@@ -85,7 +85,7 @@ fn joining_respects_the_existing_row_limit_and_declines_before_submission() {
     let limit = NonZeroU32::new(2).unwrap();
     assert_ne!(rows.limited(limit), rows);
     assert!(
-        d.try_render_banded_batch_at(dst, 0, [0; 4], &ops, Some(depth(&z)), true, 2, limit)
+        d.try_render_banded_batch_at(dst, 0, [0; 4].into(), &ops, Some(depth(&z)), true, 2, limit)
             .unwrap()
             .is_none()
     );
@@ -116,7 +116,7 @@ fn scoped_view_rejects_nonlocal_inputs_and_incomplete_clear_boundaries() {
         .unwrap();
     let mut r = pass::quad(
         dst,
-        [0; 4],
+        [0; 4].into(),
         &p,
         &[1.; 4],
         Some(&image),
@@ -224,7 +224,7 @@ fn trial(enabled: bool) -> Vec<Vec<u8>> {
             ops.extend(
                 pass::quad(
                     dst,
-                    initial,
+                    initial.into(),
                     &p,
                     tint,
                     Some(&image),
@@ -242,11 +242,7 @@ fn trial(enabled: bool) -> Vec<Vec<u8>> {
             d.clone()
         };
         assert_eq!(once.1.pool.as_ref().unwrap().ordered, enabled);
-        let fill = |n: usize| {
-            clear((phase + n * 7) as u8)
-                .color
-                .map(|c| f32::from(c) / 255.)
-        };
+        let fill = |n: usize| clear((phase + n * 7) as u8).color.to_floats();
         let fills = [fill(1), fill(2)];
         let mut policy = forward::Policy::new(once.1.forward_pixels);
         let mut draws = Vec::new();
@@ -258,7 +254,7 @@ fn trial(enabled: bool) -> Vec<Vec<u8>> {
                     let id = usize::from(draws.len() > 2);
                     draws.extend(pass::quad(
                         dst,
-                        initial,
+                        initial.into(),
                         pass::clear_shader().unwrap(),
                         &fills[id],
                         None,

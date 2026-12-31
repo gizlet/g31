@@ -208,7 +208,7 @@ fn parts_keep_the_order_and_only_the_first_one_clears() {
     let (_ctx, error) = super::capture::open([0, 1, 3]);
     let limit = g31_linux::MAX_PACKED_DRAWS - LOADS;
     current(|c| {
-        c.inputs.clear = Some(7);
+        c.inputs.clear = Some([7; 4].into());
         c.inputs.reset_zs = true;
         c.inputs.stencil = 5;
         Ok(())
@@ -220,7 +220,7 @@ fn parts_keep_the_order_and_only_the_first_one_clears() {
             for color in [n / 1000, n / 1000 + 100] {
                 current(|c| {
                     let state = c.raster.clone();
-                    c.inputs.push_clear(state, 0x4000, [color as u8; 4])
+                    c.inputs.push_clear(state, 0x4000, [color as u8; 4].into())
                 });
             }
         }
@@ -231,8 +231,9 @@ fn parts_keep_the_order_and_only_the_first_one_clears() {
     current(|c| {
         c.inputs.discard_zs = true;
         let before = (c.inputs.budget, c.inputs.operation_count());
-        let order =
-            |i: &Inputs| -> Vec<(usize, u8)> { i.clears.iter().map(|c| (c.0, c.3[0])).collect() };
+        let order = |i: &Inputs| -> Vec<(usize, u8)> {
+            i.clears.iter().map(|c| (c.0, c.3.to_unorm()[0])).collect()
+        };
         let all = order(&c.inputs);
         assert_eq!(all[..4], [(0, 0), (0, 100), (1000, 1), (1000, 101)]);
         let mut rest = Recording::default();
@@ -245,7 +246,7 @@ fn parts_keep_the_order_and_only_the_first_one_clears() {
         let (first, cleared) = (i.pending.len(), i.clears.len());
         assert_eq!(order(i), all[..cleared]);
         assert_eq!(i.operation_count(), first + cleared);
-        assert!(i.clear == Some(7) && i.reset_zs && !i.discard_zs && i.stencil == 5);
+        assert!(i.clear == Some([7; 4].into()) && i.reset_zs && !i.discard_zs && i.stencil == 5);
 
         // One that has to be tried again is what was recorded.
         rest.put_back(&mut c.inputs);

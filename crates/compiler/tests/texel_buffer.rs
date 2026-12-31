@@ -57,7 +57,7 @@ fn encode(p: &Program, values: &[f32], fp: &[u32]) -> [u8; GEOMETRY_BYTES] {
         stride: 128,
         points: [[-1., -1.], [1., -1.], [0., 1.]],
         color: [0; 4],
-        clear: [0; 4],
+        clear: [0; 4].into(),
     };
     assert!(p.push(Stage::Fragment, [32; 2], values).is_err());
     let vp = p.push(Stage::Vertex, [32; 2], values).unwrap();

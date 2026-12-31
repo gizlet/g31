@@ -5,6 +5,7 @@ use super::{
     Buffer, Device, Fence, GEOMETRY_BYTES, Mapping, Program, SampleMode, Triangle, invalid,
     pass::msaa, ptr,
 };
+use crate::ClearColor;
 use crate::{
     BatchDraw, ColorAttachment, ColorLoad, IndirectBatch, MAX_BATCH_DRAWS, RasterDraw, RasterState,
     RenderOp, SampledImage, submit::RenderWrite,
@@ -273,7 +274,7 @@ impl Device {
             return self.owned_pass(
                 dst,
                 offset,
-                ColorLoad::Clear(op.color),
+                ColorLoad::Clear(op.color.into()),
                 &[],
                 mode,
                 None,
@@ -281,7 +282,7 @@ impl Device {
             );
         }
         let clear = crate::RectClear {
-            color: op.color,
+            color: op.color.into(),
             color_mask: 15,
             // validate() bounds the attachment and hence this rectangle to 16384.
             scissor: Some(op.rect.map(|x| x as i32)),
@@ -572,7 +573,7 @@ impl Device {
                             // attribute pointer is supplied by stream.fetch.
                             points: [[0.; 2]; 3],
                             color: [0; 4],
-                            clear: [0; 4],
+                            clear: ClearColor::default(),
                         },
                     },
                     texture,
@@ -587,7 +588,7 @@ impl Device {
         } else {
             None
         };
-        let load = clear.map_or(ColorLoad::Keep, ColorLoad::Clear);
+        let load = clear.map_or(ColorLoad::Keep, |c| ColorLoad::Clear(c.into()));
         self.owned_pass(dst, offset, load, &draws, mode, input, inputs)
     }
 

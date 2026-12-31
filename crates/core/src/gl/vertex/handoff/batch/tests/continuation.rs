@@ -95,7 +95,7 @@ fn only_the_newest_segment_stays_open_and_each_keeps_its_load_clear() {
             order.push(first);
             for (i, (at, op)) in d.clears.iter().enumerate() {
                 assert_eq!(*at, (i + 1) * 2);
-                order.push(op.color[0]);
+                order.push(op.color.to_unorm()[0]);
             }
         }
         assert_eq!(order, (slot as u8..24).step_by(2).collect::<Vec<_>>());
@@ -149,7 +149,7 @@ fn segment_limits_and_conflicts_drain_before_consuming_the_packet() {
         }
         assert_eq!(i.pending.len(), 1);
         assert_eq!(i.operation_count(), 2);
-        assert_eq!(i.clear, Some(0xff000001));
+        assert_eq!(i.clear, Some([1, 0, 0, 255].into()));
         Ok(())
     });
     assert_eq!(error(), 0);

@@ -1,6 +1,7 @@
 //! Immutable sampled resources and per-draw raster state. Upload a new
 //! generation for updates. Both JS1 and JS0 retain the sampled storage.
 use super::{Buffer, Device, Mapping, MemoryKind, Triangle, batch::BatchDraw, invalid, sampled};
+use crate::ClearColor;
 use g31_bifrost::{
     ClearPass, Color, Depth, Layout, Surface, Target,
     raster::RasterState,
@@ -240,59 +241,12 @@ pub(super) fn surface_bytes(
     }
 }
 
-fn f32_to_f16(v: f32) -> u16 {
-    let bits = v.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32 - 127;
-    let mant = bits & 0x007f_ffff;
-    if exp > 15 {
-        sign | 0x7c00
-    } else if exp < -14 {
-        if exp < -24 {
-            sign
-        } else {
-            let shift = (-14 - exp) as u32;
-            sign | (((mant | 0x0080_0000) >> (shift + 13)) as u16)
-        }
-    } else {
-        sign | (((exp + 15) as u16) << 10) | ((mant >> 13) as u16)
-    }
-}
-
-/// Eight bits for each component as ten, and two for alpha.
-pub(super) fn pack_rgb10a2(color: [u8; 4]) -> u32 {
-    let scaled = |v: u8, most: u32| (u32::from(v) * most * 2 + 255) / 510;
-    let [r, g, b, a] = color;
-    scaled(r, 1023) | scaled(g, 1023) << 10 | scaled(b, 1023) << 20 | scaled(a, 3) << 30
-}
-
 pub(super) fn color_for_target(
     order: StoreOrder,
-    clear: [u8; 4],
+    clear: ClearColor,
     fmt: crate::TargetFormat,
 ) -> Color {
-    match fmt {
-        crate::TargetFormat::R8 => Color::R8(clear[0]),
-        crate::TargetFormat::Rg8 => Color::Rg8([clear[0], clear[1]]),
-        crate::TargetFormat::Rgb565 => Color::Rgb565(clear),
-        crate::TargetFormat::Rgb10A2 => Color::Rgb10A2(pack_rgb10a2(clear)),
-        crate::TargetFormat::Srgb8Alpha8 => Color::Srgb8Alpha8(clear),
-        crate::TargetFormat::Rg16Float => {
-            let r = f32_to_f16(f32::from(clear[0]) / 255.0);
-            let g = f32_to_f16(f32::from(clear[1]) / 255.0);
-            Color::Raw32(u32::from(r) | (u32::from(g) << 16))
-        }
-        crate::TargetFormat::Rgba16Float => Color::Rgba16Float([
-            f32_to_f16(f32::from(clear[0]) / 255.0),
-            f32_to_f16(f32::from(clear[1]) / 255.0),
-            f32_to_f16(f32::from(clear[2]) / 255.0),
-            f32_to_f16(f32::from(clear[3]) / 255.0),
-        ]),
-        crate::TargetFormat::Rgba8 => match order {
-            StoreOrder::Rgba => Color::Rgba8(clear),
-            StoreOrder::Bgra => Color::Bgra8(clear),
-        },
-    }
+    Color::of(fmt, order == StoreOrder::Bgra, clear)
 }
 
 pub(super) fn encode_color_frame_format(

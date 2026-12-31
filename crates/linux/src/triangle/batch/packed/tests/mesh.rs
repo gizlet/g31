@@ -309,7 +309,7 @@ fn mixed_positions_instances_and_textured_lists_preserve_draw_boundaries() {
     let compact = PreparedLists::prepare(
         INPUT.size,
         INPUT.stride,
-        [1, 2, 3, 4],
+        [1, 2, 3, 4].into(),
         &[flat, mesh, colored(640), colored(24), colored(46)],
         false,
     )

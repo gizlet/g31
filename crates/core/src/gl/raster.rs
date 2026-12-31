@@ -899,7 +899,7 @@ impl State {
         flip: bool,
         zs: bool,
         mask: u32,
-        color: [u8; 4],
+        color: g31_linux::ClearColor,
     ) -> Result<g31_linux::RectClear> {
         let scissor = self.resolve(height, flip, zs)?.scissor;
         Ok(g31_linux::RectClear {

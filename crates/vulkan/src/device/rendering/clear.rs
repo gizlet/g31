@@ -115,7 +115,7 @@ pub(super) unsafe extern "system" fn record(
             // General vk_fast inline clear path (color, depth, stencil, or combined).
             let batch = scope.vk.as_mut().ok_or(UNSUPPORTED)?;
             let ds_bits = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
-            let mut color_clears: Vec<(u32, [u8; 4])> = Vec::new();
+            let mut color_clears: Vec<(u32, [u32; 4])> = Vec::new();
             let mut clear_depth: Option<f32> = None;
             let mut clear_stencil: Option<u8> = None;
             for a in atts {
@@ -127,8 +127,7 @@ pub(super) unsafe extern "system" fn record(
                     if a.color_attachment as usize >= batch.color_count() {
                         return Err(UNSUPPORTED);
                     }
-                    let rgba = clear_word(a.clear_value)?.to_le_bytes();
-                    color_clears.push((a.color_attachment, rgba));
+                    color_clears.push((a.color_attachment, clear_words(a.clear_value)));
                 } else if ds_bits.contains(mask) {
                     let fmt = batch.depth_format().ok_or(UNSUPPORTED)?;
                     let ds = a.clear_value.depth_stencil;
@@ -157,10 +156,10 @@ pub(super) unsafe extern "system" fn record(
                         stencil: clear_stencil,
                     })?;
                 } else {
-                    for (i, &(idx, rgba)) in color_clears.iter().enumerate() {
+                    for (i, &color) in color_clears.iter().enumerate() {
                         batch.clear_inline(graphics::vk_fast::InlineClear {
                             rect,
-                            color: Some((idx, rgba)),
+                            color: Some(color),
                             depth: if i == 0 { clear_depth } else { None },
                             stencil: if i == 0 { clear_stencil } else { None },
                         })?;

@@ -64,7 +64,8 @@ static TABLE: Api = Api {
             | g31_abi::GRAPHICS_VK_D16
             | g31_abi::GRAPHICS_VK_DEPTH_CLEAR
             | g31_abi::GRAPHICS_VK_MARK
-            | g31_abi::GRAPHICS_VK_COUNT,
+            | g31_abi::GRAPHICS_VK_COUNT
+            | g31_abi::GRAPHICS_VK_CLEAR_WORDS,
     ),
     open,
     close,

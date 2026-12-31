@@ -611,7 +611,7 @@ mod tests {
         restore: false,
         ..ZS
     };
-    const CLEAR: ColorLoad<'static> = ColorLoad::Clear([9, 8, 7, 6]);
+    const CLEAR: ColorLoad<'static> = ColorLoad::Clear(crate::ClearColor::unorm([9, 8, 7, 6]));
 
     fn draw(program: &super::super::Program) -> RenderOp<'_> {
         RenderOp::Draw(RasterDraw {
@@ -760,7 +760,7 @@ mod tests {
         let triangle = draw(&program);
         let clear = |v| {
             RenderOp::Clear(RectClear {
-                color: [v; 4],
+                color: [v; 4].into(),
                 color_mask: 5,
                 depth: Some(0.25),
                 stencil: Some((v, 0xf0)),

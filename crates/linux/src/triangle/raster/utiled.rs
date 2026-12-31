@@ -451,7 +451,7 @@ impl Device {
                         triangle: crate::Triangle {
                             size: mip_size,
                             stride,
-                            clear: [0; 4],
+                            clear: ClearColor::default(),
                             points: TRI_PTS[t],
                             color: [0; 4],
                         },
@@ -472,7 +472,7 @@ impl Device {
             let fence = linear.render_pass_at(
                 dst,
                 offset,
-                crate::ColorLoad::Clear([0; 4]),
+                crate::ColorLoad::Clear(ClearColor::default()),
                 &ops,
                 None,
                 &[],

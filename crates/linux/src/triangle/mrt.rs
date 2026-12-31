@@ -10,6 +10,7 @@ use super::{
     invalid,
     pass::{d16, quad, restore_shader},
 };
+use crate::ClearColor;
 use crate::{
     BlendMode, Buffer, ColorAttachment, ColorLoad, DepthStencil, Device, Fence, MAX_BATCH_DRAWS,
     RasterDraw, RasterState, RectClear, SampledImage,
@@ -95,7 +96,7 @@ impl<'a> MrtOp<'a> {
     /// never advance an application counter.
     pub(in crate::triangle) fn append_draw(
         &self,
-        initial: [u8; 4],
+        initial: ClearColor,
         draws: &mut Vec<RasterDraw<'a>>,
         streams: &mut super::polygon::Streams<'a>,
     ) -> io::Result<u8> {

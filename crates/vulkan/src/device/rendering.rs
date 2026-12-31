@@ -91,6 +91,12 @@ fn resolve_pair(src: &image::Binding, dst: &image::Binding) -> Result {
     }
 }
 
+/// All bits of a clear color. Its format says what they mean.
+fn clear_words(value: vk::ClearValue) -> [u32; 4] {
+    // SAFETY: every member of the color has the same four words.
+    unsafe { value.color.uint32 }
+}
+
 fn clear_word(value: vk::ClearValue) -> Result<u32> {
     // SAFETY: both supported UNORM formats use the four float member.
     // Preserve logical RGBA; BGRA selection belongs to hardware writeback.

@@ -7,6 +7,7 @@ use super::super::{
 };
 use super::*;
 use g31_abi::{OCCLUSION_PENDING as PENDING, OCCLUSION_RETRY as RETRY};
+use g31_linux::ClearColor;
 use g31_linux::{Device, Fence};
 use std::{io, time::Duration};
 
@@ -538,7 +539,7 @@ pub(super) fn launch(device: &Device, colors: &Colors, depth: Option<&Plane>, fl
     }
 }
 
-pub(super) type Clear = (usize, super::super::raster::State, u32, [u8; 4]);
+pub(super) type Clear = (usize, super::super::raster::State, u32, ClearColor);
 
 #[derive(Clone, Copy)]
 pub(super) struct PreparedClear {
@@ -600,7 +601,7 @@ impl Layout {
         &self,
         size: [u32; 2],
         stride: u32,
-        clear: [u8; 4],
+        clear: ClearColor,
         packets: &'a [Packet],
         images: &'a [Option<Prepared>],
         rasters: &'a Rasters,
@@ -635,7 +636,7 @@ impl Layout {
             let state = patch.state(self.attached).map_err(|_| INVALID_OPERATION)?;
             out.push(PreparedClear {
                 index,
-                rgba: color.map(|v| f32::from(v) / 255.0),
+                rgba: color.to_floats(),
                 state,
             });
         }
@@ -903,7 +904,7 @@ impl Layout {
         &self,
         size: [u32; 2],
         stride: u32,
-        clear: [u8; 4],
+        clear: ClearColor,
         draws: &[g31_linux::ListDraw<'a>],
     ) -> Result<Option<g31_linux::PreparedLists<'a>>> {
         g31_linux::PreparedLists::prepare_draws(size, stride, clear, draws, self.attached).map_err(
@@ -1001,7 +1002,7 @@ impl Layout {
                                 size: dst.size,
                                 stride: dst.stride,
                                 points,
-                                clear: [0; 4],
+                                clear: ClearColor::default(),
                                 color: [0; 4],
                             },
                         },
@@ -1038,7 +1039,7 @@ struct Batch {
     depth: Option<Plane>,
     count: usize,
     layout: Layout,
-    clear: Option<u32>,
+    clear: Option<ClearColor>,
     zs: (f32, u8),
     restore: bool,
     packets: Vec<Packet>,
@@ -1097,9 +1098,7 @@ impl Batch {
             clear_depth: self.zs.0,
             clear_stencil: self.zs.1,
         });
-        let load = self
-            .clear
-            .map_or(ColorLoad::Keep, |v| ColorLoad::Clear(v.to_le_bytes()));
+        let load = self.clear.map_or(ColorLoad::Keep, ColorLoad::Clear);
         let cursor = &mut self.cursor;
         let device = &self.device;
         if self.layout.multi {
