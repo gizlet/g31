@@ -109,8 +109,16 @@ draws [share their state](../crates/core/src/gl/vertex/recent.rs) with an
 earlier draw of the pass. The encoder then knows from the address alone that a
 state is there already.
 
-Most of the time that a vertex takes goes into the memory for its outputs. The
-compiler therefore also makes two halves of a vertex shader. The hardware runs
+Most of the time that a vertex takes goes into the memory for its outputs. So
+they are [as small](../crates/compiler/src/glsl/graphics/emit/general/varyings.rs)
+as the fragment shader allows. Short varyings share a vector, lanes that no
+pixel reads are not there, and numbers that the fragment shader wants only with
+the medium precision have 16 bits. A varying that a position in a texture
+depends on keeps 32, since 16 cannot tell the texels of a large texture apart.
+Registers have 32 bits in any case, and the descriptors say what is in memory.
+The older encoders store four floats for each vector.
+
+The compiler also makes two halves of a vertex shader. The hardware runs
 the first one for all vertices, to find their positions, and the other one only
 for the vertices of triangles that can be seen. This saves work where triangles
 face away or lie outside of the window. It costs some where a mesh is small,

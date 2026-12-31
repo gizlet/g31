@@ -180,6 +180,8 @@ struct Decs {
     binding: Option<u32>,
     set: Option<u32>,
     flat: bool,
+    /// The medium precision is enough.
+    relaxed: bool,
     block: bool,
     array_stride: Option<u32>,
     member_offset: HashMap<u32, u32>,
@@ -355,6 +357,7 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                 // OpDecorate
                 let d = m.decs.entry(a[0]).or_default();
                 match a[1] {
+                    0 => d.relaxed = true,
                     2 => d.block = true,
                     6 if a.len() >= 3 => d.array_stride = Some(a[2]),
                     11 if a.len() >= 3 => d.builtin = Some(a[2]),
@@ -4392,7 +4395,13 @@ impl<'a> Emitter<'a> {
                     }
                     _ => format!("_v{loc}"),
                 };
-                let _ = writeln!(out, "layout(location = {loc}) {flat}in {t} {name};");
+                // Only what a fragment shader reads can be stored with fewer bits.
+                let coarse = d.relaxed && !d.flat && self.m.stage == Stage::Fragment;
+                let precision = if coarse { "mediump " } else { "" };
+                let _ = writeln!(
+                    out,
+                    "layout(location = {loc}) {flat}in {precision}{t} {name};"
+                );
             } else if g.sc == 3 {
                 let loc = d.location.unwrap_or(0);
                 let flat = if d.flat { "flat " } else { "" };

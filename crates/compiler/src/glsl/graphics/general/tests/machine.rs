@@ -291,9 +291,19 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
                     m.set(dst_base + lane, value.to_bits());
                 }
             }
-            Op::InterpolateInto { slot, dst_base, .. } => {
+            Op::InterpolateInto {
+                slot,
+                dst_base,
+                lanes,
+                ..
+            } => {
                 for (lane, value) in (0..).zip(start.varyings[usize::from(slot)]) {
-                    m.set(dst_base + lane, value.to_bits());
+                    let reg = dst_base + lane;
+                    let word = match lane < lanes {
+                        true => value.to_bits(),
+                        false => noise(reg.into()),
+                    };
+                    m.set(reg, word);
                 }
             }
             Op::LoadUniform {
@@ -331,8 +341,11 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
             Op::StoreVarying => {
                 out.stored.insert(slot, m.vector());
             }
-            Op::StoreVaryingN(1) => {
-                out.stored.insert(slot, [m.vector()[0]; 4]);
+            Op::StoreVaryingN(lanes @ 1..=4) => {
+                // The others are not in memory.
+                let mut vector = m.vector();
+                vector[usize::from(lanes)..].fill(f32::NAN);
+                out.stored.insert(slot, vector);
             }
             Op::StoreIdvsPosition => {
                 for (r, word) in ADDRESS {

@@ -21,7 +21,7 @@ mod polygon;
 mod samples;
 pub use feedback::{FeedbackOutput, FeedbackProgram, FeedbackVarying, link_with_feedback};
 use g31_bifrost::isa::{Alu, GraphicsOp as Op, PREFETCH_PADDING};
-use g31_bifrost::triangle::list::Integers;
+use g31_bifrost::triangle::{self, list::Integers};
 pub use polygon::PolygonProgram;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -664,7 +664,8 @@ pub struct Program {
     attributes: Vec<(String, Option<u8>)>,
     general_attributes: Vec<Attribute>,
     integer_inputs: Integers,
-    general_streams: u8,
+    /// How the vectors between the stages of a general program lie in memory.
+    varyings: Vec<triangle::Varying>,
     samplers: Vec<String>,
     sampler_kinds: Vec<SamplerKind>,
     sampler_places: Vec<SamplerPlace>,
@@ -890,9 +891,9 @@ impl Program {
     pub fn is_general(&self) -> bool {
         !self.general_attributes.is_empty()
     }
-    /// Number of active varying streams exported by a general-profile program (0..=3).
+    /// Number of active varying streams exported by a general-profile program.
     pub fn general_streams(&self) -> u8 {
-        self.general_streams
+        self.varyings.len() as u8
     }
     /// Whether either stage loads uniforms from the draw's uniform buffer (`LOAD.i32`/`LOAD.i128`).
     #[inline]
@@ -1064,11 +1065,29 @@ impl Program {
     }
     pub fn interpolator_count(&self) -> usize {
         if self.is_general() {
-            return usize::from(self.general_streams);
+            return self.varyings.len();
         }
         usize::from(self.varying.is_some())
             + usize::from(self.color.is_some())
             + (self.clip_mask.count_ones() as usize).div_ceil(4)
+    }
+
+    /// How an interpolant lies in the memory of a vertex, for encoders that let
+    /// them follow each other. The shaders do not depend on it.
+    pub fn stored_varying(&self, i: usize) -> triangle::Varying {
+        self.varyings.get(i).copied().unwrap_or(triangle::Varying {
+            numbers: triangle::Numbers::Floats,
+            lanes: 4,
+            offset: 16 * i as u16,
+        })
+    }
+    /// The bytes of all interpolants of a vertex.
+    pub fn varying_bytes(&self) -> usize {
+        let last = self.interpolator_count().checked_sub(1);
+        last.map_or(0, |last| {
+            let last = self.stored_varying(last);
+            usize::from(last.offset) + last.bytes()
+        })
     }
 
     /// Return stage-local push words, padded to complete FAU register
@@ -3557,7 +3576,7 @@ fn link_bound(
         attributes,
         general_attributes: Vec::new(),
         integer_inputs: Integers::default(),
-        general_streams: 0,
+        varyings: Vec::new(),
         samplers: Vec::new(),
         sampler_kinds: Vec::new(),
         sampler_places: Vec::new(),

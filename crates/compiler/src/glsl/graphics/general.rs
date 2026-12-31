@@ -91,7 +91,7 @@ pub(super) const ATTRIBUTE_END: u16 = super::ATTRIBUTE_BASE + 4 * MAX_ATTRIBUTES
 /// Four-lane slots between the stages. Several varyings can share one.
 pub const MAX_VARYINGS: usize = 16;
 /// Names that a stage can declare for them.
-const MAX_GENERAL_INTERFACE: usize = 32;
+const MAX_GENERAL_INTERFACE: usize = 4 * MAX_VARYINGS;
 /// Tag bit in `Expr::UniformLoad::base_word` distinguishing UBO block members
 /// (`GENERAL_UBO_TAG + member_idx`) from default uniform-array / overflow entries.
 pub(super) const GENERAL_UBO_TAG: u16 = 0x8000;
@@ -232,6 +232,9 @@ pub(super) struct Varying<'a> {
     /// Number of the vector in the variable.
     pub part: u8,
     pub location: Option<u8>,
+    /// A fragment shader wants no more than the medium precision, for which 16
+    /// bits are enough.
+    pub coarse: bool,
     /// What a vertex shader writes, if it does.
     pub value: Option<Value>,
 }

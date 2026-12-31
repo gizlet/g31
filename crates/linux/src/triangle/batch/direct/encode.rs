@@ -265,7 +265,7 @@ impl DirectPass<'_> {
         let vectors = program.interpolator_count();
         let mut stored = [0u8; OUTPUT_BUFFERS];
         let mut starts = [0u64; 3];
-        let strides = [VECTOR, VECTOR * vectors, 2];
+        let strides = [VECTOR, program.varying_bytes(), 2];
         let mut at = place.outputs;
         for (i, bytes) in outputs(layout, program).into_iter().enumerate() {
             if bytes != 0 {

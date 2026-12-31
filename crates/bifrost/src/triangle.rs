@@ -196,9 +196,61 @@ pub fn bind_general_streams_in_place(
     Ok(())
 }
 
-/// The format of a varying in its descriptor: four words or floats.
+/// What the numbers of a varying are in memory. A register always has 32 bits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Numbers {
+    #[default]
+    Floats,
+    /// Floats of 16 bits.
+    Halves,
+    /// Whatever a flat varying has.
+    Words,
+}
+
+/// A vector that a vertex shader stores for the fragment shader.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Varying {
+    pub numbers: Numbers,
+    pub lanes: u8,
+    /// Bytes from the first one of the same vertex to this one.
+    pub offset: u16,
+}
+impl Varying {
+    /// How much memory it takes. Each one starts at a multiple of four bytes.
+    pub const fn bytes(self) -> usize {
+        let number = match self.numbers {
+            Numbers::Halves => 2,
+            Numbers::Floats | Numbers::Words => 4,
+        };
+        (number * self.lanes as usize).next_multiple_of(4)
+    }
+
+    /// The first word of its descriptor, but for the number of the buffer.
+    pub const fn format(self) -> u32 {
+        let first = match self.numbers {
+            Numbers::Floats => 159,
+            Numbers::Halves => 191,
+            Numbers::Words => 125,
+        };
+        // A lane that is not there is 0, or 1 for the last one.
+        let order = if self.lanes == 4 { 0 } else { 16 };
+        (first + 8 * self.lanes as u32) << 22 | order << 10
+    }
+}
+
+/// The format of a varying in the encoders that give it four lanes in any case.
 pub const fn output_format(words: bool) -> u32 {
-    (if words { 157 } else { 191 }) << 22
+    let numbers = if words {
+        Numbers::Words
+    } else {
+        Numbers::Floats
+    };
+    let varying = Varying {
+        numbers,
+        lanes: 4,
+        offset: 0,
+    };
+    varying.format()
 }
 
 pub fn apply_discard_in_place(b: &mut [u8; GEOMETRY_BYTES]) {

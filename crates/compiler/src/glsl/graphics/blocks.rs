@@ -34,10 +34,20 @@ pub struct Shape {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Precision {
+pub(super) enum Precision {
     Low,
     Medium,
     High,
+}
+impl Precision {
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "lowp" => Self::Low,
+            "mediump" => Self::Medium,
+            "highp" => Self::High,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -263,12 +273,14 @@ impl Declarations {
         !self.definitions.is_empty()
     }
 
+    /// What a float has without a precision of its own.
+    pub(super) fn float_precision(&self) -> Option<Precision> {
+        self.precision[0]
+    }
+
     pub(super) fn set_precision(&mut self, ty: &str, qual: &str) {
-        let p = match qual {
-            "lowp" => Precision::Low,
-            "mediump" => Precision::Medium,
-            "highp" => Precision::High,
-            _ => return,
+        let Some(p) = Precision::parse(qual) else {
+            return;
         };
         match ty {
             "float" => self.precision[0] = Some(p),

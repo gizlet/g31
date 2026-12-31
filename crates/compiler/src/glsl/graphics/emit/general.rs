@@ -7,6 +7,7 @@ mod offset;
 mod skips;
 mod spill;
 mod tiles;
+mod varyings;
 use crate::glsl::graphics::{
     ATTRIBUTE_BASE, SamplerKind,
     general::{
@@ -22,6 +23,7 @@ use crate::glsl::graphics::{
 use g31_bifrost::isa::schedule::general as sched;
 use spill::Spilling;
 pub use tiles::TilePosition;
+use varyings::PackedVarying;
 
 /// Samplers that the short form of a lookup can name.
 const SHORT_UNITS: u8 = 8;
@@ -235,12 +237,6 @@ struct MatBaseEntry {
     reg: u8,
     rem_cols: u8,
     rem_lanes: u8,
-}
-
-#[derive(Clone, Debug)]
-struct PackedVarying {
-    interpolation: Interpolation,
-    lanes: Vec<usize>,
 }
 
 impl<'a> GenEmitter<'a> {
@@ -1091,12 +1087,18 @@ impl<'a> GenEmitter<'a> {
         } else {
             self.alloc_quad(pinned, line)?
         };
+        let at = self.ops.len();
         self.emit(Op::InterpolateInto {
             slot: hw_slot,
             dst_base,
+            lanes: 4,
             flat,
         })?;
-        self.bind_varying_slot(hw_slot, dst_base);
+        // Those behind the last one in use take time for nothing.
+        let used = self.bind_varying_slot(hw_slot, dst_base);
+        if let Some(Op::InterpolateInto { lanes, .. }) = self.ops.get_mut(at) {
+            *lanes = used.max(1);
+        }
         Ok(())
     }
 
@@ -5511,8 +5513,8 @@ fn build_general_stage(
                 // Export all packed varyings into slots 1..=streams
                 for (i, pv) in packed_vs_varyings.iter().enumerate() {
                     emitter.place_outputs(&pv.lanes, true, 0x7f, 1)?;
-                    emitter.varying_address(i + 1, pv.interpolation == Interpolation::Flat)?;
-                    emitter.emit(Op::StoreVarying)?;
+                    emitter.varying_address(i + 1, pv.flat)?;
+                    emitter.emit(Op::StoreVaryingN(pv.lanes.len() as u8))?;
                 }
                 if let Some(ps) = shader.point_size {
                     emitter.place_outputs(&[ps], false, 0x7f, 1)?;
@@ -6176,10 +6178,10 @@ fn build_general_idvs(
         let mut var_ok = true;
         for (i, pv) in packed_vs_varyings.iter().enumerate() {
             if var_em.place_outputs(&pv.lanes, true, 0x7f, 1).is_err()
+                || var_em.varying_address(i + 1, pv.flat).is_err()
                 || var_em
-                    .varying_address(i + 1, pv.interpolation == Interpolation::Flat)
+                    .emit(Op::StoreVaryingN(pv.lanes.len() as u8))
                     .is_err()
-                || var_em.emit(Op::StoreVarying).is_err()
             {
                 var_ok = false;
                 break;
@@ -6876,7 +6878,8 @@ pub(super) fn link_general(
     // 3. Fragment liveness -> active varyings & active samplers.
     let (fs_live, fs_live_lookups, fs_rem_uses) =
         mark_general_live_roots(fragment, false, &[], false);
-    let mut fs_var_live = vec![false; fragment.general_varyings_in.len()];
+    // How many lanes of each varying are in use.
+    let mut fs_var_used = vec![0u8; fragment.general_varyings_in.len()];
     let mut fs_point_coord = false;
     for (i, &e) in fragment.nodes.iter().enumerate() {
         if !fs_live[i] {
@@ -6884,9 +6887,9 @@ pub(super) fn link_general(
         }
         if let Expr::Input(_, slot) = e {
             if (GENERAL_VARYING_BASE..GENERAL_LOOKUP_BASE).contains(&slot) {
-                let k = usize::from(slot - GENERAL_VARYING_BASE) / 4;
-                if k < fs_var_live.len() {
-                    fs_var_live[k] = true;
+                let lane = usize::from(slot - GENERAL_VARYING_BASE);
+                if let Some(used) = fs_var_used.get_mut(lane / 4) {
+                    *used = (*used).max(lane as u8 % 4 + 1);
                 }
             } else if (GENERAL_POINT_COORD..GENERAL_POINT_COORD + 2).contains(&slot) {
                 fs_point_coord = true;
@@ -6894,68 +6897,19 @@ pub(super) fn link_general(
         }
     }
 
-    // Match active FS varyings to VS outputs and pack sub-vec4 varyings of matching
-    // interpolation into shared 4-lane hardware slots (e.g. vec3 + float -> 1 vec4).
-    let mut fs_var_loc: Vec<Option<(u8, u8)>> = vec![None; fragment.general_varyings_in.len()];
-    let mut packed_vs_varyings: Vec<PackedVarying> = Vec::new();
+    // Several short varyings can share a vector, as a vec3 and a float do.
+    let varyings = varyings::Packed::new(vertex, fragment, &fs_var_used)?;
+    let packed_vs_varyings = &varyings.vectors[..];
     let mut fs_var_slot_flat = [false; MAX_VARYINGS];
-    let mut first_varying_name: Option<String> = None;
     let mut flat_mask: u16 = 0;
-    for (k, input) in fragment.general_varyings_in.iter().enumerate() {
-        if !fs_var_live[k] {
-            continue;
-        }
-        let decl = input.decl;
-        let mut outputs = vertex.general_varyings_out.iter();
-        let same = |v: &&Varying<'_>| match (v.location, input.location) {
-            (Some(a), Some(b)) => a == b,
-            _ => (v.decl.name, v.block, v.part) == (decl.name, input.block, input.part),
-        };
-        let Some(output) = outputs.find(same) else {
-            return Err(error(decl.line, "fragment varying has no vertex producer"));
-        };
-        if output.decl.width != decl.width
-            || output.class != input.class
-            || !decl
-                .interpolation
-                .matches(output.decl.interpolation, vertex.language)
-        {
-            return Err(error(decl.line, "varying type or interpolation mismatch"));
-        }
-        let val = output
-            .value
-            .ok_or(error(decl.line, "vertex varying was never assigned"))?;
-        if first_varying_name.is_none() {
-            first_varying_name = Some(owned(decl.name)?);
-        }
-        if let Some((slot_idx, pv)) = packed_vs_varyings
-            .iter_mut()
-            .enumerate()
-            .find(|(_, pv)| pv.interpolation == decl.interpolation && pv.lanes.len() + val.len <= 4)
-        {
-            let lane_off = pv.lanes.len() as u8;
-            pv.lanes.extend_from_slice(&val.idx[..val.len]);
-            fs_var_loc[k] = Some((slot_idx as u8, lane_off));
-        } else {
-            let hw_slot = packed_vs_varyings.len() as u8;
-            if usize::from(hw_slot) >= MAX_VARYINGS {
-                return Err(error(decl.line, "too many varyings"));
-            }
-            if decl.interpolation == Interpolation::Flat {
-                flat_mask |= 1 << hw_slot;
-                fs_var_slot_flat[usize::from(hw_slot)] = true;
-            }
-            fs_var_loc[k] = Some((hw_slot, 0));
-            packed_vs_varyings.push(PackedVarying {
-                interpolation: decl.interpolation,
-                lanes: val.idx[..val.len].to_vec(),
-            });
-        }
+    for (slot, vector) in packed_vs_varyings.iter().enumerate() {
+        fs_var_slot_flat[slot] = vector.flat;
+        flat_mask |= u16::from(vector.flat) << slot;
     }
 
     // 4. Vertex liveness -> compact live attributes.
     let (vs_live, vs_live_lookups, vs_rem_uses) =
-        mark_general_live_roots(vertex, true, &packed_vs_varyings, true);
+        mark_general_live_roots(vertex, true, packed_vs_varyings, true);
     let mut samplers = Samplers::default();
     let lookup_unit = samplers.add(fragment, &fs_live_lookups)?;
     let vs_lookup_unit = samplers.add(vertex, &vs_live_lookups)?;
@@ -7157,7 +7111,7 @@ pub(super) fn link_general(
         vertex,
         vs_plan,
         vs_ubo_linked_word,
-        &packed_vs_varyings,
+        packed_vs_varyings,
         &[],
         [false; MAX_VARYINGS],
         &vs_attr_hw_slot,
@@ -7174,7 +7128,7 @@ pub(super) fn link_general(
         fs_plan,
         fs_ubo_linked_word,
         &[],
-        &fs_var_loc,
+        &varyings.places,
         fs_var_slot_flat,
         &[],
         &lookup_unit,
@@ -7213,7 +7167,7 @@ pub(super) fn link_general(
             ubuf_slots,
             instance_id_slot,
             &vs_attr_hw_slot,
-            &packed_vs_varyings,
+            packed_vs_varyings,
             &mut code,
         ) {
             Some(halves) => {
@@ -7233,7 +7187,10 @@ pub(super) fn link_general(
         .ok_or(error(1, "missing vertex attribute"))?;
     let sampler0 = samplers.first().cloned();
     let sampler1 = samplers.get(1).cloned();
-    let general_streams = packed_vs_varyings.len() as u8;
+    let first_varying = fs_var_used.iter().position(|&used| used != 0);
+    let first_varying_name = first_varying
+        .map(|k| owned(fragment.general_varyings_in[k].decl.name))
+        .transpose()?;
 
     let push_flags = super::PushFlags::from_pushes(&vs_built.push, &fs_built.push, words);
     let fs_code_len = code.len().saturating_sub(fragment_entry);
@@ -7256,7 +7213,7 @@ pub(super) fn link_general(
         attributes: Vec::new(),
         general_attributes,
         integer_inputs,
-        general_streams,
+        varyings: varyings.stored(),
         samplers,
         sampler_kinds,
         sampler_places,

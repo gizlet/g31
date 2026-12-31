@@ -358,7 +358,7 @@ fn metadata(p: &Program) -> Result<Program> {
         attributes: Vec::new(),
         general_attributes: Vec::new(),
         integer_inputs: Default::default(),
-        general_streams: 0,
+        varyings: Vec::new(),
         samplers: Vec::new(),
         sampler_kinds: Vec::new(),
         sampler_places: Vec::new(),

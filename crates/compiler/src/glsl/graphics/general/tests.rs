@@ -9,6 +9,7 @@ pub(in crate::glsl::graphics) mod interp;
 mod machine;
 mod pairs;
 mod programs;
+mod varyings;
 
 const HEAD: &str = "#version 300 es
 precision highp float;
@@ -646,7 +647,8 @@ fn stages_can_have_as_many_inputs_and_samplers_as_the_limits_say() {
         found.extend(machine::run(&version.ops, &push, &start).stored);
     }
     assert_eq!(found.remove(&0), Some(vector(0)));
-    assert_eq!(found.remove(&(1 + MAX_VARYINGS as u8)), Some([3.0; 4]));
+    let size = found.remove(&(1 + MAX_VARYINGS as u8));
+    assert_eq!(size.map(|v| v[0]), Some(3.0));
     assert_eq!(found.len(), MAX_VARYINGS);
     for (slot, value) in found {
         let i = usize::from(slot) - 1;
