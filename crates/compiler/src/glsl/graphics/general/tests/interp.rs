@@ -132,11 +132,24 @@ impl Machine<'_, '_> {
             // There is only one level.
             lookups::LookupKind::Sample2D
             | lookups::LookupKind::Bias { .. }
-            | lookups::LookupKind::Grad { .. }
             | lookups::LookupKind::Lod { .. } => {
                 [u, v].map(|w| (f(w) * TEXELS as f32).floor() as i32)
             }
             lookups::LookupKind::Fetch { layer: None, .. } => [u as i32, v as i32],
+            lookups::LookupKind::Any(lookups::Access {
+                task: lookups::Task::Gather(component),
+                offset: None,
+                layer: None,
+                reference: None,
+                cube: false,
+                ..
+            }) => {
+                let [x, y] = [u, v].map(|w| (f(w) * TEXELS as f32 - 0.5).floor() as i32);
+                return [[0, 0], [1, 0], [0, 1], [1, 1]].map(|[right, up]| {
+                    let texel = texel(x + right, y + up);
+                    (f32::from(texel[usize::from(component)]) / 255.0).to_bits()
+                });
+            }
             kind => panic!("{kind:?} is not modelled"),
         };
         texel(at[0], at[1]).map(|b| (f32::from(b) / 255.0).to_bits())

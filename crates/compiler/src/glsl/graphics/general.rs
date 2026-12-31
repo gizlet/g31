@@ -1815,7 +1815,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Numbers that `glGetIntegerv` returns as well.
-    fn limit_constant(&self, name: &str) -> Option<usize> {
+    fn limit_constant(&self, name: &str) -> Option<i32> {
         let old = self.language == Language::Es(100);
         Some(match name {
             "gl_MaxVertexAttribs" => 16,
@@ -1824,8 +1824,10 @@ impl<'a> Reader<'a> {
             "gl_MaxVaryingVectors" => 15,
             "gl_MaxVertexOutputVectors" if !old => 16,
             "gl_MaxFragmentInputVectors" if !old => 15,
-            "gl_MaxVertexTextureImageUnits" => 0,
-            "gl_MaxTextureImageUnits" | "gl_MaxCombinedTextureImageUnits" => 16,
+            "gl_MaxVertexTextureImageUnits" | "gl_MaxTextureImageUnits" => 16,
+            "gl_MaxCombinedTextureImageUnits" => 32,
+            "gl_MinProgramTexelOffset" if !old => -8,
+            "gl_MaxProgramTexelOffset" if !old => 7,
             "gl_MaxDrawBuffers" => 8,
             _ => return None,
         })
@@ -1963,7 +1965,8 @@ impl<'a> Reader<'a> {
             }
             name if self.limit_constant(name).is_some() => {
                 let limit = self.limit_constant(name).unwrap();
-                self.signed_number(limit, t.line)?
+                // Only the lower 32 bits count, also of a negative one.
+                self.signed_number(limit as usize, t.line)?
             }
             "gl_LastFragData" if self.stage == Stage::Fragment && !self.language.modern() => {
                 self.p.expect("[")?;

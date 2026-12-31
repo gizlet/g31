@@ -453,6 +453,16 @@ fn builtin_functions_of_es_300() {
 }
 
 #[test]
+fn limits_are_constants() {
+    scene_gives(
+        "const int UNITS = gl_MaxVertexTextureImageUnits; float list[UNITS];
+        color = vec4(list.length(), gl_MaxCombinedTextureImageUnits,
+            gl_MinProgramTexelOffset, gl_MaxProgramTexelOffset);",
+        [16., 32., -8., 7.],
+    );
+}
+
+#[test]
 fn desktop_versions_turn_integers_into_numbers() {
     let fragment = |code: &str| {
         format!(
@@ -722,8 +732,6 @@ fn lookup_functions_of_all_versions_have_their_meaning() {
     }
     let bias = new("texture(t, p.xy, p.z)");
     assert!(matches!(bias[..], [LookupKind::Bias { .. }]));
-    let gradient = old("texture2DGradEXT(t, p.xy, p.zw, p.xy)");
-    assert!(matches!(gradient[..], [LookupKind::Grad { .. }]));
     for found in [
         new("texture(s, p.xyz)"),
         new("textureProj(s, p)"),
@@ -755,7 +763,7 @@ fn lookup_functions_of_all_versions_have_their_meaning() {
     let compared = any(&new("textureLod(s, p.xyz, 0.0)"));
     assert!(compared.reference.is_some() && compared.lod == ArrayLod::Zero);
     let texel = any(&new("texelFetch(v, ivec3(p.xyz), 0)"));
-    assert!(texel.fetch && texel.z.is_some());
+    assert!(texel.task == lookups::Task::Fetch && texel.z.is_some());
     // The sides of a cube are smaller on its other levels as well.
     for (call, lod) in [
         ("texture(c, p.xyz)", 0),
@@ -768,14 +776,216 @@ fn lookup_functions_of_all_versions_have_their_meaning() {
             ArrayLod::Implicit => 0,
             ArrayLod::Bias(_) => 1,
             ArrayLod::Explicit(_) => 2,
-            ArrayLod::Zero => 3,
+            ArrayLod::Zero | ArrayLod::Steps(_) => 3,
         };
         assert_eq!(found, lod, "{call}");
     }
+    let steps = |found: &[LookupKind]| match any(found) {
+        access @ Access {
+            lod: ArrayLod::Steps(steps),
+            ..
+        } => (access, steps),
+        access => panic!("{access:?}"),
+    };
+    for (call, z, layer, compares, moved) in [
+        (
+            "textureGrad(t, p.xy, p.zw, p.xy)",
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            "textureProjGrad(t, p, p.zw, p.xy)",
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            "textureGrad(v, p.xyz, p.xyz, p.xyz)",
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            "textureGrad(a, p.xyz, p.xy, p.xy)",
+            false,
+            true,
+            false,
+            false,
+        ),
+        (
+            "textureGrad(s, p.xyz, p.xy, p.xy)",
+            false,
+            false,
+            true,
+            false,
+        ),
+        ("textureGrad(b, p, p.xy, p.xy)", false, true, true, false),
+        (
+            "textureGradOffset(t, p.xy, p.zw, p.xy, ivec2(1))",
+            false,
+            false,
+            false,
+            true,
+        ),
+        (
+            "textureGrad(c, p.xyz, p.xyz, p.xyz)",
+            false,
+            false,
+            false,
+            false,
+        ),
+        ("textureGrad(d, p, p.xyz, p.xyz)", false, false, true, false),
+    ] {
+        let (access, steps) = steps(&new(call));
+        assert_eq!((access.z.is_some(), steps.z.is_some()), (z, z), "{call}");
+        assert_eq!(access.layer.is_some(), layer, "{call}");
+        assert_eq!(access.reference.is_some(), compares, "{call}");
+        assert_eq!(access.offset.is_some(), moved, "{call}");
+        assert_eq!(
+            access.cube,
+            call.contains("(c") || call.contains("(d"),
+            "{call}"
+        );
+    }
+    steps(&old("texture2DGradEXT(t, p.xy, p.zw, p.xy)"));
     let depth = any(&new("texture(d, p)"));
     assert!(depth.cube && depth.reference.is_some());
     let depth = any(&new("texture(b, p)"));
     assert!(!depth.cube && depth.reference.is_some() && depth.layer.is_some());
+}
+
+#[test]
+fn gathers_take_one_component_of_four_texels() {
+    use lookups::{Access, ArrayLod, LookupKind, Task};
+    let compile = |version: u32, call: &str| {
+        let source = format!(
+            "#version {version} es
+            precision highp float; uniform sampler2D t; uniform highp sampler2DArray a;
+            uniform samplerCube c; uniform highp sampler2DShadow s;
+            uniform highp sampler2DArrayShadow b; uniform highp samplerCubeShadow d;
+            uniform highp sampler3D v; uniform vec4 p; uniform int i; out vec4 color;
+            void main() {{ color = {call}; }}"
+        );
+        let shader = compile_general_shader(Stage::Fragment, &source);
+        shader.map(|shader| match shader.lookups[..] {
+            [lookup] => match lookup.kind {
+                LookupKind::Any(access) => access,
+                kind => panic!("{kind:?}"),
+            },
+            _ => panic!("{} lookups", shader.lookups.len()),
+        })
+    };
+    let gather = |call| compile(310, call).unwrap_or_else(|e| panic!("{call}: {e:?}"));
+    for (call, component, layer, compares, cube, offset) in [
+        ("textureGather(t, p.xy)", 0, false, false, false, None),
+        ("textureGather(t, p.xy, 3)", 3, false, false, false, None),
+        (
+            "textureGatherOffset(t, p.xy, ivec2(1, -2))",
+            0,
+            false,
+            false,
+            false,
+            Some(0xfe01),
+        ),
+        (
+            "textureGatherOffset(t, p.xy, ivec2(1, 0), 2)",
+            2,
+            false,
+            false,
+            false,
+            Some(1),
+        ),
+        ("textureGather(a, p.xyz, 1)", 1, true, false, false, None),
+        ("textureGather(c, p.xyz, 1)", 1, false, false, true, None),
+        ("textureGather(s, p.xy, p.z)", 0, false, true, false, None),
+        (
+            "textureGatherOffset(s, p.xy, p.z, ivec2(2))",
+            0,
+            false,
+            true,
+            false,
+            Some(0x202),
+        ),
+        ("textureGather(b, p.xyz, p.w)", 0, true, true, false, None),
+        ("textureGather(d, p.xyz, p.w)", 0, false, true, true, None),
+    ] {
+        let access = gather(call);
+        assert_eq!(access.task, Task::Gather(component), "{call}");
+        assert_eq!(access.layer.is_some(), layer, "{call}");
+        assert_eq!(access.reference.is_some(), compares, "{call}");
+        assert_eq!((access.cube, access.offset), (cube, offset), "{call}");
+        assert_eq!(access.lod, ArrayLod::Zero, "{call}");
+        assert!(access.z.is_none(), "{call}");
+    }
+    let plain = Access {
+        task: Task::Gather(0),
+        lod: ArrayLod::Zero,
+        ..Access::PLAIN
+    };
+    assert_eq!(gather("textureGather(t, p.xy)"), plain);
+    for call in [
+        "textureGather(v, p.xyz)",
+        "textureGather(t, p.xyz)",
+        "textureGather(t, p.xy, 4)",
+        "textureGather(t, p.xy, i)",
+        "textureGather(s, p.xy)",
+        "textureGather(s, p.xy, p.z, 1)",
+        "textureGatherOffset(c, p.xyz, ivec2(1))",
+        "textureGatherOffset(t, p.xy)",
+    ] {
+        assert!(compile(310, call).is_err(), "{call}");
+    }
+    // The older version does not have these functions.
+    assert!(compile(300, "textureGather(t, p.xy)").is_err());
+    // A level is asked for twice, and needs no layer and no depth.
+    let levels = |version, sampler: &str, call: &str| {
+        let source = format!(
+            "#version {version} es
+            precision highp float; uniform highp {sampler} t; uniform vec4 p; out vec4 color;
+            void main() {{ color = vec4({call}, 0.0, 1.0); }}"
+        );
+        compile_general_shader(Stage::Fragment, &source).map(|shader| shader.lookups)
+    };
+    for (sampler, size) in [
+        ("sampler2D", "xy"),
+        ("sampler2DShadow", "xy"),
+        ("sampler2DArray", "xy"),
+        ("sampler3D", "xyz"),
+        ("samplerCube", "xyz"),
+    ] {
+        let call = format!("textureQueryLod(t, p.{size})");
+        let found = levels(320, sampler, &call).unwrap_or_else(|e| panic!("{sampler}: {e:?}"));
+        let tasks = found.iter().map(|lookup| {
+            assert!(lookup.implicit(), "{sampler}");
+            match lookup.kind {
+                LookupKind::Any(access) => (access.task, access.z.is_some(), access.cube),
+                kind => panic!("{kind:?}"),
+            }
+        });
+        let tasks: Vec<_> = tasks.collect();
+        let of = |existing| {
+            let task = Task::Level { existing };
+            (task, sampler == "sampler3D", sampler == "samplerCube")
+        };
+        assert_eq!(tasks, [of(true), of(false)], "{sampler}");
+        assert!(levels(310, sampler, &call).is_err(), "{sampler}");
+        assert!(levels(320, sampler, "textureQueryLod(t, p)").is_err());
+    }
+    // The four texels come in the order of the language.
+    let source = format!(
+        "#version 310 es
+        precision highp float; uniform sampler2D t; out vec4 color;
+        void main() {{ color = textureGather(t, vec2(3.0, 2.0) / {:.1}, 1); }}",
+        interp::TEXELS as f32
+    );
+    let found = outputs(Stage::Fragment, &source, &[Env::default()]);
+    let texels = [[2, 2], [3, 2], [3, 1], [2, 1]].map(|[x, y]| interp::texel(x, y)[1]);
+    let texels = texels.map(|v| f32::from(v) / 255.0).to_vec();
+    assert_eq!(found, [Some(texels)]);
 }
 
 #[test]

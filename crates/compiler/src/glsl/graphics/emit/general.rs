@@ -2249,60 +2249,6 @@ impl<'a> GenEmitter<'a> {
                     dst_base
                 }
             }
-            lookups::LookupKind::Grad { ddx, ddy } => {
-                let (rdx0, tdx0) = self.materialize(ddx[0], pin_uv)?;
-                let p1 = pin_uv | (1u64 << rdx0);
-                let (rdx1, tdx1) = self.materialize(ddx[1], p1)?;
-                let p2 = p1 | (1u64 << rdx1);
-                let (rdy0, tdy0) = self.materialize(ddy[0], p2)?;
-                let p3 = p2 | (1u64 << rdy0);
-                let (rdy1, tdy1) = self.materialize(ddy[1], p3)?;
-                let p4 = p3 | (1u64 << rdy1);
-                let dst_base = self.alloc_quad(p4, lookup.line)?;
-                self.emit(Op::Move {
-                    dst: dst_base,
-                    src: rdy0,
-                })?;
-                self.emit(Op::Move {
-                    dst: dst_base + 1,
-                    src: rdy1,
-                })?;
-                self.emit(Op::Literal {
-                    dst: dst_base + 2,
-                    bits: 0xf409_c800 | u_bits,
-                })?;
-                self.emit(Op::Texc {
-                    dst_base,
-                    uv: [rdx0, rdx1],
-                    desc_reg: dst_base + 2,
-                    sr_count: 2,
-                    implicit_lod: false,
-                })?;
-                self.emit(Op::Literal {
-                    dst: dst_base + 1,
-                    bits: 0xf448_7800 | u_bits,
-                })?;
-                self.emit(Op::Texc {
-                    dst_base,
-                    uv: [ru, rv],
-                    desc_reg: dst_base + 1,
-                    sr_count: 1,
-                    implicit_lod: false,
-                })?;
-                for (r, tmp, nid) in [
-                    (rdx0, tdx0, ddx[0]),
-                    (rdx1, tdx1, ddx[1]),
-                    (rdy0, tdy0, ddy[0]),
-                    (rdy1, tdy1, ddy[1]),
-                ] {
-                    if tmp {
-                        self.free_temp(r);
-                    } else {
-                        self.dec_use(nid);
-                    }
-                }
-                dst_base
-            }
             lookups::LookupKind::Fetch { lod, layer: None } => {
                 let desc = 0xf418_6800 | u_bits;
                 if let Expr::Literal(Type::I32 | Type::U32, w) = self.shader.nodes[lod] {
@@ -2478,6 +2424,9 @@ impl<'a> GenEmitter<'a> {
                 self.emit_access(access, unit, [ru, rv], pin_uv, lookup.line)?
             }
             lookups::LookupKind::Array { layer, lod } => match lod {
+                lookups::ArrayLod::Steps(_) => {
+                    return Err(error(lookup.line, "steps belong to a general lookup"));
+                }
                 lookups::ArrayLod::Implicit | lookups::ArrayLod::Zero => {
                     let zero_lod = matches!(lod, lookups::ArrayLod::Zero);
                     let desc = (if zero_lod { 0xf46a_7800 } else { 0xf47a_7800 }) | u_bits;
@@ -2719,11 +2668,12 @@ impl<'a> GenEmitter<'a> {
         pinned: u64,
         line: usize,
     ) -> Result<u8> {
-        use lookups::ArrayLod;
+        use lookups::{ArrayLod, Task};
         let fixed = |v: f32| ((v.clamp(-16.0, 16.0) * 256.0).round() as i32 as u32) & 0xffff;
         // What becomes of the number in a node.
         #[derive(Clone, Copy)]
         enum Form {
+            /// As it is.
             Float,
             /// Level as 8:8 fixed point.
             Level,
@@ -2731,20 +2681,44 @@ impl<'a> GenEmitter<'a> {
             Texel,
             Layer,
         }
+        let mut pins = pinned;
+        // The level that follows from steps is there before all others.
+        let mut found = None;
         let level = match access.lod {
-            ArrayLod::Bias(v) | ArrayLod::Explicit(v) if access.fetch => Some((v, Form::Texel)),
-            ArrayLod::Bias(v) | ArrayLod::Explicit(v) => Some((v, Form::Level)),
+            _ if matches!(access.task, Task::Gather(_)) => Some(Err(0)),
+            ArrayLod::Bias(v) | ArrayLod::Explicit(v) if access.task == Task::Fetch => {
+                Some(Ok((v, Form::Texel)))
+            }
+            ArrayLod::Bias(v) | ArrayLod::Explicit(v) => Some(Ok((v, Form::Level))),
             ArrayLod::Implicit | ArrayLod::Zero => None,
+            ArrayLod::Steps(steps) => {
+                let reg = self.emit_steps(steps, unit, pins, line)?;
+                pins |= 1u64 << reg;
+                found = Some(reg);
+                None
+            }
         };
         let operands = [
-            access.z.map(|v| (v, Form::Float)),
+            access.z.map(|v| Ok((v, Form::Float))),
             level,
-            access.reference.map(|v| (v, Form::Float)),
-            access.layer.map(|v| (v, Form::Layer)),
+            access.reference.map(|v| Ok((v, Form::Float))),
+            access.layer.map(|v| Ok((v, Form::Layer))),
         ];
-        let mut pins = pinned;
-        let mut sources = Vec::with_capacity(4);
-        for (node, form) in operands.into_iter().flatten() {
+        let mut sources = Vec::with_capacity(5);
+        for (i, operand) in operands.into_iter().enumerate() {
+            if i == 1
+                && let Some(reg) = found
+            {
+                sources.push(Ok((reg, Form::Float, true, usize::MAX)));
+            }
+            let (node, form) = match operand {
+                None => continue,
+                Some(Err(word)) => {
+                    sources.push(Err(word));
+                    continue;
+                }
+                Some(Ok(operand)) => operand,
+            };
             if let Expr::Literal(_, bits) = self.shader.nodes[node] {
                 self.dec_use(node);
                 let number = f32::from_bits(bits);
@@ -2762,12 +2736,15 @@ impl<'a> GenEmitter<'a> {
         }
         sources.extend(access.offset.map(Err));
         let count = sources.len() as u8;
-        if count > 3 {
+        if count > 4 {
             return Err(error(line, "too many operands of a texture lookup"));
         }
         let base = self.alloc_quad(pins, line)?;
         // The place of the description holds constants until then.
-        let spare = base + count;
+        let spare = match count {
+            4 => self.alloc_temp(pins | 0xf << base, line)?,
+            _ => base + count,
+        };
         for (dst, source) in (base..).zip(&sources) {
             let (src, form) = match *source {
                 Err(bits) => {
@@ -2831,7 +2808,7 @@ impl<'a> GenEmitter<'a> {
             }
         }
         let operation = lookups::Operation {
-            fetch: access.fetch,
+            task: access.task,
             cube: access.cube,
             volume: access.z.is_some(),
             array: access.layer.is_some(),
@@ -2851,6 +2828,9 @@ impl<'a> GenEmitter<'a> {
             sr_count: count,
             implicit_lod: operation.implicit(),
         })?;
+        if count == 4 {
+            self.free_temp(spare);
+        }
         for (reg, _, temporary, node) in sources.into_iter().flatten() {
             if temporary {
                 self.free_temp(reg);
@@ -2859,6 +2839,58 @@ impl<'a> GenEmitter<'a> {
             }
         }
         Ok(base)
+    }
+
+    /// The level for `steps` as a lookup takes it, in a temporary register.
+    fn emit_steps(
+        &mut self,
+        mut steps: lookups::Steps,
+        unit: u8,
+        pinned: u64,
+        line: usize,
+    ) -> Result<u8> {
+        let mut pins = pinned;
+        let mut sources = Vec::with_capacity(6);
+        for &mut node in steps.nodes() {
+            let (reg, temporary) = self.materialize(node, pins)?;
+            pins |= 1u64 << reg;
+            sources.push((reg, temporary, node));
+        }
+        // The first two take the place of the position.
+        let uv = [sources[0].0, sources[1].0];
+        let base = self.alloc_quad(pins, line)?;
+        let count = sources.len() as u8 - 2;
+        for (dst, &(src, ..)) in (base..).zip(&sources[2..]) {
+            self.emit(Op::Move { dst, src })?;
+        }
+        let desc_reg = match count {
+            4 => self.alloc_temp(pins | 0xf << base, line)?,
+            _ => base + count,
+        };
+        self.emit(Op::Literal {
+            dst: desc_reg,
+            bits: lookups::steps_operation(unit, steps.z.is_some()),
+        })?;
+        self.emit(Op::Texc {
+            dst_base: base,
+            uv,
+            desc_reg,
+            sr_count: count,
+            implicit_lod: false,
+        })?;
+        if count == 4 {
+            self.free_temp(desc_reg);
+        }
+        for (reg, temporary, node) in sources {
+            if temporary {
+                self.free_temp(reg);
+            } else {
+                self.dec_use(node);
+            }
+        }
+        let dst = self.alloc_temp(pinned, line)?;
+        self.emit(Op::Move { dst, src: base })?;
+        Ok(dst)
     }
 
     fn bind_lookup_lanes(&mut self, k: usize, dst_base: u8) {
