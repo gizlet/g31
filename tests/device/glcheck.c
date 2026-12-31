@@ -3820,6 +3820,121 @@ static void mixed_parts(int seed_) {
 #undef RANDOM
 }
 
+// Colors with ten bits. The checks of all formats only see eight of them.
+enum { TEN = 8 };
+static GLuint ten_word(int k) { // different ones for all pixels of the target
+    return (k & 1023) | (GLuint)(k * 7 + 5 & 1023) << 10 | (GLuint)(k * 3 / 4 & 1023) << 20 | (GLuint)(k * 5 >> 3) << 30;
+}
+static int ten_near(GLuint a, GLuint b, int most) {
+    for (int i = 0; i < 4; i++) if (abs((int)(a >> 10 * i & 1023) - (int)(b >> 10 * i & 1023)) > (i == 3 ? 0 : most)) return 0;
+    return 1;
+}
+static void ten_check(GLuint fbo, int w, int h, const GLuint *want, int most, const char *when) {
+    static GLuint got[H * W];
+    GLint format, type;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_FORMAT, &format);
+    glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_TYPE, &type);
+    if (format != GL_RGBA || (type != GL_UNSIGNED_INT_2_10_10_10_REV && type != GL_UNSIGNED_BYTE)) fail("the driver wants to read 0x%x, 0x%x", format, type);
+    memset(got, 0x55, sizeof got);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, got);
+    no_error(when);
+    for (int i = 0; i < w * h; i++)
+        if (!ten_near(got[i], want[i], most)) fail("%s, texel %d,%d is 0x%08x instead of 0x%08x", when, i % w, i / w, got[i], want[i]);
+}
+static GLuint ten_drawer(void) { // draws `ten_word`
+    return program(RECT_VS, "#version 300 es\nprecision highp float;\nprecision highp int;\nout vec4 o;\n"
+                            "void main() { int k = int(gl_FragCoord.x) + 64 * int(gl_FragCoord.y);\n"
+                            "  o = vec4(ivec4(k & 1023, k * 7 + 5 & 1023, k * 3 / 4 & 1023, k * 5 >> 3 & 3)) / vec4(1023, 1023, 1023, 3); }\n");
+}
+enum { TEN_DRAWN, TEN_UPLOADED, TEN_PATCHED, TEN_BUFFER, TEN_SAMPLED, TEN_BLENDED, TEN_MIPMAP, TEN_DRAWNMIPMAP, TEN_NARROWMIPMAP, TEN_COPIED, TEN_WAYS };
+static const char *const ten_ways[] = {"drawn", "uploaded", "patched", "renderbuffer", "sampled", "blended", "mipmap", "drawn-mipmap", "narrow-mipmap", "copied"};
+static void ten_bits(int way) {
+    static struct target t;
+    static GLuint words[H * W], small[H * W];
+    int w = way == TEN_NARROWMIPMAP ? 48 : W, h = H;
+    for (int i = 0; i < H * W; i++) words[i] = ten_word(i);
+    if (way == TEN_BUFFER) {
+        GLuint r;
+        glGenRenderbuffers(1, &r);
+        glBindRenderbuffer(GL_RENDERBUFFER, r);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGB10_A2, W, H);
+        glGenFramebuffers(1, &t.fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, r);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) fail("the framebuffer is incomplete");
+        glViewport(0, 0, W, H);
+        draw_rect(ten_drawer(), 0, 0, W, H, 0);
+        ten_check(t.fbo, W, H, words, 0, "in a renderbuffer");
+        return;
+    }
+    if (!make(&t, TEN, 0)) return;
+    glViewport(0, 0, W, H);
+    int uploads = way == TEN_UPLOADED || way == TEN_SAMPLED || way == TEN_MIPMAP || way == TEN_NARROWMIPMAP || way == TEN_COPIED;
+    if (w != W) glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB10_A2, w, h, 0, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, words);
+    else if (uploads) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, W, H, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, words);
+    else if (way != TEN_BLENDED) draw_rect(ten_drawer(), 0, 0, W, H, 0);
+    if (way == TEN_PATCHED) { // a part of what a pass has drawn
+        GLuint part[8 * 5];
+        for (int i = 0; i < 40; i++) words[(20 + i / 8) * W + 13 + i % 8] = part[i] = 0x9abcdef1u * (i + 1);
+        glBindTexture(GL_TEXTURE_2D, t.tex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 13, 20, 8, 5, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, part);
+    }
+    if (way == TEN_SAMPLED || way == TEN_COPIED) { // into another one
+        static struct target other;
+        if (!make(&other, TEN, 0)) return;
+        if (way == TEN_COPIED) {
+            glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+            glBindTexture(GL_TEXTURE_2D, other.tex);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, W, H);
+        } else {
+            GLuint p = program(RECT_VS, "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nout vec4 o;\n"
+                                        "void main() { o = texelFetch(t, ivec2(gl_FragCoord.xy), 0); }\n");
+            glBindTexture(GL_TEXTURE_2D, t.tex);
+            draw_rect(p, 0, 0, W, H, 0);
+        }
+        t = other;
+    }
+    if (way == TEN_BLENDED) { // steps that eight bits do not have
+        clear(&t, (color){0, 0, 0, 1}, -1);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE);
+        for (int i = 0; i < 5; i++) flat((color){1 / 1023.f, 3 / 1023.f, 200 / 1023.f, 0}, 0, 0, W / 2, H, 0);
+        glBlendEquationSeparate(GL_MAX, GL_MIN); // the blend unit cannot do this
+        for (int i = 0; i < 2; i++) flat((color){700 / 1023.f, i ? 1 / 1023.f : 13 / 1023.f, 0, 1 / 3.f}, 0, 0, W, H / 2, 0);
+        glDisable(GL_BLEND);
+        for (int i = 0; i < H * W; i++) {
+            int left = i % W < W / 2, low = i / W < H / 2;
+            words[i] = (low ? 700 : left ? 5 : 0) | (low && !left ? 13 : left ? 15 : 0) << 10 | (left ? 1000 : 0) << 20 | (low ? 1u : 3u) << 30;
+        }
+    }
+    if (way == TEN_MIPMAP || way == TEN_DRAWNMIPMAP || way == TEN_NARROWMIPMAP) {
+        glBindTexture(GL_TEXTURE_2D, t.tex);
+        glGenerateMipmap(GL_TEXTURE_2D);
+        for (int level = 1; w > 1 && h > 1 && w % 2 == 0; level++, w /= 2, h /= 2) {
+            for (int i = 0; i < w / 2 * h / 2; i++) {
+                int sum[4] = {0};
+                for (int k = 0; k < 16; k++) sum[k / 4] += words[(i / (w / 2) * 2 + k % 4 / 2) * w + i % (w / 2) * 2 + k % 2] >> k / 4 * 10 & 1023;
+                small[i] = 0;
+                for (int k = 0; k < 4; k++) small[i] |= (GLuint)((sum[k] + 2) / 4 & 1023) << 10 * k;
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, level);
+            static GLuint got[H * W];
+            glReadPixels(0, 0, w / 2, h / 2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, got);
+            no_error("reading a level");
+            for (int i = 0; i < w / 2 * h / 2; i++) { // the average of a level can be off by one, which the next one takes over
+                int bad = abs((int)(got[i] >> 30) - (int)(small[i] >> 30)) > 1;
+                for (int k = 0; k < 3; k++) bad |= abs((int)(got[i] >> 10 * k & 1023) - (int)(small[i] >> 10 * k & 1023)) > 1;
+                if (bad) fail("texel %d of level %d is 0x%08x instead of 0x%08x", i, level, got[i], small[i]);
+            }
+            memcpy(words, got, sizeof words);
+        }
+        return;
+    }
+    ten_check(t.fbo, W, H, words, way == TEN_BLENDED ? 1 : 0, "in the texture");
+}
+
 // Smaller levels of a texture that a pass has drawn. 1: it has had them before,
 // 2: the framebuffer is not bound anymore
 static void drawn_mipmap(int arg) {
@@ -7230,6 +7345,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 4; i++) add(patched, i, "stream-patched%s%s", i & 1 ? "-elements" : "", i & 2 ? "-map" : "");
     for (int i = 0; i < 3; i++) add(lasting, i, "stream-lasting%s", i == 2 ? "-zeroed" : i ? "-zeros" : "");
     for (int i = 0; i < 24; i++) add(mixed_parts, i, "part-mixed-%d", i);
+    for (int i = 0; i < TEN_WAYS; i++) add(ten_bits, i, "ten-%s", ten_ways[i]);
     for (int i = 0; i < 4 * FORMATS; i++) add(drawn_mipmap, i, "drawnmipmap-%s%s%s", formats[i / 4].name, i & 1 ? "-again" : "", i & 2 ? "-left" : "");
     for (int i = 0; i < R_FORMS * R_WAYS * R_SIZES; i++)
         add(rows, i, "row-%s-%s-%d%s%s%s", i & R_FAN ? "fan" : "strip", row_ways[i / R_FORMS % R_WAYS], row_sizes[i / R_FORMS / R_WAYS],

@@ -68,7 +68,7 @@ pub(super) fn unpack(internal: u32, stored: &[u8], rgba: &mut [u8]) {
             let v = u16::from_le_bytes(bits);
             [v >> 12, (v >> 8) & 15, (v >> 4) & 15, v & 15].map(|c| c as u8 * 17)
         }),
-        _ if half_float_bpp(internal).is_some() => copy::convert(stored, internal, rgba, RGBA8),
+        _ if native_bpp(internal).is_some() => copy::convert(stored, internal, rgba, RGBA8),
         _ => rgba.copy_from_slice(stored),
     }
 }
@@ -81,7 +81,7 @@ pub(in crate::gl) fn rgba8_rows(
     mut read: impl FnMut(u64, &mut [u8]) -> Result<()>,
 ) -> (Layout, impl FnMut(u64, &mut [u8]) -> Result<()>) {
     let bpp = bytes(internal);
-    let direct = bpp == 4 && half_float_bpp(internal).is_none();
+    let direct = bpp == 4 && native_bpp(internal).is_none();
     let view = if direct {
         image
     } else {
@@ -216,7 +216,7 @@ fn host_texels_keep_their_color_in_every_plane_layout() {
         words([0xf00f, 0x0f00, 0x00f8, 0x842f])
     );
     // Wider planes store the host bytes as they are.
-    for fourcc in [b"AB24", b"XB24", b"SB24", b"RF16", b"AB4H"] {
+    for fourcc in [b"AB24", b"XB24", b"SB24", b"AB30", b"RF16", b"AB4H"] {
         let bytes = pack(u32::from_le_bytes(*fourcc), texels.as_flattened());
         assert!(matches!(bytes, Cow::Borrowed(b) if b == texels.as_flattened()));
     }

@@ -624,7 +624,8 @@ impl<'a> DirectPass<'a> {
         blends::validate(key.program, &colors, written)?;
         for (slot, color) in colors.iter().enumerate() {
             if let Some(color) = color.filter(|c| c.needs_shader()) {
-                let entry = blends::compile(slot, color, key.state, self.frame.mode)?;
+                let format = self.frame.format(slot);
+                let entry = blends::compile(slot, color, format, key.state, self.frame.mode)?;
                 key.blends[slot] = Some(entry.0);
                 if !self.blends.iter().any(|b| b.0 == entry.0) {
                     self.blends.push(entry);

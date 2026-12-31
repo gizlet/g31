@@ -16,9 +16,21 @@ pub struct Inputs {
     pub rt: u8,
     pub sample: Option<u8>,
     pub link: u32,
+    /// How the tile has to be read and written.
+    pub conversion: u32,
+    /// The color in a tile with ten bits for red, green and blue and two for
+    /// alpha, instead of `dst`.
+    pub ten: Option<[u16; 4]>,
 }
 
 impl Inputs {
+    /// The color in the tile.
+    pub fn previous(self) -> [f32; 4] {
+        match self.ten {
+            Some(v) => std::array::from_fn(|i| f32::from(v[i]) / [1023., 1023., 1023., 3.][i]),
+            None => self.dst.map(|v| f32::from(v) / 255.),
+        }
+    }
     pub fn run(self, program: &[u8]) -> [f32; 4] {
         assert!(program.len().is_multiple_of(16) && program.len() <= MAX_BYTES);
         let (mut stream, padding) = program.split_at(program.len() - PREFETCH_PADDING);
@@ -192,6 +204,7 @@ impl Inputs {
                     }
                     0x3c988 => f32::from_bits(arg(add)).round_ties_even() as u32,
                     0x3cb88 => f32::from(arg(add) as u8).to_bits(),
+                    0x3cbc8 => (arg(add) as f32).to_bits(),
                     _ => {
                         let x = f32::from_bits(arg(add));
                         let y = f32::from_bits(arg(add >> 3));
@@ -212,16 +225,15 @@ impl Inputs {
                             | u32::from(self.sample.unwrap_or(0));
                         assert_eq!(
                             (arg(add), arg(add >> 3), arg(add >> 6)),
-                            (pi, 15, 0x010e_d000)
+                            (pi, 15, self.conversion)
                         );
-                        regs[8..12]
-                            .copy_from_slice(&self.dst.map(|v| (f32::from(v) / 255.).to_bits()));
+                        regs[8..12].copy_from_slice(&self.previous().map(f32::to_bits));
                     }
                     9 => {
                         assert_eq!((mode, add & !511, field(101, 6)), (13, 0xca800, 0));
                         assert_eq!(arg(add), 0xdead_beef);
                         assert_eq!(arg(add >> 3), 0x19 | u32::from(self.rt) << 16);
-                        assert_eq!(arg(add >> 6), 0x010e_d000);
+                        assert_eq!(arg(add >> 6), self.conversion);
                         stage = Some(std::array::from_fn(|i| f32::from_bits(regs[i])));
                         regs[dst] = 0; // Normal link destination, independent of r48.
                     }

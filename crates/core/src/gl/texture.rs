@@ -16,6 +16,7 @@ mod parameter;
 pub(super) mod readback;
 mod sampler;
 mod srgb;
+mod ten;
 pub(super) mod texels;
 use super::framebuffer::{Plane, synchronize};
 use super::{
@@ -275,7 +276,7 @@ impl Level {
             && ((self.channels() == 4 && !is_extended_format(self.internal))
                 || matches!(
                     self.internal,
-                    R8 | RG8 | RGB | RGB8 | RGB565 | SRGB8_ALPHA8 | RG16F | RGBA16F
+                    R8 | RG8 | RGB | RGB8 | RGB565 | SRGB8_ALPHA8 | RGB10_A2 | RG16F | RGBA16F
                 )
                 || matches!(self.source, Source::External(_)))
     }
@@ -334,6 +335,11 @@ fn raw_client_bpp(internal: u32, format: u32, ty: u32) -> Option<usize> {
 }
 pub(super) fn is_extended_format(internal: u32) -> bool {
     raw_layout(internal).is_some()
+}
+/// Whether the colors of a format can become those of another one. Of the ones
+/// that are stored as uploaded, those can that a pass may have drawn.
+pub(super) fn converts(internal: u32) -> bool {
+    !is_extended_format(internal) || internal == RGB10_A2 || half_float_bpp(internal).is_some()
 }
 pub(super) fn native_bpp(internal: u32) -> Option<usize> {
     match internal {
@@ -943,6 +949,7 @@ impl Sample {
                 // Colors without alpha have some in memory.
                 let format = match level.internal {
                     format if is_depth_format(format) => TextureFormat::Z24X8,
+                    RGB10_A2 => TextureFormat::Rgb10A2Unorm,
                     _ if local.opaque() => TextureFormat::Rgbx8,
                     _ => TextureFormat::Rgba8,
                 };
@@ -1680,12 +1687,14 @@ pub(super) fn blit_sample(
 /// Whether a new plane for a level may be compressed. Image units access
 /// integer words in place, and sRGB planes stay linear.
 fn allow_tiled(internal: u32) -> bool {
-    !matches!(internal, SRGB8 | SRGB8_ALPHA8 | R8 | RG8 | RG16F | RGBA16F)
-        && word_type(internal).is_none()
+    !matches!(
+        internal,
+        SRGB8 | SRGB8_ALPHA8 | R8 | RG8 | RGB10_A2 | RG16F | RGBA16F
+    ) && word_type(internal).is_none()
 }
 #[test]
 fn integer_and_srgb_levels_never_move_to_a_compressed_plane() {
-    for internal in [R32I, R32UI, SRGB8, SRGB8_ALPHA8] {
+    for internal in [R32I, R32UI, SRGB8, SRGB8_ALPHA8, RGB10_A2] {
         assert!(!allow_tiled(internal), "{internal:#x}");
     }
     for internal in [RGBA, RGBA8, RGB8, RGBA4] {
@@ -3542,6 +3551,11 @@ fn gpu_mip_tex_format(
             g31_linux::TargetFormat::Srgb8Alpha8,
             true,
         )),
+        RGB10_A2 => Some((
+            g31_linux::TextureFormat::Rgb10A2Unorm,
+            g31_linux::TargetFormat::Rgb10A2,
+            false,
+        )),
         _ => None,
     }
 }
@@ -3936,6 +3950,27 @@ fn shrink(source: &Level) -> Result<Arc<Level>> {
         )));
     }
     let mut dst = Pixels::new(&pixels.budget, next)?;
+    if source.internal == RGB10_A2 {
+        let texels = pixels.bytes.as_chunks::<4>().0;
+        for (at, texel) in dst.bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (at % nw * w, at / nw * h);
+            let share = |at: usize, unit: usize, from: usize, length: usize| {
+                (from + length).min((at + 1) * unit) - from.max(at * unit)
+            };
+            let rows = (y / nh..(y + h).div_ceil(nh)).map(|v| (v, share(v, nh, y, h)));
+            let parts = rows.flat_map(|(v, high)| {
+                let columns = (x / nw..(x + w).div_ceil(nw)).map(|u| (u, share(u, nw, x, w)));
+                columns.map(move |(u, wide)| (v * w + u, (high * wide) as u64))
+            });
+            let texels = parts.map(|(at, weight)| (u32::from_le_bytes(texels[at]), weight));
+            *texel = ten::average(texels, (w * h) as u64).to_le_bytes();
+        }
+        return Ok(Arc::new(Level::new(
+            next,
+            source.internal,
+            Source::Owned(dst),
+        )));
+    }
     let transfer = source.srgb().then(|| &*srgb::DECODE);
     // Exact 2x2 fast path for power-of-two halving (avoids per-texel division).
     if w == nw * 2 && h == nh * 2 {
@@ -4042,7 +4077,7 @@ fn fill_mipmaps(c: &mut Binding, texture: &Slot, (first, last): (usize, usize)) 
         let base = tex.at(first).ok_or(INVALID_OPERATION)?.clone();
         if word_type(base.internal).is_some()
             || (base.block().is_some() && c.client == Client::Es)
-            || (is_extended_format(base.internal) && half_float_bpp(base.internal).is_none())
+            || !converts(base.internal)
         {
             return Err(INVALID_OPERATION);
         }

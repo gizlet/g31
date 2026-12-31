@@ -82,14 +82,12 @@ unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Re
         None => (None, request.rect),
     };
     let request = Request { rect, ..request };
-    // Of the levels stored as uploaded, only half floats have a conversion.
-    if level.is_some_and(|l| is_extended_format(l.internal) && half_float_bpp(l.internal).is_none())
-    {
+    if level.is_some_and(|l| !converts(l.internal)) {
         return Err(INVALID_OPERATION);
     }
     let stored = match (&plane, level) {
         (Some(p), _) => gl_for_fourcc(p.format),
-        (None, Some(l)) if half_float_bpp(l.internal).is_some() => l.internal,
+        (None, Some(l)) if native_bpp(l.internal).is_some() => l.internal,
         _ => RGBA8,
     };
     let layout = Layout {
@@ -129,6 +127,10 @@ unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Re
         return super::super::vertex::with_pack(c, |dst| unsafe {
             g31_abi::pixel::read_word_locked(c.pack, request, layout, dst, fetch)
         });
+    }
+    if super::super::pack::wants_words(stored, request) {
+        // SAFETY: this forwards the contract of the destination.
+        return unsafe { super::super::pack::read_words(c, request, layout, fetch) };
     }
     if let Some(bytes) = view.as_ref().and_then(|v| v.contiguous_bytes())
         && unsafe { super::super::pack::read_contiguous_rgba8(c, request, layout, bytes)? }

@@ -107,7 +107,7 @@ impl Plan {
             // Depth and the formats kept as uploaded cannot store its colors.
             if old.block().is_some()
                 || is_depth_format(old.internal)
-                || is_extended_format(old.internal)
+                || is_extended_format(old.internal) && old.internal != RGB10_A2
             {
                 return Err(INVALID_OPERATION);
             }
@@ -120,7 +120,8 @@ impl Plan {
                 return Err(INVALID_OPERATION);
             }
             match req.internal {
-                RED | RG | RGB | RGBA | R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8 => (),
+                RED | RG | RGB | RGBA | R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8
+                | RGB10_A2 => (),
                 R32I | R32UI | ALPHA | LUMINANCE | LUMINANCE_ALPHA if c.client == Client::Es => (),
                 R32I
                 | R32UI
@@ -207,17 +208,18 @@ impl Plan {
             components(self.internal) as usize
         };
         let width = area.size[0] as usize;
-        let halves = [self.read.image.internal, self.internal].map(half_float_bpp);
-        let [src_bpp, dst_bpp] = halves.map(|bpp| bpp.unwrap_or(4));
+        let formats = [self.read.image.internal, self.internal];
+        let [src_bpp, dst_bpp] = formats.map(|format| native_bpp(format).unwrap_or(4));
+        let raw = formats.map(|format| native_bpp(format).map(|_| format));
         for i in 0..area.size[1] {
             let source =
                 ((area.src[1] + i) * self.read.image.size[0] + area.src[0]) as usize * src_bpp;
             let target = ((area.dst[1] + i) * self.size[0] + area.dst[0]) as usize * dst_bpp;
             let from = &src.bytes[source..source + width * src_bpp];
             let to = &mut out.bytes[target..target + width * dst_bpp];
-            if halves[0] != halves[1] {
+            if raw[0] != raw[1] {
                 convert(from, self.read.image.internal, to, self.internal);
-            } else if count == 4 || halves[0].is_some() {
+            } else if count == 4 || raw[0].is_some() {
                 to.copy_from_slice(from);
             } else {
                 for (dst, src) in to
@@ -351,7 +353,7 @@ impl Plan {
 /// Store one row of colors in a level whose components have another type.
 /// Only a half-float level keeps values outside [0, 1].
 pub(super) fn convert(from: &[u8], source: u32, to: &mut [u8], internal: u32) {
-    let bpp = |format| half_float_bpp(format).unwrap_or(4);
+    let bpp = |format| native_bpp(format).unwrap_or(4);
     let count = components(internal) as usize;
     let texels = from.chunks_exact(bpp(source));
     for (src, dst) in texels.zip(to.chunks_exact_mut(bpp(internal))) {
@@ -360,6 +362,9 @@ pub(super) fn convert(from: &[u8], source: u32, to: &mut [u8], internal: u32) {
             for (value, bits) in color.iter_mut().zip(src.as_chunks::<2>().0) {
                 *value = f16_to_f32(u16::from_le_bytes(*bits));
             }
+        } else if source == RGB10_A2 {
+            let parts = ten::split(u32::from_le_bytes(std::array::from_fn(|i| src[i])));
+            color = std::array::from_fn(|i| parts[i] as f32 / ten::MOST[i] as f32);
         } else {
             color = std::array::from_fn(|i| f32::from(src[i]) / 255.0);
         }
@@ -367,6 +372,10 @@ pub(super) fn convert(from: &[u8], source: u32, to: &mut [u8], internal: u32) {
             for (bits, value) in dst.as_chunks_mut::<2>().0.iter_mut().zip(color) {
                 *bits = f32_to_f16(value).to_le_bytes();
             }
+        } else if internal == RGB10_A2 {
+            let scaled = |i: usize| color[i].clamp(0.0, 1.0) * ten::MOST[i] as f32 + 0.5;
+            let texel = ten::join(std::array::from_fn(|i| scaled(i) as u32));
+            dst.copy_from_slice(&texel.to_le_bytes());
         } else {
             for (byte, value) in dst[..count].iter_mut().zip(color) {
                 *byte = (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;

@@ -216,6 +216,7 @@ impl ColorAttachment<'_> {
             crate::TargetFormat::R8 => *b"R8  ",
             crate::TargetFormat::Rg8 => *b"GR88",
             crate::TargetFormat::Rgb565 => *b"RG16",
+            crate::TargetFormat::Rgb10A2 => *b"AB30",
             crate::TargetFormat::Srgb8Alpha8 => *b"SB24",
             crate::TargetFormat::Rg16Float => *b"RF16",
             crate::TargetFormat::Rgba16Float => *b"AB4H",

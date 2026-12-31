@@ -129,6 +129,7 @@ impl Device {
         // A pass encodes the average for an sRGB image, so it needs colors.
         let format = match src.buffer.target_format() {
             TargetFormat::Srgb8Alpha8 => *b"SB24",
+            TargetFormat::Rgb10A2 => *b"AB30",
             _ if src.bgra => *b"AR24",
             _ => *b"AB24",
         };

@@ -277,6 +277,7 @@ pub(super) fn parse_draw<'a>(
     device: &Device,
     draw: &packed::ListDraw<'a>,
     size: [u32; 2],
+    format: crate::TargetFormat,
     has_depth: bool,
 ) -> io::Result<Option<Parsed<'a>>> {
     let mut blend = None;
@@ -371,7 +372,7 @@ pub(super) fn parse_draw<'a>(
         return Ok(None);
     }
     if color0.needs_shader() {
-        blend = Some(compile_blend_slot0(program, &state, color0)?);
+        blend = Some(compile_blend_slot0(program, &state, color0, format)?);
     }
     state
         .validate_raster(size, has_depth)
@@ -434,11 +435,12 @@ pub(super) fn compile_blend_slot0(
     program: &Program,
     state: &RasterState,
     color0: ColorState,
+    format: crate::TargetFormat,
 ) -> io::Result<(u64, std::sync::Arc<[u8]>)> {
     let colors = blends::single(state);
     let active = u8::from(state.color_mask != 0);
     blends::validate(program, &colors, active)?;
-    blends::compile_single_slot0(color0)
+    blends::compile_single_slot0(color0, format)
 }
 
 #[cold]
@@ -1285,7 +1287,8 @@ impl<'a> FastPlan<'a> {
         let mut cursor = GEOMETRY_BYTES * draws.len();
         let mut total_tris = 0usize;
         for (i, draw) in draws.iter().enumerate() {
-            let Some(mut one) = parse_draw(device, draw, size, depth.is_some())? else {
+            let format = dst.buffer.target_format();
+            let Some(mut one) = parse_draw(device, draw, size, format, depth.is_some())? else {
                 return Ok(None);
             };
             one.draw.arena_off = cursor;

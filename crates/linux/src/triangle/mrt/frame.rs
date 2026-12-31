@@ -1,7 +1,10 @@
 //! The framebuffer metadata is shared by all draws in one chain. A hole
 //! consumes a hardware location, with no color BO or writeback address.
 use super::*;
-use crate::triangle::{Addresses, Mapping, ptr, raster::DepthInfo};
+use crate::triangle::{
+    Addresses, Mapping, ptr,
+    raster::{DepthInfo, pack_rgb10a2},
+};
 use g31_bifrost::{
     Color, MAX_CLEAR_BYTES, MrtPass, Surface, Target, raster::ColorState, triangle::CONTEXT,
 };
@@ -111,6 +114,7 @@ impl Plane {
             crate::TargetFormat::R8 => Color::R8(self.clear[0]),
             crate::TargetFormat::Rg8 => Color::Rg8([self.clear[0], self.clear[1]]),
             crate::TargetFormat::Rgb565 => Color::Rgb565(self.clear),
+            crate::TargetFormat::Rgb10A2 => Color::Rgb10A2(pack_rgb10a2(self.clear_color())),
             crate::TargetFormat::Srgb8Alpha8 => Color::Srgb8Alpha8(self.clear_color()),
             crate::TargetFormat::Rgba16Float => Color::Rgba16Float(pack_rgba16f_clear(self.clear)),
             crate::TargetFormat::Rgba8 => {

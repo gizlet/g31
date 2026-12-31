@@ -111,6 +111,10 @@ impl Frame {
         self.count.max(outputs)
     }
 
+    pub fn format(&self, slot: usize) -> crate::TargetFormat {
+        self.formats[slot]
+    }
+
     /// What the targets do with the colors of a draw.
     pub fn colors(&self, s: &Shaders<'_>) -> [Option<ColorState>; 8] {
         match (&self.kind, s.route) {

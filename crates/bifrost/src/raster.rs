@@ -606,6 +606,8 @@ pub enum TargetFormat {
     Rg16Float = 4,
     Rgba16Float = 5,
     Rgb565 = 6,
+    /// Red in the lowest ten bits, alpha in the two highest.
+    Rgb10A2 = 7,
 }
 
 impl TargetFormat {
@@ -617,6 +619,7 @@ impl TargetFormat {
             4 => Self::Rg16Float,
             5 => Self::Rgba16Float,
             6 => Self::Rgb565,
+            7 => Self::Rgb10A2,
             _ => Self::Rgba8,
         }
     }
@@ -625,7 +628,7 @@ impl TargetFormat {
             Self::R8 => 1,
             Self::Rg8 | Self::Rgb565 => 2,
             Self::Rgba16Float => 8,
-            Self::Rgba8 | Self::Srgb8Alpha8 | Self::Rg16Float => 4,
+            Self::Rgba8 | Self::Srgb8Alpha8 | Self::Rg16Float | Self::Rgb10A2 => 4,
         }
     }
     const fn blend_mem_format_and_srgb(self) -> (u32, u32) {
@@ -641,9 +644,16 @@ impl TargetFormat {
             // Bifrost v7 (`pan_format.c` `MALI_BLEND_PU_R5G6B5A0`): undithered
             // `R5G6B5_PU` (227) with `RGB1` swizzle (16) into `R5G6B5A0` TIB.
             Self::Rgb565 => ((227 << 12) | RGB1, 0),
+            Self::Rgb10A2 => (238 << 12, 0),
             Self::Rg16Float => (207 << 12, 0),
             Self::Rgba16Float => (223 << 12, 0),
         }
+    }
+    /// How a blend shader reads and writes the tile, with four floats of 32 bits
+    /// in registers.
+    pub(crate) const fn tile_conversion(self) -> u32 {
+        // Like the blend unit, a shader has to name all four components.
+        self.blend_mem_format_and_srgb().0 & !0xff | 1 << 24
     }
 }
 

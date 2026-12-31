@@ -8,7 +8,7 @@ use g31_bifrost::{
     Error,
     blend::Advanced,
     isa::blend::compile,
-    raster::{BlendMode, ColorState},
+    raster::{BlendMode, ColorState, TargetFormat},
 };
 
 type Rgb = [f64; 3];
@@ -160,6 +160,7 @@ fn shader(mode: Advanced, mask: u8, aa: bool, one: bool) -> Vec<u8> {
             blend: BlendMode::Advanced(mode),
             mask,
         },
+        TargetFormat::Rgba8,
         one,
         aa,
     )
@@ -174,6 +175,8 @@ fn pair(src: [f32; 4], dst: [u8; 4]) -> Inputs {
         rt: 0,
         sample: None,
         link: 0,
+        conversion: 237 << 12 | 1 << 24,
+        ten: None,
     }
 }
 
@@ -311,7 +314,7 @@ fn advanced_is_rejected_for_nonzero_color_output_or_invalid_mask() {
                 mask,
             };
             assert_eq!(
-                compile(target, color, false, false),
+                compile(target, color, TargetFormat::Rgba8, false, false),
                 Err(Error::InvalidTarget)
             );
         }

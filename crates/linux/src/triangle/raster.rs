@@ -259,6 +259,13 @@ fn f32_to_f16(v: f32) -> u16 {
     }
 }
 
+/// Eight bits for each component as ten, and two for alpha.
+pub(super) fn pack_rgb10a2(color: [u8; 4]) -> u32 {
+    let scaled = |v: u8, most: u32| (u32::from(v) * most * 2 + 255) / 510;
+    let [r, g, b, a] = color;
+    scaled(r, 1023) | scaled(g, 1023) << 10 | scaled(b, 1023) << 20 | scaled(a, 3) << 30
+}
+
 pub(super) fn color_for_target(
     order: StoreOrder,
     clear: [u8; 4],
@@ -268,6 +275,7 @@ pub(super) fn color_for_target(
         crate::TargetFormat::R8 => Color::R8(clear[0]),
         crate::TargetFormat::Rg8 => Color::Rg8([clear[0], clear[1]]),
         crate::TargetFormat::Rgb565 => Color::Rgb565(clear),
+        crate::TargetFormat::Rgb10A2 => Color::Rgb10A2(pack_rgb10a2(clear)),
         crate::TargetFormat::Srgb8Alpha8 => Color::Srgb8Alpha8(clear),
         crate::TargetFormat::Rg16Float => {
             let r = f32_to_f16(f32::from(clear[0]) / 255.0);
@@ -534,6 +542,7 @@ fn fourcc(value: u32) -> io::Result<(Format, bool)> {
         b"GR88" => Ok((Format::Rg8Unorm, false)),
         b"RG16" => Ok((Format::Rgb565, false)),
         b"RA44" => Ok((Format::Rgba4444, false)),
+        b"AB30" => Ok((Format::Rgb10A2Unorm, false)),
         b"RF16" => Ok((Format::Rg16Float, false)),
         b"AB4H" => Ok((Format::Rgba16Float, false)),
         b"Z16 " => Ok((Format::Z16, false)),
@@ -824,6 +833,7 @@ impl TextureInfo {
                             | Format::Rg8Unorm
                             | Format::Rgb565
                             | Format::Rgba4444
+                            | Format::Rgb10A2Unorm
                             | Format::Rg16Float
                             | Format::Rgba16Float
                             | Format::Z16

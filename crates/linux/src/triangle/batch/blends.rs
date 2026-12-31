@@ -5,7 +5,7 @@ use super::*;
 use g31_bifrost::{
     blend::{BlendLink, Links},
     isa::{PREFETCH_PADDING, blend},
-    raster::ColorState,
+    raster::{ColorState, TargetFormat},
 };
 use std::collections::HashMap;
 
@@ -39,9 +39,9 @@ fn compile_single_slot0_caches_id_and_bytes() {
         blend: crate::BlendMode::Logic(g31_bifrost::blend::LogicOp::And),
         mask: 0xf,
     };
-    let (id1, bytes1) = compile_single_slot0(a).unwrap();
-    let (id2, bytes2) = compile_single_slot0(a).unwrap();
-    let (id3, bytes3) = compile_single_slot0(b).unwrap();
+    let (id1, bytes1) = compile_single_slot0(a, TargetFormat::Rgba8).unwrap();
+    let (id2, bytes2) = compile_single_slot0(a, TargetFormat::Rgba8).unwrap();
+    let (id3, bytes3) = compile_single_slot0(b, TargetFormat::Rgba8).unwrap();
     assert_eq!(id1, id2);
     assert!(std::sync::Arc::ptr_eq(&bytes1, &bytes2));
     assert_ne!(id1, id3);
@@ -54,13 +54,19 @@ fn compile_single_slot0_caches_id_and_bytes() {
         g31_bifrost::blend::LogicOp::Equiv,
         g31_bifrost::blend::LogicOp::CopyInverted,
     ] {
-        let _ = compile_single_slot0(ColorState {
-            blend: crate::BlendMode::Logic(op),
-            mask: 0xf,
-        })
+        let _ = compile_single_slot0(
+            ColorState {
+                blend: crate::BlendMode::Logic(op),
+                mask: 0xf,
+            },
+            TargetFormat::Rgba8,
+        )
         .unwrap();
     }
-    let (id4, bytes4) = compile_single_slot0(a).unwrap();
+    // The tiles of targets with other formats hold other bits.
+    let (ten, _) = compile_single_slot0(a, TargetFormat::Rgb10A2).unwrap();
+    assert_ne!(ten, id1);
+    let (id4, bytes4) = compile_single_slot0(a, TargetFormat::Rgba8).unwrap();
     assert_eq!(id1, id4);
     assert!(std::sync::Arc::ptr_eq(&bytes1, &bytes4));
 }
@@ -69,15 +75,23 @@ fn compile_single_slot0_caches_id_and_bytes() {
 struct Key {
     slot: u8,
     color: ColorState,
+    format: TargetFormat,
     multisample: bool,
     alpha_one: bool,
 }
 impl Key {
-    fn new(slot: usize, color: ColorState, state: &RasterState, mode: SampleMode) -> Self {
+    fn new(
+        slot: usize,
+        color: ColorState,
+        format: TargetFormat,
+        state: &RasterState,
+        mode: SampleMode,
+    ) -> Self {
         let multisample = mode != SampleMode::Single && state.multisample;
         Self {
             slot: slot as u8,
             color,
+            format,
             multisample,
             alpha_one: multisample && state.alpha_to_one,
         }
@@ -94,7 +108,8 @@ impl Key {
         {
             return Ok((hit.0, hit.1.clone()));
         }
-        let bytes = blend::compile(self.slot, self.color, self.alpha_one, self.multisample)
+        let (slot, color, format) = (self.slot, self.color, self.format);
+        let bytes = blend::compile(slot, color, format, self.alpha_one, self.multisample)
             .map_err(io::Error::other)?;
         if bytes.len() > blend::MAX_BYTES
             || bytes.len() < PREFETCH_PADDING + CLAUSE
@@ -125,17 +140,21 @@ impl Key {
 pub(super) fn compile(
     slot: usize,
     color: ColorState,
+    format: TargetFormat,
     state: &RasterState,
     mode: SampleMode,
 ) -> io::Result<(u64, std::sync::Arc<[u8]>)> {
     if slot == 0 && mode == SampleMode::Single {
-        return compile_single_slot0(color);
+        return compile_single_slot0(color, format);
     }
-    Key::new(slot, color, state, mode).compile_with_id()
+    Key::new(slot, color, format, state, mode).compile_with_id()
 }
 
-pub(super) fn compile_single_slot0(color: ColorState) -> io::Result<(u64, std::sync::Arc<[u8]>)> {
-    type TlsSlot = Option<(ColorState, u64, std::sync::Arc<[u8]>)>;
+pub(super) fn compile_single_slot0(
+    color: ColorState,
+    format: TargetFormat,
+) -> io::Result<(u64, std::sync::Arc<[u8]>)> {
+    type TlsSlot = Option<((ColorState, TargetFormat), u64, std::sync::Arc<[u8]>)>;
     std::thread_local! {
         static TLS_CACHE: std::cell::RefCell<([TlsSlot; 4], usize)> =
             const { std::cell::RefCell::new(([None, None, None, None], 0)) };
@@ -146,13 +165,14 @@ pub(super) fn compile_single_slot0(color: ColorState) -> io::Result<(u64, std::s
             .0
             .iter()
             .flatten()
-            .find_map(|(c, id, bytes)| (*c == color).then(|| (*id, bytes.clone())))
+            .find_map(|(c, id, bytes)| (*c == (color, format)).then(|| (*id, bytes.clone())))
     }) {
         return Ok(hit);
     }
     let res = Key {
         slot: 0,
         color,
+        format,
         multisample: false,
         alpha_one: false,
     }
@@ -160,7 +180,7 @@ pub(super) fn compile_single_slot0(color: ColorState) -> io::Result<(u64, std::s
     let _ = TLS_CACHE.try_with(|cell| {
         let mut cache = cell.borrow_mut();
         let next = cache.1;
-        cache.0[next] = Some((color, res.0, res.1.clone()));
+        cache.0[next] = Some(((color, format), res.0, res.1.clone()));
         cache.1 = (next + 1) & 3;
     });
     Ok(res)
@@ -319,7 +339,8 @@ impl CodeBudget {
             let Some(color) = entry.filter(|c| c.needs_shader()) else {
                 continue;
             };
-            let key = Key::new(slot, color, &draw.state, mode);
+            // Each target has one format, which makes no difference for the size.
+            let key = Key::new(slot, color, TargetFormat::Rgba8, &draw.state, mode);
             if !self.blends.contains(&key) {
                 self.blends
                     .try_reserve(1)
@@ -359,7 +380,7 @@ impl Plan<'_> {
                 let colors = single(&st);
                 let active = u8::from(color.mask != 0);
                 validate(item.program, &colors, active)?;
-                let key = Key::new(0, color, &st, self.mode);
+                let key = Key::new(0, color, self.target_formats[0], &st, self.mode);
                 if self.blends.kernels.contains_key(&key) {
                     continue;
                 }
@@ -408,7 +429,8 @@ impl Plan<'_> {
                     let active = u8::from(color.mask != 0);
                     validate(item.program, &colors, active)?;
                 }
-                let key = Key::new(slot, color, &self.states[i], self.mode);
+                let format = self.target_formats[slot];
+                let key = Key::new(slot, color, format, &self.states[i], self.mode);
                 if self.blends.kernels.contains_key(&key) {
                     continue;
                 }
@@ -481,7 +503,8 @@ impl Plan<'_> {
             let Some(color) = entry.filter(|c| c.needs_shader()) else {
                 continue;
             };
-            let key = Key::new(slot, color, &self.states[index], self.mode);
+            let format = self.target_formats[slot];
+            let key = Key::new(slot, color, format, &self.states[index], self.mode);
             let binary = *self
                 .blends
                 .kernels
