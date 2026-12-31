@@ -4035,6 +4035,8 @@ extern "C" fn generate_mipmap(target: u32) {
 /// Make the levels of a 2D texture, or of one image of another one, from the
 /// first up to the last one.
 fn fill_mipmaps(c: &mut Binding, texture: &Slot, (first, last): (usize, usize)) -> Result<()> {
+    // A level that a recorded pass draws to gets its image when the pass is submitted.
+    super::framebuffer::flush_for_async_mipmap(c, texture)?;
     let (max, base, immutable, existing_budget) = {
         let tex = lock(texture);
         let base = tex.at(first).ok_or(INVALID_OPERATION)?.clone();
@@ -4062,7 +4064,6 @@ fn fill_mipmaps(c: &mut Binding, texture: &Slot, (first, last): (usize, usize)) 
         && c.frames.device.is_some()
         && existing_budget.is_some();
     let stolen = if gpu_eligible {
-        super::framebuffer::flush_for_async_mipmap(c, texture)?;
         let Source::Rendered(plane) = &base.source else {
             unreachable!()
         };

@@ -19,6 +19,34 @@ use crate::{
 
 const NEXT: u128 = (3 << 11) | (1 << 16);
 const LOAD: u128 = 5;
+
+/// A quarter of the linear color of an sRGB byte: factors of its first to its
+/// fifth power. Together with `ENCODE` they are off by one at most, and an area
+/// of a single color keeps it. Without that, each level would be a little
+/// brighter than the one before.
+#[allow(clippy::excessive_precision)]
+const DECODE: [f32; 5] = [
+    0.25 * 0.066_404_121 / 255.0,
+    0.25 * 0.195_464_777 / 65_025.0,
+    0.25 * 1.767_236_858 / 16_581_375.0,
+    0.25 * -1.774_618_169 / 4_228_250_625.0,
+    0.25 * 0.749_272_561 / 1_078_203_909_375.0,
+];
+/// The byte for a linear color: factors of its square root, of the root of that,
+/// of itself, and a constant. Near black the color itself is multiplied by the
+/// next number, up to the one behind that. The last two are the least argument
+/// of a reciprocal and the largest byte.
+#[allow(clippy::excessive_precision)]
+const ENCODE: [f32; 8] = [
+    206.994_302,
+    80.657_011,
+    -12.102_094,
+    -20.592_754,
+    255.0 * 12.92,
+    10.3,
+    1e-12,
+    255.0,
+];
 const STORE: u128 = 6;
 const WAIT: u128 = 1 << 24;
 const STAGE_BARRIER: u128 = 1 << 17;
@@ -232,37 +260,13 @@ pub fn encode_mip_chain(
         let gpu = job_va + (i * COMPUTE_BYTES) as u64;
         let (kind, _) = step.select_kernel();
         let code = code_base_va + u64::from(code_offsets[kind as usize]);
-        let mut inputs = [0u32; 14];
-        let n_inputs = match step.format {
-            #[allow(clippy::excessive_precision)]
-            MipFormat::Srgb8Alpha8 => {
-                inputs[0] = step.src as u32;
-                inputs[1] = (step.src >> 32) as u32;
-                inputs[2] = step.src_stride;
-                inputs[3] = step.dst_stride;
-                // Perceptually weighted 3-FMA decode (pre-scaled by 0.25 / 255^k)
-                // and 2-sqrt encode (pre-scaled by 255.0): max error <= 2 LSB.
-                inputs[4] = 5.833_394e-9f32.to_bits(); // Uniform(4): A4
-                inputs[5] = 2.245_587_8e-6f32.to_bits(); // Uniform(5): B4
-                inputs[6] = 3.688_837_5e-5f32.to_bits(); // Uniform(6): C4
-                inputs[7] = 1e-12f32.to_bits(); // Uniform(7): eps
-                inputs[8] = (255.0f32 * 12.92).to_bits(); // Uniform(8): 255 * 12.92
-                inputs[9] = (255.0f32 * 0.040_45).to_bits(); // Uniform(9): 255 * 0.04045
-                inputs[10] = (255.0f32 * 0.694_643_45).to_bits(); // Uniform(10): 255 * e1
-                inputs[11] = (255.0f32 * 0.405_112_62).to_bits(); // Uniform(11): 255 * e2
-                inputs[12] = (255.0f32 * (-0.097_497_13)).to_bits(); // Uniform(12): 255 * e0
-                inputs[13] = 255.0f32.to_bits(); // Uniform(13): 255.0
-                14
-            }
-            _ => {
-                inputs[0] = step.src as u32;
-                inputs[1] = (step.src >> 32) as u32;
-                inputs[2] = step.src_stride;
-                inputs[3] = step.dst_stride;
-                4
-            }
-        };
-        *dest = compute_record(gpu, code, step.dst, &inputs[..n_inputs]);
+        let inputs = [
+            step.src as u32,
+            (step.src >> 32) as u32,
+            step.src_stride,
+            step.dst_stride,
+        ];
+        *dest = compute_record(gpu, code, step.dst, &inputs);
         // 64-bit COMPUTE job; set barrier + dep_prev only when reading the
         // previous job's output so independent textures execute concurrently.
         let has_dep = i > 0 && step.dep_prev;
@@ -671,23 +675,15 @@ fn emit_kernel(kind: KernelKind) -> Vec<u8> {
             emit_coords(&mut a, 2, 3);
             a.load4_u32_2x2();
 
-            // Hoist all loop-invariant constants into high split-file registers r48..r59.
             a.lit(15, 0);
             a.lit(48, 0xff);
-            a.alu(49, Alu::Uniform(4)); // A4
-            a.alu(50, Alu::Uniform(5)); // B4
-            a.alu(51, Alu::Uniform(6)); // C4
-            a.alu(52, Alu::Uniform(7)); // 1e-12
-            a.alu(53, Alu::Uniform(8)); // 255 * 12.92
-            a.alu(54, Alu::Uniform(9)); // 255 * 0.04045
-            a.alu(55, Alu::Uniform(10)); // 255 * e1
-            a.alu(56, Alu::Uniform(11)); // 255 * e2
-            a.alu(57, Alu::Uniform(12)); // 255 * e0
-            a.alu(58, Alu::Uniform(13)); // 255.0
-            a.lit(59, 0); // 0.0f32
+            for (reg, value) in (49..).zip(DECODE.into_iter().chain(ENCODE)) {
+                a.lit(reg, value.to_bits());
+            }
+            let [d1, d2, d3, d4, d5, e1, e2, e3, e0, slope, knee, tiny, most] =
+                std::array::from_fn(|i| 49 + i as u8);
 
-            // R (shift 0), G (shift 8), B (shift 16):
-            // 3-FMA perceptual-weighted linear average + 2-sqrt pre-scaled sRGB encode.
+            // R (shift 0), G (shift 8), B (shift 16)
             for shift in [0u32, 8, 16] {
                 for (pi, &px_reg) in [5u8, 6, 7, 8].iter().enumerate() {
                     if shift == 0 {
@@ -703,31 +699,31 @@ fn emit_kernel(kind: KernelKind) -> Vec<u8> {
                             signed: false,
                         },
                     );
-                    a.alu(10, Alu::Fma(49, 9, 50)); // A4*u + B4
-                    a.alu(10, Alu::Fma(10, 9, 51)); // (A4*u + B4)*u + C4
+                    a.alu(10, Alu::Fma(d5, 9, d4));
+                    a.alu(10, Alu::Fma(10, 9, d3));
+                    a.alu(10, Alu::Fma(10, 9, d2));
+                    a.alu(10, Alu::Fma(10, 9, d1));
                     if pi == 0 {
                         a.alu(12, Alu::FMul(10, 9));
                     } else {
-                        a.alu(12, Alu::Fma(10, 9, 12)); // sum += u * (...)
+                        a.alu(12, Alu::Fma(10, 9, 12));
                     }
                 }
-                // toe = min((255*12.92) * avg, 255*0.04045) in r4
-                a.alu(4, Alu::FMul(12, 53));
-                a.alu(4, Alu::FMin(4, 54));
-                // s1 = sqrt(avg) in r13, s2 = sqrt(s1) in r14
-                a.alu(11, Alu::FMax(12, 52));
+                // The average is in r12, and what is linear near black in r4.
+                a.alu(4, Alu::FMul(12, slope));
+                a.alu(4, Alu::FMin(4, knee));
+                // Its square root is in r13, and the root of that in r14.
+                a.alu(11, Alu::FMax(12, tiny));
                 a.alu(11, Alu::ReciprocalSqrt(11));
                 a.alu(13, Alu::FMul(12, 11));
-                a.alu(11, Alu::FMax(13, 52));
+                a.alu(11, Alu::FMax(13, tiny));
                 a.alu(11, Alu::ReciprocalSqrt(11));
                 a.alu(14, Alu::FMul(13, 11));
-                // poly = (255*e1)*s1 + (255*e2)*s2 + (255*e0)
-                a.alu(12, Alu::Fma(55, 13, 57));
-                a.alu(12, Alu::Fma(56, 14, 12));
-                // clamp(max(poly, toe), 0.0, 255.0) -> u32
+                a.alu(12, Alu::Fma(e3, 12, e0));
+                a.alu(12, Alu::Fma(e1, 13, 12));
+                a.alu(12, Alu::Fma(e2, 14, 12));
                 a.alu(12, Alu::FMax(12, 4));
-                a.alu(12, Alu::FMax(12, 59));
-                a.alu(12, Alu::FMin(12, 58));
+                a.alu(12, Alu::FMin(12, most));
                 a.f32_to_u32_rte(12, 12);
                 if shift > 0 {
                     a.shl_imm(12, 12, shift);
@@ -775,23 +771,22 @@ mod tests {
         (s.clamp(0.0, 1.0) * 255.0).round() as u8
     }
 
-    #[allow(clippy::excessive_precision)]
-    fn approx_srgb_avg(vals: [u8; 4]) -> u8 {
-        let mut avg = 0.0f32;
-        for v in vals {
-            let u = f32::from(v);
-            avg = u.mul_add(
-                u.mul_add(5.833_394e-9f32, 2.245_587_8e-6f32)
-                    .mul_add(u, 3.688_837_5e-5f32),
-                avg,
-            );
-        }
-        let toe = ((255.0 * 12.92) * avg).min(255.0 * 0.040_45);
-        let s1 = avg * avg.max(1e-12).sqrt().recip();
-        let s2 = s1 * s1.max(1e-12).sqrt().recip();
-        let poly = (255.0 * 0.694_643_45f32).mul_add(s1, 255.0 * (-0.097_497_13f32));
-        let poly = (255.0 * 0.405_112_62f32).mul_add(s2, poly);
-        poly.max(toe).clamp(0.0, 255.0).round_ties_even() as u8
+    /// What the kernel computes.
+    fn average(bytes: [u8; 4]) -> u8 {
+        let [d1, d2, d3, d4, d5] = DECODE;
+        let sum = bytes.into_iter().fold(0.0f32, |sum, byte| {
+            let u = f32::from(byte);
+            let factor = d5.mul_add(u, d4).mul_add(u, d3).mul_add(u, d2);
+            factor.mul_add(u, d1).mul_add(u, sum)
+        });
+        let [e1, e2, e3, e0, slope, knee, tiny, most] = ENCODE;
+        let root = |x: f32| x * x.max(tiny).sqrt().recip();
+        let (one, two) = (root(sum), root(root(sum)));
+        let curve = e2.mul_add(two, e1.mul_add(one, e3.mul_add(sum, e0)));
+        curve
+            .max((sum * slope).min(knee))
+            .min(most)
+            .round_ties_even() as u8
     }
 
     #[test]
@@ -837,21 +832,22 @@ mod tests {
     }
 
     #[test]
-    fn srgb_polynomial_approx_within_2_lsb() {
-        let mut max_err = 0i32;
+    fn averages_of_srgb_colors_are_off_by_one_at_most_and_do_not_drift() {
+        for v in 0..=255 {
+            assert_eq!(average([v; 4]), v);
+        }
+        let (mut sum, mut count) = (0, 0);
         for a in (0u8..=255).step_by(5) {
             for b in (0u8..=255).step_by(17) {
-                let vals = [a, b, a.wrapping_add(b), b / 2];
-                let exact = ref_lin_to_srgb(
-                    0.25 * (ref_srgb_to_lin(vals[0])
-                        + ref_srgb_to_lin(vals[1])
-                        + ref_srgb_to_lin(vals[2])
-                        + ref_srgb_to_lin(vals[3])),
-                );
-                let approx = approx_srgb_avg(vals);
-                max_err = max_err.max((i32::from(exact) - i32::from(approx)).abs());
+                let bytes = [a, b, a.wrapping_add(b), b / 2];
+                let exact = ref_lin_to_srgb(0.25 * bytes.map(ref_srgb_to_lin).iter().sum::<f32>());
+                let error = i32::from(average(bytes)) - i32::from(exact);
+                assert!(error.abs() <= 1, "{bytes:?} is off by {error}");
+                sum += error;
+                count += 1;
             }
         }
-        assert!(max_err <= 2, "sRGB approx max_err={max_err}");
+        // Both directions are equally likely.
+        assert!((sum * 20).abs() < count, "{sum} in {count}");
     }
 }
