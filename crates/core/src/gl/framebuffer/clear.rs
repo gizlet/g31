@@ -48,6 +48,7 @@ unsafe fn issue(buffer: u32, index: i32, values: Values) {
             return Ok(());
         }
 
+        let integers = c.frames.targets().integers >> index & 1 != 0;
         let mut state = if buffer == COLOR {
             c.raster.clone().routed(1 << index)
         } else {
@@ -70,9 +71,13 @@ unsafe fn issue(buffer: u32, index: i32, values: Values) {
                     ClearColor::default()
                 }
                 Values::Float(p) => ClearColor::floats(read(p.cast::<[f32; 4]>())?),
-                // The current color formats are normalized. A mismatched
-                // integer clear has undefined results but is not a GL error.
-                // Saturate the numeric arguments to the normalized range.
+                Values::Signed(p) if integers => {
+                    ClearColor::words(read(p.cast::<[i32; 4]>())?.map(|v| v as u32))
+                }
+                Values::Unsigned(p) if integers => ClearColor::words(read(p.cast())?),
+                // Integers for a target without them have undefined results,
+                // but that is not a GL error. Saturate the numeric arguments
+                // to the normalized range.
                 Values::Signed(p) => read(p.cast::<[i32; 4]>())?
                     .map(|v| if v > 0 { 255 } else { 0 })
                     .into(),

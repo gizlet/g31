@@ -1,16 +1,17 @@
 //! Runs the instructions of a linked shader for one vertex or pixel. This
 //! covers register allocation, branches and loops. Scheduling and encoding
 //! come after it.
-use super::interp::{TEXELS, scaled, split, table, texel};
+use super::interp::{TEXELS, numbers, scaled, split, table, texel};
 use super::team::{SHARED, Thread};
-use crate::glsl::graphics::{emit::Push, general::Deed};
+use crate::glsl::graphics::{TexelClass, emit::Push, general::Deed};
 use g31_bifrost::atomic::Operation;
 use g31_bifrost::isa::{Alu, Bitwise, DiscardComparison, FloatCmp, GraphicsOp as Op, Place};
 use g31_bifrost::triangle::list::Integers;
 use std::collections::HashMap;
 
-const DESCRIPTOR: u32 = !0xff;
-const FETCH: u32 = 0xf418_6800;
+/// Without the number format and the unit.
+const DESCRIPTOR: u32 = !0x0f00_00ff;
+const FETCH: u32 = 0xf018_6800;
 /// Where the uniforms are, as far as a shader knows.
 const BUFFER: [u32; 2] = [0x7654_3210, 0x1234_5678];
 /// Position stores need their address, which the hardware puts there.
@@ -173,9 +174,9 @@ impl Machine<'_> {
         }
     }
 
-    fn sample(&mut self, dst: u8, at: [i32; 2]) {
-        for (lane, byte) in (0..).zip(texel(at[0], at[1])) {
-            self.set(dst + lane, (f32::from(byte) / 255.0).to_bits());
+    fn sample(&mut self, dst: u8, texels: TexelClass, at: [i32; 2]) {
+        for (lane, word) in (0..).zip(numbers(texels, texel(at[0], at[1]))) {
+            self.set(dst + lane, word);
         }
     }
 
@@ -250,7 +251,8 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start<'_>) -> Outcome {
                 }
             } else {
                 let texel = |v: f32| (v * TEXELS as f32).floor() as i32;
-                m.sample(4, [texel(vector[0]), texel(vector[1])]);
+                let at = [texel(vector[0]), texel(vector[1])];
+                m.sample(4, TexelClass::Float, at);
             }
         }
     }
@@ -384,6 +386,12 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start<'_>) -> Outcome {
                 sr_count,
                 ..
             } => {
+                let texels = match m.get(desc_reg) >> 24 & 15 {
+                    4 => TexelClass::Float,
+                    14 => TexelClass::Uint,
+                    15 => TexelClass::Sint,
+                    other => panic!("number format {other}"),
+                };
                 let texel = if m.get(desc_reg) & DESCRIPTOR == FETCH {
                     assert_eq!((sr_count, m.get(dst_base)), (1, 0), "level");
                     uv.map(|r| m.get(r) as i32)
@@ -391,12 +399,12 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start<'_>) -> Outcome {
                     assert_eq!(m.get(desc_reg) >> 18 & 3, 2, "a flat texture");
                     uv.map(|r| (f(m.get(r)) * TEXELS as f32).floor() as i32)
                 };
-                m.sample(dst_base, texel);
+                m.sample(dst_base, texels, texel);
                 out.lookups += 1;
             }
             Op::Sample2DInto { dst_base, uv, .. } => {
                 let texel = uv.map(|r| (f(m.get(r)) * TEXELS as f32).floor() as i32);
-                m.sample(dst_base, texel);
+                m.sample(dst_base, TexelClass::Float, texel);
                 out.lookups += 1;
             }
             Op::ThreadLocal { reg, offset, store } => {

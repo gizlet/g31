@@ -40,7 +40,7 @@ fn two_byte_glyph_atlas_preserves_transparent_white_and_prior_draws() {
     bind(TARGET, id);
     let old = checked_capture();
     assert_eq!(old.level.size, [128, 128]);
-    assert!(!old.level.color_attachment());
+    assert!(!old.level.renderable());
     for (i, pixel) in rgba(&old).as_chunks::<4>().0.iter().enumerate() {
         assert_eq!(*pixel, [255, 255, 255, if i % 3 == 0 { 255 } else { 0 }]);
     }

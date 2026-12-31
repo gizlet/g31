@@ -159,7 +159,7 @@ pub enum Format {
     Z16,
     Z24X8,
     Block(BlockFormat),
-    /// Integers and other texels that only buffers have. Fetches read them.
+    /// Integers, and other texels that buffers have.
     Texel(crate::texel::Format),
 }
 
@@ -223,11 +223,24 @@ impl Format {
         let blocks = u64::from(size[0].div_ceil(w)) * u64::from(size[1].div_ceil(h));
         usize::try_from(blocks * u64::from(self.block_bytes())).map_err(|_| Error::InvalidExtent)
     }
+    /// The number of a format with whole texels.
+    pub(crate) const fn number(self) -> u32 {
+        self.plain().0
+    }
     pub(super) fn pixel_format(self, srgb: bool, features: [u64; 4]) -> Result<u32, Error> {
         if !self.valid(srgb) {
             return Err(Error::InvalidTarget);
         }
         let (index, order) = match self {
+            Self::Block(b) if b.supported(features) => (u32::from(b.feature_bit()), b.order()),
+            Self::Block(_) => return Err(Error::InvalidTarget),
+            _ => self.plain(),
+        };
+        Ok(order | (index << 12) | (u32::from(srgb) << 20))
+    }
+    /// The number of a format and the order of its channels.
+    const fn plain(self) -> (u32, u32) {
+        match self {
             Self::R8Unorm => (163, 16),
             Self::Rg8Unorm => (171, 16),
             Self::R8Snorm => (99, 16),
@@ -256,11 +269,10 @@ impl Format {
             Self::Rgba32Float => (191, 0),
             Self::Z16 => (75, 0),
             Self::Z24X8 => (77, 16),
-            Self::Block(b) if b.supported(features) => (u32::from(b.feature_bit()), b.order()),
-            Self::Block(_) => return Err(Error::InvalidTarget),
             Self::Texel(format) => format.pixel(),
-        };
-        Ok(order | (index << 12) | (u32::from(srgb) << 20))
+            // These depend on what the GPU has.
+            Self::Block(_) => (0, 0),
+        }
     }
     pub(super) fn border(self, channel: f32) -> f32 {
         use BlockFormat::*;

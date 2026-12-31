@@ -13,7 +13,7 @@ enum Kind {
     Color(Builtin),
     /// `gl_SecondaryFragColorEXT`
     Secondary,
-    /// A color that the shader declares.
+    /// A color that the shader declares, or the first one of an array.
     Declared(usize),
     /// The first of the vertex outputs that a declaration consists of.
     Varying(usize),
@@ -103,9 +103,13 @@ impl<'a> Reader<'a> {
     }
 
     /// Define the variable of a declared color. `start` is its value at first.
-    pub(super) fn color_output(&mut self, decl: Decl<'a>, start: Option<Value>) -> Result<()> {
-        let kind = Kind::Declared(self.outputs.entries.len() - 1);
-        let ty = Ty::plain(Class::Float, decl.width, 1);
+    pub(super) fn color_output(
+        &mut self,
+        decl: Decl<'a>,
+        ty: Ty,
+        start: Option<Value>,
+    ) -> Result<()> {
+        let kind = Kind::Declared(self.outputs.entries.len() - ty.array.max(1));
         self.output(decl.name, ty, kind, decl.line)?;
         if let Some(start) = start {
             self.names.last_mut().unwrap().1 = start;
@@ -121,12 +125,14 @@ impl<'a> Reader<'a> {
     /// All components of a color. Those that the shader does not have, or never
     /// writes, are those of opaque black.
     fn full_color(&mut self, mut color: Value, line: usize) -> Result<Value> {
+        let one = match color.class.node() {
+            Type::F32 => 1.0f32.to_bits(),
+            _ => 1,
+        };
         for lane in 0..4 {
             if lane >= color.len || self.is_undefined(color.idx[lane]) {
-                let missing = if lane == 3 { 1.0f32 } else { 0.0 };
-                color.idx[lane] = self
-                    .p
-                    .push(Expr::Literal(Type::F32, missing.to_bits()), line)?;
+                let missing = Expr::Literal(color.class.node(), if lane == 3 { one } else { 0 });
+                color.idx[lane] = self.p.push(missing, line)?;
             }
         }
         color.len = 4;
@@ -161,9 +167,9 @@ impl<'a> Reader<'a> {
                         let color = self.full_color(value, line)?;
                         self.outputs.assign_secondary_builtin(color, line)?;
                     }
-                    Kind::Declared(i) => {
+                    Kind::Declared(first) => {
                         let color = self.full_color(value, line)?;
-                        self.outputs.entries[i].value = Some(color);
+                        self.outputs.entries[first + element].value = Some(color);
                     }
                     Kind::Varying(first) => {
                         self.finish_varying(first, element, &value);

@@ -54,7 +54,7 @@ pub(in crate::gl) unsafe fn attachment(
     level: i32,
 ) -> Result<()> {
     let image = lock(tex).at(level as usize).cloned().ok_or(0x506u32)?;
-    if !image.color_attachment() {
+    if !image.renderable() {
         return Err(0x506);
     }
     // SAFETY: the FBO read already validated its target and supplies the
@@ -82,7 +82,8 @@ unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Re
         None => (None, request.rect),
     };
     let request = Request { rect, ..request };
-    if level.is_some_and(|l| !converts(l.internal)) {
+    let integers = level.is_some_and(|l| Integers::of(l.internal).is_some());
+    if level.is_some_and(|l| !integers && !converts(l.internal)) {
         return Err(INVALID_OPERATION);
     }
     let stored = match (&plane, level) {
@@ -116,21 +117,10 @@ unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Re
         row.copy_from_slice(src);
         Ok(())
     };
-    // SAFETY: GL supplies the selected output layout or a pack buffer
-    // offset. The same checked staging path is used by framebuffer reads.
-    if let Some(ty) = level.and_then(|l| word_type(l.internal)) {
-        if matches!(request.ty, INT | UINT) && request.ty != ty {
-            return Err(INVALID_OPERATION);
-        }
-        // SAFETY: a retained integer level always stores one raw word per
-        // pixel. The common pack code validates all rows and PBO limits.
-        return super::super::vertex::with_pack(c, |dst| unsafe {
-            g31_abi::pixel::read_word_locked(c.pack, request, layout, dst, fetch)
-        });
-    }
-    if super::super::pack::wants_words(stored, request) {
-        // SAFETY: this forwards the contract of the destination.
-        return unsafe { super::super::pack::read_words(c, request, layout, fetch) };
+    if integers || super::super::pack::wants_words(stored, request) {
+        // SAFETY: GL supplies the selected output layout or a pack buffer
+        // offset. The same checked staging path is used by framebuffer reads.
+        return unsafe { super::super::pack::read_raw(c, request, layout, stored, fetch) };
     }
     if let Some(bytes) = view.as_ref().and_then(|v| v.contiguous_bytes())
         && unsafe { super::super::pack::read_contiguous_rgba8(c, request, layout, bytes)? }
@@ -176,7 +166,10 @@ pub(super) fn copy_plane_fourcc(
     if size[1] == 0 {
         return Err(INVALID_OPERATION);
     }
-    let dst_bpp = if src_bpp == 8 { 8 } else { 4 };
+    let stored = gl_for_fourcc(fourcc);
+    // Other formats become RGBA8.
+    let same = src_bpp == 8 || raw_target(stored).is_some();
+    let dst_bpp = if same { src_bpp } else { 4 };
     let dst_len = (size[0] as usize)
         .checked_mul(size[1] as usize)
         .and_then(|v| v.checked_mul(dst_bpp))
@@ -198,7 +191,6 @@ pub(super) fn copy_plane_fourcc(
         }
         return Ok(pixels);
     }
-    let stored = gl_for_fourcc(fourcc);
     if texels::bytes(stored) != src_bpp {
         return Err(INVALID_OPERATION);
     }

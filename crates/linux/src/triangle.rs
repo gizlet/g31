@@ -376,15 +376,10 @@ fn batch_graph(
             crate::StorageLayout::AfbcColor | crate::StorageLayout::AfbcDepth => 13u32,
         };
         let target_fmt = target_formats[0];
-        let (expected_internal, expected_fmt, expected_srgb) = match target_fmt {
-            crate::TargetFormat::Rgba8 => (1u32, 19u32, 0u32),
-            crate::TargetFormat::R8 => (1, 16, 0),
-            crate::TargetFormat::Rg8 => (1, 17, 0),
-            crate::TargetFormat::Rgb565 => (5, 21, 0),
-            crate::TargetFormat::Rgb10A2 => (2, 24, 0),
-            crate::TargetFormat::Srgb8Alpha8 => (1, 19, 1 << 14),
-            crate::TargetFormat::Rg16Float => (34, 3, 0),
-            crate::TargetFormat::Rgba16Float => (35, 5, 0),
+        let (expected_internal, expected_fmt) = target_fmt.tile();
+        let expected_srgb = match target_fmt {
+            crate::TargetFormat::Srgb8Alpha8 => 1 << 14,
+            _ => 0,
         };
         let expected_w1_lo = (1 << 15)
             | expected_srgb

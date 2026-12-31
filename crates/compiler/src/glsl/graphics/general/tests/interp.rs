@@ -40,6 +40,15 @@ pub(super) fn texel(x: i32, y: i32) -> [u8; 4] {
     ]
 }
 
+/// The words that a lookup gives for a texel.
+pub(super) fn numbers(texels: TexelClass, [r, g, b, a]: [u8; 4]) -> [u32; 4] {
+    [r, g, b, a].map(|byte| match texels {
+        TexelClass::Float => (f32::from(byte) / 255.0).to_bits(),
+        TexelClass::Uint => u32::from(byte),
+        TexelClass::Sint => i32::from(byte as i8) as u32,
+    })
+}
+
 struct Machine<'s, 'a> {
     shader: &'s Shader<'a>,
     env: &'s Env,
@@ -140,6 +149,7 @@ impl Machine<'_, '_> {
     fn sample(&mut self, k: usize) -> [u32; 4] {
         let lookup = self.shader.lookups[k];
         let [u, v] = lookup.uv.map(|n| self.node(n));
+        let mut texels = TexelClass::Float;
         let at = match lookup.kind {
             // There is only one level.
             lookups::LookupKind::Sample2D
@@ -163,22 +173,31 @@ impl Machine<'_, '_> {
                 return [u / BITS, x as u32, y as u32, 0];
             }
             lookups::LookupKind::Any(lookups::Access {
-                task: lookups::Task::Gather(component),
+                task,
+                texels: class,
                 offset: None,
+                z: None,
                 layer: None,
                 reference: None,
                 cube: false,
                 ..
             }) => {
-                let [x, y] = [u, v].map(|w| (f(w) * TEXELS as f32 - 0.5).floor() as i32);
-                return [[0, 0], [1, 0], [0, 1], [1, 1]].map(|[right, up]| {
-                    let texel = texel(x + right, y + up);
-                    (f32::from(texel[usize::from(component)]) / 255.0).to_bits()
-                });
+                texels = class;
+                match task {
+                    lookups::Task::Fetch => [u as i32, v as i32],
+                    lookups::Task::Filter => [u, v].map(|w| (f(w) * TEXELS as f32).floor() as i32),
+                    lookups::Task::Gather(component) => {
+                        let [x, y] = [u, v].map(|w| (f(w) * TEXELS as f32 - 0.5).floor() as i32);
+                        return [[0, 0], [1, 0], [0, 1], [1, 1]].map(|[right, up]| {
+                            numbers(class, texel(x + right, y + up))[usize::from(component)]
+                        });
+                    }
+                    lookups::Task::Level { .. } => panic!("levels are not modelled"),
+                }
             }
             kind => panic!("{kind:?} is not modelled"),
         };
-        texel(at[0], at[1]).map(|b| (f32::from(b) / 255.0).to_bits())
+        numbers(texels, texel(at[0], at[1]))
     }
 
     fn run(&mut self, id: usize) -> Vec<u32> {
@@ -450,10 +469,10 @@ pub(in crate::glsl::graphics) fn evaluate(
             let fast = floats(run(optimized.as_ref().unwrap_or(shader), env));
             let close = match (&plain, &fast) {
                 (None, None) => true,
-                (Some(a), Some(b)) => a
-                    .iter()
-                    .zip(b)
-                    .all(|(a, b)| (a - b).abs() <= 1e-4 * a.abs().max(1.0)),
+                (Some(a), Some(b)) => a.iter().zip(b).all(|(a, b)| {
+                    // The words of integers can look like no number at all.
+                    a.to_bits() == b.to_bits() || (a - b).abs() <= 1e-4 * a.abs().max(1.0)
+                }),
                 _ => false,
             };
             assert!(close, "optimizer: {plain:?} became {fast:?}\n{source}");

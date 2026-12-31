@@ -2784,7 +2784,10 @@ impl<'a> GenEmitter<'a> {
             access.z.map(|v| Ok((v, Form::Float))),
             level,
             access.reference.map(|v| Ok((v, Form::Float))),
-            access.layer.map(|v| Ok((v, Form::Layer))),
+            access.layer.map(|v| match access.task {
+                Task::Fetch => Ok((v, Form::Float)),
+                _ => Ok((v, Form::Layer)),
+            }),
         ];
         let mut sources = Vec::with_capacity(5);
         for (i, operand) in operands.into_iter().enumerate() {
@@ -4470,7 +4473,7 @@ impl<'a> GenEmitter<'a> {
 #[derive(Default)]
 struct Samplers {
     names: Vec<String>,
-    kinds: Vec<SamplerKind>,
+    kinds: Vec<(SamplerKind, TexelClass)>,
     places: Vec<SamplerPlace>,
 }
 
@@ -4511,14 +4514,15 @@ impl Samplers {
                 continue;
             }
             let known = self.names.iter().position(|old| *old == sampler.name);
-            if known.is_some_and(|k| self.kinds[k] != sampler.kind) {
+            let kind = (sampler.kind, sampler.texels);
+            if known.is_some_and(|k| self.kinds[k] != kind) {
                 return Err(error(1, "sampler type differs between stages"));
             }
             let at = known.unwrap_or(self.names.len());
             units[i] = Some(at as u8);
             if known.is_none() {
                 self.names.push(owned(&sampler.name)?);
-                self.kinds.push(sampler.kind);
+                self.kinds.push(kind);
                 self.places.push(SamplerPlace::default());
             }
             let place = &mut self.places[at];

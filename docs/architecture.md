@@ -1614,6 +1614,36 @@ pass.
 If a pass has drawn to one of the images, the next draw that samples the texture
 waits for that pass and reads the image back.
 
+### Textures of integers
+
+All integer formats of OpenGL ES 3.1 are textures, and all except those with
+three channels are color targets as well. A
+[table](../crates/core/src/gl/texture/integers.rs) says what each of them holds,
+in which form a program uploads it, and which format the hardware has for it. A
+level keeps the texels as they are uploaded. The texture unit has no formats with
+three channels of 8 or 16 bits, so these get a fourth one, which is one.
+
+The type of the sampler decides whether a shader gets floats, signed or unsigned
+integers, and a lookup [says so](../crates/compiler/src/glsl/graphics/lookups.rs)
+to the texture unit. If the texture does not have what the sampler wants, or a
+filter would have to mix its texels, the texture counts as incomplete: the shader
+finds zeros and an alpha of one.
+
+A tile holds the texels of such a target as they are in memory, like those of
+half floats. The [raw formats](../crates/bifrost/src/raster.rs) name the registers
+that the blend unit reads, with floats or integers. A number that is too large or
+too small for the target becomes the nearest one that fits. Blending has no effect
+on integers, and a draw with a color mask runs a blend program. A pass with such a
+target always takes the path for several targets, because the shaders of the other
+one know only colors. If the pass has to keep what is there, a
+[program for the kind of numbers](../crates/linux/src/triangle/pass.rs) brings it
+back into the tiles.
+
+Copies and blits convert between the integer formats of one kind, and
+`glCopyImageSubData` keeps the bits. `glReadPixels` reads four integers of 32 bits
+or the texels as they are. The checks `intimage-*` of `glcheck` compare uploads,
+lookups, draws, clears, copies and blits in all formats with a model on the CPU.
+
 ### Framebuffer copies to textures
 
 The [copy path](../crates/core/src/gl/framebuffer/blit/copy.rs) resolves
@@ -1635,26 +1665,14 @@ multisampled read FBO requires an explicit resolve first. Compressed and depth
 copies are outside this path. A side of a cube map, a layer of an array and a
 slice of a volume are 2D textures of their own and take the same path.
 
-The [GLES integer path](../crates/core/src/gl/texture/copy/word.rs) reads a
-single-channel R32I or R32UI framebuffer attachment. CopyTexImage2D needs
-the source and requested integer formats to match, regardless of what was
-previously at the destination. CopyTexSubImage2D keeps the destination
-format. It preserves equal types bit for bit. Following the llvmpipe
-reference, it clamps negative values to zero when writing to R32UI and
-values above 2,147,483,647 to that limit when writing to R32I. A normalized
-color attachment and an integer texture cannot be mixed. A copy with its
-own destination level attached for reading has undefined application
+[Integers](#textures-of-integers) and colors cannot be mixed. CopyTexImage2D
+needs an integer format of the same kind, signed or not, whose components are as
+large as those of the framebuffer. CopyTexSubImage2D keeps the destination format
+and stores the nearest number that it has. A pass does the copy, except into
+formats that no pass can draw to. The CPU converts the texels of those. A copy
+with its own destination level attached for reading has undefined application
 behavior under [ES 3.2 section 8.6.1](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf#page=195).
 Tests check that this driver isolates the prior generation in that case.
-
-A host-to-host copy works on whole 32-bit values. With a GPU source,
-[the row transfer](../crates/linux/src/blit/rows.rs) starts from the
-selected mip and applies each pitch and offset independently. For
-opposite signedness, the [v7 program](../crates/bifrost/src/isa/blit.rs)
-selects a limit after LOAD and before STORE using an unsigned comparison
-against 0x80000000. All other values pass through unchanged. For a host
-source and a partially preserved GPU destination, the driver uploads
-only the converted intersection after seeding the new destination.
 
 A [texture generation](../crates/core/src/gl/texture/copy.rs) pins one
 absolute mip level. If both images are host-backed, a private replacement
@@ -1989,7 +2007,8 @@ replaces the factors before it chooses the equation.
 
 The blend unit can store half floats, but it cannot blend them or leave some of
 their channels as they are. All draws into RG16F and RGBA16F except those that
-replace whole colors use a blend program, and so do clears with a color mask.
+replace whole colors use a blend program, and so do clears with a color mask. The
+same holds for [targets with integers](#textures-of-integers), which never blend.
 Nothing limits the colors, the blend constant and the result to the range from
 zero to one there, and logical operations have no effect. The state of a draw
 knows these targets as well, because the fragment
@@ -2021,7 +2040,8 @@ color that the target can hold, because the framebuffer descriptor takes the
 bits of the tile and nothing converts them: an sRGB target needs encoded bytes,
 RGB565 and RGB10_A2 their own numbers of bits, and half floats have no limits.
 Clears between the draws of a pass are draws and get the same numbers as the
-constants of their shader. The checks `clearcolor-*` of `glcheck` and
+constants of their shader. `glClearBufferiv` and `glClearBufferuiv` bring the same
+32 bits as integers. The checks `clearcolor-*` of `glcheck` and
 `exactclear-*` of `vkcheck` compare every way to clear with the exact color.
 
 ## Advanced ES blending
@@ -2751,9 +2771,8 @@ and RGBA_INTEGER with the corresponding component type, returning
 (r, 0, 0, 1) for an expanded texel. Row skips, packing, clipped regions,
 buffer offsets and bounded read limits include the full integer width.
 Every level of a mip chain must match the component type at its base.
-These levels support [integer texture copies](#framebuffer-copies-to-textures).
-Normalized draws, filtered sampling, framebuffer blits and generated
-mipmaps are unavailable for them.
+Draws, copies and blits treat them like all other
+[textures of integers](#textures-of-integers).
 
 The [application](../crates/egl/tests/compute.c) exercises unsigned
 views of R32UI and RGBA8 with a 13 × 7 texture, three levels, and all groups contending at

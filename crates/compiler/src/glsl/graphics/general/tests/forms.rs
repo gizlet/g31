@@ -1041,3 +1041,164 @@ fn the_size_of_a_texture_comes_from_the_driver() {
     let found = outputs(Stage::Fragment, source, &[env]);
     assert_eq!(found, [Some(vec![64., 3., 16., 1.])]);
 }
+
+fn integer_outputs(declarations: &str, code: &str) -> Vec<u32> {
+    let source = format!(
+        "#version 310 es
+        precision highp float;
+        precision highp int;
+        uniform highp isampler2D signs;
+        uniform highp usampler2D numbers;
+        uniform ivec3 cell;
+        {declarations}
+        void main() {{ {code} }}"
+    );
+    let found = outputs(Stage::Fragment, &source, &[scene()]);
+    let found = found[0].as_ref().expect("discarded");
+    found.iter().map(|word| word.to_bits()).collect()
+}
+
+#[test]
+fn colors_can_be_integers() {
+    let minus = |v: i32| v as u32;
+    for (declaration, code, expected) in [
+        (
+            "out ivec4 c;",
+            "c = ivec4(cell, -7);",
+            [3, 4, minus(-5), minus(-7)],
+        ),
+        (
+            "out uvec4 c;",
+            "c = uvec4(cell, 0x7fc00001u);",
+            [3, 4, minus(-5), 0x7fc0_0001],
+        ),
+        // What the shader does not write is black without any transparency.
+        ("out highp ivec2 c;", "c = -cell.xz;", [minus(-3), 5, 0, 1]),
+        ("out uint c;", "c = uint(cell.y);", [4, 0, 0, 1]),
+        ("out uvec3 c;", "c.y = 9u;", [0, 9, 0, 1]),
+    ] {
+        assert_eq!(integer_outputs(declaration, code), expected, "{code}");
+    }
+    for wrong in ["out uvec4 c;", "out vec4 c;"] {
+        let source = format!(
+            "#version 300 es
+            precision highp float; uniform highp isampler2D t; {wrong}
+            void main() {{ c = texture(t, vec2(0.5)); }}"
+        );
+        assert!(compile_general_shader(Stage::Fragment, &source).is_err());
+    }
+}
+
+#[test]
+fn colors_can_be_arrays() {
+    let source = "#version 300 es
+        precision highp float;
+        precision highp int;
+        uniform int one;
+        layout(location = 1) out vec4 colors[2];
+        layout(location = 0) out ivec2 other[1];
+        void main() {
+            colors[0] = vec4(1.0, 2.0, 3.0, 4.0);
+            colors[1].y = float(one) * 5.0;
+            other[0] = ivec2(one, 7);
+        }";
+    let mut env = Env::default();
+    env.named.insert("one", vec![1]);
+    let found = outputs(Stage::Fragment, source, &[env]);
+    let words = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let mut expected = words(&[1.0, 2.0, 3.0, 4.0, 0.0, 5.0, 0.0, 1.0]);
+    expected.extend([1, 7, 0, 1]);
+    assert_eq!(words(found[0].as_ref().unwrap()), expected);
+    for wrong in [
+        "out vec4 c[2]; void main() { c[0] = c[1] = vec4(1.0); }",
+        "layout(location = 7) out vec4 c[2]; void main() { c[0] = c[1] = vec4(1.0); }",
+    ] {
+        let source = format!("#version 300 es\nprecision highp float; {wrong}");
+        assert!(compile_general_shader(Stage::Fragment, &source).is_err());
+    }
+}
+
+#[test]
+fn textures_can_hold_integers() {
+    let (x, y) = (5, 9);
+    let place = format!("ivec2({x}, {y})");
+    let middle = format!("(vec2({x}, {y}) + 0.5) / 16.0");
+    let bytes = interp::texel(x, y);
+    let unsigned = bytes.map(u32::from);
+    let signed = bytes.map(|b| i32::from(b as i8) as u32);
+    for (how, sampler, expected) in [
+        (format!("texelFetch(signs, {place}, 0)"), "ivec4", signed),
+        (
+            format!("texelFetch(numbers, {place}, 0)"),
+            "uvec4",
+            unsigned,
+        ),
+        (format!("texture(signs, {middle})"), "ivec4", signed),
+        (
+            format!("textureLod(numbers, {middle}, 0.0)"),
+            "uvec4",
+            unsigned,
+        ),
+    ] {
+        let found = integer_outputs(&format!("out {sampler} c;"), &format!("c = {how};"));
+        assert_eq!(found, expected, "{how}");
+    }
+    let gathered = integer_outputs("out uvec4 c;", "c = textureGather(numbers, vec2(0.5), 2);");
+    let around = [[7, 8], [8, 8], [8, 7], [7, 7]];
+    let expected = around.map(|[x, y]| u32::from(interp::texel(x, y)[2]));
+    assert_eq!(gathered, expected);
+}
+
+#[test]
+fn every_kind_of_texture_can_hold_integers() {
+    use crate::glsl::graphics::lookups::LookupKind;
+    for (sampler, code) in [
+        ("isampler3D", "texture(t, vec3(at, 0.5))"),
+        ("isampler3D", "texelFetch(t, ivec3(1), 1)"),
+        ("isampler2DArray", "texture(t, vec3(at, 1.0))"),
+        ("isampler2DArray", "texelFetch(t, ivec3(1, 2, 3), 0)"),
+        (
+            "isampler2DArray",
+            "textureLodOffset(t, vec3(at, 1.0), 1.0, ivec2(1))",
+        ),
+        ("isamplerCube", "texture(t, vec3(at, 1.0))"),
+        (
+            "isamplerCube",
+            "textureGrad(t, vec3(at, 1.0), vec3(0.1), vec3(0.2))",
+        ),
+        ("isampler2D", "textureProj(t, vec3(at, 1.0))"),
+        ("isampler2D", "texture(t, at, 1.0)"),
+        ("isampler2DMS", "texelFetch(t, ivec2(1), 3)"),
+    ] {
+        for (first, vector, class) in [
+            ("i", "ivec4", TexelClass::Sint),
+            ("u", "uvec4", TexelClass::Uint),
+        ] {
+            let sampler = sampler.replacen('i', first, 1);
+            let source = format!(
+                "#version 310 es
+                precision highp float;
+                uniform highp {sampler} t; in vec2 at; out highp {vector} c;
+                void main() {{ c = {code}; }}"
+            );
+            let shader = compile_general_shader(Stage::Fragment, &source).unwrap();
+            let [lookup] = shader.lookups[..] else {
+                panic!("one lookup")
+            };
+            let LookupKind::Any(access) = lookup.kind else {
+                panic!("{:?}", lookup.kind)
+            };
+            assert_eq!(access.texels, class, "{code}");
+            assert!(shader.disable_fp16_blend);
+            let vertex = "#version 310 es
+                in vec2 p; out vec2 at; void main() { at = p; gl_Position = vec4(p, 0, 1); }";
+            let vertex = compile_general_shader(Stage::Vertex, vertex).unwrap();
+            let program = super::super::link(&vertex, &shader).unwrap();
+            assert_eq!(program.sampler_texels(0), class);
+        }
+    }
+    for old in ["#version 100", "#version 120"] {
+        let source = format!("{old}\nuniform isampler2D t; void main() {{}}");
+        assert!(compile_general_shader(Stage::Fragment, &source).is_err());
+    }
+}

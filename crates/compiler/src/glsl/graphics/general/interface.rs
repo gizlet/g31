@@ -30,28 +30,26 @@ struct Item<'a> {
 
 /// The class of the values of a sampler type.
 pub(super) fn sampler(ty: &str, language: Language) -> Option<Class> {
-    let kind = match ty {
+    let (name, texels) = match ty.as_bytes().first()? {
+        b'i' => (&ty[1..], TexelClass::Sint),
+        b'u' => (&ty[1..], TexelClass::Uint),
+        _ => (ty, TexelClass::Float),
+    };
+    let floats = texels == TexelClass::Float;
+    let kind = match name {
+        _ if !floats && !language.modern() => return None,
         "sampler2D" => SamplerKind::Tex2D,
         "sampler2DArray" => SamplerKind::Tex2DArray,
         "sampler3D" => SamplerKind::Tex3D,
         "samplerCube" => SamplerKind::Cube,
-        "sampler2DShadow" => SamplerKind::Tex2DShadow,
-        "sampler2DArrayShadow" => SamplerKind::Tex2DArrayShadow,
-        "samplerCubeShadow" => SamplerKind::CubeShadow,
         "sampler2DMS" => SamplerKind::Tex2DMS,
-        // Buffers are the only textures with integers so far.
-        _ if matches!(language, Language::Es(320..)) => {
-            let texels = match ty {
-                "samplerBuffer" => TexelClass::Float,
-                "isamplerBuffer" => TexelClass::Sint,
-                "usamplerBuffer" => TexelClass::Uint,
-                _ => return None,
-            };
-            return Some(Class::Sampler(SamplerKind::Buffer, texels));
-        }
+        "sampler2DShadow" if floats => SamplerKind::Tex2DShadow,
+        "sampler2DArrayShadow" if floats => SamplerKind::Tex2DArrayShadow,
+        "samplerCubeShadow" if floats => SamplerKind::CubeShadow,
+        "samplerBuffer" if matches!(language, Language::Es(320..)) => SamplerKind::Buffer,
         _ => return None,
     };
-    Some(Class::Sampler(kind, TexelClass::Float))
+    Some(Class::Sampler(kind, texels))
 }
 
 impl<'a> Reader<'a> {
@@ -509,11 +507,9 @@ impl<'a> Reader<'a> {
 
     fn color(&mut self, q: &Qualifiers, item: Item<'a>) -> Result<()> {
         let Item { name, ty, line, .. } = item;
-        if ty.array > 0 || ty.columns > 1 || ty.struct_id.is_some() {
+        let integer = matches!(ty.class, Class::Sint | Class::Uint);
+        if ty.columns > 1 || ty.struct_id.is_some() || !(integer || ty.class == Class::Float) {
             return Err(error(line, "unsupported fragment output type"));
-        }
-        if ty.class != Class::Float {
-            return Err(error(line, "integer fragment outputs unsupported"));
         }
         let decl = Decl {
             interpolation: q.interpolation,
@@ -521,11 +517,17 @@ impl<'a> Reader<'a> {
             width: ty.width,
             line,
         };
-        self.outputs.declare(decl, q.location, q.index)?;
-        if !q.input {
-            return self.color_output(decl, None);
+        if ty.array > 0 && q.location.is_none() {
+            return Err(error(line, "an array of outputs without a location"));
         }
-        if q.location.unwrap_or(0) != 0 || q.index != 0 {
+        for k in 0..ty.array.max(1) as u32 {
+            let location = q.location.map(|first| first + k);
+            self.outputs.declare(decl, location, q.index)?;
+        }
+        if !q.input {
+            return self.color_output(decl, ty, None);
+        }
+        if integer || ty.array > 0 || q.location.unwrap_or(0) != 0 || q.index != 0 {
             return Err(error(line, "framebuffer fetch requires location 0"));
         }
         if ty.width != 4 {
@@ -536,7 +538,7 @@ impl<'a> Reader<'a> {
             let slot = GENERAL_TILE_BASE + lane as u16;
             *dst = self.p.push(Expr::Input(Type::F32, slot), line)?;
         }
-        self.color_output(decl, Some(tile))
+        self.color_output(decl, ty, Some(tile))
     }
 
     /// The words of the constant that a uniform starts with.
@@ -619,7 +621,7 @@ impl<'a> Reader<'a> {
             }
             return Ok(());
         }
-        if let Class::Sampler(kind, _) = ty.class {
+        if let Class::Sampler(kind, texels) = ty.class {
             // The program has room for `MAX_SAMPLERS` of those in use.
             if self.general_samplers.len() >= MAX_DECLARED_SAMPLERS {
                 return Err(error(line, "too many sampler uniforms"));
@@ -634,6 +636,7 @@ impl<'a> Reader<'a> {
             self.general_samplers.push(GeneralSampler {
                 name,
                 kind,
+                texels,
                 location,
                 unit: unit.map(|unit| unit as u8),
             });

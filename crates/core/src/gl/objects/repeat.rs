@@ -246,7 +246,7 @@ impl Binding {
         if few && last.go_back(&[seen[0], seen[1]]) {
             return Ok(true);
         }
-        let take = |i: usize| self.capture_unit(last.units[i], kind(i));
+        let take = |i: usize| self.capture_unit(last.units[i], &bin.program, i);
         let source = self.inputs.share_source(Source {
             program: last.source.program.clone(),
             locations: last.source.locations,

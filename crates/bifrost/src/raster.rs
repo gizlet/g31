@@ -6,6 +6,8 @@ mod forward;
 mod primitive;
 use crate::{
     Error, MAX_COLORS, double, end,
+    texel::Class,
+    texture::Format as Pixel,
     triangle::{
         FS, FS_PUSH, GEOMETRY_BYTES, MRT_TLS, SampleMode, TLS, VS, VS_PUSH, bind_vertex_inputs,
         sample_pattern,
@@ -603,31 +605,189 @@ impl BlendMode {
 /// Render-target memory conversion format for Bifrost v7 fixed-function blend descriptors.
 /// Values match `v7.xml` `Pixel Format` indices and `Blend.sRGB` (bit 10).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[repr(u8)]
 pub enum TargetFormat {
     #[default]
-    Rgba8 = 0,
-    R8 = 1,
-    Rg8 = 2,
-    Srgb8Alpha8 = 3,
-    Rg16Float = 4,
-    Rgba16Float = 5,
-    Rgb565 = 6,
+    Rgba8,
+    R8,
+    Rg8,
+    Srgb8Alpha8,
+    Rg16Float,
+    Rgba16Float,
+    Rgb565,
     /// Red in the lowest ten bits, alpha in the two highest.
-    Rgb10A2 = 7,
+    Rgb10A2,
+    Raw(RawFormat),
+}
+
+/// Formats besides half floats that a tile holds as they are in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RawFormat {
+    R8Uint,
+    R8Sint,
+    Rg8Uint,
+    Rg8Sint,
+    Rgba8Uint,
+    Rgba8Sint,
+    Rgb10A2Uint,
+    R16Uint,
+    R16Sint,
+    R16Float,
+    Rg16Uint,
+    Rg16Sint,
+    Rgba16Uint,
+    Rgba16Sint,
+    R11fG11fB10f,
+    R32Uint,
+    R32Sint,
+    R32Float,
+    Rg32Uint,
+    Rg32Sint,
+    Rg32Float,
+    Rgba32Uint,
+    Rgba32Sint,
+    Rgba32Float,
+}
+
+/// What a target holds that the blend unit can store, but neither blend nor
+/// leave as it is in some channels. That takes a shader, for which
+/// `ColorState::for_raw` makes the state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawColors {
+    /// How many channels the target has at most.
+    pub channels: u8,
+    pub class: Class,
+}
+impl RawColors {
+    /// The channels that a draw with a color mask writes. Those that the tile
+    /// does not have count as written if any other one is.
+    pub const fn written(self, mask: u8) -> u8 {
+        let own = (1 << self.channels) - 1;
+        match mask & own {
+            0 => 0,
+            _ => mask & 15 | 15 & !own,
+        }
+    }
+}
+
+impl RawFormat {
+    pub const ALL: [Self; 24] = [
+        Self::R8Uint,
+        Self::R8Sint,
+        Self::Rg8Uint,
+        Self::Rg8Sint,
+        Self::Rgba8Uint,
+        Self::Rgba8Sint,
+        Self::Rgb10A2Uint,
+        Self::R16Uint,
+        Self::R16Sint,
+        Self::R16Float,
+        Self::Rg16Uint,
+        Self::Rg16Sint,
+        Self::Rgba16Uint,
+        Self::Rgba16Sint,
+        Self::R11fG11fB10f,
+        Self::R32Uint,
+        Self::R32Sint,
+        Self::R32Float,
+        Self::Rg32Uint,
+        Self::Rg32Sint,
+        Self::Rg32Float,
+        Self::Rgba32Uint,
+        Self::Rgba32Sint,
+        Self::Rgba32Float,
+    ];
+
+    /// The number of its channels, and how a texture has them.
+    const fn layout(self) -> (u8, Pixel) {
+        use crate::texel::Format as Texel;
+        match self {
+            Self::R8Uint => (1, Pixel::Texel(Texel::R8Uint)),
+            Self::R8Sint => (1, Pixel::Texel(Texel::R8Sint)),
+            Self::Rg8Uint => (2, Pixel::Texel(Texel::Rg8Uint)),
+            Self::Rg8Sint => (2, Pixel::Texel(Texel::Rg8Sint)),
+            Self::Rgba8Uint => (4, Pixel::Texel(Texel::Rgba8Uint)),
+            Self::Rgba8Sint => (4, Pixel::Texel(Texel::Rgba8Sint)),
+            Self::Rgb10A2Uint => (4, Pixel::Rgb10A2Uint),
+            Self::R16Uint => (1, Pixel::Texel(Texel::R16Uint)),
+            Self::R16Sint => (1, Pixel::Texel(Texel::R16Sint)),
+            Self::R16Float => (1, Pixel::R16Float),
+            Self::Rg16Uint => (2, Pixel::Texel(Texel::Rg16Uint)),
+            Self::Rg16Sint => (2, Pixel::Texel(Texel::Rg16Sint)),
+            Self::Rgba16Uint => (4, Pixel::Texel(Texel::Rgba16Uint)),
+            Self::Rgba16Sint => (4, Pixel::Texel(Texel::Rgba16Sint)),
+            Self::R11fG11fB10f => (3, Pixel::R11fG11fB10f),
+            Self::R32Uint => (1, Pixel::Texel(Texel::R32Uint)),
+            Self::R32Sint => (1, Pixel::Texel(Texel::R32Sint)),
+            Self::R32Float => (1, Pixel::R32Float),
+            Self::Rg32Uint => (2, Pixel::Texel(Texel::Rg32Uint)),
+            Self::Rg32Sint => (2, Pixel::Texel(Texel::Rg32Sint)),
+            Self::Rg32Float => (2, Pixel::Rg32Float),
+            Self::Rgba32Uint => (4, Pixel::Texel(Texel::Rgba32Uint)),
+            Self::Rgba32Sint => (4, Pixel::Texel(Texel::Rgba32Sint)),
+            Self::Rgba32Float => (4, Pixel::Rgba32Float),
+        }
+    }
+    pub const fn channels(self) -> u8 {
+        self.layout().0
+    }
+    /// How a texture reads the same bytes.
+    pub const fn texture(self) -> Pixel {
+        self.layout().1
+    }
+    pub const fn class(self) -> Class {
+        match self.texture() {
+            Pixel::Texel(format) => format.class(),
+            Pixel::Rgb10A2Uint => Class::Uint,
+            _ => Class::Float,
+        }
+    }
+    pub const fn bytes(self) -> u32 {
+        self.texture().block_bytes()
+    }
+    /// The bits of each channel, for a clear.
+    pub(crate) const fn widths(self) -> [u8; 4] {
+        match self {
+            Self::Rgb10A2Uint => [10, 10, 10, 2],
+            Self::R11fG11fB10f => [11, 11, 10, 0],
+            _ => [(8 * self.bytes() / self.channels() as u32) as u8; 4],
+        }
+    }
 }
 
 impl TargetFormat {
+    /// The numbers of the formats that are no `RawFormat`.
+    const OTHERS: [Self; 8] = [
+        Self::Rgba8,
+        Self::R8,
+        Self::Rg8,
+        Self::Srgb8Alpha8,
+        Self::Rg16Float,
+        Self::Rgba16Float,
+        Self::Rgb565,
+        Self::Rgb10A2,
+    ];
     pub const fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::R8,
-            2 => Self::Rg8,
-            3 => Self::Srgb8Alpha8,
-            4 => Self::Rg16Float,
-            5 => Self::Rgba16Float,
-            6 => Self::Rgb565,
-            7 => Self::Rgb10A2,
-            _ => Self::Rgba8,
+        let others = Self::OTHERS.len();
+        let n = v as usize;
+        if n < others {
+            Self::OTHERS[n]
+        } else if n - others < RawFormat::ALL.len() {
+            Self::Raw(RawFormat::ALL[n - others])
+        } else {
+            Self::Rgba8
+        }
+    }
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Rgba8 => 0,
+            Self::R8 => 1,
+            Self::Rg8 => 2,
+            Self::Srgb8Alpha8 => 3,
+            Self::Rg16Float => 4,
+            Self::Rgba16Float => 5,
+            Self::Rgb565 => 6,
+            Self::Rgb10A2 => 7,
+            Self::Raw(format) => 8 + format as u8,
         }
     }
     pub const fn bytes_per_pixel(self) -> u32 {
@@ -636,21 +796,41 @@ impl TargetFormat {
             Self::Rg8 | Self::Rgb565 => 2,
             Self::Rgba16Float => 8,
             Self::Rgba8 | Self::Srgb8Alpha8 | Self::Rg16Float | Self::Rgb10A2 => 4,
+            Self::Raw(format) => format.bytes(),
         }
     }
-    /// The blend unit can store half floats, but it cannot blend them or leave
-    /// some channels as they are. That takes a shader, for which
-    /// `ColorState::for_half_floats` makes the state.
-    pub const fn half_floats(self) -> bool {
-        matches!(self, Self::Rg16Float | Self::Rgba16Float)
+    /// What the tile holds if the blend unit can only store it.
+    pub const fn raw(self) -> Option<RawColors> {
+        let (channels, class) = match self {
+            Self::Rg16Float => (2, Class::Float),
+            Self::Rgba16Float => (4, Class::Float),
+            Self::Raw(format) => (format.channels(), format.class()),
+            _ => return None,
+        };
+        Some(RawColors { channels, class })
     }
-    /// The channels that a draw with a color mask writes. Those that the tile
-    /// does not have count as written if any other one is.
-    pub const fn written(self, mask: u8) -> u8 {
+    /// What the registers hold that become a color.
+    pub const fn class(self) -> Class {
+        match self.raw() {
+            Some(raw) => raw.class,
+            None => Class::Float,
+        }
+    }
+    /// The format in the tile and the one in memory, for a frame.
+    pub const fn tile(self) -> (u32, u32) {
         match self {
-            Self::Rg16Float if mask & 3 == 0 => 0,
-            Self::Rg16Float => mask | 12,
-            _ => mask,
+            Self::Rgba8 | Self::Srgb8Alpha8 => (1, 19),
+            Self::R8 => (1, 16),
+            Self::Rg8 => (1, 17),
+            Self::Rgb565 => (5, 21),
+            Self::Rgb10A2 => (2, 24),
+            Self::Rg16Float | Self::Rgba16Float | Self::Raw(_) => match self.bytes_per_pixel() {
+                1 => (32, 0),
+                2 => (33, 1),
+                4 => (34, 3),
+                8 => (35, 5),
+                _ => (36, 7),
+            },
         }
     }
     const fn blend_mem_format_and_srgb(self) -> (u32, u32) {
@@ -669,13 +849,24 @@ impl TargetFormat {
             Self::Rgb10A2 => (238 << 12, 0),
             Self::Rg16Float => (207 << 12, 0),
             Self::Rgba16Float => (223 << 12, 0),
+            // Without the order of the channels, like the ones above.
+            Self::Raw(format) => (format.texture().number() << 12, 0),
         }
     }
-    /// How a blend shader reads and writes the tile, with four floats of 32 bits
-    /// in registers.
+    /// How four registers of 32 bits hold a color (`Register File Format`).
+    const fn registers(self) -> u32 {
+        let format = match self.class() {
+            Class::Float => 1,
+            Class::Sint => 2,
+            Class::Uint => 3,
+        };
+        format << 24
+    }
+    /// How a blend shader reads and writes the tile, with four numbers of 32
+    /// bits in registers.
     pub(crate) const fn tile_conversion(self) -> u32 {
         // Like the blend unit, a shader has to name all four components.
-        self.blend_mem_format_and_srgb().0 & !0xff | 1 << 24
+        self.blend_mem_format_and_srgb().0 & !0xff | self.registers()
     }
 }
 
@@ -702,11 +893,12 @@ const _: () =
     assert!(BLENDS + 16 * MAX_COLORS == 704 && MRT_TLS.is_multiple_of(64) && MRT_TLS + 32 <= 960);
 
 impl ColorState {
-    /// The state for a target with half floats, whose values have no limits.
-    /// Everything but a draw that replaces all channels takes a shader.
-    pub fn for_half_floats(format: TargetFormat, blend: Option<Arithmetic>, mask: u8) -> Self {
+    /// The state for a raw target, whose values have no limits. Everything but a
+    /// draw that replaces all channels takes a shader. Integers never blend.
+    pub fn for_raw(target: RawColors, blend: Option<Arithmetic>, mask: u8) -> Self {
+        let blend = blend.filter(|_| target.class == Class::Float);
         let mut a = blend.unwrap_or(Arithmetic::REPLACE);
-        if format == TargetFormat::Rg16Float {
+        if target.channels < 4 {
             a.alpha = Channel::REPLACE;
             // The alpha of the target is one. The factor of
             // `GL_SRC_ALPHA_SATURATE` is not always zero then, because the
@@ -725,7 +917,7 @@ impl ColorState {
         } else {
             Default::default()
         };
-        let mask = format.written(mask);
+        let mask = target.written(mask);
         let blend = if a == Arithmetic::REPLACE && matches!(mask, 0 | 15) {
             BlendMode::Replace
         } else {
@@ -742,6 +934,10 @@ impl ColorState {
     }
     pub fn descriptor(self, target: u8, alpha_to_one: bool) -> Result<[u32; 4], Error> {
         self.linked(target, alpha_to_one, 0, None)
+    }
+    /// The descriptor for the first target.
+    pub fn target_descriptor(self, format: TargetFormat) -> Result<[u32; 4], Error> {
+        self.linked_target_format(0, false, 0, None, format)
     }
     /// The descriptor of an ordinary opaque draw to target 0, for a shader that
     /// returns its color in half floats.
@@ -798,7 +994,7 @@ impl ColorState {
                 return Err(Error::InvalidTarget);
             }
             if let BlendMode::Arithmetic(eq) = self.blend {
-                eq.validate(fmt.half_floats())?
+                eq.validate(fmt.raw().is_some())?
             }
             // Shader mode shares the low bits of the return address (zero).
             // The shader performs both channel masking and quantization.
@@ -811,7 +1007,7 @@ impl ColorState {
         }
         // The tile color is always logical RGBA. Plane order is applied
         // only by the corresponding JS0 writeback descriptor.
-        let mask = fmt.written(self.mask);
+        let mask = fmt.raw().map_or(self.mask, |raw| raw.written(self.mask));
         let load = self.blend != BlendMode::Replace || mask != 15;
         let (mut mem_fmt, srgb_bit) = fmt.blend_mem_format_and_srgb();
         if load && mem_fmt & 0xff == RGB1 {
@@ -829,7 +1025,7 @@ impl ColorState {
                 | u32::from(load),
             self.blend.equation(mask),
             (u32::from(target) << 16) | (3 << 3) | if load { 2 } else { 1 },
-            mem_fmt | (1 << 24),
+            mem_fmt | fmt.registers(),
         ])
     }
 }

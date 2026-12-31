@@ -8,7 +8,8 @@ use g31_compiler::graphics::{self, Program};
 use g31_linux::ClearColor;
 use g31_linux::{
     BatchDraw, BlendMode, ColorAttachment, ColorLoad, Fence, Filter, MrtColor, MrtOp, RasterDraw,
-    RasterState, SampledImage, Sampler, SamplerParams, Triangle,
+    RasterState, RawFormat, SampledImage, Sampler, SamplerParams, TargetFormat, TexelClass,
+    Triangle, raw_fourcc, raw_of_fourcc,
 };
 use std::{fmt::Write, io, sync::OnceLock, time::Duration};
 
@@ -54,6 +55,28 @@ enum Keep {
     /// Packed depth and stencil. Passes move them as four plain bytes.
     Depth,
 }
+/// Fill a plane with what another one of the same raw format and size has.
+pub(in crate::gl) fn copy_raw(device: &Device, from: &Plane, to: &Plane) -> Result<()> {
+    let color = MrtColor {
+        target: attachment(to),
+        offset: to.offset.into(),
+        opaque: false,
+        format: to.target_format(),
+        load: ColorLoad::FromAt(attachment(from), from.offset),
+    };
+    wait(device.render_pass_streamed_mrt(&[Some(color)], &[], None, false, 0, &[]))
+}
+/// The format that moves texels of this size without a look at them.
+fn bits_of(bytes: usize) -> Option<RawFormat> {
+    Some(match bytes {
+        1 => RawFormat::R8Uint,
+        2 => RawFormat::R16Uint,
+        4 => RawFormat::R32Uint,
+        8 => RawFormat::Rg32Uint,
+        16 => RawFormat::Rgba32Uint,
+        _ => return None,
+    })
+}
 /// The format to sample plane `from` in while drawing into plane `to`. An
 /// opaque plane keeps its RGB1/BGR1 component order, even when it shares a
 /// blit with destinations that have a real alpha channel.
@@ -64,6 +87,56 @@ fn view_format(keep: Keep, from: u32, to: u32) -> u32 {
         Keep::Colors => from,
         Keep::Bits => to,
     }
+}
+/// Draws a texture of integers to so many targets, which can have another kind of
+/// integers. Those that they do not have become the nearest ones.
+fn integer_program(count: usize, from: TexelClass, to: TexelClass) -> Result<&'static Program> {
+    static PROGRAMS: [[OnceLock<Program>; 8]; 4] = [const { [const { OnceLock::new() }; 8] }; 4];
+    let (sampler, vector) = match from {
+        TexelClass::Sint => ("isampler2D", "ivec4"),
+        TexelClass::Uint => ("usampler2D", "uvec4"),
+        TexelClass::Float => return Err(INVALID_OPERATION),
+    };
+    let (out, value) = match (from, to) {
+        (_, TexelClass::Float) => return Err(INVALID_OPERATION),
+        (TexelClass::Sint, TexelClass::Uint) => ("uvec4", "uvec4(max(texel, 0))"),
+        (TexelClass::Uint, TexelClass::Sint) => ("ivec4", "ivec4(min(texel, 0x7fffffffu))"),
+        _ => (vector, "texel"),
+    };
+    let kind = |class| usize::from(class == TexelClass::Uint);
+    let entry = PROGRAMS[2 * kind(from) + kind(to)].get(count.wrapping_sub(1));
+    let entry = entry.ok_or(INVALID_OPERATION)?;
+    if let Some(p) = entry.get() {
+        return Ok(p);
+    }
+    let vertex = "#version 300 es
+        layout(location = 0) in vec2 position;
+        layout(location = 1) in vec2 coords;
+        out vec2 uv;
+        void main() { uv = coords; gl_Position = vec4(position, 0.0, 1.0); }";
+    let mut fragment = format!(
+        "#version 300 es
+        precision highp float;
+        precision highp int;
+        in vec2 uv;
+        uniform highp {sampler} source;
+        "
+    );
+    let mut body = format!("void main() {{ {vector} texel = texture(source, uv);");
+    for index in 0..count {
+        fragment += &format!("layout(location = {index}) out highp {out} dst{index};");
+        body += &format!("dst{index} = {value};");
+    }
+    fragment += &format!("{body} }}");
+    let link = || {
+        let mut vertex = graphics::compile_general_shader(graphics::Stage::Vertex, vertex)?;
+        let mut fragment = graphics::compile_general_shader(graphics::Stage::Fragment, &fragment)?;
+        vertex.enable_fast_opt();
+        fragment.enable_fast_opt();
+        graphics::link(&vertex, &fragment)
+    };
+    let program = link().map_err(|_| INVALID_OPERATION)?;
+    Ok(entry.get_or_init(|| program))
 }
 fn program(count: usize) -> Result<&'static Program> {
     static PROGRAMS: [OnceLock<Program>; 8] = [const { OnceLock::new() }; 8];
@@ -164,6 +237,16 @@ fn layer_offset(base: u32, stride: u32, height: u32, i: u32) -> Result<u32> {
         .ok_or(INVALID_OPERATION)
 }
 
+/// The places in the source for one of the two triangles.
+fn corners(region: Region, triangle: usize) -> [[f32; 2]; 3] {
+    let uv = region.uv;
+    if triangle == 0 {
+        [uv[0], uv[1], uv[2]]
+    } else {
+        [uv[1], uv[3], uv[2]]
+    }
+}
+
 fn draw_state(
     region: Region,
     channels: u8,
@@ -171,16 +254,11 @@ fn draw_state(
     layer: usize,
     triangle: usize,
 ) -> RasterState {
-    let uv = region.uv;
     RasterState {
         viewport: Some(region.area),
         scissor: Some(region.area),
         color_mask: channels,
-        uv: Some(if triangle == 0 {
-            [uv[0], uv[1], uv[2]]
-        } else {
-            [uv[1], uv[3], uv[2]]
-        }),
+        uv: Some(corners(region, triangle)),
         sample_mask: if planes == 4 { 1 << layer } else { u16::MAX },
         ..Default::default()
     }
@@ -219,10 +297,7 @@ impl Copy {
         } else {
             Route::Draw
         };
-        if route == Route::Draw {
-            program(targets.len())?;
-        }
-        Ok(Self {
+        let copy = Self {
             src,
             targets,
             keep: if depth { Keep::Depth } else { Keep::Values },
@@ -233,7 +308,40 @@ impl Copy {
             swizzle: SamplerParams::default().swizzle,
             initialize: None,
             textures: Vec::new(),
-        })
+        };
+        if route == Route::Draw {
+            copy.program()?;
+        }
+        Ok(copy)
+    }
+
+    /// The format to sample the source in.
+    fn view(&self) -> u32 {
+        let dst = &self.targets[0];
+        let bits = self.bits().map(raw_fourcc);
+        bits.unwrap_or_else(|| view_format(self.keep, self.src.format, dst.format))
+    }
+
+    /// The format that both images have for a copy of bits. A compressed one has
+    /// no other than its own.
+    fn bits(&self) -> Option<RawFormat> {
+        let dst = &self.targets[0];
+        let free = self.keep == Keep::Bits && !dst.buffer.is_afbc();
+        free.then(|| bits_of(dst.bpp())).flatten()
+    }
+
+    fn target_format(&self, target: &Plane) -> TargetFormat {
+        let bits = self.bits().map(TargetFormat::Raw);
+        bits.unwrap_or_else(|| target.target_format())
+    }
+
+    fn program(&self) -> Result<&'static Program> {
+        let from = raw_of_fourcc(self.view()).map_or(TexelClass::Float, RawFormat::class);
+        let to = self.target_format(&self.targets[0]).class();
+        match (from, to) {
+            (TexelClass::Float, TexelClass::Float) => program(self.targets.len()),
+            _ => integer_program(self.targets.len(), from, to),
+        }
     }
 
     /// A newly allocated texture has no previous pixels to load. Missing
@@ -246,7 +354,7 @@ impl Copy {
     /// Write other channels of the source, or constants.
     pub(super) fn swizzled(mut self, swizzle: [u8; 4]) -> Result<Self> {
         if swizzle != self.swizzle {
-            program(self.targets.len())?;
+            self.program()?;
             self.swizzle = swizzle;
             self.route = Route::Draw;
         }
@@ -270,9 +378,9 @@ impl Copy {
         {
             return Err(INVALID_OPERATION);
         }
-        program(1)?;
         self.keep = Keep::Bits;
         self.route = Route::Draw;
+        self.program()?;
         Ok(self)
     }
 
@@ -305,20 +413,24 @@ impl Copy {
             let a = attachment(&src);
             let b = attachment(&temp);
             let offset = u64::from(src.offset);
-            wait(if reduce {
-                device.resolve_msaa4(a, offset, b, 0, &[])
-            } else if src.samples == 4 {
-                device.copy_msaa4(a, offset, b, 0, &[])
+            if raw_of_fourcc(src.format).is_some() {
+                copy_raw(device, &src, &temp)?;
             } else {
-                device.render_pass_at(b, 0, ColorLoad::FromAt(a, src.offset), &[], None, &[])
-            })?;
+                wait(if reduce {
+                    device.resolve_msaa4(a, offset, b, 0, &[])
+                } else if src.samples == 4 {
+                    device.copy_msaa4(a, offset, b, 0, &[])
+                } else {
+                    device.render_pass_at(b, 0, ColorLoad::FromAt(a, src.offset), &[], None, &[])
+                })?;
+            }
             src = temp;
         }
         if self.keep == Keep::Bits {
             // A compressed plane can be decoded only in its own format.
             src = src.linear_view()?;
         }
-        let format = view_format(self.keep, src.format, dst.format);
+        let format = self.view();
         let mut textures = Vec::new();
         if route == Route::Draw {
             let sampler = if linear { LINEAR } else { NEAREST };
@@ -377,7 +489,7 @@ impl Copy {
             }
             Route::Draw => {}
         }
-        let shader = program(self.targets.len())?;
+        let shader = self.program()?;
         let mut ops = Vec::new();
         ops.try_reserve_exact(self.textures.len() * 2)
             .map_err(|_| OUT_OF_MEMORY)?;
@@ -385,12 +497,17 @@ impl Copy {
             [[-1., -1.], [1., -1.], [-1., 1.]],
             [[1., -1.], [1., 1.], [-1., 1.]],
         ];
+        // Programs for integers have their attributes in another place.
+        let extra = [0, 1].map(|triangle| {
+            let places = corners(self.region, triangle).map(|[u, v]| [u, v, 0., 1.]);
+            [places, [[0.; 4]; 3], [[0.; 4]; 3]]
+        });
         for (i, texture) in self.textures.iter().enumerate() {
             for (index, points) in points.iter().copied().enumerate() {
                 let state = draw_state(self.region, self.channels, self.textures.len(), i, index);
                 ops.push(MrtOp::Draw {
                     draw: RasterDraw {
-                        extra: None,
+                        extra: shader.is_general().then_some(&extra[index]),
                         occlusion: None,
                         state,
                         texture: Some(texture),
@@ -426,7 +543,7 @@ impl Copy {
                 target: attachment(image),
                 offset: image.offset.into(),
                 opaque: image.opaque(),
-                format: image.target_format(),
+                format: self.target_format(image),
                 load,
             });
         }

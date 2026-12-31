@@ -26,7 +26,12 @@ fn define(target: u32, level: i32, size: [i32; 3], first: u8) {
     unsafe { layers::image(target, level, RGBA8 as i32, w, h, d, 0, RGBA, U8, src) };
 }
 fn sample(kind: SamplerKind) -> Sample {
-    current(|c| c.textures.capture_kind(0, kind).map(Some)).unwrap()
+    current(|c| {
+        c.textures
+            .capture_kind(0, kind, TexelClass::Float)
+            .map(Some)
+    })
+    .unwrap()
 }
 fn values(sample: &Sample) -> Vec<u8> {
     let images = sample.stack.as_ref().unwrap().images.iter();

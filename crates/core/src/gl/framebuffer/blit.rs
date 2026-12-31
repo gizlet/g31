@@ -7,8 +7,8 @@ mod mip;
 mod transfer;
 use super::{region::Region, *};
 use g31_abi::blit::{Request, Target};
-pub(in crate::gl) use transfer::store_cleared_depth;
 use transfer::{Copy, LOST};
+pub(in crate::gl) use transfer::{copy_raw, store_cleared_depth};
 
 const COLOR: u32 = 0x4000;
 const Z: u32 = 0x100;
@@ -213,6 +213,11 @@ fn validate(client: Client, r: Request, src: Info, dst: Info) -> Result<(bool, u
     let depth = r.mask & Z != 0 && src.depth != 0 && dst.depth != 0;
     let stencil = r.mask & S != 0 && src.stencil && dst.stencil;
     if depth && src.depth != dst.depth {
+        return Err(INVALID_OPERATION);
+    }
+    // Integers go to those of the same kind, one by one.
+    let signed = |image: Info| texture::Integers::of(image.color).map(|i| i.signed);
+    if color && (signed(src) != signed(dst) || signed(src).is_some() && r.filter != 0x2600) {
         return Err(INVALID_OPERATION);
     }
     if client == Client::Es {
@@ -919,8 +924,8 @@ pub(in crate::gl) fn record_patch(
 }
 
 /// glCopyImageSubData accepts two color formats when they are the same or
-/// belong to one view class. It moves bits, so a copy between floats and
-/// normalized values has to reinterpret its source.
+/// belong to one view class. It moves bits, so a copy between two of them has
+/// to reinterpret its source, unless both have eight bits for each channel.
 fn reinterprets(src: u32, dst: u32) -> Result<bool> {
     // A view class holds the formats of one texel size. The packed 16-bit
     // formats and the compressed ones belong to none of these.
@@ -928,13 +933,17 @@ fn reinterprets(src: u32, dst: u32) -> Result<bool> {
         R8 => Some(1),
         RG8 => Some(2),
         RGB8 | texture::SRGB8 | texture::RGB8_SNORM => Some(3),
-        RGBA8 | SRGB8_ALPHA8 | texture::R32I | texture::R32UI => Some(4),
-        _ => texture::native_bpp(format),
+        RGBA8 | SRGB8_ALPHA8 => Some(4),
+        _ => match texture::Integers::of(format) {
+            Some(integers) => Some(integers.client_bytes()),
+            None => texture::native_bpp(format),
+        },
     };
     if src != dst && (class(src).is_none() || class(src) != class(dst)) {
         return Err(INVALID_OPERATION);
     }
-    Ok((src == texture::RG16F) != (dst == texture::RG16F))
+    let bytes = |format| matches!(format, RGB8 | texture::SRGB8 | RGBA8 | SRGB8_ALPHA8);
+    Ok(src != dst && !(bytes(src) && bytes(dst)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1142,11 +1151,16 @@ mod tests {
         for (a, b, expected) in [
             (RGBA8, RGBA8, Ok(false)),
             (RGBA8, SRGB8_ALPHA8, Ok(false)),
-            (RGBA8, texture::R32UI, Ok(false)),
-            (RGBA8, texture::RGB10_A2, Ok(false)),
+            (RGBA8, texture::R32UI, Ok(true)),
+            (RGBA8, texture::RGB10_A2, Ok(true)),
             (RGBA8, texture::RG16F, Ok(true)),
             (texture::RG16F, texture::RG16F, Ok(false)),
+            (texture::R32UI, texture::R32UI, Ok(false)),
+            (texture::R32UI, texture::R32I, Ok(true)),
+            (texture::RGBA16F, 0x823c, Ok(true)), // RG32UI
             (RGB8, texture::SRGB8, Ok(false)),
+            (RGB8, 0x8d7d, Ok(true)), // RGB8UI
+            (RGBA8, 0x8d7d, Err(INVALID_OPERATION)),
             (RGB565, RGB565, Ok(false)),
             (RGB8, RGBA8, Err(INVALID_OPERATION)),
             (RGB565, RG8, Err(INVALID_OPERATION)),

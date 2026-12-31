@@ -2,8 +2,6 @@ use g31_bifrost::{
     COMPUTE_BYTES, Error, JobHeader, JobType,
     blit::{Blit, Source::*},
 };
-#[path = "blit/clamp.rs"]
-mod clamp;
 #[path = "blit/decode.rs"]
 mod decode;
 
@@ -95,6 +93,12 @@ fn exact_coverage_reference_including_short_tails_and_guards() {
                 let (lanes, width) = dispatch(&job);
                 assert_eq!(width, if (start | at | n) % 4 == 0 { 4 } else { 1 });
                 for lane in 0..lanes {
+                    if width == 4 {
+                        const WORD: u32 = 0x7fc1_2345;
+                        let found = decode::invoke(&job, &transfer.code(), lane as u32, WORD);
+                        let [from, to] = [328, 320].map(|at| ptr(&job, at) + 4 * lane as u64);
+                        assert_eq!(found, (from, to, WORD));
+                    }
                     let src = (ptr(&job, 328) - SRC) as usize + lane * width;
                     let dst = (ptr(&job, 320) - DST) as usize + lane * width;
                     for hit in &mut visits[dst..dst + width] {

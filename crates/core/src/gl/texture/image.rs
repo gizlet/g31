@@ -220,8 +220,8 @@ impl BoundLevel {
             }
             // Immutable textures use BY_SIZE. Check completeness against
             // the storage format, even through a normalized image view.
-            if word_type(image.internal).is_some() {
-                if !texture.params.sampling.integer_complete() {
+            if matches!(image.internal, R32I | R32UI) {
+                if !texture.params.sampling.fits(image.internal) {
                     return Ok(None);
                 }
             } else if image.internal != RGBA8 {
@@ -345,18 +345,14 @@ impl StorePlan {
         }
         let plane = match self.take_retired(device, full) {
             Some(plane) => plane,
-            None => Plane::texture_linear(device, self.size(), &self.budget)?,
+            None => plane_like(device, &self.previous, &self.budget)?,
         };
         if self.word {
             // Every invocation can touch only one shared word. Even
             // full-sized grids must preserve the counter and its neighbors.
             seed_word(device, &self.previous, &plane)?;
         } else if !full {
-            if word_type(self.previous.internal).is_some() {
-                seed_word(device, &self.previous, &plane)?;
-            } else {
-                copy::seed(device, &self.previous, &plane)?;
-            }
+            copy::seed(device, &self.previous, &plane)?;
         }
         self.prepared
             .set(PreparedStore {
@@ -375,7 +371,7 @@ impl StorePlan {
             || plane.size != self.size()
             || plane.offset != 0
             || plane.samples != 0
-            || plane.format.to_le_bytes() != *b"AB24"
+            || plane.format != framebuffer::fourcc_for_gl(self.previous.internal)
             || plane.buffer.image_failed()
         {
             return Err(INVALID_OPERATION);
@@ -480,6 +476,11 @@ impl WordPlan {
             Self::Modify(plan) => plan.same_target(other),
         }
     }
+}
+
+/// Room for the texels of a level, in the order that shaders count on.
+fn plane_like(device: &Device, level: &Level, budget: &Arc<AtomicUsize>) -> Result<Plane> {
+    Plane::texture_for_format(device, level.size, level.internal, budget, false)
 }
 
 pub(in crate::gl) fn view(plane: &Plane) -> g31_linux::ImageStoreSource<'_> {

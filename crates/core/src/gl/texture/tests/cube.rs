@@ -52,7 +52,12 @@ fn texels(target: u32, level: usize) -> Vec<u8> {
     p.bytes.clone()
 }
 fn capture() -> Sample {
-    current(|c| c.textures.capture_kind(0, SamplerKind::Cube).map(Some)).unwrap()
+    current(|c| {
+        c.textures
+            .capture_kind(0, SamplerKind::Cube, TexelClass::Float)
+            .map(Some)
+    })
+    .unwrap()
 }
 
 #[test]

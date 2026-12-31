@@ -1,5 +1,6 @@
 //! Pixel pack state is specific to the current GL context.
 use super::objects::{Binding, Client, INVALID_OPERATION, INVALID_VALUE, Result};
+use super::texture::Integers;
 pub(super) use g31_abi::pixel::Pack;
 use g31_abi::pixel::{Request, Source};
 
@@ -45,27 +46,30 @@ pub(super) fn wants_words(internal: u32, request: Request) -> bool {
     internal == super::texture::RGB10_A2 && (request.format, request.ty) == TEN_BITS
 }
 
-/// Copy words of 32 bits as they are.
+/// Read texels that are no colors of eight bits: integers, or words that the
+/// program asks for as they are.
 ///
 /// # Safety
 /// The same as for `read`.
-pub(super) unsafe fn read_words(
+pub(super) unsafe fn read_raw(
     c: &Binding,
     request: Request,
     src: Source,
+    internal: u32,
     fetch: impl FnMut(u64, &mut [u8]) -> Result<()>,
 ) -> Result<()> {
-    if c.legacy.in_begin() {
+    let Request { format, ty, .. } = request;
+    let integers = Integers::of(internal);
+    if c.legacy.in_begin() || integers.is_some_and(|i| !i.read_as(format, ty)) {
         return Err(INVALID_OPERATION);
     }
-    // To the common code they are integers, GL_RED_INTEGER and GL_UNSIGNED_INT.
-    let request = Request {
-        format: 0x8d94,
-        ty: 0x1405,
-        ..request
+    let texel = integers.map_or(4, |i| i.texture.block_bytes() as usize);
+    let convert = |row: &[u8], out: &mut [u8]| match integers {
+        Some(integers) => integers.unpack(row, format, ty, out),
+        None => out.copy_from_slice(row),
     };
     super::vertex::with_pack(c, |dst| unsafe {
-        g31_abi::pixel::read_word_locked(c.pack, request, src, dst, fetch)
+        g31_abi::pixel::read_raw_locked(c.pack, request, src, texel, dst, fetch, convert)
     })
 }
 

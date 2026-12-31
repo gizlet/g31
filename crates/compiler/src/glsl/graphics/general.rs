@@ -137,6 +137,7 @@ pub(super) struct GeneralUniform<'a> {
 pub(super) struct GeneralSampler<'a> {
     pub name: Cow<'a, str>,
     pub kind: SamplerKind,
+    pub texels: TexelClass,
     pub location: Option<u16>,
     /// The texture unit that it starts with.
     pub unit: Option<u8>,
@@ -918,6 +919,8 @@ impl<'a> Reader<'a> {
         }
 
         let first_attr = self.general_attrs.first().map(|a| a.decl);
+        // Half floats have no room for the bits of an integer.
+        let integers = self.outputs.values().any(|color| color.class.is_integer());
 
         Ok(Shader {
             stage: self.stage,
@@ -941,7 +944,7 @@ impl<'a> Reader<'a> {
             fast_opt: true,
             uniform_guard_specs: Vec::new(),
             vs_const_specs: Vec::new(),
-            disable_fp16_blend: false,
+            disable_fp16_blend: integers,
             fixed_function_mrt: false,
             fragment_alu: FragmentAlu::default(),
             sample_alu: SampleAlu::default(),

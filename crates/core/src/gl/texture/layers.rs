@@ -281,9 +281,6 @@ impl Texture {
         let Some(base) = lock(&images[0]).at(first).cloned() else {
             return Ok(None);
         };
-        if word_type(base.internal).is_some() {
-            return Err(INVALID_OPERATION);
-        }
         let size = base.size;
         let layers = match target {
             _ if size.contains(&0) => return Ok(None),
@@ -357,6 +354,9 @@ impl Texture {
                 stack
             }
         };
+        if !sampling.fits(stack.images[0].internal) {
+            return Ok(None);
+        }
         let mut params = sampling.params()?;
         params.swizzle = self.params.swizzle;
         params.border = stack.images[0].border(params.border);
@@ -401,7 +401,12 @@ impl Units {
         (known.is_none() || known != changes) && images.into_iter().any(|i| lock(i).reads_back())
     }
 
-    pub(super) fn capture_stack(&self, unit: i32, kind: SamplerKind) -> Result<Sample> {
+    pub(super) fn capture_stack(
+        &self,
+        unit: i32,
+        kind: SamplerKind,
+        texels: TexelClass,
+    ) -> Result<Sample> {
         let (slot, target) = self.stacked(unit, kind).ok_or(INVALID_OPERATION)?;
         let state = self.samplers[unit as usize].as_ref();
         let state = state.map(|s| *lock(&s.state));
@@ -414,7 +419,7 @@ impl Units {
         }
         let Some(sample) = texture.stack(target, sampling)? else {
             drop(texture);
-            return self.missing(kind, compare);
+            return self.missing(kind, texels, compare);
         };
         if compare.is_none() {
             return Ok(sample);
@@ -435,11 +440,15 @@ impl Units {
     pub(super) fn missing(
         &self,
         kind: SamplerKind,
+        texels: TexelClass,
         compare: Option<g31_linux::Compare>,
     ) -> Result<Sample> {
-        let (known, internal, alpha) = match compare {
-            None => (&self.black, RGBA8, 255),
-            Some(_) => (&self.nearest, DEPTH24, 0),
+        let [floats, signed, unsigned] = &self.black;
+        let (known, internal, alpha) = match (compare, texels) {
+            (Some(_), _) => (&self.nearest, DEPTH24, 0),
+            (None, TexelClass::Float) => (floats, RGBA8, 255),
+            (None, TexelClass::Sint) => (signed, 0x8d8e, 1),
+            (None, TexelClass::Uint) => (unsigned, 0x8d7c, 1),
         };
         if known.get().is_none() {
             let mut data = Pixels::new(&Arc::default(), [1, 1])?;
@@ -629,6 +638,11 @@ pub(super) unsafe extern "C" fn sub(
         }
         let size = extent(w, h)?;
         let at = [x as u32, y as u32];
+        if integers::are_in(format) != Integers::of(internal).is_some()
+            || upload::misplaced(c, ty, src)
+        {
+            return Err(INVALID_OPERATION);
+        }
         let unpack = c.textures.unpack;
         let depths = matches!(format, DEPTH_COMPONENT | DEPTH_STENCIL);
         let rows = if depths {
@@ -850,7 +864,7 @@ fn halve_volume(
         slices.push(level.ok_or(INVALID_OPERATION)?);
     }
     let base = slices[0].clone();
-    if base.block().is_some() || word_type(base.internal).is_some() || !converts(base.internal) {
+    if base.block().is_some() || !converts(base.internal) {
         return Err(INVALID_OPERATION);
     }
     let immutable = lock(slot).immutable;

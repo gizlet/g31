@@ -5,7 +5,6 @@ use g31_abi::copy::Request;
 
 #[cfg(test)]
 mod tests;
-mod word;
 
 pub(in crate::gl) struct Read {
     image: Arc<Level>,
@@ -14,11 +13,9 @@ pub(in crate::gl) struct Read {
 impl Read {
     pub fn texture(slot: &Slot, level: i32, size: [u32; 2]) -> Result<Self> {
         let image = lock(slot).at(level as usize).cloned().ok_or(0x506u32)?;
-        if !image.color_attachment() || image.size != size {
+        if !image.renderable() || image.size != size {
             return Err(0x506);
         }
-        // The source category is checked together with the destination.
-        // A complete integer attachment can feed a matching integer view.
         Ok(Self {
             image,
             top_down: false,
@@ -104,10 +101,12 @@ impl Plan {
         }
         let (size, internal) = if req.sub {
             let old = previous.as_ref().ok_or(INVALID_OPERATION)?;
-            // Depth and the formats kept as uploaded cannot store its colors.
+            // Depth and other formats kept as uploaded cannot store its colors.
             if old.block().is_some()
                 || is_depth_format(old.internal)
-                || is_extended_format(old.internal) && old.internal != RGB10_A2
+                || is_extended_format(old.internal)
+                    && old.internal != RGB10_A2
+                    && Integers::of(old.internal).is_none()
             {
                 return Err(INVALID_OPERATION);
             }
@@ -122,16 +121,9 @@ impl Plan {
             match req.internal {
                 RED | RG | RGB | RGBA | R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8
                 | RGB10_A2 => (),
-                R32I | R32UI | ALPHA | LUMINANCE | LUMINANCE_ALPHA if c.client == Client::Es => (),
-                R32I
-                | R32UI
-                | 0x8c3d
-                | 0x1902
-                | 0x84f9
-                | 0x81a5..=0x81a7
-                | 0x88f0
-                | 0x8cac
-                | 0x8cad => {
+                ALPHA | LUMINANCE | LUMINANCE_ALPHA if c.client == Client::Es => (),
+                internal if Integers::of(internal).is_some() => (),
+                0x8c3d | 0x1902 | 0x84f9 | 0x81a5..=0x81a7 | 0x88f0 | 0x8cac | 0x8cad => {
                     return Err(INVALID_OPERATION);
                 }
                 _ => return Err(INVALID_ENUM),
@@ -143,15 +135,16 @@ impl Plan {
             }
             (extent, req.internal)
         };
-        // Redefinition needs matching integer formats. Subimages retain
-        // the destination format and clamp to its representable range.
-        let ty = word_type(internal);
-        let src_ty = word_type(read.image.internal);
-        if ty.is_some() != src_ty.is_some()
-            || (!req.sub && ty != src_ty)
-            || ty.is_some() && c.client != Client::Es
-            || c.client == Client::Es && components(internal) > read.image.channels()
-        {
+        // A new level needs integers of the same kind and size as those of the
+        // framebuffer. A part of a level takes the nearest ones that it has.
+        let suits = match (Integers::of(internal), Integers::of(read.image.internal)) {
+            (Some(new), Some(old)) => {
+                let known = ..usize::from(new.channels);
+                req.sub || new.signed == old.signed && new.bits()[known] == old.bits()[known]
+            }
+            (new, old) => new.is_none() && old.is_none(),
+        };
+        if !suits || c.client == Client::Es && components(internal) > read.image.channels() {
             return Err(INVALID_OPERATION);
         }
         let budget = lock(&c.objects).textures.budget.clone();
@@ -189,17 +182,6 @@ impl Plan {
             };
             out.bytes.copy_from_slice(&store.bytes);
         }
-        if word_type(self.internal).is_some() {
-            word::rows(
-                src,
-                self.read.image.size[0],
-                &mut out,
-                self.size[0],
-                area,
-                self.conversion(),
-            );
-            return Ok(out);
-        }
         let legacy = legacy_color(self.internal);
         // The old formats have a value for each of the four bytes.
         let count = if legacy {
@@ -211,6 +193,7 @@ impl Plan {
         let formats = [self.read.image.internal, self.internal];
         let [src_bpp, dst_bpp] = formats.map(|format| native_bpp(format).unwrap_or(4));
         let raw = formats.map(|format| native_bpp(format).map(|_| format));
+        let integers = formats.map(Integers::of);
         for i in 0..area.size[1] {
             let source =
                 ((area.src[1] + i) * self.read.image.size[0] + area.src[0]) as usize * src_bpp;
@@ -218,7 +201,10 @@ impl Plan {
             let from = &src.bytes[source..source + width * src_bpp];
             let to = &mut out.bytes[target..target + width * dst_bpp];
             if raw[0] != raw[1] {
-                convert(from, self.read.image.internal, to, self.internal);
+                match integers {
+                    [Some(old), Some(new)] => new.convert(from, old, to),
+                    _ => convert(from, self.read.image.internal, to, self.internal),
+                }
             } else if count == 4 || raw[0].is_some() {
                 to.copy_from_slice(from);
             } else {
@@ -295,7 +281,6 @@ impl Plan {
         let source = match self.area {
             None if self.req.sub => return Ok(()),
             None => Source::Owned(blank(&self.budget, self.size, self.internal)?),
-            Some(area) if word_type(self.internal).is_some() => self.words(device, area)?,
             Some(area) => {
                 if let Source::Owned(pixels) = &self.read.image.source
                     && (!self.req.sub
@@ -304,6 +289,15 @@ impl Plan {
                             .as_ref()
                             .is_some_and(|p| matches!(p.source, Source::Owned(_))))
                 {
+                    Source::Owned(self.host(pixels, area)?)
+                } else if Integers::of(self.internal).is_some()
+                    && raw_target(self.internal).is_none()
+                {
+                    // No pass can draw into this level, so it is in host memory.
+                    let read = in_host_memory(&self.read.image, &self.budget)?;
+                    let Source::Owned(pixels) = &read.source else {
+                        return Err(INVALID_OPERATION);
+                    };
                     Source::Owned(self.host(pixels, area)?)
                 } else {
                     let device = device.ok_or(INVALID_OPERATION)?;
@@ -413,6 +407,9 @@ pub(super) fn seed(device: &Device, old: &Level, dst: &Plane) -> Result<()> {
         }
         Source::Owned(pixels) => {
             dst.write_linear_rect([0, 0], old.size, &texels::pack(dst.format, &pixels.bytes))
+        }
+        Source::Rendered(existing) if raw_target(old.internal).is_some() => {
+            super::super::framebuffer::copy_raw(device, &existing.local(device)?, dst)
         }
         Source::Rendered(existing) => {
             let src = existing.local(device)?;

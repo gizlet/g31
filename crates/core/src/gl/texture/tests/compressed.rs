@@ -552,8 +552,8 @@ fn etc1_s3tc_and_packed_16bit_uploads_and_mip_mru_invalidation() {
         expect(0);
         gen_mip(TARGET);
         expect(0);
-        let a = current(|c| c.textures.capture_tex2d_or_sync(0, true)).unwrap();
-        let b = current(|c| c.textures.capture_tex2d_or_sync(0, true)).unwrap();
+        let a = current(|c| c.textures.capture_tex2d_or_sync(0, TexelClass::Float, true)).unwrap();
+        let b = current(|c| c.textures.capture_tex2d_or_sync(0, TexelClass::Float, true)).unwrap();
         assert!(a.same_single_key(&b));
         assert!(Arc::ptr_eq(&a.0, &b.0));
         // Updating level 0 and regenerating mipmaps must invalidate sample_mru.
@@ -574,7 +574,8 @@ fn etc1_s3tc_and_packed_16bit_uploads_and_mip_mru_invalidation() {
         }
         gen_mip(TARGET);
         expect(0);
-        let c_snap = current(|c| c.textures.capture_tex2d_or_sync(0, true)).unwrap();
+        let c_snap =
+            current(|c| c.textures.capture_tex2d_or_sync(0, TexelClass::Float, true)).unwrap();
         assert!(!Arc::ptr_eq(&a.0, &c_snap.0));
     }
 }

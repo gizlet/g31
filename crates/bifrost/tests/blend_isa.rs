@@ -6,7 +6,7 @@ use g31_bifrost::{
     Error,
     blend::{Arithmetic, Channel, Equation, Factor, LogicOp},
     isa::blend::{TileOp, compile},
-    raster::{BlendMode, ColorState, TargetFormat},
+    raster::{BlendMode, ColorState, RawFormat, TargetFormat},
 };
 
 /// v7.xml has the numbers of the formats. Bits 12 to 19 of a conversion take
@@ -341,7 +341,8 @@ fn blending_into_half_floats_has_no_limits() {
 #[test]
 fn only_a_whole_color_replaces_half_floats_without_a_shader() {
     use TargetFormat::{Rg16Float, Rgba16Float};
-    let state = ColorState::for_half_floats;
+    let state =
+        |format: TargetFormat, blend, mask| ColorState::for_raw(format.raw().unwrap(), blend, mask);
     let whole = ColorState::default();
     assert_eq!(state(Rgba16Float, None, 15), whole);
     // These two channels are all that the target has.
@@ -383,6 +384,74 @@ fn only_a_whole_color_replaces_half_floats_without_a_shader() {
     let pair = state(Rg16Float, Some(a), 15);
     let got = data.run(&compile(0, pair, Rg16Float, false, false).unwrap());
     assert_eq!(got[..2], [9., 18.]);
+}
+
+#[test]
+fn a_shader_leaves_out_channels_of_integers() {
+    let format = TargetFormat::Raw(RawFormat::Rgba16Sint);
+    let raw = format.raw().unwrap();
+    // Integers never blend.
+    let a = Arithmetic {
+        rgb: Channel {
+            src: Factor::SrcAlpha,
+            dst: Factor::One,
+            ..Channel::REPLACE
+        },
+        ..Arithmetic::REPLACE
+    };
+    assert_eq!(ColorState::for_raw(raw, Some(a), 15), ColorState::default());
+    let words = |v: [i32; 4]| v.map(|v| f32::from_bits(v as u32));
+    let data = Inputs {
+        src: words([-3, 4, -5, i32::MIN]),
+        tile: Some(words([100, -200, 300, 1])),
+        conversion: 220 << 12 | 2 << 24,
+        sample: None,
+        ..DATA
+    };
+    for mask in 1..15 {
+        let state = ColorState::for_raw(raw, Some(a), mask);
+        let got = data.run(&compile(0, state, format, false, false).unwrap());
+        let want: [u32; 4] = std::array::from_fn(|i| {
+            let from = if mask >> i & 1 != 0 {
+                data.src
+            } else {
+                data.tile.unwrap()
+            };
+            from[i].to_bits()
+        });
+        assert_eq!(got.map(f32::to_bits), want, "{mask}");
+    }
+}
+
+#[test]
+fn raw_formats_keep_their_number() {
+    use g31_bifrost::texel::Class;
+    let formats = (0..=u8::MAX).map(TargetFormat::from_u8);
+    let known: Vec<_> = formats.take(8 + RawFormat::ALL.len()).collect();
+    for (number, format) in known.iter().enumerate() {
+        assert_eq!(usize::from(format.to_u8()), number, "{format:?}");
+    }
+    assert_eq!(TargetFormat::from_u8(255), TargetFormat::Rgba8);
+    for format in RawFormat::ALL {
+        let raw = TargetFormat::Raw(format);
+        let (tile, memory) = raw.tile();
+        let expected = match raw.bytes_per_pixel() {
+            1 => (32, 0),
+            2 => (33, 1),
+            4 => (34, 3),
+            8 => (35, 5),
+            16 => (36, 7),
+            other => panic!("{other} bytes"),
+        };
+        assert_eq!((tile, memory), expected, "{format:?}");
+        let words = ColorState::default().target_descriptor(raw).unwrap();
+        let registers = match format.class() {
+            Class::Float => 1,
+            Class::Sint => 2,
+            Class::Uint => 3,
+        };
+        assert_eq!(words[3] >> 24, registers, "{format:?}");
+    }
 }
 
 #[test]
