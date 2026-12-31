@@ -1483,7 +1483,7 @@ struct DirectMesh {
 /// Other vertices in the buffers of a mesh that the GPU reads in place.
 #[derive(Debug)]
 struct ShiftedMesh {
-    /// A direct mesh with indices and without instances.
+    /// A direct mesh without instances.
     of: Arc<GeneralMesh>,
     /// Vertices from the first one there to the first one here.
     by: i32,
@@ -2049,9 +2049,9 @@ impl GeneralMesh {
         Ok(self)
     }
 
-    /// A part of the buffers of `of`, a direct mesh with indices: `indices` of
-    /// them at `index_off`, and `vertices` from the one that is `by` behind the
-    /// first of that mesh. This one has the number `first` in the indices.
+    /// A part of the buffers of `of`, a direct mesh: `vertices` from the one that
+    /// is `by` behind the first of that mesh. If it has indices, `indices` of them
+    /// at `index_off`, in which the first vertex has the number `first`.
     pub fn shifted(
         of: &Arc<Self>,
         by: i32,
@@ -2063,7 +2063,8 @@ impl GeneralMesh {
         let MeshStorage::Direct(dm) = &of.storage else {
             return None;
         };
-        if of.instances != 1 || of.indices_len == 0 || dm.first_head.is_some() {
+        let same = (of.indices_len == 0) == (indices == 0);
+        if of.instances != 1 || !same || dm.first_head.is_some() {
             return None;
         }
         let kind = dm.layout.index_type;
@@ -2078,11 +2079,16 @@ impl GeneralMesh {
             0,
         )
         .ok()?;
-        let width = kind.byte_width() as u64;
-        let end = index_off.checked_add(indices as u64 * width)?;
-        let fits = indices != 0 && index_off.is_multiple_of(width);
-        if !fits || end > dm.bos[0].as_ref()?.size() {
-            return None;
+        if indices == 0 {
+            if index_off != 0 || first != 0 {
+                return None;
+            }
+        } else {
+            let width = kind.byte_width() as u64;
+            let end = index_off.checked_add(indices as u64 * width)?;
+            if !index_off.is_multiple_of(width) || end > dm.bos[0].as_ref()?.size() {
+                return None;
+            }
         }
         let inputs = dm.layout.direct.as_ref()?;
         for i in 0..usize::from(inputs.count) {
@@ -2217,6 +2223,16 @@ impl GeneralMesh {
 
     pub fn is_direct(&self) -> bool {
         !matches!(self.storage, MeshStorage::Staged(_))
+    }
+
+    /// The number that the first vertex has in the indices.
+    pub fn first_index(&self) -> u32 {
+        let bias = match &self.storage {
+            MeshStorage::Direct(dm) => dm.layout.index_bias(),
+            MeshStorage::Shifted(shifted) => shifted.index_bias,
+            MeshStorage::Staged(_) => 0,
+        };
+        bias.unsigned_abs()
     }
 
     pub(in crate::triangle::batch) fn extra_gpu_bos(&self) -> &[Option<Buffer>] {

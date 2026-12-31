@@ -9,11 +9,11 @@ use g31_compiler::graphics::{
 use g31_linux::{
     Arithmetic, BatchDraw, BatchPool, BlendMode, Buffer, Channel, ColorAttachment, ColorLoad,
     Compare, DepthBias, DepthFormat, DepthStencil, DepthTest, Device, DrawState, DrawTarget,
-    DrawTargets, Equation, Factor, Fence, Filter, GeneralMesh, ImageWrite, Layers, ListDraw,
-    ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MemoryKind, MrtColor, MrtOp,
-    Occlusion, PassOp, PreparedLists, Primitive, RasterDraw, RasterState, RectClear, RenderOp,
-    SampledImage, Sampler, SamplerParams, Status, StencilOp, StencilTest, StorageLayout, Texels,
-    TextureCharge, TextureFormat, Triangle, TriangleArrays, Wrap, afbc_tiled_layout,
+    DrawTargets, Equation, Factor, Fence, Filter, GeneralMesh, ImageWrite, IndexType, Layers,
+    ListDraw, ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MemoryKind, MrtColor,
+    MrtOp, Occlusion, PassOp, PreparedLists, Primitive, RasterDraw, RasterState, RectClear,
+    RenderOp, SampledImage, Sampler, SamplerParams, Status, StencilOp, StencilTest, StorageLayout,
+    Texels, TextureCharge, TextureFormat, Triangle, TriangleArrays, Wrap, afbc_tiled_layout,
     clear_quad_program, color_preload_program, report, utiled_texture_bytes,
 };
 use std::{
@@ -2706,18 +2706,243 @@ fn read_primitives(
 
 struct PreparedDraw<'a> {
     ordinal: u32,
+    desc: &'a abi::DrawDesc,
+    mesh: Option<Arc<GeneralMesh>>,
+    coverage: Option<keep::Coverage>,
+    shared: &'a Shared<'a>,
+}
+
+/// A draw while the states of those behind it are still collected.
+struct ListedDraw<'a> {
+    ordinal: u32,
+    desc: &'a abi::DrawDesc,
+    mesh: Option<Arc<GeneralMesh>>,
+    coverage: Option<keep::Coverage>,
+    /// The number of its state.
+    shared: usize,
+}
+
+impl<'a> ListedDraw<'a> {
+    fn with(self, states: &'a [Shared<'a>]) -> PreparedDraw<'a> {
+        PreparedDraw {
+            ordinal: self.ordinal,
+            desc: self.desc,
+            mesh: self.mesh,
+            coverage: self.coverage,
+            shared: &states[self.shared],
+        }
+    }
+}
+
+/// What a draw has in common with those behind it that only read other vertices.
+struct Shared<'a> {
     prog: &'a VkProgram,
     shader: &'a Program,
-    desc: &'a abi::DrawDesc,
     uniforms: InlineUniforms,
     texture: Option<SampledImage>,
     state: RasterState,
     blends: [BlendMode; 8],
     masks: [u8; 8],
-    mesh: Option<Arc<GeneralMesh>>,
-    coverage: Option<keep::Coverage>,
-    /// Where the samples of the draw are counted.
+    /// Where the samples are counted.
     counter: Option<&'a Occlusion>,
+    /// The mesh of the first of them, if the GPU reads its vertices in place.
+    base: Option<Base>,
+}
+
+struct Base {
+    mesh: Arc<GeneralMesh>,
+    /// The first vertex in the buffers of the application.
+    vertex: i64,
+}
+
+impl<'a> std::ops::Deref for PreparedDraw<'a> {
+    type Target = Shared<'a>;
+    fn deref(&self) -> &Shared<'a> {
+        self.shared
+    }
+}
+
+/// Whether two draws differ at most in which vertices and instances they have.
+fn same_state(a: &abi::DrawDesc, b: &abi::DrawDesc) -> bool {
+    let lists = |d: &abi::DrawDesc| (d.ubos, d.ubo_count, d.textures, d.texture_count);
+    let inputs = |d: &abi::DrawDesc| {
+        let counts = (d.vb_count, d.attr_count, d.topology, d.primitive_restart);
+        (counts, d.ib_bo, d.ib_offset, d.ib_end, d.index_width)
+    };
+    let raster = |d: &abi::DrawDesc| {
+        let place = (d.viewport, d.depth_range, d.scissor);
+        (place, d.cull_mode, d.front_face, d.blend_count)
+    };
+    let depth = |d: &abi::DrawDesc| {
+        let test = (d.depth_test, d.depth_write, d.depth_compare, d.stencil_test);
+        (test, d.depth_bias_enable, d.depth_bias)
+    };
+    // Compare only those entries that are in use.
+    let vbs = (a.vb_count as usize).min(abi::MAX_VERTEX_BINDINGS);
+    let attrs = (a.attr_count as usize).min(abi::MAX_VERTEX_ATTRS);
+    let blends = (a.blend_count as usize).min(abi::MAX_COLOR_ATTACHMENTS);
+    a.program == b.program
+        && lists(a) == lists(b)
+        && inputs(a) == inputs(b)
+        && a.vbs[..vbs] == b.vbs[..vbs]
+        && a.attrs[..attrs] == b.attrs[..attrs]
+        && raster(a) == raster(b)
+        && depth(a) == depth(b)
+        && a.stencil == b.stencil
+        && a.stencil_back == b.stencil_back
+        && a.blends[..blends] == b.blends[..blends]
+        && a.blend_constants == b.blend_constants
+}
+
+/// The smallest and the largest index.
+fn index_range(kind: IndexType, bytes: &[u8]) -> Option<(usize, usize)> {
+    let of = |(lo, hi): (u32, u32)| (lo as usize, hi as usize);
+    let ends = |(lo, hi): (u32, u32), v: u32| (lo.min(v), hi.max(v));
+    let start = (u32::MAX, 0);
+    match kind {
+        IndexType::U8 => {
+            let (mut lo, mut hi) = (u8::MAX, 0);
+            for &v in bytes {
+                (lo, hi) = (lo.min(v), hi.max(v));
+            }
+            Some((usize::from(lo), usize::from(hi)))
+        }
+        IndexType::U16 => {
+            let (mut lo, mut hi) = (u16::MAX, 0);
+            for &v in bytes.as_chunks::<2>().0 {
+                let v = u16::from_le_bytes(v);
+                (lo, hi) = (lo.min(v), hi.max(v));
+            }
+            Some((usize::from(lo), usize::from(hi)))
+        }
+        IndexType::U32 => {
+            let words = bytes.as_chunks::<4>().0.iter();
+            Some(of(words.fold(start, |r, &v| ends(r, u32::from_le_bytes(v)))))
+        }
+        IndexType::None => None,
+    }
+}
+
+/// Vertices of a direct mesh whose indices have this width.
+fn most_vertices(kind: IndexType) -> usize {
+    match kind {
+        IndexType::U8 => usize::from(u8::MAX) + 1,
+        IndexType::U16 => usize::from(u16::MAX),
+        IndexType::U32 | IndexType::None => 6 * g31_linux::MAX_MESH_PASS_TRIANGLES,
+    }
+}
+
+/// Which vertices and indices of the buffers of another draw a draw reads.
+#[derive(Debug, PartialEq, Eq)]
+struct Part {
+    /// Vertices from the first one of the other draw to the first one here.
+    by: i32,
+    vertices: usize,
+    /// The number of the first vertex in the indices, and where these start.
+    first: u32,
+    at: u64,
+    indices: usize,
+}
+
+/// `draw` has the state of a draw that starts at `vertex` and whose indices are
+/// of this `kind`, in a buffer of `size` bytes. `range` finds the ends of them.
+/// None if the draw takes a closer look.
+fn part_of(
+    draw: &abi::DrawDesc,
+    vertex: i64,
+    kind: IndexType,
+    size: u64,
+    range: impl FnOnce(u64, usize) -> io::Result<Option<(usize, usize)>>,
+) -> io::Result<Option<Part>> {
+    let corners = primitive_of(draw.topology).vertices();
+    if draw.instances != 1 {
+        return Ok(None);
+    }
+    let count = draw.count as usize;
+    let (vertices, start, first, at, indices) = if !draw.ib_bo.is_null() {
+        let width = kind.byte_width();
+        let count = count / corners * corners;
+        let at = draw.ib_offset + u64::from(draw.first) * width as u64;
+        let len = count * width;
+        if count == 0 || at + len as u64 > draw.ib_end.min(size) {
+            return Ok(None);
+        }
+        let Some((lo, hi)) = range(at, len)? else {
+            return Ok(None);
+        };
+        let first = lo.min((hi + 1).saturating_sub(corners));
+        let vertices = (hi - first + 1).max(corners);
+        if vertices > most_vertices(kind) || GeneralMesh::is_sparse(hi - lo + 1, count, 1) {
+            return Ok(None);
+        }
+        let start = i64::from(draw.vertex_offset) + first as i64;
+        (vertices, start, first as u32, at, count)
+    } else if matches!(draw.topology, 2 | 4 | 5) {
+        let indices = corners * (count + 1).saturating_sub(corners);
+        if count > ASSEMBLED_VERTICES {
+            return Ok(None);
+        }
+        (count, i64::from(draw.first), 0, 0, indices)
+    } else {
+        let vertices = count / corners * corners;
+        if vertices > most_vertices(IndexType::None) {
+            return Ok(None);
+        }
+        (vertices, i64::from(draw.first), 0, 0, 0)
+    };
+    if vertices == 0 || start < 0 {
+        return Ok(None);
+    }
+    // A vertex at the very end of its buffer can be shorter than the others.
+    let end = |vb: &abi::BoundVb| {
+        let bytes = (start + vertices as i64).checked_mul(vb.stride.into())?;
+        vb.offset.checked_add_signed(bytes)
+    };
+    let used = &draw.vbs[..(draw.vb_count as usize).min(abi::MAX_VERTEX_BINDINGS)];
+    if !used
+        .iter()
+        .all(|vb| end(vb).is_some_and(|end| end <= vb.end))
+    {
+        return Ok(None);
+    }
+    Ok(i32::try_from(start - vertex).ok().map(|by| Part {
+        by,
+        vertices,
+        first,
+        at,
+        indices,
+    }))
+}
+
+/// The mesh of `draw`, which has the state of the draws of `base`. None if that
+/// takes a closer look.
+fn mesh_like(
+    st: &mut SessionState,
+    base: &Base,
+    draw: &abi::DrawDesc,
+) -> io::Result<Option<Arc<GeneralMesh>>> {
+    let kind = base.mesh.index_type();
+    // SAFETY: the mesh of `base` has the same buffer with indices, if there is
+    // one, and the caller keeps it.
+    let buffer = unsafe { draw.ib_bo.cast::<Buffer>().as_ref() };
+    let size = buffer.map_or(0, Buffer::size);
+    let range = |at, len| {
+        let buffer = buffer.ok_or_else(|| refused!())?;
+        let bytes = InlineBuf::read_from(buffer, at, len, st)?;
+        Ok(index_range(kind, bytes.as_slice()))
+    };
+    let Some(part) = part_of(draw, base.vertex, kind, size, range)? else {
+        return Ok(None);
+    };
+    let Part {
+        by,
+        vertices,
+        first,
+        at,
+        indices,
+    } = part;
+    let mesh = GeneralMesh::shifted(&base.mesh, by, vertices, first, at, indices);
+    Ok(mesh.map(Arc::new))
 }
 
 fn validate_snapshot(
@@ -2909,7 +3134,7 @@ fn direct_mesh(
     prog: &VkProgram,
     draw: &abi::DrawDesc,
 ) -> io::Result<Option<Arc<GeneralMesh>>> {
-    use g31_linux::{DirectBuf, IndexType, MAX_DIRECT_BUFFERS, RawAttrFmt, RawAttrSpec};
+    use g31_linux::{DirectBuf, MAX_DIRECT_BUFFERS, RawAttrFmt, RawAttrSpec};
     /// Stands for the table of vertex numbers among the vertex buffers.
     const NUMBERS: usize = usize::MAX;
     let n_attrs = prog.inner.inputs.len();
@@ -3134,41 +3359,10 @@ fn direct_mesh(
         } else {
             cacheable = false;
         }
-        let (lo, hi) = match index_type {
-            IndexType::U8 => {
-                let (mut lo, mut hi) = (u8::MAX, 0u8);
-                for &v in ib.as_slice() {
-                    lo = lo.min(v);
-                    hi = hi.max(v);
-                }
-                (usize::from(lo), usize::from(hi))
-            }
-            IndexType::U16 => {
-                let (mut lo, mut hi) = (u16::MAX, 0u16);
-                for &w in ib.as_slice().as_chunks::<2>().0 {
-                    let v = u16::from_le_bytes(w);
-                    lo = lo.min(v);
-                    hi = hi.max(v);
-                }
-                (usize::from(lo), usize::from(hi))
-            }
-            IndexType::U32 => {
-                let (mut lo, mut hi) = (u32::MAX, 0u32);
-                for &w in ib.as_slice().as_chunks::<4>().0 {
-                    let v = u32::from_le_bytes(w);
-                    lo = lo.min(v);
-                    hi = hi.max(v);
-                }
-                (lo as usize, hi as usize)
-            }
-            IndexType::None => return Ok(None),
+        let Some((lo, hi)) = index_range(index_type, ib.as_slice()) else {
+            return Ok(None);
         };
-        let max_v = match index_type {
-            IndexType::U8 => usize::from(u8::MAX) + 1,
-            IndexType::U16 => usize::from(u16::MAX),
-            IndexType::U32 => 6 * g31_linux::MAX_MESH_PASS_TRIANGLES,
-            IndexType::None => return Ok(None),
-        };
+        let max_v = most_vertices(index_type);
         // A draw has at least the vertices of one primitive.
         let first = lo.min((hi + 1).saturating_sub(corners));
         let vertices = (hi - first + 1).max(corners);
@@ -4570,7 +4764,8 @@ fn submit_pass_inner(
     }
     let mut sampled_rt_res: Vec<(u64, Handle)> = Vec::new();
     let mut read_res: Vec<u64> = Vec::new();
-    let mut prepared: Vec<PreparedDraw<'_>> = Vec::with_capacity(draws.len());
+    let mut listed: Vec<ListedDraw<'_>> = Vec::with_capacity(draws.len());
+    let mut states: Vec<Shared<'_>> = Vec::with_capacity(draws.len());
     let mut inline_clears: Vec<InlineClear> = Vec::new();
     let mut any_zs_used = depth_only;
     let mut any_zs_written = false;
@@ -4631,7 +4826,51 @@ fn submit_pass_inner(
         {
             continue;
         }
-        let di = prepared.len();
+        let di = listed.len();
+        let one = color_count == 1 && colors[0].format != VK_FMT_R16G16_SFLOAT;
+        let packs = clears.is_empty()
+            && one
+            && (!msaa
+                || (inline_clears.is_empty()
+                    && colors[0].load_op != abi::LOAD_OP_LOAD
+                    && depth.is_none_or(|d| {
+                        d.load_op != abi::LOAD_OP_LOAD && d.stencil_load_op != abi::LOAD_OP_LOAD
+                    })));
+        let needs_mesh = whole_passes || packs && d.topology >= 3;
+        let counter = counters.get(index).copied().flatten();
+        let like = listed.last().filter(|last| {
+            let address = |c: Option<&Occlusion>| c.map(Occlusion::address);
+            let shared = &states[last.shared];
+            same_state(last.desc, d)
+                && address(shared.counter) == address(counter)
+                && (last.desc.first_instance == d.first_instance
+                    || !shared.shader.reads_instance_id())
+                && coverage.is_none_or(|all| all[last.ordinal as usize] == all[index])
+        });
+        if let Some(last) = like {
+            let number = last.shared;
+            let shared = &states[number];
+            let near = match &shared.base {
+                Some(base) if needs_mesh => or_without!(mesh_like(&mut st, base, d)),
+                _ => None,
+            };
+            let (mesh, coverage) = match near {
+                None if needs_mesh => {
+                    let (device, id) = (&session.device, pass.submit_id);
+                    let found = build_or_get_mesh(&mut st, device, id, shared.prog, d, false);
+                    or_without!(found).unzip()
+                }
+                mesh => (mesh, None),
+            };
+            listed.push(ListedDraw {
+                ordinal: index as u32,
+                desc: d,
+                mesh,
+                coverage: coverage.flatten(),
+                shared: number,
+            });
+            continue;
+        }
         let prog = unsafe { &*d.program.cast::<VkProgram>() };
         let ubos = if d.ubo_count == 0 {
             &[][..]
@@ -4747,7 +4986,6 @@ fn submit_pass_inner(
             d.scissor[3].max(0),
         ];
         let primitive = primitive_of(d.topology);
-        let counter = counters.get(index).copied().flatten();
         let state = RasterState {
             primitive,
             counter: counter.map_or(0, Occlusion::address),
@@ -4783,7 +5021,6 @@ fn submit_pass_inner(
             },
             ..RasterState::default()
         };
-        let one = color_count == 1 && colors[0].format != VK_FMT_R16G16_SFLOAT;
         // The first draw may cover all of a picture that would be read back,
         // or tell which part of it is drawn at all. To find that out takes a
         // look at the vertices, which pays for a few of a flat drawing.
@@ -4794,15 +5031,7 @@ fn submit_pass_inner(
             && colors[0].load_op == abi::LOAD_OP_LOAD
             && d.count <= 96
             && prog.inner.program.affine_pos2d().is_some();
-        let packs = clears.is_empty()
-            && one
-            && (!msaa
-                || (inline_clears.is_empty()
-                    && colors[0].load_op != abi::LOAD_OP_LOAD
-                    && depth.is_none_or(|d| {
-                        d.load_op != abi::LOAD_OP_LOAD && d.stencil_load_op != abi::LOAD_OP_LOAD
-                    })));
-        let mesh_res = if whole_passes || packs && d.topology >= 3 {
+        let mesh_res = if needs_mesh {
             or_without!(build_or_get_mesh(
                 &mut st,
                 &session.device,
@@ -4818,21 +5047,35 @@ fn submit_pass_inner(
             Some((m, xy)) => (Some(m), xy),
             None => (None, None),
         };
-        prepared.push(PreparedDraw {
+        let direct = mesh.as_ref().filter(|m| m.is_direct() && d.instances == 1);
+        let base = direct.map(|mesh| Base {
+            mesh: mesh.clone(),
+            vertex: if d.ib_bo.is_null() {
+                i64::from(d.first)
+            } else {
+                i64::from(d.vertex_offset) + i64::from(mesh.first_index())
+            },
+        });
+        listed.push(ListedDraw {
             ordinal: index as u32,
+            desc: d,
+            mesh,
+            coverage,
+            shared: states.len(),
+        });
+        states.push(Shared {
             prog,
             shader,
-            desc: d,
             uniforms,
             texture,
             state,
             blends,
             masks,
-            mesh,
-            coverage,
             counter,
+            base,
         });
     }
+    let prepared: Vec<_> = listed.into_iter().map(|draw| draw.with(&states)).collect();
     with_depth_clears(&mut inline_clears, clears);
 
     // Collect color & depth buffers and acquire/reuse `ImageWrite` leases.
@@ -7285,6 +7528,177 @@ mod msaa_tests {
                 ..state
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use super::*;
+
+    fn draw(topology: u32, count: u32, first: u32) -> abi::DrawDesc {
+        // SAFETY: null pointers and numbers, for which zero is a value.
+        let mut draw: abi::DrawDesc = unsafe { std::mem::zeroed() };
+        (draw.count, draw.first, draw.instances) = (count, first, 1);
+        (draw.topology, draw.vb_count, draw.attr_count) = (topology, 2, 2);
+        draw.blend_count = 1;
+        // Room for 100 vertices behind an offset, and for 60 in the second one.
+        for (i, vertices) in [100, 60].into_iter().enumerate() {
+            draw.vbs[i] = abi::BoundVb {
+                binding: i as u32,
+                stride: 12,
+                offset: 48,
+                end: 48 + 12 * vertices,
+                ..draw.vbs[i]
+            };
+        }
+        draw
+    }
+    fn part(by: i32, vertices: usize, first: u32, at: u64, indices: usize) -> Option<Part> {
+        Some(Part {
+            by,
+            vertices,
+            first,
+            at,
+            indices,
+        })
+    }
+
+    #[test]
+    fn only_the_numbers_of_a_draw_may_differ() {
+        let first = draw(3, 6, 0);
+        let same = |change: &dyn Fn(&mut abi::DrawDesc)| {
+            let mut next = first;
+            change(&mut next);
+            same_state(&first, &next)
+        };
+        assert!(same(&|_| ()));
+        assert!(same(&|d| {
+            (d.count, d.first, d.vertex_offset) = (3, 9, -4);
+            (d.instances, d.first_instance) = (7, 2);
+        }));
+        // Entries that no draw uses do not matter.
+        assert!(same(&|d| {
+            d.vbs[2].stride = 4;
+            d.attrs[2].offset = 8;
+            d.blends[1].enable = 1;
+        }));
+        let other = std::ptr::dangling_mut::<u64>().cast();
+        let changes: [&dyn Fn(&mut abi::DrawDesc); 30] = [
+            &|d| d.program = other,
+            &|d| d.topology = 4,
+            &|d| d.primitive_restart ^= 1,
+            &|d| d.vb_count = 1,
+            &|d| d.vbs[0].bo = other,
+            &|d| d.vbs[0].stride = 16,
+            &|d| d.vbs[1].offset = 60,
+            &|d| d.vbs[1].end -= 1,
+            &|d| d.attr_count = 1,
+            &|d| d.attrs[1].offset = 4,
+            &|d| d.ib_bo = other,
+            &|d| d.ib_offset = 2,
+            &|d| d.ib_end = 2,
+            &|d| d.index_width = 2,
+            &|d| d.ubos = other.cast(),
+            &|d| d.ubo_count = 1,
+            &|d| d.textures = other.cast(),
+            &|d| d.texture_count = 1,
+            &|d| d.viewport[2] = 5.,
+            &|d| d.depth_range[1] = 0.5,
+            &|d| d.scissor[3] = 5,
+            &|d| d.cull_mode ^= 1,
+            &|d| d.front_face ^= 1,
+            &|d| d.blends[0].enable ^= 1,
+            &|d| d.blend_constants[1] = 0.5,
+            &|d| d.depth_test ^= 1,
+            &|d| d.depth_bias[0] = 2.,
+            &|d| d.stencil_test ^= 1,
+            &|d| d.stencil.reference ^= 1,
+            &|d| d.stencil_back.reference ^= 1,
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            assert!(!same(change), "change {i}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_draw_knows_its_vertices() {
+        let find = |draw: &abi::DrawDesc| {
+            let none = |_, _| -> io::Result<_> { panic!("there are no indices") };
+            part_of(draw, 10, IndexType::None, 0, none).unwrap()
+        };
+        // Lists end with a whole primitive.
+        assert_eq!(find(&draw(3, 8, 25)), part(15, 6, 0, 0, 0));
+        assert_eq!(find(&draw(1, 5, 0)), part(-10, 4, 0, 0, 0));
+        assert_eq!(find(&draw(0, 5, 10)), part(0, 5, 0, 0, 0));
+        // Strips and fans get their indices from the driver.
+        assert_eq!(find(&draw(4, 5, 12)), part(2, 5, 0, 0, 9));
+        assert_eq!(find(&draw(5, 6, 12)), part(2, 6, 0, 0, 12));
+        assert_eq!(find(&draw(2, 6, 12)), part(2, 6, 0, 0, 10));
+        // The second buffer has 60 vertices.
+        assert_eq!(find(&draw(3, 6, 54)), part(44, 6, 0, 0, 0));
+        assert_eq!(find(&draw(3, 6, 55)), None);
+        assert_eq!(find(&draw(3, 6, u32::MAX)), None);
+        assert_eq!(find(&draw(3, 2, 0)), None);
+        assert_eq!(find(&draw(4, 0, 0)), None);
+        for instances in [0, 2] {
+            let several = abi::DrawDesc {
+                instances,
+                ..draw(3, 6, 0)
+            };
+            assert_eq!(find(&several), None);
+        }
+    }
+
+    #[test]
+    fn a_repeated_draw_with_indices_reads_only_the_vertices_they_name() {
+        let indices: Vec<u16> = vec![20, 22, 21, 20, 23, 22, 0, 1, 2, 0, 50, 1, 5, 5, 5];
+        let bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let find = |count, first, vertex_offset, end| {
+            let draw = abi::DrawDesc {
+                vertex_offset,
+                ib_bo: std::ptr::dangling_mut::<u64>().cast(),
+                ib_offset: 0,
+                ib_end: end,
+                index_width: 2,
+                ..draw(3, count, first)
+            };
+            let kind = IndexType::U16;
+            let range = |at: u64, len: usize| {
+                let at = at as usize;
+                Ok(index_range(kind, &bytes[at..at + len]))
+            };
+            part_of(&draw, 10, kind, bytes.len() as u64, range).unwrap()
+        };
+        let end = bytes.len() as u64;
+        assert_eq!(find(6, 0, 0, end), part(10, 4, 20, 0, 6));
+        assert_eq!(find(5, 0, -20, end), part(-10, 3, 20, 0, 3));
+        assert_eq!(find(3, 6, 7, end), part(-3, 3, 0, 12, 3));
+        // A mesh has at least the vertices of one triangle.
+        assert_eq!(find(3, 12, 0, end), part(-7, 3, 3, 24, 3));
+        // In front of the buffer, behind it, and behind the indices.
+        assert_eq!(find(6, 0, -21, end), None);
+        assert_eq!(find(6, 0, 37, end), None);
+        assert!(find(6, 0, 36, end).is_some());
+        assert_eq!(find(6, 0, 0, 11), None);
+        assert_eq!(find(6, 12, 0, end), None);
+        assert_eq!(find(6, 12, 0, u64::MAX), None);
+        assert_eq!(find(2, 0, 0, end), None);
+    }
+
+    #[test]
+    fn the_ends_of_indices_of_every_width() {
+        assert_eq!(index_range(IndexType::U8, &[7, 3, 255]), Some((3, 255)));
+        let short: Vec<u8> = [700u16, 3, 65535]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        assert_eq!(index_range(IndexType::U16, &short), Some((3, 65535)));
+        let wide: Vec<u8> = [70000u32, 9, 90000]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        assert_eq!(index_range(IndexType::U32, &wide), Some((9, 90000)));
+        assert_eq!(index_range(IndexType::None, &[]), None);
     }
 }
 

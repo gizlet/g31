@@ -165,7 +165,7 @@ pub struct BoundUbo {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BoundVb {
     pub binding: u32,
     pub stride: u32,

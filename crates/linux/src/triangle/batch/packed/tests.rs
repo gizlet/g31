@@ -1772,8 +1772,25 @@ fn a_part_of_a_mesh_reads_what_a_mesh_of_its_own_would() {
     assert!(part(0, 3, 0, 8186, 3) && !part(0, 3, 0, 8188, 3));
     assert!(!part(0, 3, 0, 1, 3), "half an index");
     assert!(!part(0, 3, 0, 0, 4) && !part(0, 3, 0, 0, 0) && !part(0, 2, 0, 0, 3));
-    let bare = mesh(0, 30, 0, 0, 0).unwrap();
-    assert!(GeneralMesh::shifted(&bare, 0, 3, 0, 0, 3).is_none());
+    // Vertices without indices.
+    let bare = mesh(100, 30, 0, 0, 0).unwrap();
+    assert_eq!((whole.first_index(), bare.first_index()), (100, 0));
+    for (start, count) in [(100, 30), (0, 3), (130, 270), (397, 3)] {
+        let own = mesh(start, count, 0, 0, 0).unwrap();
+        let part = GeneralMesh::shifted(&bare, start as i32 - 100, count, 0, 0, 0).unwrap();
+        for streams in [0, 2] {
+            assert_eq!(part.layout(streams).unwrap(), own.layout(streams).unwrap());
+        }
+        assert!(part.is_direct() && part.index_type() == IndexType::None);
+        assert_eq!((part.vertices(), part.primitives()), (count, count / 3));
+        assert_eq!(part.first_index(), 0);
+    }
+    let part = |by, count, first, at, indices| {
+        GeneralMesh::shifted(&bare, by, count, first, at, indices).is_some()
+    };
+    assert!(part(0, 3, 0, 0, 0));
+    assert!(!part(0, 3, 0, 0, 3) && !part(0, 3, 1, 0, 0) && !part(0, 3, 0, 2, 0));
+    assert!(!part(-105, 3, 0, 0, 0) && !part(600, 3, 0, 0, 0));
 }
 
 #[test]
