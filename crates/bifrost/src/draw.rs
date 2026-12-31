@@ -1,4 +1,4 @@
-//! The jobs of one draw and the tables that belong to it alone.
+//! The jobs of one draw or dispatch, and the tables that belong to it alone.
 //!
 //! Every part has an address of its own. Draws that use the same shaders and
 //! state point to the same renderer states, and only the rest is written for
@@ -10,6 +10,7 @@ pub const JOB_PAIR_BYTES: usize = VERTEX_JOB_BYTES + 256;
 /// Bytes of a job that shades vertices when the tiler asks for them.
 pub const INDEXED_JOB_BYTES: usize = 384;
 pub const VERTEX_JOB_BYTES: usize = 192;
+pub const DISPATCH_JOB_BYTES: usize = 192;
 pub const STATE_BYTES: usize = 64;
 /// Where a job has the address of the next one.
 pub const NEXT: usize = 24;
@@ -195,6 +196,95 @@ pub fn vertex_job(
         head,
         [0, 0, header, next, invocation.word(), split << 26, 0, 0],
     );
+    if let Some(draw) = draw.first_chunk_mut() {
+        stage.encode(draw);
+    }
+}
+
+/// A compute shader.
+#[derive(Clone, Copy, Debug)]
+pub struct KernelState {
+    pub code: u64,
+    /// Samplers, and textures in the upper half.
+    pub textures: u32,
+    /// Pairs of constants.
+    pub push_pairs: u32,
+    /// The shader has 64 registers instead of 32.
+    pub wide_registers: bool,
+    /// Its threads wait for each other.
+    pub barrier: bool,
+    /// The registers from r55 on that the hardware fills with the numbers of a
+    /// thread, one bit for each.
+    pub numbers: u8,
+}
+
+/// The same for a compute shader.
+pub fn kernel_state(state: KernelState) -> [u8; STATE_BYTES] {
+    let mut out = [0; STATE_BYTES];
+    let registers = if state.wide_registers { 0 } else { 2 << 12 };
+    line(
+        &mut out,
+        [
+            state.code,
+            state.textures.into(),
+            registers | u64::from(state.barrier) << 11,
+            0,
+            0,
+            0,
+            u64::from(u32::from(state.numbers) << 7 | state.push_pairs << 15),
+            0,
+        ],
+    );
+    out
+}
+
+/// Threads of a workgroup and workgroups of a dispatch along each axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grid {
+    invocation: u64,
+    split: u32,
+}
+
+impl Grid {
+    /// All six numbers have to fit into 32 bits together.
+    pub fn new(local: [u32; 3], groups: [u32; 3]) -> Option<Self> {
+        let bits = |n: u32| (n - 1).checked_ilog2().map_or(0, |log| log + 1);
+        let mut shifts = [0; 7];
+        let mut packed = 0u64;
+        for (i, n) in local.into_iter().chain(groups).enumerate() {
+            shifts[i + 1] = shifts[i] + bits(n);
+            if shifts[i + 1] > 32 {
+                return None;
+            }
+            packed |= u64::from(n - 1) << shifts[i];
+        }
+        let [_, y, z, groups_x, groups_y, groups_z, _] = shifts;
+        // Barriers need all threads of a workgroup in the same task.
+        let split = groups_x << 28;
+        let places = y | z << 5 | groups_x << 10 | groups_y << 16 | groups_z << 22 | split;
+        Some(Self {
+            invocation: packed | u64::from(places) << 32,
+            split: local.into_iter().map(|n| bits(n + 1)).sum(),
+        })
+    }
+}
+
+/// A job for a whole dispatch. It starts after all jobs in front of it in the
+/// chain. `next` is the address of the one behind it.
+pub fn dispatch_job(
+    out: &mut [u8; DISPATCH_JOB_BYTES],
+    index: u32,
+    next: u64,
+    grid: Grid,
+    stage: &Stage,
+) {
+    const BARRIER: u64 = 1 << 8;
+    let ([head, draw @ ..], []) = out.as_chunks_mut::<64>() else {
+        return;
+    };
+    let header = header(JobType::Compute, index, 0) | BARRIER;
+    let split = u64::from(grid.split) << 26;
+    line(head, [0, 0, header, next, grid.invocation, split, 0, 0]);
     if let Some(draw) = draw.first_chunk_mut() {
         stage.encode(draw);
     }

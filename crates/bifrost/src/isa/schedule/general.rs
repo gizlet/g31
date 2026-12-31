@@ -13,7 +13,8 @@
 //!   `0..=5`, and `td` (`terminate_discarded_threads`) on post-LOD fragment
 //!   clauses.
 use super::super::{
-    ADD_NOP, Alu, Bits, Bitwise, DiscardComparison, FMA_NOP, FloatCmp, GraphicsOp, PREFETCH_PADDING,
+    ADD_NOP, Alu, Bits, Bitwise, DiscardComparison, FMA_NOP, FloatCmp, GraphicsOp,
+    PREFETCH_PADDING, Place,
 };
 use crate::Error;
 pub(crate) mod compute;
@@ -119,6 +120,11 @@ enum AluKind {
     Scale,
     LaneId,
     ClperOld,
+    /// With the number of the operation.
+    AtomicResult(u8),
+    /// The halves of these for this pipe. The other one has a `MsgKind`.
+    WorkgroupAddress,
+    Atomic(u8),
 }
 
 impl AluKind {
@@ -141,7 +147,10 @@ impl AluKind {
             | USelectLt
             | FAddLScale
             | Bits(_)
-            | LaneId => Pipe::FmaOnly,
+            | LaneId
+            | AtomicResult(_)
+            | WorkgroupAddress
+            | Atomic(_) => Pipe::FmaOnly,
             FAdd | FSub | FAddV2F16 | FAbs | FloatCompare(_) | Move | Floor | RoundEven
             | FrexpeLog | IAdd => Pipe::Either,
             FMin
@@ -342,6 +351,37 @@ enum MsgKind {
         offset: u16,
         store: bool,
     },
+    Memory {
+        store: bool,
+        words: u8,
+        reg: u8,
+        address: u8,
+        place: Place,
+        /// Wait for everything that came before.
+        fenced: bool,
+    },
+    /// No message, but it needs both pipes as well.
+    WorkgroupAddress {
+        dst: u8,
+        src: u8,
+    },
+    Atomic {
+        /// The number of the operation.
+        op: u8,
+        reg: u8,
+        address: u8,
+        place: Place,
+        fenced: bool,
+    },
+    Exchange {
+        compare: bool,
+        reg: u8,
+        address: u8,
+        place: Place,
+        fenced: bool,
+    },
+    Barrier,
+    End,
     LoadUniform {
         quad: bool,
         dst_base: u8,
@@ -378,6 +418,34 @@ enum MsgKind {
     },
 }
 
+/// So many registers, one bit for each.
+fn span(first: u8, count: u8) -> u64 {
+    ((1 << count) - 1) << first
+}
+
+/// Two bits for global memory and two for that of the workgroup, and one for an
+/// access that waits for every other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Access(u8);
+impl Access {
+    const READS: Self = Self(1);
+    const WRITES: Self = Self(2);
+
+    fn fenced(self, fenced: bool) -> Self {
+        Self(self.0 | u8::from(fenced) << 4)
+    }
+    /// Whether it cannot start before an `earlier` one has ended.
+    fn follows(self, earlier: Self) -> bool {
+        let reads = 0b0101;
+        // Only two reads can change places.
+        let writes = |a: Self| a.0 >> 1 & reads;
+        let any = |a: Self| (a.0 | a.0 >> 1) & reads;
+        writes(self) & any(earlier) != 0
+            || any(self) & writes(earlier) != 0
+            || self.0 >> 4 != 0 && any(earlier) != 0
+    }
+}
+
 /// When a branch is taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Test {
@@ -405,14 +473,18 @@ impl MsgKind {
             // the instruction is the same. The wrong one never answers.
             FragCoordInto { w: false, .. } => 12,
             Sample2D(_) | Sample2DInto { .. } | Sample2DF16 { .. } | Texc { .. } | SampleDepth => 3,
-            ThreadLocal { store: false, .. } | LoadUniform { .. } => 5,
-            ThreadLocal { store: true, .. } => 6,
+            ThreadLocal { store: false, .. } | Memory { store: false, .. } | LoadUniform { .. } => {
+                5
+            }
+            ThreadLocal { store: true, .. } | Memory { store: true, .. } => 6,
+            Atomic { .. } | Exchange { .. } => 7,
+            Barrier => 8,
             LoadTile { .. } => 10,
             StoreVarying(_) | StoreIdvsPosition => 6,
             AlphaTest | AlphaTestF16 { .. } => 13,
             EmitDepth(_) => 12,
             Blend(_) | BlendDual(_) | BlendF16(_) => 9,
-            Discard { .. } | BranchZ { .. } | Jump { .. } => 0,
+            Discard { .. } | BranchZ { .. } | Jump { .. } | WorkgroupAddress { .. } | End => 0,
         }
     }
 
@@ -426,7 +498,10 @@ impl MsgKind {
             | Texc { dst_base, .. }
             | LoadUniform { dst_base, .. }
             | LoadTile { dst_base, .. } => u64::from(dst_base),
-            ThreadLocal { reg, .. } => u64::from(reg),
+            ThreadLocal { reg, .. }
+            | Memory { reg, .. }
+            | Atomic { reg, .. }
+            | Exchange { reg, .. } => u64::from(reg),
             FragCoordInto { dst, .. } => u64::from(dst),
             VaryingAddress { .. } | VaryingAddressOf { .. } | SampleDepth => 4,
             Sample2D(_)
@@ -437,7 +512,10 @@ impl MsgKind {
             | BlendDual(_)
             | BlendF16(_)
             | BranchZ { .. }
-            | Jump { .. } => 0,
+            | Jump { .. }
+            | WorkgroupAddress { .. }
+            | Barrier
+            | End => 0,
             Sample2DF16 { dst_pair, .. } => u64::from(dst_pair),
             AlphaTest | AlphaTestF16 { .. } | EmitDepth(_) => 60,
         }
@@ -466,6 +544,10 @@ impl MsgKind {
             ThreadLocal {
                 store: true, reg, ..
             } => 1u64 << reg,
+            Memory { address, .. } | Atomic { address, .. } | Exchange { address, .. } => {
+                self.async_read_mask() | 1u64 << address
+            }
+            WorkgroupAddress { src, .. } => 1u64 << src,
             LoadUniform { addr_lo, .. } => 1u64 << addr_lo,
             VaryingAddressOf { reg, .. } => 1u64 << reg,
             LoadTile { pixel, cov, .. } => (1u64 << pixel) | (1u64 << cov),
@@ -497,6 +579,14 @@ impl MsgKind {
             ThreadLocal {
                 store: false, reg, ..
             } => 1u64 << reg,
+            Memory {
+                store: false,
+                words,
+                reg,
+                ..
+            } => span(reg, words),
+            Atomic { reg, .. } => span(reg, 2),
+            Exchange { compare, reg, .. } => span(reg, 1 + u8::from(compare)),
             LoadUniform { quad, dst_base, .. } => {
                 if quad {
                     0xfu64 << dst_base
@@ -521,6 +611,14 @@ impl MsgKind {
             ThreadLocal {
                 store: true, reg, ..
             } => 1u64 << reg,
+            Memory {
+                store: true,
+                words,
+                reg,
+                ..
+            } => span(reg, words),
+            Atomic { reg, .. } => span(reg, 1),
+            Exchange { compare, reg, .. } => span(reg, 1 + u8::from(compare)),
             StoreVarying(n) => (1u64 << n) - 1,
             StoreIdvsPosition => 0x000f,
             Blend(_) => 0x000f,
@@ -533,9 +631,10 @@ impl MsgKind {
         }
     }
 
-    /// Regular ADD register write encoded into the clause ring.
+    /// Regular register write encoded into the clause ring.
     fn reg_write(self) -> Option<u8> {
         match self {
+            MsgKind::WorkgroupAddress { dst, .. } => Some(dst),
             MsgKind::AlphaTest | MsgKind::AlphaTestF16 { .. } => Some(60),
             MsgKind::Blend(_) | MsgKind::BlendDual(_) | MsgKind::BlendF16(_) => Some(48),
             _ => None,
@@ -549,6 +648,12 @@ impl MsgKind {
             MsgKind::StoreVarying(_)
                 | MsgKind::StoreIdvsPosition
                 | MsgKind::ThreadLocal { .. }
+                | MsgKind::Memory { store: true, .. }
+                | MsgKind::WorkgroupAddress { .. }
+                | MsgKind::Atomic { .. }
+                | MsgKind::Exchange { .. }
+                | MsgKind::Barrier
+                | MsgKind::End
                 | MsgKind::LoadTile { .. }
                 | MsgKind::Discard { .. }
                 | MsgKind::EmitDepth(_)
@@ -559,6 +664,28 @@ impl MsgKind {
                 | MsgKind::Jump { .. }
                 | MsgKind::Texc { sr_count: 1.., .. }
         )
+    }
+
+    /// What this does to memory that other threads see, too.
+    fn access(self) -> Access {
+        let of = |place, writes| match (place, writes) {
+            (Place::Global, false) => Access::READS,
+            (Place::Global, true) => Access::WRITES,
+            (Place::Workgroup, false) => Access(Access::READS.0 << 2),
+            (Place::Workgroup, true) => Access(Access::WRITES.0 << 2),
+        };
+        match self {
+            Self::Memory {
+                store,
+                place,
+                fenced,
+                ..
+            } => of(place, store).fenced(fenced),
+            Self::Atomic { place, fenced, .. } | Self::Exchange { place, fenced, .. } => {
+                of(place, true).fenced(fenced)
+            }
+            _ => Access::default(),
+        }
     }
 
     /// Whether the varying unit answers. It keeps the position within the
@@ -595,6 +722,7 @@ enum Lowered {
     Alu(AluInst),
     Msg(MsgKind),
     Label(u16),
+    Fence,
 }
 
 fn lower_alu(dst: u8, op: Alu, replace: Option<(u8, Src)>) -> Option<AluInst> {
@@ -670,6 +798,10 @@ fn lower_alu(dst: u8, op: Alu, replace: Option<(u8, Src)>) -> Option<AluInst> {
         }
         Alu::LaneId => (AluKind::LaneId, [z; 4], 0),
         Alu::ClperOld { data, lane } => (AluKind::ClperOld, [map(data)?, map(lane)?, z, z], 2),
+        Alu::AtomicResult(op, a, b) => {
+            let number = op.computational()? as u8;
+            (AluKind::AtomicResult(number), [map(a)?, map(b)?, z, z], 2)
+        }
         Alu::Uniform(_) | Alu::GlobalInvocationX => return None,
     };
     Some(AluInst {
@@ -886,6 +1018,54 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
         ThreadLocal { reg, offset, store } if reg < 64 && reg != 60 && offset.is_multiple_of(4) => {
             Lowered::Msg(MsgKind::ThreadLocal { reg, offset, store })
         }
+        Memory {
+            store,
+            words,
+            reg,
+            address,
+            place,
+        } if (1..=4).contains(&words) && reg + words <= 60 && is_work_reg(address) => {
+            Lowered::Msg(MsgKind::Memory {
+                store,
+                words,
+                reg,
+                address,
+                place,
+                fenced: false,
+            })
+        }
+        Atomic {
+            op,
+            reg,
+            address,
+            place,
+        } if reg < 59 && is_work_reg(address) => Lowered::Msg(MsgKind::Atomic {
+            op: op.computational()? as u8,
+            reg,
+            address,
+            place,
+            fenced: false,
+        }),
+        Exchange {
+            compare,
+            reg,
+            address,
+            place,
+        } if reg + u8::from(compare) < 60 && is_work_reg(address) => {
+            Lowered::Msg(MsgKind::Exchange {
+                compare,
+                reg,
+                address,
+                place,
+                fenced: false,
+            })
+        }
+        WorkgroupAddress { dst, src } if dst < 60 && is_work_reg(src) => {
+            Lowered::Msg(MsgKind::WorkgroupAddress { dst, src })
+        }
+        Fence => Lowered::Fence,
+        Barrier => Lowered::Msg(MsgKind::Barrier),
+        End => Lowered::Msg(MsgKind::End),
         LoadUniform {
             quad,
             dst_base,
@@ -2211,8 +2391,10 @@ fn pack_tuple_bits(
                 | MsgKind::AlphaTest
                 | MsgKind::AlphaTestF16 { .. } => &srcs[..2],
                 MsgKind::Blend(_) | MsgKind::BlendDual(_) | MsgKind::BlendF16(_) => &srcs[..1],
-                MsgKind::BranchZ { .. } => &srcs[..1],
-                MsgKind::Jump { .. } => &srcs[..0],
+                MsgKind::BranchZ { .. } | MsgKind::WorkgroupAddress { .. } => &srcs[..1],
+                MsgKind::Atomic { .. } => &srcs[..3],
+                MsgKind::Memory { .. } | MsgKind::Exchange { .. } => &srcs[..2],
+                MsgKind::Jump { .. } | MsgKind::Barrier | MsgKind::End => &srcs[..0],
                 MsgKind::Interpolate
                 | MsgKind::InterpolateClip(_)
                 | MsgKind::InterpolateFlat(_)
@@ -2428,6 +2610,10 @@ fn pack_tuple_bits(
                 AluKind::ClampIndex => 0x2e7000 | s0 | (s1 << 3) | (3 << 6) | (s0 << 9),
                 AluKind::USelectLt => 0x2e7000 | s0 | (s1 << 3) | (s2 << 6) | (s0 << 9),
                 AluKind::LaneId => 0x70196c,
+                AluKind::AtomicResult(op) => 0x6ee400 | u32::from(op) << 6 | s0 | (s1 << 3),
+                AluKind::WorkgroupAddress => 0x701500 | (2 << 3) | s0,
+                // ATOM_C_RETURN.i32
+                AluKind::Atomic(op) => 0x2f6000 | u32::from(op) << 9 | s0 | (s1 << 3) | (s2 << 6),
                 _ => return None,
             }
         }
@@ -2565,6 +2751,37 @@ fn pack_tuple_bits(
                 let s1 = sel_of(srcs[1]);
                 (if quad { 0x61040 } else { 0x60c40 }) | s0 | (s1 << 3)
             }
+            // LOAD.i32, .i64, .i96 and .i128, and STORE with the same sizes.
+            MsgKind::Memory {
+                store,
+                words,
+                place,
+                ..
+            } => {
+                let sizes = if store {
+                    [0x62c00, 0x62e00, 0x65c00, 0x61200]
+                } else {
+                    [0x60c00, 0x60e00, 0x65400, 0x61000]
+                };
+                let segment = match place {
+                    Place::Global => 1 << 6,
+                    Place::Workgroup => 2 << 6,
+                };
+                sizes[usize::from(words) - 1] | segment | sel_of(srcs[0]) | (sel_of(srcs[1]) << 3)
+            }
+            // ATOM_CX
+            MsgKind::Atomic { .. } => {
+                let [s0, s1, s2] = [0, 1, 2].map(|i| sel_of(srcs[i]));
+                0xd7400 | s0 | (s1 << 3) | (s2 << 6)
+            }
+            MsgKind::Exchange { compare, place, .. } => {
+                let base = if compare { 0x644c0 } else { 0x640c0 };
+                let segment = u32::from(place == Place::Workgroup) << 9;
+                base | segment | sel_of(srcs[0]) | (sel_of(srcs[1]) << 3)
+            }
+            MsgKind::WorkgroupAddress { .. } => 0x3d500 | (2 << 3) | sel_of(srcs[0]),
+            MsgKind::Barrier => 0xd7874,
+            MsgKind::End => ADD_NOP,
             MsgKind::LoadTile { .. } => {
                 let s0 = sel_of(srcs[0]);
                 let s1 = sel_of(srcs[1]);
@@ -3258,6 +3475,27 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
             ],
             FauUse::ConstSlot(0),
         ),
+        // The upper half of the address is zero.
+        MsgKind::Memory { address, .. } | MsgKind::Exchange { address, .. } => (
+            [
+                ResolvedSrc::Reg(address),
+                ResolvedSrc::Sel(4),
+                ResolvedSrc::Reg(0),
+            ],
+            FauUse::Zero,
+        ),
+        MsgKind::Atomic { reg, address, .. } => (
+            [
+                ResolvedSrc::Reg(address),
+                ResolvedSrc::Sel(4),
+                ResolvedSrc::Reg(reg),
+            ],
+            FauUse::Zero,
+        ),
+        // The other half would make the upper half of the address from this,
+        // which nobody needs.
+        MsgKind::WorkgroupAddress { src, .. } => ([ResolvedSrc::Reg(src); 3], FauUse::None),
+        MsgKind::Barrier | MsgKind::End => ([ResolvedSrc::Reg(0); 3], FauUse::None),
         MsgKind::LoadUniform {
             addr_lo, hi_word, ..
         } => (
@@ -3334,7 +3572,9 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
         | MsgKind::AlphaTest
         | MsgKind::AlphaTestF16 { .. } => 2,
         MsgKind::Texc { sr_count: 0, .. } => 3,
-        MsgKind::LoadUniform { .. } | MsgKind::BranchZ { .. } => 1,
+        MsgKind::LoadUniform { .. }
+        | MsgKind::Memory { store: false, .. }
+        | MsgKind::BranchZ { .. } => 1,
         _ => 0,
     };
     if n > 0 && !apply_prev_passthrough(&mut srcs[..n], prev_logical, Some(60)) {
@@ -3342,12 +3582,25 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
     }
 
     let wr = msg.reg_write();
+    // These take both pipes, with the same sources.
+    let half = |kind, nsrcs| SlotOp::Alu {
+        kind,
+        srcs: [srcs[0], srcs[1], srcs[2], ResolvedSrc::Reg(0)],
+        nsrcs,
+        clamp: 0,
+        abs: 0,
+    };
+    let (fma, wr) = match msg {
+        MsgKind::Atomic { op, .. } => (Some(half(AluKind::Atomic(op), 3)), [None; 2]),
+        MsgKind::WorkgroupAddress { .. } => (Some(half(AluKind::WorkgroupAddress, 1)), [wr, None]),
+        _ => (None, [None, wr]),
+    };
     Some(ScheduledTuple {
-        fma: None,
+        fma,
         add: Some(SlotOp::Msg(msg, srcs)),
         fau,
-        logical_wr: [None, wr],
-        phys_wr: [None, wr],
+        logical_wr: wr,
+        phys_wr: wr,
         alu_ids: [None, None],
     })
 }
@@ -4811,6 +5064,7 @@ pub fn encode(
     let mut cur_alu: Vec<AluInst> = Vec::new();
     let mut has_cfg = false;
     let mut initialized = Vec::new();
+    let mut fence = false;
     for &op in ops {
         let Some(lowered) = lower_op(op) else {
             return Ok(None);
@@ -4828,6 +5082,7 @@ pub fn encode(
                 }
                 cur_labels.push(id);
             }
+            Lowered::Fence => fence = true,
             Lowered::Alu(inst) => {
                 // Vertex shaders reserve r61..r63 for hardware inputs (vertex/instance ID).
                 if !is_fragment && inst.dst > 60 {
@@ -4835,7 +5090,13 @@ pub fn encode(
                 }
                 cur_alu.push(inst);
             }
-            Lowered::Msg(msg) => {
+            Lowered::Msg(mut msg) => {
+                if let MsgKind::Memory { fenced, .. }
+                | MsgKind::Atomic { fenced, .. }
+                | MsgKind::Exchange { fenced, .. } = &mut msg
+                {
+                    *fenced = std::mem::take(&mut fence);
+                }
                 if let MsgKind::ThreadLocal { offset, store, .. } = msg {
                     let slot = usize::from(offset / 4);
                     if store {
@@ -5162,13 +5423,17 @@ pub fn encode(
     let mut pending_w = [0u64; 6];
     let mut pending_r = [0u64; 6];
     let mut pending_tl = [None; 6];
+    let mut pending_access = [Access::default(); 6];
     let mut last_varying = None;
     let mut next_slot = 0usize;
 
     for (ci, c) in clauses.iter().enumerate() {
         let mut wmask = 0u8;
         let reads = c.sync_reads;
-        let writes = c.sync_writes | c.msg.map_or(0, MsgKind::async_write_mask);
+        let mut writes = c.sync_writes | c.msg.map_or(0, MsgKind::async_write_mask);
+        if let Some(MsgKind::WorkgroupAddress { dst, .. }) = c.msg {
+            writes |= 1 << dst;
+        }
         for s in 0..6 {
             // A standalone TL store always carries a staging barrier on the
             // edge to its successor, so its payload register may be reused.
@@ -5181,6 +5446,9 @@ pub fn encode(
                     Some(MsgKind::ThreadLocal { offset: next, .. }) => offset == next,
                     Some(_) => true,
                 }
+            } else if pending_access[s] != Access::default() {
+                // The same holds for the registers of a store.
+                c.msg.is_some_and(|m| m.access().follows(pending_access[s]))
             } else {
                 pending_r[s] & writes != 0
             };
@@ -5192,12 +5460,33 @@ pub fn encode(
                 pending_w[s] = 0;
                 pending_r[s] = 0;
                 pending_tl[s] = None;
+                pending_access[s] = Access::default();
             }
         }
         if let Some(msg) = c.msg {
             match msg {
-                MsgKind::Discard { .. } | MsgKind::BranchZ { .. } | MsgKind::Jump { .. } => {
+                MsgKind::Discard { .. }
+                | MsgKind::BranchZ { .. }
+                | MsgKind::Jump { .. }
+                | MsgKind::WorkgroupAddress { .. } => {
                     slot_of[ci] = 0;
+                }
+                MsgKind::Barrier | MsgKind::End => {
+                    // Nothing may be on its way. The barrier has the slot 7
+                    // for itself.
+                    for s in 0..6 {
+                        if pending_w[s] != 0 || pending_r[s] != 0 {
+                            wmask |= 1 << s;
+                            pending_w[s] = 0;
+                            pending_r[s] = 0;
+                            pending_tl[s] = None;
+                            pending_access[s] = Access::default();
+                        }
+                    }
+                    if msg == MsgKind::Barrier {
+                        slot_of[ci] = 7;
+                        drain_after[ci] = 1 << 7;
+                    }
                 }
                 MsgKind::AlphaTest | MsgKind::AlphaTestF16 { .. } | MsgKind::EmitDepth(_) => {
                     // ATEST and ZS_EMIT require ZS wait (slot 6) and run on slot 0.
@@ -5257,6 +5546,7 @@ pub fn encode(
                     if let MsgKind::ThreadLocal { offset, .. } = msg {
                         pending_tl[slot] = Some(offset);
                     }
+                    pending_access[slot] = msg.access();
                     pending_r[slot] = msg.async_read_mask();
                     if msg.interpolates() {
                         last_varying = Some(slot);
@@ -5281,9 +5571,10 @@ pub fn encode(
                     pending_w[s] = 0;
                     pending_r[s] = 0;
                     pending_tl[s] = None;
+                    pending_access[s] = Access::default();
                 }
             }
-            drain_after[ci] = dmask;
+            drain_after[ci] |= dmask;
         }
     }
 
@@ -5379,6 +5670,9 @@ pub fn encode(
                 Some(
                     MsgKind::StoreVarying(_)
                         | MsgKind::ThreadLocal { store: true, .. }
+                        | MsgKind::Memory { store: true, .. }
+                        | MsgKind::Atomic { .. }
+                        | MsgKind::Exchange { .. }
                         | MsgKind::StoreIdvsPosition
                         | MsgKind::Blend(_)
                         | MsgKind::BlendDual(_)
@@ -5460,6 +5754,7 @@ pub fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atomic::Operation;
 
     fn alu(op: GraphicsOp) -> AluInst {
         let Some(Lowered::Alu(inst)) = lower_op(op) else {
@@ -5694,6 +5989,134 @@ mod tests {
         assert_eq!([wait(2), wait(3)], [0, 0]);
         assert_ne!(slot(3), slot(2));
         assert_ne!(wait(4) & 1 << slot(4), 0);
+    }
+
+    /// Clauses that have nothing but a message each.
+    fn messages(ops: &[GraphicsOp]) -> Vec<u128> {
+        let mut code = Vec::new();
+        encode(ops, false, &mut code).unwrap().unwrap();
+        let clauses = code.as_chunks::<16>().0.iter();
+        clauses.map(|&c| u128::from_le_bytes(c)).collect()
+    }
+
+    #[test]
+    fn accesses_to_memory_keep_the_order_that_somebody_can_see() {
+        use GraphicsOp::*;
+        let access = |store, reg, place| Memory {
+            store,
+            words: 1,
+            reg,
+            address: 20,
+            place,
+        };
+        let (global, shared) = (Place::Global, Place::Workgroup);
+        let add = |reg, address| Atomic {
+            op: Operation::Add,
+            reg,
+            address,
+            place: global,
+        };
+        // Each access with those that it has to wait for.
+        let ops: [(GraphicsOp, &[usize]); 11] = [
+            (access(false, 0, global), &[]),
+            (access(false, 1, global), &[]),
+            (access(true, 2, shared), &[]),
+            (access(true, 3, global), &[0, 1]),
+            (access(false, 4, shared), &[2]),
+            // This one gets the register that the store has read.
+            (access(false, 3, shared), &[]),
+            // Behind the fence.
+            (access(false, 5, shared), &[3, 4, 5]),
+            (Barrier, &[6]),
+            (access(false, 6, global), &[7]),
+            (add(8, 21), &[8]),
+            (add(10, 21), &[9]),
+        ];
+        let mut list: Vec<_> = ops.iter().map(|&(op, _)| op).collect();
+        list.insert(6, Fence);
+        list.push(End);
+        let clauses = messages(&list);
+        let header = |i: usize| clauses[i] >> 83;
+        let slot = |i| header(i) >> 32 & 7;
+        assert_eq!(slot(7), 7, "the slot of all barriers");
+        for (i, (op, after)) in ops.iter().enumerate() {
+            let kind = header(i) >> 35 & 31;
+            assert_eq!(kind, op.message(), "{i}");
+            // The next clause starts when the registers have been read.
+            let reads = matches!(op, Memory { store: true, .. } | Atomic { .. });
+            assert_eq!(header(i) >> 17 & 1, u128::from(reads), "{i}");
+            // A clause has the slots that the next one waits for.
+            if let Some(before) = i.checked_sub(1) {
+                let wait = header(before) >> 24 & 0xff;
+                let slots = after.iter().fold(0, |all, &j| all | 1 << slot(j));
+                assert_eq!(wait, slots, "{i}: {op:?}");
+            }
+        }
+        // Nothing is on its way when the shader ends.
+        assert_eq!(header(10) >> 24 & 0xff, 1 << slot(10));
+    }
+
+    #[test]
+    fn atomics_are_those_of_the_programs_that_have_nothing_else() {
+        use GraphicsOp::*;
+        for op in [
+            Operation::Add,
+            Operation::SignedMin,
+            Operation::SignedMax,
+            Operation::Min,
+            Operation::Max,
+            Operation::And,
+            Operation::Or,
+            Operation::Xor,
+            Operation::Exchange,
+            Operation::CompSwap,
+        ] {
+            let known = crate::atomic::Program {
+                op,
+                step: 1,
+                compare: u32::from(op == Operation::CompSwap),
+                return_values: true,
+            };
+            let known = known.code();
+            let known = known.as_chunks::<16>().0.iter();
+            let known: Vec<_> = known.map(|&c| u128::from_le_bytes(c)).collect();
+            let (reg, address, place) = (2, 0, Place::Global);
+            let compare = op == Operation::CompSwap;
+            let message = match op.computational() {
+                Some(_) => Atomic {
+                    op,
+                    reg,
+                    address,
+                    place,
+                },
+                None => Exchange {
+                    compare,
+                    reg,
+                    address,
+                    place,
+                },
+            };
+            let mut ops = vec![message];
+            if op.computational().is_some() {
+                ops.push(Arithmetic {
+                    dst: 4,
+                    op: Alu::AtomicResult(op, 2, 3),
+                });
+            }
+            ops.push(End);
+            let made = messages(&ops);
+            // Both instructions, without where the zero in the upper half of
+            // the address comes from.
+            let zero = 7 << 3;
+            let fma = |c: u128| c >> 43 & ((1 << 23) - 1) & !zero;
+            let add = |c: u128| (c >> 66 & 0x1ffff | (c & 7) << 17) & !zero;
+            let kind = |c: u128| c >> 118 & 31;
+            let is_atomic = |c: &u128| kind(*c) == 7;
+            let theirs = *known.iter().find(|c| is_atomic(c)).unwrap();
+            let ours = *made.iter().find(|c| is_atomic(c)).unwrap();
+            assert_eq!(fma(ours), fma(theirs), "{op:?}");
+            assert_eq!(add(ours), add(theirs), "{op:?}");
+        }
     }
 
     #[test]
