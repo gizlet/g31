@@ -3,15 +3,15 @@
 use super::*;
 use g31_abi::vk as abi;
 
-struct Test {
-    app: App,
-    pipelines: [vk::Pipeline; 2],
+pub(super) struct Test {
+    pub app: App,
+    pub pipelines: [vk::Pipeline; 2],
     layout: vk::PipelineLayout,
     memory: vk::DeviceMemory,
-    buffers: [vk::Buffer; 3],
+    pub buffers: [vk::Buffer; 3],
 }
 impl Test {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let app = subpass::recorder();
         let d = &app.api;
         let fragment = include_bytes!("../../../../../compiler/tests/shaders/vulkan.frag.spv");

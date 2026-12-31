@@ -18,8 +18,9 @@ mod pass;
 #[cfg(test)]
 mod tests;
 use framebuffer::{Attachments, create_framebuffer};
+pub(super) use graphics::vk_fast::Inside;
 use pass::Pass;
-pub(super) use pass::Slot;
+pub(super) use pass::{Slot, continued, known};
 
 fn color_format(format: F) -> Result {
     match format {
@@ -483,6 +484,28 @@ pub(super) struct Scope {
     pub(super) vk: Option<graphics::vk_fast::ScopeData>,
     // Fully captured at begin, so vkCmdNextSubpass borrows no caller arrays.
     pub(super) remaining: std::collections::VecDeque<Scope>,
+}
+
+/// Where the commands of a pass go.
+pub(super) enum Place<'a> {
+    /// To the pass that this command buffer has begun.
+    Pass(&'a mut Scope),
+    /// To every pass that is like the one of which a secondary command buffer
+    /// knows when it is recorded.
+    Any(&'a mut Inside),
+}
+impl<'a> Place<'a> {
+    /// With the part of the targets that can change.
+    pub(super) fn open(self) -> Result<(&'a mut Inside, [u32; 4])> {
+        const EVERYWHERE: [u32; 4] = [0, 0, i32::MAX as u32, i32::MAX as u32];
+        match self {
+            Self::Pass(scope) => {
+                let vk = scope.vk.as_mut().ok_or(UNSUPPORTED)?;
+                Ok((&mut vk.inside, scope.area))
+            }
+            Self::Any(inside) => Ok((inside, EVERYWHERE)),
+        }
+    }
 }
 
 struct Resolve {

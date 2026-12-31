@@ -44,6 +44,7 @@ pub(in crate::device) struct Place<M> {
     pub(in crate::device) counter: Option<(M, u64)>,
 }
 
+#[derive(Clone)]
 pub(in crate::device) enum Arguments<M> {
     Direct(Numbers),
     /// Draws one after the other.
@@ -103,7 +104,7 @@ impl<M> Arguments<M> {
 
     /// Whether some draw may have fragments.
     pub(super) fn may_draw(&self) -> bool {
-        let draws = |numbers: &Numbers| numbers.instances != 0 && numbers.count >= 3;
+        let draws = |numbers: &Numbers| !numbers.empty();
         match self {
             Self::Direct(numbers) => draws(numbers),
             Self::Several(all) => all.iter().any(draws),

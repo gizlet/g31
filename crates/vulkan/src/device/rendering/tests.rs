@@ -8,6 +8,7 @@ mod layers;
 mod msaa;
 mod queries;
 mod repeats;
+mod secondary;
 mod subpass;
 
 const SIZE: vk::Extent2D = vk::Extent2D {

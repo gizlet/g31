@@ -505,6 +505,38 @@ pub(super) unsafe extern "system" fn granularity(
     }
 }
 
+/// Whether draws come from this command buffer or from secondary ones, a pass
+/// takes them all the same.
+pub(in crate::device) fn known(contents: vk::SubpassContents) -> Result {
+    match contents {
+        vk::SubpassContents::INLINE | vk::SubpassContents::SECONDARY_COMMAND_BUFFERS => Ok(()),
+        _ => Err(UNSUPPORTED),
+    }
+}
+
+/// What a secondary command buffer that continues a pass knows of it.
+pub(in crate::device) unsafe fn continued(
+    d: vk::Device,
+    info: *const vk::CommandBufferInheritanceInfo<'_>,
+) -> Result<Inside> {
+    let info = unsafe { &items(info, 1)?[0] };
+    if info.s_type != vk::StructureType::COMMAND_BUFFER_INHERITANCE_INFO {
+        return Err(INVALID);
+    }
+    if !info.p_next.is_null() {
+        return Err(UNSUPPORTED);
+    }
+    let pass = unsafe { info.render_pass.get()? };
+    if pass.device != d {
+        return Err(INVALID);
+    }
+    let subpass = pass.subpasses.get(info.subpass as usize).ok_or(INVALID)?;
+    if !subpass.vk_fast {
+        return Err(UNSUPPORTED);
+    }
+    subpass.inside(pass.slot(info.subpass as usize)?)
+}
+
 pub(super) unsafe fn scope(
     d: vk::Device,
     info: *const vk::RenderPassBeginInfo<'_>,
@@ -514,9 +546,7 @@ pub(super) unsafe fn scope(
     if info.s_type != vk::StructureType::RENDER_PASS_BEGIN_INFO {
         return Err(INVALID);
     }
-    if contents != vk::SubpassContents::INLINE {
-        return Err(UNSUPPORTED);
-    }
+    known(contents)?;
     let pass = unsafe { info.render_pass.get()? };
     let fb = unsafe { info.framebuffer.get()? };
     let views = unsafe { fb.select(info.p_next)? };
@@ -724,12 +754,11 @@ fn prepare_scope(
             )
             || target.afbc;
         Some(graphics::vk_fast::ScopeData::new(
+            pass.inside(slot)?,
             target.size,
-            target.samples,
             vk_colors,
             vk_depth,
             required,
-            slot,
             inputs,
         ))
     } else {

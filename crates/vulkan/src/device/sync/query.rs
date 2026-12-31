@@ -211,7 +211,7 @@ unsafe fn record_timestamp(
     modern: bool,
 ) {
     unsafe {
-        command::record_graphics(cmd, |stream, _, scope| {
+        command::record_graphics(cmd, |stream, _, place| {
             let command = cmd.get()?;
             if modern && !command.synchronization2 {
                 return Err(UNSUPPORTED);
@@ -240,10 +240,12 @@ unsafe fn record_timestamp(
                 Kind::Samples(_) => return Err(INVALID),
             }
             let range = pool.range(index, 1)?;
-            if let Some(scope) = scope {
+            match place {
                 // A pass can start with a deferred load clear. The marker
                 // must not leapfrog it or cause the next draw to clear twice.
-                scope.flush_load(stream)?;
+                Some(rendering::Place::Pass(scope)) => scope.flush_load(stream)?,
+                Some(rendering::Place::Any(_)) => return Err(UNSUPPORTED),
+                None => {}
             }
             stream
                 .query(Recorded::new(pool, range, Action::Write), &[])
