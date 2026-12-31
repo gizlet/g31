@@ -89,12 +89,20 @@ const VK_COUNT: g31_abi::GraphicsVkCount = g31_abi::GraphicsVkCount {
     read_vk_counter: vk_fast::read_vk_counter,
     destroy_vk_counter: vk_fast::destroy_vk_counter,
 };
-static VK_CLEAR_WORDS: g31_abi::GraphicsVkClearWords = g31_abi::GraphicsVkClearWords {
+const VK_CLEAR_WORDS: g31_abi::GraphicsVkClearWords = g31_abi::GraphicsVkClearWords {
     base: VK_COUNT,
     set_vk_clear_words: vk_fast::set_vk_clear_words,
 };
+static VK_KERNELS: g31_abi::GraphicsVkKernels = g31_abi::GraphicsVkKernels {
+    base: VK_CLEAR_WORDS,
+    compile_vk_kernel: vk_fast::compile_vk_kernel,
+    vk_kernel_info: vk_fast::vk_kernel_info,
+    destroy_vk_kernel: vk_fast::destroy_vk_kernel,
+    dispatch_vk: vk_fast::dispatch_vk,
+    read_vk_buffer: vk_fast::read_vk_buffer,
+};
 pub extern "C" fn table() -> *const Graphics {
-    std::ptr::from_ref(&VK_CLEAR_WORDS).cast()
+    std::ptr::from_ref(&VK_KERNELS).cast()
 }
 
 unsafe extern "C" fn clear_attachment(

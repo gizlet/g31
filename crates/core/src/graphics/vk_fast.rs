@@ -3,8 +3,8 @@
 use crate::preload::two_tris_cover_unit_square;
 use g31_abi::{Handle, allocate, release, vk as abi};
 use g31_compiler::graphics::{
-    PUSH_SET, Program, SamplerKind, SpirvProgram, VERTEX_INDEX, compile_sampled_fragment,
-    compile_uv_vertex, link, link_spirv_general,
+    PUSH_SET, Program, SamplerKind, SpirvProgram, SpirvSampler, SpirvTextureSize, VERTEX_INDEX,
+    compile_sampled_fragment, compile_uv_vertex, link, link_spirv_general,
 };
 use g31_linux::ClearColor;
 use g31_linux::{
@@ -584,6 +584,10 @@ struct SessionState {
     last_fence: FastMap<u64, Fence>,
     /// BOs with an in-flight GPU `transfer_buffer` write lease (not held in `active_writes`).
     pending_transfers: Vec<(u64, Fence)>,
+    /// Buffers that dispatches in flight use, by their reservations.
+    kernels: Vec<(u64, Fence)>,
+    /// Zeros for the blocks of compute shaders that have no buffer.
+    nothing: Option<Buffer>,
     /// Deferred 2x2 linear mip blits coalesced into a single JS1 compute submission.
     pending_mips: Vec<PendingMip>,
     /// Deferred 4-byte-aligned linear uploads coalesced into a single JS1 transfer submission.
@@ -766,6 +770,7 @@ impl SessionState {
 
     fn clear_fences(&mut self) {
         self.last_fence.clear();
+        self.kernels.clear();
     }
 
     fn has_fence(&self, res: u64) -> bool {
@@ -853,6 +858,7 @@ impl SessionState {
     }
 
     fn read_bo(&mut self, bo: &Buffer, off: u64, dst: &mut [u8]) -> io::Result<()> {
+        self.settle_kernels(bo)?;
         match bo.read_owned(off, dst, &self.active_writes) {
             Err(e) if e.raw_os_error() == Some(16) || e.kind() == io::ErrorKind::WouldBlock => {
                 self.settle(bo)?;
@@ -3013,10 +3019,14 @@ fn validate_snapshot(
 
 mod count;
 mod keep;
+mod kernel;
 mod mark;
 mod whole;
 pub(super) use count::{
     create_vk_counter, destroy_vk_counter, read_vk_counter, submit_vk_counted_pass,
+};
+pub(super) use kernel::{
+    compile_vk_kernel, destroy_vk_kernel, dispatch_vk, read_vk_buffer, vk_kernel_info,
 };
 pub(super) use mark::{destroy_vk_mark, mark_vk_session, poll_vk_mark};
 use whole::Whole;
@@ -4679,6 +4689,32 @@ impl VkSession {
     }
 }
 
+/// The sizes of textures that a shader asks for.
+fn put_sizes(
+    sizes: &[SpirvTextureSize],
+    samplers: &[SpirvSampler],
+    textures: &[abi::BoundTexture],
+    uniforms: &mut [f32],
+) {
+    for size in sizes {
+        let image = |s: &SpirvSampler| (s.img_set, s.img_binding);
+        let slot = samplers
+            .iter()
+            .position(|s| image(s) == (size.img_set, size.img_binding));
+        let Some(t) = slot.and_then(|slot| textures.get(slot)) else {
+            continue;
+        };
+        let dims = match size.levels {
+            true => [t.mip_count; 3],
+            false => [t.width, t.height, t.layer_count.max(1)],
+        };
+        let to = uniforms.iter_mut().skip(size.dst_word as usize);
+        for (to, dim) in to.zip(dims).take(size.components.into()) {
+            *to = f32::from_bits(dim);
+        }
+    }
+}
+
 /// `counters` has one entry for each draw if some of them count samples, else
 /// none at all. `again` marks the second attempt after memory ran out.
 fn submit_pass_inner(
@@ -4939,26 +4975,12 @@ fn submit_pass_inner(
         } else {
             unsafe { std::slice::from_raw_parts(d.textures, d.texture_count as usize) }
         };
-        for ts in &prog.inner.texture_sizes {
-            if let Some(slot) = prog
-                .inner
-                .samplers
-                .iter()
-                .position(|s| s.img_set == ts.img_set && s.img_binding == ts.img_binding)
-                && let Some(t) = tex_slice.get(slot)
-            {
-                let dims = match ts.levels {
-                    true => [t.mip_count; 3],
-                    false => [t.width, t.height, t.layer_count.max(1)],
-                };
-                let base = ts.dst_word as usize;
-                for (i, &dim) in dims.iter().take(usize::from(ts.components)).enumerate() {
-                    if base + i < uniforms.len() {
-                        uniforms[base + i] = f32::from_bits(dim);
-                    }
-                }
-            }
-        }
+        put_sizes(
+            &prog.inner.texture_sizes,
+            &prog.inner.samplers,
+            tex_slice,
+            &mut uniforms,
+        );
         let (shader, sampler_map, new_len) = prog.inner.select_fragment_in_place(&mut uniforms);
         uniforms.truncate(new_len);
         // The last ones are there for their size only.
@@ -6849,6 +6871,30 @@ pub(super) unsafe extern "C" fn destroy_vk_program(program: Handle) {
     unsafe { release(program.cast::<VkProgram>()) }
 }
 
+fn sampler_binding(s: &SpirvSampler) -> abi::SamplerBinding {
+    let kind = match s.kind {
+        _ if s.input_attachment.is_some() => abi::KIND_INPUT_ATTACHMENT,
+        SamplerKind::Tex2D => 0,
+        SamplerKind::Tex2DArray => 1,
+        SamplerKind::Cube => 2,
+        SamplerKind::Tex3D => 3,
+        SamplerKind::Tex2DShadow => 4,
+        SamplerKind::Tex2DArrayShadow => 6,
+        SamplerKind::CubeShadow => 7,
+        SamplerKind::Buffer => abi::KIND_TEXEL_BUFFER,
+        // No shader that has been compiled has one.
+        SamplerKind::Tex2DMS => u32::MAX,
+    };
+    abi::SamplerBinding {
+        img_set: s.img_set,
+        img_binding: s.img_binding,
+        smp_set: s.smp_set,
+        smp_binding: s.input_attachment.unwrap_or(s.smp_binding),
+        has_sampler: u32::from(s.has_sampler),
+        kind,
+    }
+}
+
 pub(super) unsafe extern "C" fn program_vk_info(
     program: Handle,
     out: *mut abi::ProgramInfo,
@@ -6868,30 +6914,8 @@ pub(super) unsafe extern "C" fn program_vk_info(
         ubo_count: p.ubos.len() as u32,
         ..Default::default()
     };
-    for (i, s) in p.inner.samplers.iter().enumerate() {
-        info.samplers[i] = abi::SamplerBinding {
-            img_set: s.img_set,
-            img_binding: s.img_binding,
-            smp_set: s.smp_set,
-            smp_binding: s.input_attachment.unwrap_or(s.smp_binding),
-            has_sampler: u32::from(s.has_sampler),
-            kind: if s.input_attachment.is_some() {
-                abi::KIND_INPUT_ATTACHMENT
-            } else {
-                match s.kind {
-                    SamplerKind::Tex2D => 0,
-                    SamplerKind::Tex2DArray => 1,
-                    SamplerKind::Cube => 2,
-                    SamplerKind::Tex3D => 3,
-                    SamplerKind::Tex2DShadow => 4,
-                    SamplerKind::Tex2DArrayShadow => 6,
-                    SamplerKind::CubeShadow => 7,
-                    SamplerKind::Buffer => abi::KIND_TEXEL_BUFFER,
-                    // `compile_vk` gives no program with one.
-                    SamplerKind::Tex2DMS => u32::MAX,
-                }
-            },
-        };
+    for (to, from) in info.samplers.iter_mut().zip(&p.inner.samplers) {
+        *to = sampler_binding(from);
     }
     for (i, &(set, binding)) in p.ubos.iter().enumerate() {
         info.ubos[i] = abi::UboBinding { set, binding };
@@ -6922,6 +6946,8 @@ pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
             active_write_dirty: Vec::new(),
             last_fence: FastMap::with_capacity_and_hasher(32, Default::default()),
             pending_transfers: Vec::new(),
+            kernels: Vec::new(),
+            nothing: None,
             pending_mips: Vec::new(),
             pending_copies: Vec::new(),
             staged: Vec::new(),

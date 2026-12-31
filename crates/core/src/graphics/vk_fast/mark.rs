@@ -27,6 +27,7 @@ impl SessionState {
         let active = |f: &Fence| f.status() == Status::Active;
         self.inflight.retain(active);
         self.pending_transfers.retain(|(_, f)| active(f));
+        self.kernels.retain(|(_, f)| active(f));
         for i in (0..self.active_writes.len()).rev() {
             // The last command on an image follows all earlier ones on it.
             let status = self.active_writes[i]

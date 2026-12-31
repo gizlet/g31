@@ -127,6 +127,8 @@ pub const GRAPHICS_VK_MARK: u64 = 1 << 57;
 pub const GRAPHICS_VK_COUNT: u64 = 1 << 58;
 /// The Vulkan table appends clear colors that keep all their bits.
 pub const GRAPHICS_VK_CLEAR_WORDS: u64 = 1 << 59;
+/// The Vulkan table appends compute shaders of the general compiler.
+pub const GRAPHICS_VK_KERNELS: u64 = 1 << 60;
 /// No binding change or submission. Use the ordinary vendor flush and bind.
 pub const FRAME_DECLINED: i32 = 1;
 /// Sentinel target for `FrameHandoff::try_bind` requesting an asynchronous
@@ -573,7 +575,48 @@ pub struct GraphicsVkClearWords {
         unsafe extern "C" fn(session: Handle, colors: *const [u32; 4], count: u32),
 }
 
+/// Compute shaders, with any buffers, textures and control flow.
+#[repr(C)]
+pub struct GraphicsVkKernels {
+    pub base: GraphicsVkClearWords,
+    /// Null if the shader is not valid, or needs what this core does not have.
+    pub compile_vk_kernel: unsafe extern "C" fn(
+        words: *const u32,
+        count: usize,
+        entry: *const std::ffi::c_char,
+    ) -> Handle,
+    pub vk_kernel_info: unsafe extern "C" fn(kernel: Handle, info: *mut vk::KernelInfo) -> bool,
+    /// Dispatches on their way keep what they need.
+    pub destroy_vk_kernel: unsafe extern "C" fn(kernel: Handle),
+    /// Run them one after the other. Each finds what everything before it has
+    /// written, and so do the commands that come later. Returns before they end.
+    pub dispatch_vk: unsafe extern "C" fn(
+        session: Handle,
+        dispatches: *const vk::DispatchDesc,
+        count: u32,
+    ) -> i32,
+    /// Copy out what a buffer holds after everything so far.
+    pub read_vk_buffer: unsafe extern "C" fn(
+        session: Handle,
+        buffer: Handle,
+        offset: u64,
+        data: *mut u8,
+        bytes: usize,
+    ) -> i32,
+}
+
 impl Api {
+    /// # Safety
+    /// The provider holds a valid table for every negotiated feature.
+    pub unsafe fn graphics_vk_kernels(&self) -> Option<&GraphicsVkKernels> {
+        unsafe { self.graphics_vk_clear_words()? };
+        if self.header.features & GRAPHICS_VK_KERNELS == 0 {
+            return None;
+        }
+        // SAFETY: the check above covers the alignment and the prefix.
+        unsafe { (self.graphics)().cast::<GraphicsVkKernels>().as_ref() }
+    }
+
     /// # Safety
     /// The provider holds a valid table for every negotiated feature.
     pub unsafe fn graphics_vk_clear_words(&self) -> Option<&GraphicsVkClearWords> {

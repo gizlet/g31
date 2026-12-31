@@ -325,7 +325,9 @@ pub(in crate::gl) fn dispatch_kernel(
     };
     let buffers = used.iter().map(|u| &u.buffer).chain(&nothing);
     let buffers: Vec<&Buffer> = buffers.collect();
-    let fence = device.dispatch(&[dispatch], &buffers, &[]).map_err(failed);
+    let fence = device
+        .dispatch(&[dispatch], &buffers, &[], &[])
+        .map_err(failed);
     let fence = match fence {
         Ok(fence) => fence,
         Err(code) => {
