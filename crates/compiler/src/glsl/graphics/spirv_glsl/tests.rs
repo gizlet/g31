@@ -4,6 +4,7 @@ use super::*;
 
 mod flow;
 mod integers;
+mod lanes;
 
 // Ids that every module here has.
 const MAIN: u32 = 1;
@@ -24,6 +25,17 @@ const LABEL: u32 = 15;
 const VARYING: u32 = 16;
 const VARYING_POINTER: u32 = 17;
 const FREE: u32 = 20;
+
+/// The words of a module that the device checks have as well.
+fn stored(name: &str) -> Vec<u32> {
+    let text = include_str!("../../../../../../tests/device/modules.h");
+    let start = text.find(&format!(" {name}[")).unwrap();
+    let (_, words) = text[start..].split_once('{').unwrap();
+    let (words, _) = words.split_once('}').unwrap();
+    let words = words.split(',').map(str::trim).filter(|w| !w.is_empty());
+    let number = |w: &str| u32::from_str_radix(w.strip_prefix("0x").unwrap(), 16).unwrap();
+    words.map(number).collect()
+}
 
 type Code<'a> = &'a [(u32, &'a [u32])];
 
