@@ -1446,9 +1446,11 @@ image as an external sampler.
 
 An R8 or RG8 base contributes zero for each missing color component.
 Formats without alpha supply one. The same rule applies to the captured
-border, leaving the shared sampler's query values unchanged. For an LOD
-range wholly in magnification or minification the descriptor can select
-that filter even if the texture has just one level.
+border, leaving the shared sampler's query values unchanged. The texture
+unit chooses between the filters for magnification and minification by the
+LOD that the limits of the sampler leave. These limits end at the last level,
+because a filter would take the time for two behind it, but at 1/256 at least.
+Otherwise a texture with one level would always be magnified.
 
 Both linear and tiled sampling use the v7 renderer's Shader contains
 barrier bit for implicit LOD. It enables helper lanes so the GPU can

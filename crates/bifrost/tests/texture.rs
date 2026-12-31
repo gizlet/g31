@@ -9,6 +9,11 @@ fn word(data: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
 }
 
+/// The word of a sampler without limits of its own, for textures with one level
+/// and with four.
+const ONE_LEVEL: u32 = 0x0001_0000;
+const FOUR_LEVELS: u32 = 0x0300_0000;
+
 #[test]
 fn single_linear_normalized_level() {
     let tex = Texture2D {
@@ -25,7 +30,7 @@ fn single_linear_normalized_level() {
         (12, 0),
         (16, 0x02000040),
         (32, 0x5e099901),
-        (36, 0),
+        (36, ONE_LEVEL),
         (64, 0x03000000),
         (72, 128),
         (76, 4096),
@@ -179,14 +184,14 @@ fn one_level_filter_selection_survives_unsigned_lod_clamping() {
                 mip,
                 ..Sampler::NEAREST
             };
-            for (lo, hi, red) in [
-                (-1000., -1., low),
-                (-1., -1., low),
-                (0., 0., low),
-                (1. / 1024., 1. / 1024., high),
-                (1. / 1024., 1000., high),
-                (0.5, 0.5, high),
-                (1., 1., high),
+            for (lo, hi, limits, red) in [
+                (-1000., -1., 0, low),
+                (-1., -1., 0, low),
+                (0., 0., 0, low),
+                (1. / 1024., 1. / 1024., 0, high),
+                (1. / 1024., 1000., ONE_LEVEL, high),
+                (0.5, 0.5, 0x0001_0001, high),
+                (1., 1., 0x0001_0001, high),
             ] {
                 let params = SamplerParams {
                     min_lod: lo,
@@ -196,18 +201,12 @@ fn one_level_filter_selection_survives_unsigned_lod_clamping() {
                 let b = texture.encode_with_params(DESC, sampler, params).unwrap();
                 let flags = word(&b, 32);
                 // Both image filters must agree even if the hardware only
-                // sees the clipped level and chooses the other field.
-                assert_eq!(word(&b, 36), 0);
+                // sees the rounded limits and chooses the other field.
+                assert_eq!(word(&b, 36), limits);
                 assert_eq!((flags >> 27) & 7, if red == 0 { 3 } else { 0 });
                 assert_eq!((flags >> 21) & 1, u32::from(red != 0));
-                assert_eq!(
-                    flags >> 30,
-                    match mip {
-                        None => 1,
-                        Some(Filter::Nearest) => 0,
-                        Some(Filter::Linear) => 3,
-                    }
-                );
+                // There are no levels to choose or to blend.
+                assert_eq!(flags >> 30, 1);
             }
         }
     }
@@ -256,7 +255,7 @@ fn lod_is_rounded_after_saturation_and_never_spills_into_compare_or_anisotropy()
         ..Sampler::NEAREST
     };
     for (min_lod, max_lod, bias, limits, signed) in [
-        (-f32::MAX, f32::MAX, f32::MAX, 0x0300_0000, 0x1000),
+        (-f32::MAX, f32::MAX, f32::MAX, FOUR_LEVELS, 0x1000),
         (-2.0, -1.0, -f32::MAX, 0x0000_0000, 0xf000),
         (14.0, 15.0, -0.0, 0x0300_0300, 0),
         (1.5, 1.5, 2.75, 0x0180_0180, 0x02c0),
@@ -274,7 +273,7 @@ fn lod_is_rounded_after_saturation_and_never_spills_into_compare_or_anisotropy()
         assert_eq!((word(&bytes, 36), word(&bytes, 40)), (limits, signed));
         assert!(bytes[44..64].iter().all(|&b| b == 0));
         let base = mip_descriptor(Format::Rgba8, Sampler::NEAREST, params).unwrap();
-        assert_eq!((word(&base, 36), word(&base, 40)), (0, signed));
+        assert_eq!((word(&base, 36), word(&base, 40)), (limits, signed));
     }
 }
 
@@ -643,7 +642,7 @@ fn shadow_compare_reverses_operands_and_preserves_lod_fields() {
             ..Default::default()
         };
         let b = mip_descriptor(Format::Z24X8, sampler, p).unwrap();
-        assert_eq!(word(&b, 36), encoded << 13);
+        assert_eq!(word(&b, 36), FOUR_LEVELS | encoded << 13);
         assert_eq!(word(&b, 32) >> 27 & 3, 0);
         let b = mip_descriptor(
             Format::Z24X8,
@@ -654,7 +653,7 @@ fn shadow_compare_reverses_operands_and_preserves_lod_fields() {
             p,
         )
         .unwrap();
-        assert_eq!(word(&b, 36), 0x0300_0000 | (encoded << 13));
+        assert_eq!(word(&b, 36), FOUR_LEVELS | encoded << 13);
         assert_eq!(
             mip_descriptor(Format::Rgba8, sampler, p),
             Err(Error::InvalidSampler)
@@ -683,7 +682,7 @@ fn native_z16_does_not_reinterpret_the_rows_as_z24x8() {
         .encode_with_params(DESC, Sampler::NEAREST, params)
         .unwrap();
     assert_eq!(word(&b, 0), 0x22 | (75 << 22));
-    assert_eq!(word(&b, 36), 6 << 13);
+    assert_eq!(word(&b, 36), ONE_LEVEL | 6 << 13);
     assert_eq!((word(&b, 72), word(&b, 76)), (64, 2048));
     assert_eq!(
         Texture2D {

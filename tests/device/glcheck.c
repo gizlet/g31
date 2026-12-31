@@ -2128,6 +2128,51 @@ static void level_state(int arg) { // bits of all components, and what kind of n
     }
 }
 
+// A texture with one level has two filters, too: one for larger and one for smaller
+// pictures. Its columns are black and white.
+static void one_level(int arg) {
+    int small = arg & 1, linear = arg >> 1;
+    static unsigned char texels[W * W][4];
+    for (int i = 0; i < W * W; i++) memset(texels[i], i % W & 1 ? 255 : 0, 3), texels[i][3] = 255;
+    static struct target t;
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    GLuint tex, p = program("#version 300 es\nlayout(location = 0) in vec2 p;\nuniform vec4 rect;\nuniform float z;\nout vec2 at;\n"
+                            "void main() { at = p; gl_Position = vec4(mix(rect.xy, rect.zw, p), z, 1.0); }\n",
+                            "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nin vec2 at;\nout vec4 o;\nvoid main() { o = texture(t, at); }\n");
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    int size = small ? W : 16;
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+    for (int y = 0; y < size; y++) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y, size, 1, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+    // The other filter would give the other picture.
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, small == linear ? GL_LINEAR : GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, small == linear ? GL_NEAREST : GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    int side = 32; // half as large as the texture, or twice as large
+    draw_rect(p, 0, 0, side, side, 0);
+    no_error("a texture with one level");
+    for (int x = 0; x < side; x++) {
+        // Smaller: between two texels. Larger: a quarter beside the middle of one.
+        int texel = small ? 2 * x : x / 2, next = x & 1 ? texel + 1 : texel - 1;
+        float v = (float)(texel & 1);
+        next = next < 0 ? 0 : next > 15 ? 15 : next;
+        if (linear) v = small ? .5f : .75f * v + .25f * (float)(next & 1);
+        else if (small) continue; // either of two texels, see below
+        const color c = {v, v, v, 1};
+        put(&t, x, 0, x + 1, side, c);
+    }
+    if (small && !linear) {
+        static unsigned char got[4];
+        for (int x = 0; x < side; x++) {
+            glReadPixels(x, 9, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+            if (got[0] != 0 && got[0] != 255) fail("a mixture of two texels at %d: %d", x, got[0]);
+        }
+        return;
+    }
+    check_blended(&t, 1, "columns");
+}
+
 // ------------------------------------------------- several samples per pixel
 
 static void float_rect(const color c, float x0, float y0, float x1, float y1, float z) {
@@ -7788,6 +7833,7 @@ int main(int argc, char **argv) {
     add(empty_main, 3, "shader-masked-discard");
     for (int i = 1; i <= 3; i++) add(narrow_output, i, "shader-output%d", i);
     for (int i = 0; i < 3; i++) add(point_size, i, "shader-pointsize%d", i);
+    for (int i = 0; i < 4; i++) add(one_level, i, "onelevel-%s-%s", i & 1 ? "smaller" : "larger", i & 2 ? "linear" : "nearest");
     for (int i = 0; i < 13; i++) add(compiles, i, "shader-form%d", i);
     for (int i = 0; i < 9; i++) add(derivatives, i, "shader-derivative%d", i);
     for (int i = 0; i < 2 * Z_FORMS; i++) add(spilled, i, "spill-%s-%s", spill_forms[i / 2], i & 1 ? "vertex" : "pixel");

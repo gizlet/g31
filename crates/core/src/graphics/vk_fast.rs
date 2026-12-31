@@ -1340,20 +1340,16 @@ fn map_sampler(tex: &abi::BoundTexture) -> io::Result<(Sampler, SamplerParams, S
         mip: (tex.mip_count > 1).then_some(filter(s.mipmap_mode)?),
         wrap,
     };
-    let (min_lod, max_lod, bias) = if sampler.mip.is_some() {
-        (s.min_lod, s.max_lod, s.mip_lod_bias)
-    } else {
-        (-1000.0, 1000.0, 0.0)
-    };
     let border = if wrap.contains(&Wrap::Border) || wrap_r == Wrap::Border {
         border
     } else {
         [0.0; 4]
     };
     let params = SamplerParams {
-        min_lod,
-        max_lod,
-        bias,
+        // They also say which of the filters a texture with one level gets.
+        min_lod: s.min_lod,
+        max_lod: s.max_lod,
+        bias: s.mip_lod_bias,
         border,
         wrap_r,
         compare: compare.map(|v| map_compare(u32::from(v))),

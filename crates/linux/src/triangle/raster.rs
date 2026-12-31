@@ -1494,6 +1494,7 @@ mod tests {
         let b = view.descriptor().unwrap();
         assert_eq!(view.separate_storage(), Some(SRC));
         assert_eq!(read(&b, 16), 0x0300_0040);
+        // From a quarter of a level to the last one.
         assert_eq!(read(&b, 36), 0x0100_0040);
         assert_eq!(read(&b, 40), 0xff80);
         assert_eq!((read(&b, 64), read(&b, 80)), (0x0400_0140, 0x0400_0380));
@@ -1607,7 +1608,7 @@ mod tests {
         info.levels = 1;
         let single = upload_image(info, &src[..1]).unwrap();
         assert_eq!(read(&single, 8) >> 16, 0);
-        assert_eq!(read(&single, 12) | read(&single, 36), 0);
+        assert_eq!((read(&single, 12), read(&single, 36)), (0, 1 << 16));
         assert!(single[80..TEXTURE_BYTES].iter().all(|&b| b == 0));
         for count in 0..=MAX_MIPS + 1 {
             assert_eq!(
