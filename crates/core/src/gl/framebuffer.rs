@@ -1376,6 +1376,12 @@ impl Frame {
             && !hit.color.buffer.image_failed()
             && hit.depth.as_ref().is_none_or(|z| !z.buffer.image_failed())
         {
+            texture::drawn_again(tex, *level);
+            if let Some(Attachment::Texture(tex, level)) =
+                self.depth.as_ref().or(self.stencil.as_ref())
+            {
+                texture::drawn_again(tex, *level);
+            }
             let mut colors: Colors = Default::default();
             colors[0] = Some(hit.color.clone());
             return Ok(Some(Output {
