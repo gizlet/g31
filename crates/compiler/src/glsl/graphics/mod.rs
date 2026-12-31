@@ -106,6 +106,9 @@ impl Language {
     fn locations(self) -> bool {
         matches!(self, Self::Es(300..) | Self::Desktop(330))
     }
+    fn gathers(self) -> bool {
+        matches!(self, Self::Es(310..) | Self::Desktop(400..))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

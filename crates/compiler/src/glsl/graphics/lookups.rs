@@ -13,6 +13,52 @@ pub(super) enum ArrayLod {
     Zero,
     Bias(usize),
     Explicit(usize),
+    Steps(Steps),
+}
+
+/// How far the position moves to the next pixel in x, and to that in y. The
+/// level follows from that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Steps {
+    pub plane: [[usize; 2]; 2],
+    /// The third coordinate of a volume.
+    pub z: Option<[usize; 2]>,
+}
+impl Steps {
+    /// In the order in which the texture unit takes them.
+    pub fn nodes(&mut self) -> impl Iterator<Item = &mut usize> {
+        let [x, y] = &mut self.plane;
+        let [z_x, z_y] = self.z.as_mut().map_or([None, None], |z| {
+            let [x, y] = z;
+            [Some(x), Some(y)]
+        });
+        x.iter_mut().chain(z_x).chain(y).chain(z_y)
+    }
+}
+
+/// What the texture unit does at a position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Task {
+    Filter,
+    /// Get one texel. The coordinates and the level are integers.
+    Fetch,
+    /// Get this component of the four texels that a filter would mix.
+    Gather(u8),
+    /// Tell which level a filter would take, in steps of 1/256. It can be one
+    /// that the texture has, or lie beyond those.
+    Level {
+        existing: bool,
+    },
+}
+impl Task {
+    /// Whether the level depends on the neighbors of a pixel.
+    fn implicit(self, lod: ArrayLod) -> bool {
+        match self {
+            Self::Filter => matches!(lod, ArrayLod::Implicit | ArrayLod::Bias(_)),
+            Self::Level { .. } => true,
+            Self::Fetch | Self::Gather(_) => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,14 +76,11 @@ pub(super) enum LookupKind {
     Lod {
         lod: usize,
     },
-    Grad {
-        ddx: [usize; 2],
-        ddy: [usize; 2],
-    },
     Fetch {
         lod: usize,
         layer: Option<usize>,
     },
+    /// Without `ArrayLod::Steps`.
     Array {
         layer: usize,
         lod: ArrayLod,
@@ -57,8 +100,7 @@ pub(super) struct Access {
     pub lod: ArrayLod,
     /// Whole texels for each axis, a byte each.
     pub offset: Option<u32>,
-    /// Integer coordinates and level.
-    pub fetch: bool,
+    pub task: Task,
     /// The first coordinate has the side of a cube in its upper three bits.
     pub cube: bool,
     /// What the registers get.
@@ -72,23 +114,25 @@ impl Access {
         layer: None,
         lod: ArrayLod::Implicit,
         offset: None,
-        fetch: false,
+        task: Task::Filter,
         cube: false,
         texels: TexelClass::Float,
     };
     fn nodes(&mut self) -> impl Iterator<Item = &mut usize> {
-        let lod = match &mut self.lod {
-            ArrayLod::Implicit | ArrayLod::Zero => None,
-            ArrayLod::Bias(v) | ArrayLod::Explicit(v) => Some(v),
+        let (lod, steps) = match &mut self.lod {
+            ArrayLod::Implicit | ArrayLod::Zero => (None, None),
+            ArrayLod::Bias(v) | ArrayLod::Explicit(v) => (Some(v), None),
+            ArrayLod::Steps(steps) => (None, Some(steps.nodes())),
         };
         let coordinates = [&mut self.z, &mut self.reference, &mut self.layer];
-        coordinates.into_iter().flatten().chain(lod)
+        let steps = steps.into_iter().flatten();
+        coordinates.into_iter().flatten().chain(lod).chain(steps)
     }
 }
 
 /// The word that tells the texture unit what to do.
 pub(super) struct Operation {
-    pub fetch: bool,
+    pub task: Task,
     pub cube: bool,
     pub volume: bool,
     pub array: bool,
@@ -100,7 +144,7 @@ pub(super) struct Operation {
 impl Operation {
     /// Whether the level depends on the neighbors of a pixel.
     pub fn implicit(&self) -> bool {
-        !self.fetch && matches!(self.lod, ArrayLod::Implicit | ArrayLod::Bias(_))
+        self.task.implicit(self.lod)
     }
 
     /// The fields from the lowest bit: sampler, texture, both immediate,
@@ -108,12 +152,14 @@ impl Operation {
     /// and mask.
     pub fn encode(&self, unit: u8) -> u32 {
         let unit = u32::from(unit);
-        let (operation, level) = match self.lod {
-            _ if self.fetch => (6, 1),
-            ArrayLod::Implicit => (7, 7),
-            ArrayLod::Zero => (7, 6),
-            ArrayLod::Bias(_) => (7, 5),
-            ArrayLod::Explicit(_) => (7, 4),
+        let (operation, level) = match (self.task, self.lod) {
+            (Task::Level { .. }, _) => (5, 0),
+            (Task::Gather(component), _) => (6, 4 + u32::from(component)),
+            (Task::Fetch, _) => (6, 1),
+            (_, ArrayLod::Implicit) => (7, 7),
+            (_, ArrayLod::Zero) => (7, 6),
+            (_, ArrayLod::Bias(_)) => (7, 5),
+            (_, ArrayLod::Explicit(_) | ArrayLod::Steps(_)) => (7, 4),
         };
         let dimension = match (self.cube, self.volume) {
             (true, _) => 0,
@@ -126,13 +172,23 @@ impl Operation {
             TexelClass::Uint => 14,
             TexelClass::Sint => 15,
         };
-        // A comparison has only one result.
-        let mask = if self.shadow { 1 } else { 15 };
+        // For a level there are no depths, but the choice to go beyond them all.
+        let shadow = match self.task {
+            Task::Level { existing } => !existing,
+            _ => self.shadow,
+        };
+        let mask = match self.task {
+            Task::Level { .. } => 1,
+            Task::Gather(_) => 15,
+            // A comparison has only one result.
+            _ if self.shadow => 1,
+            _ => 15,
+        };
         unit | unit << 4
             | 1 << 11
             | operation << 12
             | u32::from(self.offset) << 15
-            | u32::from(self.shadow) << 16
+            | u32::from(shadow) << 16
             | u32::from(self.array) << 17
             | dimension << 18
             | level << 20
@@ -141,11 +197,17 @@ impl Operation {
     }
 }
 
+/// The word that has the texture unit find the level for `Steps`.
+pub(super) fn steps_operation(unit: u8, volume: bool) -> u32 {
+    let unit = u32::from(unit);
+    (if volume { 0xf40d_c800 } else { 0xf409_c800 }) | unit | unit << 4
+}
+
 #[test]
 fn operations_have_the_words_of_the_other_lookups() {
     let word = |volume, array, shadow, fetch, lod| {
         let operation = Operation {
-            fetch,
+            task: if fetch { Task::Fetch } else { Task::Filter },
             cube: false,
             volume,
             array,
@@ -167,7 +229,7 @@ fn operations_have_the_words_of_the_other_lookups() {
     assert_eq!(word(false, false, false, true, Explicit(0)), 0xf418_6800);
     assert_eq!(word(false, true, false, true, Explicit(0)), 0xf41a_6800);
     let cube = Operation {
-        fetch: false,
+        task: Task::Filter,
         cube: true,
         volume: false,
         array: false,
@@ -178,7 +240,7 @@ fn operations_have_the_words_of_the_other_lookups() {
     };
     assert_eq!(cube.encode(3), 0x1441_7833);
     let numbers = |texels| Operation {
-        fetch: true,
+        task: Task::Fetch,
         cube: false,
         shadow: false,
         texels,
@@ -186,6 +248,32 @@ fn operations_have_the_words_of_the_other_lookups() {
     };
     assert_eq!(numbers(TexelClass::Uint).encode(0), 0xfe18_6800);
     assert_eq!(numbers(TexelClass::Sint).encode(0), 0xff18_6800);
+    // The component takes the place of the level, and all four texels have a
+    // result of their own.
+    let gather = |component, shadow| {
+        let operation = Operation {
+            task: Task::Gather(component),
+            cube: false,
+            shadow,
+            lod: Zero,
+            ..cube
+        };
+        operation.encode(0)
+    };
+    assert_eq!(gather(0, false), 0xf448_6800);
+    assert_eq!(gather(3, false), 0xf478_6800);
+    assert_eq!(gather(0, true), 0xf449_6800);
+    let level = |existing, volume| {
+        let operation = Operation {
+            task: Task::Level { existing },
+            cube: false,
+            volume,
+            ..cube
+        };
+        operation.encode(0)
+    };
+    assert_eq!(level(true, false), 0x1408_5800);
+    assert_eq!(level(false, true), 0x140d_5800);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -202,11 +290,9 @@ impl Lookup {
         use LookupKind::*;
         match self.kind {
             Sample2D | Volume { .. } | Shadow { .. } | Bias { .. } => true,
-            Array { lod, .. }
-            | Any(Access {
-                lod, fetch: false, ..
-            }) => matches!(lod, ArrayLod::Implicit | ArrayLod::Bias(_)),
-            Lod { .. } | Grad { .. } | Fetch { .. } | Any(_) => false,
+            Array { lod, .. } => Task::Filter.implicit(lod),
+            Any(access) => access.task.implicit(access.lod),
+            Lod { .. } | Fetch { .. } => false,
         }
     }
     pub fn for_each_source(self, mut f: impl FnMut(usize)) {
@@ -224,16 +310,10 @@ impl Lookup {
                     f(layer);
                 }
             }
-            LookupKind::Grad { ddx, ddy } => {
-                f(ddx[0]);
-                f(ddx[1]);
-                f(ddy[0]);
-                f(ddy[1]);
-            }
             LookupKind::Array { layer, lod } => {
                 f(layer);
                 match lod {
-                    ArrayLod::Implicit | ArrayLod::Zero => {}
+                    ArrayLod::Implicit | ArrayLod::Zero | ArrayLod::Steps(_) => {}
                     ArrayLod::Bias(v) | ArrayLod::Explicit(v) => f(v),
                 }
             }
@@ -255,16 +335,10 @@ impl Lookup {
                     *layer = f(*layer);
                 }
             }
-            LookupKind::Grad { ddx, ddy } => {
-                ddx[0] = f(ddx[0]);
-                ddx[1] = f(ddx[1]);
-                ddy[0] = f(ddy[0]);
-                ddy[1] = f(ddy[1]);
-            }
             LookupKind::Array { layer, lod } => {
                 *layer = f(*layer);
                 match lod {
-                    ArrayLod::Implicit | ArrayLod::Zero => {}
+                    ArrayLod::Implicit | ArrayLod::Zero | ArrayLod::Steps(_) => {}
                     ArrayLod::Bias(v) | ArrayLod::Explicit(v) => *v = f(*v),
                 }
             }

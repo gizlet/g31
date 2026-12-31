@@ -1607,16 +1607,19 @@ impl RecordedPass {
                 } else {
                     None
                 };
-                let expected = match s.kind {
-                    0 | 4 | abi::KIND_INPUT_ATTACHMENT => vk::ImageViewType::TYPE_2D,
-                    1 => vk::ImageViewType::TYPE_2D_ARRAY,
-                    2 => vk::ImageViewType::CUBE,
-                    3 => vk::ImageViewType::TYPE_3D,
+                let (expected, compares) = match s.kind {
+                    0 | abi::KIND_INPUT_ATTACHMENT => (vk::ImageViewType::TYPE_2D, false),
+                    1 => (vk::ImageViewType::TYPE_2D_ARRAY, false),
+                    2 => (vk::ImageViewType::CUBE, false),
+                    3 => (vk::ImageViewType::TYPE_3D, false),
+                    4 => (vk::ImageViewType::TYPE_2D, true),
+                    6 => (vk::ImageViewType::TYPE_2D_ARRAY, true),
+                    7 => (vk::ImageViewType::CUBE, true),
                     _ => return Err(Error::InvalidRange),
                 };
                 if view.view_type != expected
-                    || (s.kind == 4 && !view.is_depth)
-                    || (s.kind == 4) != sampler.is_some_and(|s| s.compare.is_some())
+                    || (compares && !view.is_depth)
+                    || compares != sampler.is_some_and(|s| s.compare.is_some())
                 {
                     return Err(Error::InvalidRange);
                 }

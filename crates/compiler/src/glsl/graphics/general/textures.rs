@@ -1,7 +1,7 @@
 //! Texture lookups. Every language version has its own names for the same few
 //! operations, and a sampler is a value that holds the number of its unit.
 use super::*;
-use lookups::{ArrayLod, LookupKind};
+use lookups::{ArrayLod, LookupKind, Task};
 
 /// What a function does besides `texture(sampler, position)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,7 +10,8 @@ struct Form {
     project: bool,
     level: Level,
     offset: bool,
-    fetch: bool,
+    /// The component of a gather comes later, and a level has two forms.
+    task: Task,
     /// What the sampler gives, which the name does not say.
     texels: TexelClass,
 }
@@ -19,7 +20,7 @@ impl Form {
         project: false,
         level: Level::Fitting,
         offset: false,
-        fetch: false,
+        task: Task::Filter,
         texels: TexelClass::Float,
     };
 }
@@ -37,10 +38,21 @@ enum Level {
 fn form(name: &str, language: Language) -> Option<(Form, Option<&'static [SamplerKind]>)> {
     let mut form = Form::PLAIN;
     if let Some(rest) = name.strip_prefix("texelFetch") {
-        form.fetch = true;
+        form.task = Task::Fetch;
         form.level = Level::Explicit;
         form.offset = rest == "Offset";
         return (language.modern() && matches!(rest, "" | "Offset")).then_some((form, None));
+    }
+    if let Some(rest) = name.strip_prefix("textureGather") {
+        form.task = Task::Gather(0);
+        form.offset = rest == "Offset";
+        return (language.gathers() && matches!(rest, "" | "Offset")).then_some((form, None));
+    }
+    if name == "textureQueryLod" {
+        // ES has it only in an extension, and in what comes from SPIR-V.
+        form.task = Task::Level { existing: true };
+        let new = matches!(language, Language::Es(320..) | Language::Desktop(400..));
+        return new.then_some((form, None));
     }
     let old: [(&str, &'static [SamplerKind]); 4] = [
         ("texture2D", &[SamplerKind::Tex2D]),
@@ -161,7 +173,7 @@ impl<'a> Reader<'a> {
                 .ok_or(wrong)
         };
         let position = vector(args.next())?;
-        if form.fetch {
+        if form.task == Task::Fetch {
             // A buffer has only one level.
             let level = (kind != SamplerKind::Buffer).then(|| vector(args.next()));
             let level = level.transpose()?;
@@ -178,6 +190,17 @@ impl<'a> Reader<'a> {
             return Err(wrong);
         }
         let mut position = self.float_operand(position, line)?;
+        let further = || args.clone().collect::<Vec<_>>();
+        match form.task {
+            Task::Gather(_) => {
+                return self.gather(unit, kind, position, &further(), form, line);
+            }
+            Task::Level { .. } if further().is_empty() => {
+                return self.level_of(unit, kind, position, line);
+            }
+            Task::Level { .. } => return Err(wrong),
+            Task::Filter | Task::Fetch => {}
+        }
         let wanted = kind.coordinates() + usize::from(kind.compares());
         let fits = match (form.project, kind) {
             (false, _) => position.len == wanted,
@@ -204,7 +227,7 @@ impl<'a> Reader<'a> {
                 Err(wrong)
             }
         };
-        let mut gradient = None;
+        let mut steps = None;
         let vertex = self.stage == Stage::Vertex;
         let mut lod = match form.level {
             // Vertices have no neighbors that a level could come from.
@@ -222,7 +245,7 @@ impl<'a> Reader<'a> {
                     SamplerKind::Cube | SamplerKind::CubeShadow | SamplerKind::Tex3D => 3,
                     _ => 2,
                 };
-                gradient = Some([number(self, size)?, number(self, size)?]);
+                steps = Some([number(self, size)?, number(self, size)?]);
                 ArrayLod::Implicit
             }
         };
@@ -250,17 +273,18 @@ impl<'a> Reader<'a> {
         let mut uv = [position.idx[0], position.idx[1]];
         let third = position.idx[2];
         let reference = kind.compares().then(|| position.idx[wanted - 1]);
-        if let Some([x, y]) = gradient {
-            if kind != SamplerKind::Tex2D || offset.is_some() {
-                return Err(error(line, "unsupported lookup with gradients"));
+        let cube = matches!(kind, SamplerKind::Cube | SamplerKind::CubeShadow);
+        if let Some([x, y]) = steps {
+            let mut plane = [[x.idx[0], x.idx[1]], [y.idx[0], y.idx[1]]];
+            if cube {
+                let steps = [x, y].map(|step| [step.idx[0], step.idx[1], step.idx[2]]);
+                let direction = [position.idx[0], position.idx[1], third];
+                (uv, plane) = self.cube_position(direction, Some(steps), line)?;
             }
-            let kind = LookupKind::Grad {
-                ddx: [x.idx[0], x.idx[1]],
-                ddy: [y.idx[0], y.idx[1]],
-            };
-            return self.emit_general_lookup(unit, uv, kind, line);
+            let z = (kind == SamplerKind::Tex3D).then_some([x.idx[2], y.idx[2]]);
+            lod = ArrayLod::Steps(lookups::Steps { plane, z });
         }
-        let plain = offset.is_none();
+        let plain = offset.is_none() && steps.is_none();
         let kind = match (kind, lod) {
             (SamplerKind::Tex2D, ArrayLod::Implicit) if plain => LookupKind::Sample2D,
             (SamplerKind::Tex2D, ArrayLod::Bias(bias)) if plain => LookupKind::Bias { bias },
@@ -274,8 +298,11 @@ impl<'a> Reader<'a> {
                 LookupKind::Shadow { reference: third }
             }
             (SamplerKind::Tex2DArray, lod) if plain => LookupKind::Array { layer: third, lod },
-            (SamplerKind::Cube | SamplerKind::CubeShadow, _) if plain => {
-                uv = self.cube_position([position.idx[0], position.idx[1], third], line)?;
+            _ if cube && offset.is_none() => {
+                if steps.is_none() {
+                    let direction = [position.idx[0], position.idx[1], third];
+                    (uv, _) = self.cube_position(direction, None, line)?;
+                }
                 LookupKind::Any(lookups::Access {
                     reference,
                     lod,
@@ -283,7 +310,7 @@ impl<'a> Reader<'a> {
                     ..lookups::Access::PLAIN
                 })
             }
-            (SamplerKind::Cube | SamplerKind::CubeShadow, _) => return Err(wrong),
+            _ if cube => return Err(wrong),
             _ => LookupKind::Any(lookups::Access {
                 z: (kind == SamplerKind::Tex3D).then_some(third),
                 reference,
@@ -305,6 +332,127 @@ impl<'a> Reader<'a> {
             }) => Value::single(result.idx[0]),
             _ => result,
         })
+    }
+
+    /// `textureGather`: one component of each of the four texels that a filter
+    /// would mix, or how they compare with a depth.
+    fn gather(
+        &mut self,
+        unit: u8,
+        kind: SamplerKind,
+        position: Value,
+        args: &[Value],
+        form: Form,
+        line: usize,
+    ) -> Result<Value> {
+        let wrong = error(line, "wrong arguments of textureGather");
+        let mut args = args.iter().copied();
+        let mut next = || args.next().filter(|v| v.columns == 1 && v.array == 0);
+        let coordinates = kind.coordinates();
+        if kind == SamplerKind::Tex3D || position.len != coordinates {
+            return Err(wrong);
+        }
+        let reference = match kind.compares() {
+            true => {
+                let depth = self.float_operand(next().ok_or(wrong)?, line)?;
+                (depth.len == 1)
+                    .then_some(depth.idx[0])
+                    .ok_or(wrong)?
+                    .into()
+            }
+            false => None,
+        };
+        let cube = matches!(kind, SamplerKind::Cube | SamplerKind::CubeShadow);
+        let offset = match form.offset {
+            true if !cube => Some(self.offset(next().ok_or(wrong)?, kind, line)?),
+            true => return Err(wrong),
+            false => None,
+        };
+        let component = match next() {
+            None => 0,
+            Some(v) if reference.is_none() && v.len == 1 && v.class.is_integer() => {
+                let component = self.eval_const_u32(v.idx[0], 0).filter(|&c| c < 4);
+                component.ok_or(error(line, "the component must be a constant from 0 to 3"))?
+            }
+            Some(_) => return Err(wrong),
+        };
+        if next().is_some() {
+            return Err(wrong);
+        }
+        let [x, y, third, ..] = position.idx;
+        let uv = match cube {
+            true => self.cube_position([x, y, third], None, line)?.0,
+            false => [x, y],
+        };
+        let access = lookups::Access {
+            reference,
+            layer: (!cube && coordinates == 3).then_some(third),
+            lod: ArrayLod::Zero,
+            offset,
+            task: Task::Gather(component as u8),
+            cube,
+            texels: form.texels,
+            ..lookups::Access::PLAIN
+        };
+        // The texture unit goes through the texels row by row. The language
+        // starts at (0, 1) and goes around them: (1, 1), (1, 0), (0, 0).
+        let rows = self.emit_general_lookup(unit, uv, LookupKind::Any(access), line)?;
+        let mut around = rows;
+        for (to, from) in around.idx.iter_mut().zip([2, 3, 1, 0]) {
+            *to = rows.idx[from];
+        }
+        Ok(around)
+    }
+
+    /// `textureQueryLod`: the level that a lookup would take of those that the
+    /// texture has, and the one that would fit.
+    fn level_of(
+        &mut self,
+        unit: u8,
+        kind: SamplerKind,
+        position: Value,
+        line: usize,
+    ) -> Result<Value> {
+        let cube = matches!(kind, SamplerKind::Cube | SamplerKind::CubeShadow);
+        let volume = kind == SamplerKind::Tex3D;
+        // The layer makes no difference, so it is not there.
+        if position.len != if cube || volume { 3 } else { 2 } {
+            return Err(error(line, "wrong arguments of textureQueryLod"));
+        }
+        if self.stage == Stage::Vertex {
+            return Err(error(line, "only pixels have a level that fits"));
+        }
+        let [x, y, third, ..] = position.idx;
+        let uv = match cube {
+            true => self.cube_position([x, y, third], None, line)?.0,
+            false => [x, y],
+        };
+        let shift = self.p.push(Expr::Literal(Type::U32, 16), line)?;
+        let step = self
+            .p
+            .push(Expr::Literal(Type::F32, (1.0f32 / 256.0).to_bits()), line)?;
+        let mut out = Value::floats(2, 1);
+        for (level, existing) in out.idx.iter_mut().zip([true, false]) {
+            let access = lookups::Access {
+                z: volume.then_some(third),
+                task: Task::Level { existing },
+                cube,
+                texels: TexelClass::Uint,
+                ..lookups::Access::PLAIN
+            };
+            // It is a signed number in the lower half of the word.
+            let word = self.emit_general_lookup(unit, uv, LookupKind::Any(access), line)?;
+            let up = Expr::Bitwise(Bitwise::Shl, word.idx[0], shift);
+            let up = self.p.push(up, line)?;
+            let number = self.p.push(Expr::Bitwise(Bitwise::AShr, up, shift), line)?;
+            let number = Expr::IntegerToFloat {
+                input: number,
+                signed: true,
+            };
+            let number = self.p.push(number, line)?;
+            *level = self.p.push(Expr::FMul(number, step), line)?;
+        }
+        Ok(out)
     }
 
     /// Whole texels as the texture unit wants them, a byte for each axis.
@@ -364,7 +512,7 @@ impl<'a> Reader<'a> {
             SamplerKind::Tex3D => LookupKind::Any(lookups::Access {
                 z: Some(position.idx[2]),
                 lod: ArrayLod::Explicit(lod),
-                fetch: true,
+                task: Task::Fetch,
                 ..lookups::Access::PLAIN
             }),
             SamplerKind::Tex2DArray => LookupKind::Fetch {
@@ -397,7 +545,7 @@ impl<'a> Reader<'a> {
         let uv = [position.idx[0], zero];
         let access = lookups::Access {
             lod: ArrayLod::Explicit(zero),
-            fetch: true,
+            task: Task::Fetch,
             texels,
             ..lookups::Access::PLAIN
         };
@@ -471,68 +619,106 @@ impl<'a> Reader<'a> {
     /// Where a direction meets a cube: the position on one of its sides, as the
     /// texture unit wants it. The number of the side takes the place of the
     /// upper three bits of the first coordinate, which are the same for all
-    /// numbers from 0 to 1 that matter.
-    fn cube_position(&mut self, direction: [usize; 3], line: usize) -> Result<[usize; 2]> {
+    /// numbers from 0 to 1 that matter. For steps of the direction there are
+    /// those of the position.
+    fn cube_position(
+        &mut self,
+        direction: [usize; 3],
+        steps: Option<[[usize; 3]; 2]>,
+        line: usize,
+    ) -> Result<([usize; 2], [[usize; 2]; 2])> {
         let mut push = |e: Expr| {
             let e = e.fold(&self.p.nodes);
             self.p.push(e, line)
         };
         let float = |v: f32| Expr::Literal(Type::F32, v.to_bits());
-        let [x, _, z] = direction;
         let zero = push(float(0.0))?;
-        let mut minus = [0; 3];
-        for (minus, v) in minus.iter_mut().zip(direction) {
-            *minus = push(Expr::FSub(zero, v))?;
+        // Whether the direction goes to the positive end of an axis.
+        let mut up = [0; 3];
+        for (up, v) in up.iter_mut().zip(direction) {
+            *up = push(Expr::FCompare(FloatCmp::Ge, v, zero))?;
         }
-        let [minus_x, minus_y, minus_z] = minus;
-        // The coordinates on the sides that an axis goes through, first where
-        // it is positive.
-        let sides = [
-            [[minus_z, minus_y], [z, minus_y]],
-            [[x, z], [x, minus_z]],
-            [[x, minus_y], [minus_x, minus_y]],
-        ];
-        // Side, coordinates and length, if that axis is the longest one.
-        let mut axes = [[0; 4]; 3];
-        for (i, [up, down]) in sides.into_iter().enumerate() {
-            let cond = push(Expr::FCompare(FloatCmp::Ge, direction[i], zero))?;
-            let number = |n: usize| Expr::Literal(Type::U32, (n as u32) << 29);
-            let numbers = [push(number(2 * i))?, push(number(2 * i + 1))?];
-            axes[i][3] = push(Expr::FAbs(direction[i]))?;
-            let choices = [[numbers[0], numbers[1]], [up[0], down[0]], [up[1], down[1]]];
-            for (out, [yes, no]) in axes[i].iter_mut().zip(choices) {
-                *out = match yes == no {
-                    true => yes,
-                    false => push(Expr::FSelect { cond, yes, no })?,
+        // Both coordinates and the length on the sides of each axis, for the
+        // direction or for one of its steps.
+        let sides = |push: &mut dyn FnMut(Expr) -> Result<usize>, v: [usize; 3], step: bool| {
+            let [x, _, z] = v;
+            let mut minus = [0; 3];
+            for (minus, v) in minus.iter_mut().zip(v) {
+                *minus = push(Expr::FSub(zero, v))?;
+            }
+            let [minus_x, minus_y, minus_z] = minus;
+            let ends = [
+                [[minus_z, z], [minus_y, minus_y]],
+                [[x, x], [z, minus_z]],
+                [[x, minus_x], [minus_y, minus_y]],
+            ];
+            let mut axes = [[0; 3]; 3];
+            for (i, axis) in axes.iter_mut().enumerate() {
+                let length = [v[i], minus[i]];
+                axis[2] = match step {
+                    true => 0,
+                    false => push(Expr::FAbs(v[i]))?,
                 };
+                let choices = [ends[i][0], ends[i][1], length];
+                let count = if step { 3 } else { 2 };
+                for (out, [yes, no]) in axis.iter_mut().zip(choices).take(count) {
+                    let cond = up[i];
+                    *out = match yes == no {
+                        true => yes,
+                        false => push(Expr::FSelect { cond, yes, no })?,
+                    };
+                }
             }
-        }
-        let mut longer = |a: [usize; 4], b: [usize; 4]| -> Result<[usize; 4]> {
-            let cond = push(Expr::FCompare(FloatCmp::Ge, a[3], b[3]))?;
-            let mut out = a;
-            for (yes, no) in out.iter_mut().zip(b) {
-                *yes = push(Expr::FSelect {
-                    cond,
-                    yes: *yes,
-                    no,
-                })?;
-            }
-            Ok(out)
+            Ok(axes)
         };
-        let [on_x, on_y, on_z] = axes;
-        let beside = longer(on_y, on_z)?;
-        let [face, s, t, longest] = longer(on_x, beside)?;
+        let axes = sides(&mut push, direction, false)?;
+        let mut numbers = [0; 3];
+        for (i, number) in numbers.iter_mut().enumerate() {
+            let side = |n: usize| Expr::Literal(Type::U32, (n as u32) << 29);
+            let [yes, no] = [push(side(2 * i))?, push(side(2 * i + 1))?];
+            let cond = up[i];
+            *number = push(Expr::FSelect { cond, yes, no })?;
+        }
+        // The longest axis, the first one of equal ones.
+        let y_or_z = push(Expr::FCompare(FloatCmp::Ge, axes[1][2], axes[2][2]))?;
+        let pick = |push: &mut dyn FnMut(Expr) -> Result<usize>, cond, yes: usize, no: usize| {
+            push(Expr::FSelect { cond, yes, no })
+        };
+        let beside = pick(&mut push, y_or_z, axes[1][2], axes[2][2])?;
+        let x_or_other = push(Expr::FCompare(FloatCmp::Ge, axes[0][2], beside))?;
+        let choose = |push: &mut dyn FnMut(Expr) -> Result<usize>, [x, y, z]: [usize; 3]| {
+            let other = pick(push, y_or_z, y, z)?;
+            pick(push, x_or_other, x, other)
+        };
+        let of = |axes: &[[usize; 3]; 3], k: usize| [axes[0][k], axes[1][k], axes[2][k]];
+        let face = choose(&mut push, numbers)?;
+        let s = choose(&mut push, of(&axes, 0))?;
+        let t = choose(&mut push, of(&axes, 1))?;
+        let longest = choose(&mut push, of(&axes, 2))?;
         let least = push(float(1e-12))?;
         let longest = push(Expr::FMax(longest, least))?;
         let inverse = push(Expr::Reciprocal(longest))?;
         let half = push(float(0.5))?;
         let scale = push(Expr::FMul(half, inverse))?;
+        let mut plane = [[0; 2]; 2];
+        for (out, step) in plane.iter_mut().zip(steps.into_iter().flatten()) {
+            let axes = sides(&mut push, step, true)?;
+            let longer = choose(&mut push, of(&axes, 2))?;
+            let shrinks = push(Expr::FMul(longer, inverse))?;
+            for ((out, at), k) in out.iter_mut().zip([s, t]).zip(0..) {
+                // The position is `at / longest`, and both of them move.
+                let moved = choose(&mut push, of(&axes, k))?;
+                let less = push(Expr::FMul(at, shrinks))?;
+                let moved = push(Expr::FSub(moved, less))?;
+                *out = push(Expr::FMul(moved, scale))?;
+            }
+        }
         let s = push(Expr::Fma(s, scale, half))?;
         let t = push(Expr::Fma(t, scale, half))?;
         let mask = push(Expr::Literal(Type::U32, u32::MAX >> 3))?;
         let low = push(Expr::Bitwise(Bitwise::And, s, mask))?;
         let packed = push(Expr::Bitwise(Bitwise::Or, low, face))?;
-        Ok([packed, t])
+        Ok(([packed, t], plane))
     }
 
     fn emit_general_lookup(

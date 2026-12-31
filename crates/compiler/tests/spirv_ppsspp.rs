@@ -896,7 +896,7 @@ fn spirv_projective_sampling_and_lod_bias() {
     s.op(87, &[ty_vec4, t_bias, si, uv2, 0x1, c_bias]);
     // OpImageSampleProjImplicitLod (91) with vec3 (xy / z)
     s.op(91, &[ty_vec4, t_proj3, si, uv3]);
-    // OpImageSampleProjImplicitLod (91) with vec4 (xy / w) + Bias (0x1)
+    // The same with vec4 and Bias (0x1). What is behind the divisor is not used.
     s.op(91, &[ty_vec4, t_proj4_bias, si, in_v, 0x1, c_bias]);
     // OpImageSampleProjExplicitLod (92) with Lod (0x2)
     s.op(92, &[ty_vec4, t_proj_lod, si, uv3, 0x2, c_lod]);
@@ -916,7 +916,7 @@ fn spirv_projective_sampling_and_lod_bias() {
     let sp = link_spirv_general(&passthrough_vs(), "main", &s.finish(), "main").unwrap();
     assert_source!(sp.fragment_glsl.contains(".xy / ("));
     assert_source!(sp.fragment_glsl.contains(".z"));
-    assert_source!(sp.fragment_glsl.contains(".w"));
+    assert_source!(!sp.fragment_glsl.contains(".w"));
     assert_source!(sp.fragment_glsl.contains("textureLod("));
     assert_source!(sp.fragment_glsl.contains("textureGrad("));
     assert_source!(sp.fragment_glsl.contains("(-0.5)"));

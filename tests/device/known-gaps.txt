@@ -108,6 +108,4 @@ limit-maxComputeWorkGroupInvocations
 limit-maxComputeWorkGroupSize[0]
 limit-maxComputeWorkGroupSize[1]
 limit-maxComputeWorkGroupSize[2]
-limit-minTexelOffset-most
-limit-maxTexelOffset
 limit-maxFramebufferLayers

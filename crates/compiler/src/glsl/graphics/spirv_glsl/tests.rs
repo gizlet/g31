@@ -488,3 +488,283 @@ fn the_size_of_a_texture_that_nobody_reads_comes_with_its_view() {
     assert_eq!((image.img_set, image.img_binding), (0, 2));
     assert_eq!((image.kind, image.has_sampler), (SamplerKind::Tex2D, false));
 }
+
+/// What a lookup in an image becomes, where `P` is the position, a vec4, and
+/// `S` the sampler. `image` has the dimension and whether there are layers.
+fn lookup(image: [u32; 2], op: u32, operands: &[u32]) -> Result<String> {
+    const IMAGE: u32 = 60;
+    const TYPE: u32 = 61;
+    const POINTER: u32 = 62;
+    const PICTURE: u32 = 63;
+    let constants: Code = &[
+        (23, &[VEC3, FLOAT, 3]),
+        (23, &[IVEC3, INT, 3]),
+        (43, &[FLOAT, HALF, 0.5f32.to_bits()]),
+        (43, &[INT, 30, 1]),
+        (43, &[INT, 31, -2i32 as u32]),
+        (43, &[INT, COMPONENT, 2]),
+        (44, &[IVEC2, MOVED, 30, 31]),
+        (44, &[IVEC3, MOVED_3, 30, 31, 30]),
+        (44, &[VEC3, STEP_3, HALF, ZERO, HALF]),
+        (25, &[IMAGE, FLOAT, image[0], 0, image[1], 0, 1, 0]),
+        (27, &[TYPE, IMAGE]),
+        (32, &[POINTER, 0, TYPE]),
+        (59, &[POINTER, PICTURE, 0]),
+    ];
+    let names: Code = &[(71, &[PICTURE, 34, 0]), (71, &[PICTURE, 33, 2])];
+    // Comparisons have a single result, unless they are those of four texels.
+    let single = matches!(op, 89 | 90 | 93 | 94);
+    let result = match op {
+        _ if single => FLOAT,
+        105 => VEC2,
+        _ => VEC4,
+    };
+    let mut sample = vec![result, 91, 100, 90];
+    sample.extend(operands);
+    let color = [VEC4, 92, 91, 91, 91, 91];
+    let mut body: Vec<(u32, &[u32])> = vec![
+        (61, &[VEC2, 101, INPUT]),
+        (80, &[VEC4, 90, 101, 101]),
+        (61, &[TYPE, 100, PICTURE]),
+        (op, &sample),
+    ];
+    match op {
+        _ if single => body.push((80, &color)),
+        105 => body.push((80, &[VEC4, 92, 91, 91])),
+        _ => body.push((83, &[VEC4, 92, 91])),
+    }
+    body.push((62, &[OUTPUT, 92]));
+    let code = module(Stage::Fragment, None, names, constants, &body);
+    let program = link_spirv_general(&vertex(None), "main", &code, "main")?;
+    let source = &program.fragment_glsl;
+    let named = |end: &str| {
+        let words = source.split([' ', ';', '(', ',']);
+        let name = words
+            .into_iter()
+            .find(|w| w.starts_with('_') && w.ends_with(end));
+        name.unwrap_or_else(|| panic!("nothing ends with {end}:\n{source}"))
+    };
+    let call = source.lines().find_map(|l| {
+        let (_, call) = l.split_once(" = ")?;
+        call.starts_with("texture").then_some(call)
+    });
+    let call = call.unwrap_or_else(|| panic!("no lookup:\n{source}"));
+    let call = call
+        .replace(named("_0_2_0_2"), "S")
+        .replace(named("_90"), "P");
+    let call = call
+        .replace("vec3(0.5, 0.0, 0.5)", "D")
+        .replace("(-2)", "-2");
+    Ok(call.trim_end_matches(';').to_owned())
+}
+const VEC3: u32 = FREE;
+const IVEC3: u32 = FREE + 1;
+const HALF: u32 = 40;
+const COMPONENT: u32 = 41;
+const MOVED: u32 = 42;
+const MOVED_3: u32 = 43;
+const STEP_3: u32 = 44;
+
+#[test]
+fn lookups_have_all_of_their_operands() {
+    let (flat, layers, volume, cube) = ([1, 0], [1, 1], [2, 0], [3, 0]);
+    // The steps of a flat lookup, and those with three coordinates.
+    let steps = [101, 101];
+    for (image, op, operands, expected) in [
+        (flat, 87, &[][..], "texture(S, (P).xy)"),
+        (flat, 87, &[0], "texture(S, (P).xy)"),
+        (flat, 87, &[1, HALF], "texture(S, (P).xy, 0.5)"),
+        (
+            flat,
+            87,
+            &[8, MOVED],
+            "textureOffset(S, (P).xy, ivec2(1, -2))",
+        ),
+        (
+            flat,
+            87,
+            &[9, HALF, MOVED],
+            "textureOffset(S, (P).xy, ivec2(1, -2), 0.5)",
+        ),
+        (flat, 88, &[2, HALF], "textureLod(S, (P).xy, 0.5)"),
+        (
+            flat,
+            88,
+            &[10, HALF, MOVED],
+            "textureLodOffset(S, (P).xy, 0.5, ivec2(1, -2))",
+        ),
+        (
+            flat,
+            88,
+            &[4, steps[0], steps[1]],
+            "textureGrad(S, (P).xy, I, I)",
+        ),
+        (
+            flat,
+            88,
+            &[12, steps[0], steps[1], MOVED],
+            "textureGradOffset(S, (P).xy, I, I, ivec2(1, -2))",
+        ),
+        (flat, 89, &[HALF], "texture(S, vec3((P).xy, (0.5)))"),
+        (
+            flat,
+            89,
+            &[HALF, 8, MOVED],
+            "textureOffset(S, vec3((P).xy, (0.5)), ivec2(1, -2))",
+        ),
+        (
+            flat,
+            90,
+            &[HALF, 2, ZERO],
+            "textureLod(S, vec3((P).xy, (0.5)), 0.0)",
+        ),
+        (flat, 91, &[], "texture(S, ((P).xy / (P).z))"),
+        (flat, 92, &[2, HALF], "textureLod(S, ((P).xy / (P).z), 0.5)"),
+        (
+            flat,
+            93,
+            &[HALF],
+            "texture(S, vec3(((P).xy / (P).z), ((0.5) / (P).z)))",
+        ),
+        (
+            flat,
+            94,
+            &[HALF, 2, ZERO],
+            "textureLod(S, vec3(((P).xy / (P).z), ((0.5) / (P).z)), 0.0)",
+        ),
+        (flat, 96, &[COMPONENT], "textureGather(S, (P).xy, 2)"),
+        (
+            flat,
+            96,
+            &[COMPONENT, 8, MOVED],
+            "textureGatherOffset(S, (P).xy, ivec2(1, -2), 2)",
+        ),
+        (
+            flat,
+            96,
+            &[COMPONENT, 16, MOVED],
+            "textureGatherOffset(S, (P).xy, ivec2(1, -2), 2)",
+        ),
+        (flat, 97, &[HALF], "textureGather(S, (P).xy, (0.5))"),
+        (
+            flat,
+            97,
+            &[HALF, 8, MOVED],
+            "textureGatherOffset(S, (P).xy, (0.5), ivec2(1, -2))",
+        ),
+        (
+            layers,
+            87,
+            &[8, MOVED],
+            "textureOffset(S, (P).xyz, ivec2(1, -2))",
+        ),
+        (
+            layers,
+            88,
+            &[4, steps[0], steps[1]],
+            "textureGrad(S, (P).xyz, I, I)",
+        ),
+        (layers, 89, &[HALF], "texture(S, vec4((P).xyz, (0.5)))"),
+        (
+            layers,
+            90,
+            &[HALF, 10, ZERO, MOVED],
+            "textureLodOffset(S, vec4((P).xyz, (0.5)), 0.0, ivec2(1, -2))",
+        ),
+        (layers, 96, &[COMPONENT], "textureGather(S, (P).xyz, 2)"),
+        (layers, 97, &[HALF], "textureGather(S, (P).xyz, (0.5))"),
+        (volume, 87, &[1, HALF], "texture(S, (P).xyz, 0.5)"),
+        (
+            volume,
+            87,
+            &[8, MOVED_3],
+            "textureOffset(S, (P).xyz, ivec3(1, -2, 1))",
+        ),
+        (volume, 88, &[2, HALF], "textureLod(S, (P).xyz, 0.5)"),
+        (
+            volume,
+            88,
+            &[4, STEP_3, STEP_3],
+            "textureGrad(S, (P).xyz, D, D)",
+        ),
+        (
+            cube,
+            88,
+            &[4, STEP_3, STEP_3],
+            "textureGrad(S, (P).xyz, D, D)",
+        ),
+        (volume, 91, &[], "texture(S, ((P).xyz / (P).w))"),
+        (cube, 87, &[1, HALF], "texture(S, (P).xyz, 0.5)"),
+        (cube, 88, &[2, HALF], "textureLod(S, (P).xyz, 0.5)"),
+        (cube, 89, &[HALF], "texture(S, vec4((P).xyz, (0.5)))"),
+        (
+            cube,
+            90,
+            &[HALF, 2, ZERO],
+            "textureLod(S, vec4((P).xyz, (0.5)), 0.0)",
+        ),
+        (cube, 96, &[COMPONENT], "textureGather(S, (P).xyz, 2)"),
+        (cube, 97, &[HALF], "textureGather(S, (P).xyz, (0.5))"),
+        (flat, 105, &[], "textureQueryLod(S, (P).xy)"),
+        (layers, 105, &[], "textureQueryLod(S, (P).xy)"),
+        (volume, 105, &[], "textureQueryLod(S, (P).xyz)"),
+        (cube, 105, &[], "textureQueryLod(S, (P).xyz)"),
+    ] {
+        let found = lookup(image, op, operands);
+        let found = found.unwrap_or_else(|e| panic!("{op} {operands:?}: {e:?}"));
+        // The input is in a variable of the translator.
+        let words = found.split(", ").map(|word| {
+            let closed = word.ends_with(')');
+            match word.starts_with("_t") {
+                true if closed => "I)",
+                true => "I",
+                false => word,
+            }
+        });
+        assert_eq!(words.collect::<Vec<_>>().join(", "), expected);
+    }
+    for (image, op, operands) in [
+        (volume, 89, &[HALF][..]),
+        (layers, 91, &[]),
+        (cube, 91, &[]),
+        (cube, 87, &[8, MOVED]),
+        (flat, 87, &[0x80, HALF]),
+        (flat, 87, &[1]),
+        (flat, 88, &[4, 101]),
+        (flat, 87, &[0x20, MOVED]),
+    ] {
+        assert!(lookup(image, op, operands).is_err(), "{op} {operands:?}");
+    }
+}
+
+#[test]
+fn a_shader_can_ask_for_the_number_of_levels() {
+    const IMAGE: u32 = FREE;
+    const TYPE: u32 = FREE + 1;
+    const POINTER: u32 = FREE + 2;
+    const PICTURE: u32 = FREE + 3;
+    let constants: Code = &[
+        (25, &[IMAGE, FLOAT, 3, 0, 0, 0, 1, 0]),
+        (27, &[TYPE, IMAGE]),
+        (32, &[POINTER, 0, TYPE]),
+        (59, &[POINTER, PICTURE, 0]),
+    ];
+    let names: Code = &[(71, &[PICTURE, 34, 1]), (71, &[PICTURE, 33, 2])];
+    let body: Code = &[
+        (61, &[TYPE, 100, PICTURE]),
+        (100, &[IMAGE, 101, 100]),
+        (106, &[INT, 102, 101]),
+        (111, &[FLOAT, 103, 102]),
+        (80, &[VEC4, 104, 103, 103, 103, 103]),
+        (62, &[OUTPUT, 104]),
+    ];
+    let code = module(Stage::Fragment, None, names, constants, body);
+    let program = link_spirv_general(&vertex(None), "main", &code, "main").unwrap();
+    let [levels] = program.texture_sizes[..] else {
+        panic!("{:?}", program.texture_sizes);
+    };
+    assert!(levels.levels && levels.components == 1);
+    assert_eq!((levels.img_set, levels.img_binding), (1, 2));
+    assert_eq!(program.samplers.len(), 1);
+    assert_eq!(program.samplers[0].kind, SamplerKind::Cube);
+}

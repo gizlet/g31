@@ -393,6 +393,8 @@ unsafe extern "system" fn properties(
                 l.max_descriptor_set_input_attachments = g31_abi::vk::MAX_INPUT_ATTACHMENTS;
             }
             l.max_texel_buffer_elements = crate::device::texels::MAX_TEXELS;
+            l.min_texel_offset = -8;
+            l.max_texel_offset = 7;
             l.max_per_stage_descriptor_samplers = 16;
             l.max_per_stage_descriptor_sampled_images = 16;
             l.max_descriptor_set_samplers = 16;

@@ -1317,7 +1317,7 @@ fn map_sampler(tex: &abi::BoundTexture) -> io::Result<(Sampler, SamplerParams, S
     let compare = match s.compare_enable {
         0 => None,
         1 if s.compare_op <= 7
-            && tex.view_type == abi::VIEW_TYPE_2D
+            && tex.view_type != abi::VIEW_TYPE_3D
             && matches!(tex.format, VK_FMT_D16_UNORM | VK_FMT_D24_UNORM_S8_UINT) =>
         {
             Some(s.compare_op)
@@ -4891,7 +4891,10 @@ fn submit_pass_inner(
                 .position(|s| s.img_set == ts.img_set && s.img_binding == ts.img_binding)
                 && let Some(t) = tex_slice.get(slot)
             {
-                let dims = [t.width, t.height, t.layer_count.max(1)];
+                let dims = match ts.levels {
+                    true => [t.mip_count; 3],
+                    false => [t.width, t.height, t.layer_count.max(1)],
+                };
                 let base = ts.dst_word as usize;
                 for (i, &dim) in dims.iter().take(usize::from(ts.components)).enumerate() {
                     if base + i < uniforms.len() {
