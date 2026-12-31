@@ -1769,12 +1769,13 @@ static void pull_cells(struct pulled *q, int first, int count) {
     vkCmdPushConstants(cmd, q->l, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof words, words);
     vkCmdDraw(cmd, count * 6, 1, 0, 0);
 }
-enum { V_ONE, V_MANY, V_LOAD, V_MRT, V_CLEARED, V_BLENDED, V_D24S8, V_D24S8_LOAD, V_D16, V_D16_LOAD, V_WAYS };
-static const char *const pulled_ways[] = {"one", "many", "load", "mrt", "cleared", "blended", "d24s8", "d24s8-load", "d16", "d16-load"};
+enum { V_ONE, V_MANY, V_LOAD, V_MRT, V_CLEARED, V_BLENDED, V_D24S8, V_D24S8_LOAD, V_MRT_D24S8_LOAD, V_D16, V_D16_LOAD, V_MRT_D16_LOAD, V_WAYS };
+static const char *const pulled_ways[] = {"one", "many", "load", "mrt", "cleared", "blended", "d24s8", "d24s8-load", "mrt-d24s8-load", "d16", "d16-load", "mrt-d16-load"};
 static void pulled(int how) {
-    struct image *t = target(&formats[RGBA8]), *u = how == V_MRT ? target(&formats[RGBA8]) : 0;
+    int two = how == V_MRT || how == V_MRT_D24S8_LOAD || how == V_MRT_D16_LOAD;
+    struct image *t = target(&formats[RGBA8]), *u = two ? target(&formats[RGBA8]) : 0;
     struct image *z = how >= V_D24S8 ? depth_image(&depth_formats[how < V_D16], 0) : 0;
-    int load = how == V_LOAD || how == V_D24S8_LOAD || how == V_D16_LOAD;
+    int load = how == V_LOAD || how == V_D24S8_LOAD || how == V_D16_LOAD || (two && z);
     struct pass first = make_pass(t, u, z, 0), pass = load ? make_pass(t, u, z, 1) : first;
     struct pipe plain = PIPE(RECT_VS, COLOR_FS), p = PIPE(ROW_VS, COLOR_FS);
     vertex_input(&plain);
