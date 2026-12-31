@@ -1685,14 +1685,35 @@ compare every bit of what programs upload, draw, clear, copy, blend and read wit
 model on the CPU, and `signed-*` do so for signed bytes, with all pairs of blend
 factors.
 
+### Depths
+
+Textures and renderbuffers have [depths in one of three forms](../crates/core/src/gl/texture/depths.rs),
+the same in the memory of the CPU and in that of the GPU. Most formats become words
+with 24 bits of depth and the stencil in the upper byte, also those with 16 bits.
+`GL_DEPTH_COMPONENT32F` keeps the floats of the application, which uploads limit to
+the range from zero to one. `GL_DEPTH32F_STENCIL8` has a second word behind each
+float for the stencil. A comparison reads both as floats with one or two channels.
+
+Passes with floats as depths go the way of passes with several targets, which
+is the only one that knows them. They are not compressed. No shader can write a
+whole stencil, so where a pass has to go on with the stencil beside floats, it
+[draws nine times](../crates/linux/src/triangle/pass/depths.rs) before the first
+command: once for the depth, with a stencil of zero, and once for each bit. Blits
+move the words as integers.
+
+The checks `float-depth-*` of `glcheck` use depths that 24 bits cannot tell from each
+other. They cover textures, arrays, cube maps and renderbuffers, with one sample and
+with four, blits and comparisons. `depth-upload-*` cover uploads of all formats
+from memory and from a buffer.
+
 ### The stencil of a texture
 
 A texture with both depth and stencil gives its shaders the depth, or the stencil
-with `GL_DEPTH_STENCIL_TEXTURE_MODE`. Each texel is one word with the stencil in its
-upper byte. For [lookups in the stencil](../crates/core/src/gl/texture/stencil.rs)
-the GPU reads this word as four bytes, and the channels that the application has
-chosen are taken from the last of them. The levels stay where they are, also those
-that passes have drawn and that are compressed. The sampler has to be one for
+with `GL_DEPTH_STENCIL_TEXTURE_MODE`. For
+[lookups in the stencil](../crates/core/src/gl/texture/stencil.rs) the GPU reads a
+packed word as four bytes, or a float and its stencil as two integers. The channels
+that the application has chosen are taken from the one with the stencil. The levels
+stay where they are, also those that passes have drawn and that are compressed. The sampler has to be one for
 unsigned integers. The checks `stencil-lookup-*` of `glcheck` cover textures with
 levels, arrays and cube maps, from uploads and from passes.
 
@@ -1961,8 +1982,8 @@ still need independent validation on a board.
 ## Multisample framebuffers
 
 Renderbuffers and textures have a storage mode with four samples for all
-colors that can be drawn to except half floats, and for depth24 with or without
-stencil8. A positive minimum of up to four selects four samples. Ordinary
+colors that can be drawn to except half floats, and for all formats of depths and
+stencils. A positive minimum of up to four selects four samples. Ordinary
 storage reports zero. Color and depth/stencil sample counts must agree. A draw
 captures its sample mask and coverage settings. Masked clears and fullscreen
 restoration use their own state. Formats with fewer than four bytes are stored

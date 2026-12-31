@@ -492,6 +492,64 @@ fn updates_of_another_type_are_refused() {
 }
 
 #[test]
+fn depths_come_from_a_pixel_buffer_as_from_memory() {
+    let _ctx = Session::open();
+    let generate_buffers = entry!(c"glGenBuffers", unsafe extern "C" fn(i32, *mut u32));
+    let bind_buffer = entry!(c"glBindBuffer", extern "C" fn(u32, u32));
+    let data = entry!(
+        c"glBufferData",
+        unsafe extern "C" fn(u32, isize, *const c_void, u32)
+    );
+    let mut buffer = 0;
+    // SAFETY: room for one name.
+    unsafe { generate_buffers(1, &mut buffer) };
+    // The second of two images, whose rows have room for five texels.
+    for (p, v) in [(0x0cf2, 5), (0x0cf3, 1), (0x0cf4, 2), (0x0cf5, 1)] {
+        pixel_store(p, v);
+    }
+    for (internal, format, ty, bytes) in [
+        (DEPTH16, DEPTH_COMPONENT, U16, 2),
+        (DEPTH24, DEPTH_COMPONENT, UINT, 4),
+        (DEPTH32F, DEPTH_COMPONENT, FLOAT, 4),
+        (D24S8, DEPTH_STENCIL, UNSIGNED_INT_24_8, 4),
+        (D32FS8, DEPTH_STENCIL, FLOAT_32_UNSIGNED_INT_24_8_REV, 8),
+    ] {
+        let texels: Vec<u8> = (0..=255u8).cycle().take(8 + 5 * 5 * bytes).collect();
+        let define = |from| {
+            bind(TARGET, named_texture());
+            // SAFETY: the rows are in `texels`, or in the buffer that has its bytes.
+            unsafe { image(TARGET, 0, internal as i32, 4, 3, 0, format, ty, from) };
+        };
+        define(texels[8..].as_ptr().cast());
+        expect(0);
+        let want = host_texels(&host_level(0)).to_vec();
+        assert!(want.iter().any(|&byte| byte != 0), "{internal:#x}");
+        bind_buffer(UNPACK, buffer);
+        // SAFETY: all of `texels`.
+        unsafe {
+            data(
+                UNPACK,
+                texels.len() as isize,
+                texels.as_ptr().cast(),
+                0x88e4,
+            )
+        };
+        define(without_provenance(8));
+        expect(0);
+        assert_eq!(host_texels(&host_level(0)), want, "{internal:#x}");
+        define(without_provenance(8 + bytes));
+        expect(0);
+        assert_ne!(host_texels(&host_level(0)), want, "{internal:#x}");
+        // The buffer has 25 texels, and the last of these is the 21st.
+        define(without_provenance(8 + 4 * bytes));
+        expect(0);
+        define(without_provenance(8 + 5 * bytes));
+        expect(INVALID_OPERATION);
+        bind_buffer(UNPACK, 0);
+    }
+}
+
+#[test]
 fn unknown_texels_are_told_from_those_that_do_not_fit() {
     let _ctx = Session::open();
     const BGR: u32 = 0x80e0;

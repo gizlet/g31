@@ -137,8 +137,7 @@ pub(super) unsafe extern "C" fn formats(
         if c.client != Client::Es || c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        let known = is_color_renderbuffer(internal)
-            || matches!(internal, D24S8 | DEPTH24 | DEPTH16 | STENCIL8);
+        let known = is_color_renderbuffer(internal) || is_depth_renderbuffer(internal);
         if !matches!(target, RBO | texture::MULTISAMPLED) || !known {
             return Err(INVALID_ENUM);
         }

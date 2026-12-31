@@ -23,12 +23,13 @@ impl Units {
             return self.missing(kind, texels, None);
         };
         let stencil = texture.shows_stencil(&level);
+        let depths = Depths::of(level.internal);
         let mut inner = plain_sample(level, false);
-        inner.params.swizzle = texture.params.swizzle;
-        if stencil {
-            inner.stencil = true;
-            inner.params.swizzle = stencil::channels(inner.params.swizzle);
-        }
+        inner.stencil = stencil;
+        inner.params.swizzle = match depths {
+            Some(depths) => depths.channels(stencil, texture.params.swizzle),
+            None => texture.params.swizzle,
+        };
         Ok(Sample::from_inner(inner))
     }
 }

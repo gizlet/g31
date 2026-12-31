@@ -1,6 +1,7 @@
 //! A packed list keeps each draw's ordering and frozen state.
 use super::*;
 use crate::ClearColor;
+use crate::triangle::pass::depths::DepthLoad;
 use crate::{ColorAttachment, ColorLoad, RenderOp};
 
 impl Device {
@@ -207,25 +208,21 @@ impl Device {
         self.depth_pair(depth.buffer, depth.offset, size, depth.stride)
     }
 
-    /// A program, a texture and a state for one triangle that brings the depth
-    /// of an image, and its stencil if it has one, into the tiles.
-    pub fn depth_load(
+    /// Triangles that bring the depth of an image, and its stencil if it has one,
+    /// into the tiles.
+    pub fn depth_loads(
         &self,
         depth: &DepthStencil<'_>,
         size: [u32; 2],
-    ) -> io::Result<(&'static Program, crate::SampledImage, RasterState)> {
-        Ok(match depth.format {
-            crate::DepthFormat::D24S8 => (
-                depth_restore_program()?,
-                self.depth_restore_view(depth, size)?,
-                RasterState::depth_restore(),
-            ),
-            crate::DepthFormat::D16 => (
-                pass::d16::program()?,
-                pass::d16::view(self, depth.buffer, depth.offset, size, depth.stride)?,
-                RasterState::depth_only_restore(),
-            ),
-        })
+    ) -> io::Result<Vec<DepthLoad>> {
+        if depth.format != crate::DepthFormat::D24S8 {
+            return pass::depths::plane(self, depth, size);
+        }
+        Ok(vec![DepthLoad {
+            program: depth_restore_program()?,
+            image: self.depth_restore_view(depth, size)?,
+            state: RasterState::depth_restore(),
+        }])
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -80,7 +80,7 @@ impl DrawTargets<'_> {
             ColorLoad::Keep => planes(c.target.buffer),
             ColorLoad::From(_) | ColorLoad::FromAt(..) => false,
         }) && self.depth.is_none_or(|z| {
-            (one || z.format == crate::DepthFormat::D24S8) && (!self.restore || planes(z.buffer))
+            (one || z.format != crate::DepthFormat::D16) && (!self.restore || planes(z.buffer))
         })
     }
 }
@@ -136,14 +136,14 @@ fn loads(device: &Device, targets: &DrawTargets<'_>, frame: &Frame) -> io::Resul
         for plane in 0..planes {
             let offset = depth.offset + plane * step;
             let depth = DepthStencil { offset, ..depth };
-            let (program, image, state) = device.depth_load(&depth, frame.size)?;
-            // The program for 16 bits has a color as well.
-            loads.push(Load {
-                program,
-                image,
-                state: sample(state, plane),
+            // Some of these programs have a color as well.
+            let all = device.depth_loads(&depth, frame.size)?.into_iter();
+            loads.extend(all.map(|load| Load {
+                program: load.program,
+                image: load.image,
+                state: sample(load.state, plane),
                 masks: [0; 8],
-            });
+            }));
         }
     }
     Ok(loads)

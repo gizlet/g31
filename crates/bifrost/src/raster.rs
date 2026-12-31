@@ -1654,6 +1654,23 @@ impl RasterState {
         }
     }
 
+    /// Set these bits of the stencil wherever the shader leaves a fragment.
+    pub fn stencil_restore(bits: u8) -> Self {
+        Self {
+            color_mask: 0,
+            stencil: Some(StencilTest {
+                compare: Compare::Always,
+                reference: 255,
+                compare_mask: 255,
+                write_mask: bits,
+                fail: StencilOp::Keep,
+                depth_fail: StencilOp::Keep,
+                pass: StencilOp::Replace,
+            }),
+            ..Self::default()
+        }
+    }
+
     pub fn apply_depth_restore(b: &mut [u8; GEOMETRY_BYTES]) {
         // Select depth and stencil emitted by the shader. Z/S updates
         // and pixel kill are both forced late, with no forward pixel kill.

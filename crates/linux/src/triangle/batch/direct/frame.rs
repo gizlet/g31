@@ -94,11 +94,11 @@ impl Frame {
     /// Fail if a draw with this program and this state cannot go here.
     pub fn check(&self, program: &Program, state: &RasterState, routed: bool) -> io::Result<()> {
         let stencil = state.stencil.or(state.stencil_back).is_some();
-        let has_stencil = self
-            .depth
-            .is_some_and(|z| z.format == crate::DepthFormat::D24S8);
+        let format = self.depth.map(|z| z.format);
+        let packed = format == Some(crate::DepthFormat::D24S8);
         if routed != matches!(self.kind, Kind::Several(_))
-            || (program.restores_depth() || stencil && self.depth.is_some()) && !has_stencil
+            || program.restores_depth() && !packed
+            || stencil && format.is_some_and(|format| !format.has_stencil())
         {
             return Err(invalid("a draw for other targets"));
         }

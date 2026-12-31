@@ -191,13 +191,45 @@ impl RasterDraw<'_> {
 pub enum DepthFormat {
     D24S8,
     D16,
+    /// A float for each pixel.
+    D32F,
+    /// A float and a word whose lowest byte is the stencil.
+    D32FS8,
 }
 
+/// The words with the stencil of `DepthFormat::D32FS8`, which are green.
+pub(super) const STENCIL_BESIDE_FLOAT: u32 = u32::from_le_bytes(*b"Z32I");
+
 impl DepthFormat {
-    pub(crate) fn bytes(self) -> u32 {
+    pub const fn bytes(self) -> u32 {
         match self {
             Self::D16 => 2,
-            Self::D24S8 => 4,
+            Self::D24S8 | Self::D32F => 4,
+            Self::D32FS8 => 8,
+        }
+    }
+    pub const fn has_stencil(self) -> bool {
+        matches!(self, Self::D24S8 | Self::D32FS8)
+    }
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::D32F | Self::D32FS8)
+    }
+    /// How a texture reads the depth, which is red.
+    pub const fn fourcc(self) -> u32 {
+        u32::from_le_bytes(match self {
+            Self::D16 => *b"Z16 ",
+            Self::D24S8 => *b"Z24X",
+            Self::D32F => *b"Z32F",
+            Self::D32FS8 => *b"Z32S",
+        })
+    }
+    /// What the frame descriptor calls the format in the tile and the one in memory.
+    pub(super) const fn codes(self) -> [u32; 2] {
+        match self {
+            Self::D16 => [0, 1],
+            Self::D24S8 => [1, 5],
+            Self::D32F => [2, 14],
+            Self::D32FS8 => [2, 15],
         }
     }
 }
@@ -316,7 +348,15 @@ impl DepthInfo {
             {
                 Depth::D16(self.depth)
             }
-            DepthFormat::D16 => return Err(invalid("invalid D16 surface, stencil or samples")),
+            DepthFormat::D32F
+                if self.layout == crate::StorageLayout::Linear && self.stencil == 0 =>
+            {
+                Depth::D32(self.depth)
+            }
+            DepthFormat::D32FS8 if self.layout == crate::StorageLayout::Linear => {
+                Depth::D32S8(self.depth, self.stencil)
+            }
+            _ => return Err(invalid("invalid depth surface, stencil or samples")),
         };
         Ok((self.surface()?, depth))
     }
@@ -384,8 +424,8 @@ impl DepthInfo {
         out: &mut [u8],
         store_zs: bool,
     ) -> io::Result<()> {
-        if !store_zs && self.format == DepthFormat::D16 {
-            return Err(invalid("transient D16 storage is unsupported"));
+        if !store_zs && self.format != DepthFormat::D24S8 {
+            return Err(invalid("depth of this format has to be stored"));
         }
         let color = Target {
             surface: Surface {
@@ -518,6 +558,9 @@ fn fourcc(value: u32) -> io::Result<(Format, bool)> {
         b"BGR9" => Ok((Format::Rgb9E5Float, false)),
         b"Z16 " => Ok((Format::Z16, false)),
         b"Z24X" => Ok((Format::Z24X8, false)),
+        b"Z32F" => Ok((Format::R32Float, false)),
+        b"Z32S" => Ok((Format::Rg32Float, false)),
+        b"Z32I" => Ok((Format::Texel(crate::TexelFormat::Rg32Uint), false)),
         _ => Err(invalid("unsupported linear texture FourCC")),
     }
 }

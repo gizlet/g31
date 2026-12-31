@@ -1090,14 +1090,7 @@ impl Batch {
                 &self.expanded,
             )
             .map_err(invalid)?;
-        let ds = self.depth.as_ref().map(|z| g31_linux::DepthStencil {
-            format: g31_linux::DepthFormat::D24S8,
-            offset: 0,
-            buffer: &z.buffer,
-            stride: z.stride,
-            clear_depth: self.zs.0,
-            clear_stencil: self.zs.1,
-        });
+        let ds = self.depth.as_ref().map(|z| z.as_depth(self.zs));
         let load = self.clear.map_or(ColorLoad::Keep, ColorLoad::Clear);
         let cursor = &mut self.cursor;
         let device = &self.device;

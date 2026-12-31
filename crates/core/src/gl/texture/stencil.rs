@@ -1,26 +1,10 @@
 //! Lookups in the stencil of a texture that has both depth and stencil. The GPU
-//! reads the words of such texels as four bytes, of which the last one is the
-//! stencil.
+//! reads the words of such texels as integers.
 use super::*;
 use g31_linux::TextureFormat;
 
-/// How the GPU reads them.
-pub(super) const FORMAT: TextureFormat = TextureFormat::Texel(g31_linux::TexelFormat::Rgba8Uint);
 /// The format of a texture with nothing but such numbers.
 pub(super) const TEXELS: u32 = 0x8232;
-
-/// Where the channels come from if `swizzle` is what an application makes of a
-/// stencil, which is red.
-pub(super) fn channels(swizzle: [u8; 4]) -> [u8; 4] {
-    const ZERO: u8 = 4;
-    const ONE: u8 = 5;
-    swizzle.map(|channel| match channel {
-        0 => 3,
-        1 | 2 => ZERO,
-        3 => ONE,
-        constant => constant,
-    })
-}
 
 fn rendered(level: &Level) -> Option<&Plane> {
     match &level.source {
@@ -47,12 +31,15 @@ impl Texture {
 }
 
 impl SampleInner {
-    /// How the GPU reads the words of a level with depths.
+    /// How memory has the depths of the texture, which are the only thing that a
+    /// caller asks about.
+    pub(super) fn depths(&self) -> Depths {
+        Depths::of(self.level.internal).unwrap_or(Depths::Packed)
+    }
+
+    /// How the GPU reads what a lookup finds in a level with depths.
     pub(super) fn depth_format(&self) -> TextureFormat {
-        match self.stencil {
-            true => FORMAT,
-            false => TextureFormat::Z24X8,
-        }
+        self.depths().texture(self.stencil)
     }
 
     /// The levels where passes have left them. A single one can be compressed.
@@ -64,7 +51,10 @@ impl SampleInner {
         let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
         let base = rendered(&self.level).ok_or_else(invalid)?;
         if levels.len() == 1 {
-            let format = g31_linux::raw_fourcc(g31_linux::RawFormat::Rgba8Uint);
+            let format = g31_linux::raw_fourcc(match self.depths() {
+                Depths::FloatStencil => g31_linux::RawFormat::Rg32Uint,
+                Depths::Packed | Depths::Float => g31_linux::RawFormat::Rgba8Uint,
+            });
             let view = device.sample_linear_with_sampler(
                 &base.buffer,
                 base.offset,
@@ -87,7 +77,7 @@ impl SampleInner {
             &base.buffer,
             self.level.size,
             &places,
-            FORMAT,
+            self.depth_format(),
             false,
             self.sampler,
             self.params,

@@ -2,14 +2,14 @@
 //! four layers to a private surface first. Only the clipped quad then touches
 //! the caller's draw image. A depth/stencil reduction chooses sample zero.
 use super::super::{RGBA4_FOURCC, copy_view, gl_for_fourcc};
-use super::{Device, INVALID_OPERATION, OUT_OF_MEMORY, Plane, Region, Result};
+use super::{Depths, Device, INVALID_OPERATION, OUT_OF_MEMORY, Plane, Region, Result};
 use crate::gl::vertex::handoff::others;
 use g31_compiler::graphics::{self, Program};
 use g31_linux::ClearColor;
 use g31_linux::{
-    BatchDraw, BlendMode, ColorAttachment, ColorLoad, Fence, Filter, MrtColor, MrtOp, RasterDraw,
-    RasterState, RawFormat, SampledImage, Sampler, SamplerParams, TargetFormat, TexelClass,
-    Triangle, raw_fourcc, raw_of_fourcc,
+    BatchDraw, BlendMode, ColorAttachment, ColorLoad, ColorState, Fence, Filter, MrtColor, MrtOp,
+    RasterDraw, RasterState, RawFormat, SampledImage, Sampler, SamplerParams, TargetFormat,
+    TexelClass, Triangle, raw_fourcc, raw_of_fourcc,
 };
 use std::{fmt::Write, io, sync::OnceLock, time::Duration};
 
@@ -53,14 +53,16 @@ pub(super) enum Keep {
     /// The stored bits, for a single target whose color format has texels of the
     /// same size.
     Bits,
-    /// Packed depth and stencil. Passes move them as four plain bytes.
+    /// The depths, the stencil or both. Passes move packed ones as four plain
+    /// bytes, and floats with the stencil beside them as words.
     Depth,
 }
 /// Fill a plane with the texels of another one of the same format and size, as
-/// they are. Both have them in rows.
+/// they are. Both have them in rows, one sample behind the other.
 pub(in crate::gl) fn copy_bits(device: &Device, from: &Plane, to: &Plane) -> Result<()> {
     const MOST: u32 = 16384;
     let [width, height] = to.size;
+    let height = height * to.samples.max(1);
     let words = (width * to.bpp() as u32).div_ceil(4);
     for first in (0..words).step_by(MOST as usize) {
         let part = |plane: &Plane| u64::from(plane.offset + 4 * first);
@@ -282,6 +284,26 @@ fn draw_state(
         ..Default::default()
     }
 }
+/// How a draw writes `channels` of a target. Those of depths are the ones of
+/// packed texels, three bytes and the stencil. Floats are one channel, and the
+/// stencil is another.
+fn writes(depths: Option<Depths>, channels: u8) -> ColorState {
+    let numbers = match depths {
+        Some(Depths::Float) => RawFormat::R32Uint,
+        Some(Depths::FloatStencil) => RawFormat::Rg32Uint,
+        Some(Depths::Packed) | None => {
+            return ColorState {
+                blend: BlendMode::Replace,
+                mask: channels,
+            };
+        }
+    };
+    let mask = u8::from(channels & 7 != 0) | u8::from(channels & 8 != 0) << 1;
+    let target = TargetFormat::Raw(numbers).raw();
+    target.map_or_else(ColorState::default, |target| {
+        ColorState::for_raw(target, None, mask)
+    })
+}
 impl Copy {
     pub(super) fn new(
         src: Plane,
@@ -296,6 +318,7 @@ impl Copy {
         let dst = targets.first().ok_or(INVALID_OPERATION)?;
         if (depth || bits) && targets.len() != 1
             || bits && src.bpp() != dst.bpp()
+            || depth && Depths::of_plane(src.format) != Depths::of_plane(dst.format)
             || targets.len() > 8
             || targets
                 .iter()
@@ -341,11 +364,17 @@ impl Copy {
         bits.unwrap_or_else(|| view_format(self.keep, self.src.format, dst.format))
     }
 
+    /// Whether each number of a texel is a channel that a pass writes as it is.
+    fn has_float_depths(&self) -> bool {
+        self.keep == Keep::Depth && self.targets[0].has_float_depths()
+    }
+
     /// The format that both images have for a copy of bits. A compressed one has
     /// no other than its own.
     fn bits(&self) -> Option<RawFormat> {
         let dst = &self.targets[0];
         let free = self.keep == Keep::Bits && !dst.buffer.is_afbc();
+        let free = free || self.has_float_depths();
         free.then(|| bits_of(dst.bpp())).flatten()
     }
 
@@ -406,7 +435,8 @@ impl Copy {
             // a plane of the same format receives the same values.
             let samples = if reduce { 0 } else { src.samples };
             let temp = if depth {
-                Plane::storage_for_format(device, src.size, samples, false)?
+                let depths = Depths::of_plane(src.format);
+                Plane::depths(device, src.size, samples, depths, false)?
             } else {
                 let format = gl_for_fourcc(src.format);
                 Plane::storage_for_gl_format(device, src.size, samples, format)?
@@ -414,7 +444,7 @@ impl Copy {
             let a = attachment(&src);
             let b = attachment(&temp);
             let offset = u64::from(src.offset);
-            if raw_of_fourcc(src.format).is_some() {
+            if raw_of_fourcc(src.format).is_some() || self.has_float_depths() {
                 copy_bits(device, &src, &temp)?;
             } else {
                 wait(if reduce {
@@ -475,7 +505,12 @@ impl Copy {
         let src = attachment(&self.src);
         let dst = attachment(target);
         let offset = u64::from(target.offset);
+        let depths = (self.keep == Keep::Depth).then(|| Depths::of_plane(target.format));
+        let ColorState { blend, mask } = writes(depths, self.channels);
         match self.route {
+            Route::Copy if self.has_float_depths() => {
+                return copy_bits(d, &self.src, target);
+            }
             Route::Copy => {
                 return wait(d.copy_msaa4(src, u64::from(self.src.offset), dst, offset, &[]));
             }
@@ -503,9 +538,10 @@ impl Copy {
             let places = corners(self.region, triangle).map(|[u, v]| [u, v, 0., 1.]);
             [places, [[0.; 4]; 3], [[0.; 4]; 3]]
         });
+        let blends = [blend; 8];
         for (i, texture) in self.textures.iter().enumerate() {
             for (index, points) in points.iter().copied().enumerate() {
-                let state = draw_state(self.region, self.channels, self.textures.len(), i, index);
+                let state = draw_state(self.region, mask, self.textures.len(), i, index);
                 ops.push(MrtOp::Draw {
                     draw: RasterDraw {
                         extra: shader.is_general().then_some(&extra[index]),
@@ -524,13 +560,12 @@ impl Copy {
                             },
                         },
                     },
-                    blend: &[BlendMode::Replace; 8],
-                    masks: [self.channels; 8],
+                    blend: &blends,
+                    masks: [mask; 8],
                 });
             }
         }
-        let full = self.channels == 15
-            && self.region.area == [0, 0, dst.size[0] as i32, dst.size[1] as i32];
+        let full = mask == 15 && self.region.area == [0, 0, dst.size[0] as i32, dst.size[1] as i32];
         let load = if let Some(value) = self.initialize {
             ColorLoad::Clear(value.into())
         } else if full {
@@ -563,36 +598,17 @@ fn materialize_uniform_depth(device: &Device, plane: &Plane) -> Result<()> {
     let Some((d, s)) = plane.initialized.uniform_clear() else {
         return Ok(());
     };
-    let dummy = Plane::storage(device, plane.size, plane.samples)?;
-    let target = attachment(&dummy);
-    let ds = g31_linux::DepthStencil {
-        format: g31_linux::DepthFormat::D24S8,
+    // Every pass has a color.
+    let unused = Plane::storage(device, plane.size, plane.samples)?;
+    let color = MrtColor {
+        target: attachment(&unused),
         offset: 0,
-        buffer: &plane.buffer,
-        stride: plane.stride,
-        clear_depth: d,
-        clear_stencil: s,
+        opaque: false,
+        format: unused.target_format(),
+        load: ColorLoad::Clear(ClearColor::default()),
     };
-    wait(if plane.samples == 4 {
-        device.render_pass_streamed_msaa4(
-            target,
-            0,
-            ColorLoad::Clear(ClearColor::default()),
-            &[],
-            Some(ds),
-            false,
-            &[],
-        )
-    } else {
-        device.render_pass_at(
-            target,
-            0,
-            ColorLoad::Clear(ClearColor::default()),
-            &[],
-            Some(ds),
-            &[],
-        )
-    })?;
+    let depth = Some(plane.as_depth((d, s)));
+    wait(device.render_pass_streamed_mrt(&[Some(color)], &[], depth, false, plane.samples, &[]))?;
     plane.initialized.set_materialized();
     Ok(())
 }
@@ -794,6 +810,22 @@ mod tests {
         for depth in [&Z24X8_FOURCC.to_le_bytes(), b"AB24"] {
             assert_eq!(&view(Keep::Depth, depth, depth), b"AB24");
         }
+    }
+    #[test]
+    fn a_part_of_a_texel_with_a_float_takes_a_shader() {
+        let of = |depths, channels| {
+            let state = writes(depths, channels);
+            (state.mask, state.needs_shader())
+        };
+        for channels in [7, 8, 15] {
+            assert_eq!(of(None, channels), (channels, false));
+            assert_eq!(of(Some(Depths::Packed), channels), (channels, false));
+        }
+        assert_eq!(of(Some(Depths::Float), 7), (15, false));
+        assert_eq!(of(Some(Depths::FloatStencil), 15), (15, false));
+        // The two channels that such a target does not have count as written.
+        assert_eq!(of(Some(Depths::FloatStencil), 7), (0b1101, true));
+        assert_eq!(of(Some(Depths::FloatStencil), 8), (0b1110, true));
     }
     #[test]
     fn broadcast_shader_exports_the_one_sample_to_every_compacted_slot() {

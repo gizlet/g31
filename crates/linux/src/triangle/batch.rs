@@ -3832,10 +3832,10 @@ impl Device {
         inputs: &[&Fence],
         external: Option<External<'_>>,
     ) -> io::Result<super::Submitted> {
-        if let Some(z) = depth.filter(|z| z.format == crate::DepthFormat::D16) {
-            let first = draws.first().ok_or(invalid("empty D16 batch"))?;
+        if let Some(z) = depth.filter(|z| z.format != crate::DepthFormat::D24S8) {
+            let first = draws.first().ok_or(invalid("empty batch"))?;
             let Triangle { size, stride, .. } = first.draw.triangle;
-            super::pass::d16::validate(self, z, size, plan.mode)?;
+            super::pass::depths::validate(self, z, size, plan.mode)?;
             let color = crate::ColorAttachment {
                 buffer: dst,
                 size,
@@ -3844,9 +3844,11 @@ impl Device {
             };
             if !plan.store_zs
                 || !z.disjoint_from_color(color, plan.output_offset)?
-                || !draws.iter().all(super::pass::d16::valid_draw)
+                || !draws
+                    .iter()
+                    .all(|draw| super::pass::depths::valid_draw(z.format, draw))
             {
-                return Err(invalid("invalid D16 writeback or stencil operation"));
+                return Err(invalid("invalid depth writeback or stencil operation"));
             }
         }
         plan.texture_features = self.info().texture_features;

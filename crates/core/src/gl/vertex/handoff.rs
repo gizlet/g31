@@ -1432,14 +1432,8 @@ fn prepare_fbo_work(
     let ds = if work.elide_zs {
         None
     } else {
-        work.depth.as_ref().map(|p| g31_linux::DepthStencil {
-            format: g31_linux::DepthFormat::D24S8,
-            offset: 0,
-            buffer: &p.buffer,
-            stride: p.stride,
-            clear_depth: work.clear_depth,
-            clear_stencil: work.clear_stencil,
-        })
+        let clear = (work.clear_depth, work.clear_stencil);
+        work.depth.as_ref().map(|p| p.as_depth(clear))
     };
     let target = stream::color(&work.dst);
     let preload_depth = if work.depth_only_restore || work.full_zs_restore {
@@ -2040,14 +2034,8 @@ fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedRea
     let ds = if work.elide_zs {
         None
     } else {
-        work.depth.as_ref().map(|p| g31_linux::DepthStencil {
-            format: g31_linux::DepthFormat::D24S8,
-            offset: 0,
-            buffer: &p.buffer,
-            stride: p.stride,
-            clear_depth: work.clear_depth,
-            clear_stencil: work.clear_stencil,
-        })
+        let clear = (work.clear_depth, work.clear_stencil);
+        work.depth.as_ref().map(|p| p.as_depth(clear))
     };
     let target = stream::color(&work.dst);
     let preload_depth = if work.depth_only_restore || work.full_zs_restore {
@@ -2240,14 +2228,8 @@ fn execute_mrt_work(work: &MrtWork) -> io::Result<(g31_linux::Fence, PreparedRea
     let ds = if work.elide_zs {
         None
     } else {
-        work.depth.as_ref().map(|p| g31_linux::DepthStencil {
-            format: g31_linux::DepthFormat::D24S8,
-            offset: 0,
-            buffer: &p.buffer,
-            stride: p.stride,
-            clear_depth: work.clear_depth,
-            clear_stencil: work.clear_stencil,
-        })
+        let clear = (work.clear_depth, work.clear_stencil);
+        work.depth.as_ref().map(|p| p.as_depth(clear))
     };
     let load = work
         .clear
@@ -4383,7 +4365,7 @@ fn msaa_detachable(c: &Binding, colors: &Colors, depth: Option<&Plane>) -> bool 
         && c.fbo_handoff == Mode::Pair
         && colors[1..].iter().all(Option::is_none)
         && colors[0].as_ref().is_some_and(|p| p.samples == 4)
-        && depth.is_none_or(|z| z.samples == 4)
+        && depth.is_none_or(|z| z.samples == 4 && !z.has_float_depths())
         && i.clear.is_some()
         && (depth.is_none() || i.reset_zs)
         && i.clears.is_empty()
@@ -4443,8 +4425,9 @@ pub(in crate::gl) fn submit_switch(
         }
     }
     let active_colors: usize = colors.iter().flatten().count();
-    let several =
-        colors[1..].iter().any(Option::is_some) || colors[0].as_ref().is_some_and(Plane::raw);
+    let several = colors[1..].iter().any(Option::is_some)
+        || colors[0].as_ref().is_some_and(Plane::raw)
+        || depth.is_some_and(Plane::has_float_depths);
     let opaque_unsupported =
         colors.iter().flatten().any(|p| p.opaque()) && (!release || c.inputs.any(Fact::Blended));
     let bad_color = active_colors == 0

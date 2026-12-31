@@ -619,7 +619,7 @@ fn fragment_spills_follow_relocated_mrt_storage() {
 #[test]
 fn d16_mrt_restore_masks_all_color_outputs_and_uses_an_independent_plane() {
     use crate::triangle::{
-        pass::d16,
+        pass::depths,
         raster::{Plane as SamplePlane, TextureSource},
     };
     let mode = SampleMode::Single;
@@ -642,7 +642,7 @@ fn d16_mrt_restore_masks_all_color_outputs_and_uses_an_independent_plane() {
         layout: crate::StorageLayout::Linear,
     };
     let state = RasterState::depth_only_restore();
-    let shader = d16::compile(true).unwrap();
+    let shader = depths::compile(None, true).unwrap();
     let draws = sampled::quad(&shader).map(|mut d| {
         d.triangle.clear = first.clear;
         d
