@@ -246,7 +246,7 @@ unsafe extern "system" fn begin(
     flags: vk::QueryControlFlags,
 ) {
     unsafe {
-        command::record_graphics(cmd, |_, state, scope| {
+        command::record_graphics(cmd, |_, state, place| {
             let dev = cmd.get()?.device.get()?;
             let pool = h.get()?.on(&dev.queue)?;
             let slot = pool.range(index, 1)?.start;
@@ -256,15 +256,13 @@ unsafe extern "system" fn begin(
             {
                 return Err(INVALID);
             }
-            if scope.as_ref().is_some_and(|scope| scope.vk.is_none()) {
-                return Err(UNSUPPORTED);
-            }
+            let in_pass = place.map(|place| place.open()).transpose()?.is_some();
             state.query = Some(Active {
                 begun: Arc::new(Begun {
                     pool: Arc::downgrade(pool),
                     slot,
                 }),
-                in_pass: scope.is_some(),
+                in_pass,
             });
             Ok(())
         })
@@ -273,18 +271,18 @@ unsafe extern "system" fn begin(
 
 unsafe extern "system" fn end(cmd: vk::CommandBuffer, h: vk::QueryPool, index: u32) {
     unsafe {
-        command::record_graphics(cmd, |stream, state, scope| {
+        command::record_graphics(cmd, |stream, state, place| {
             let dev = cmd.get()?.device.get()?;
             let pool = h.get()?.on(&dev.queue)?;
             let Active { begun, in_pass } = state.query.take().ok_or(INVALID)?;
             if begun.pool.as_ptr() != Arc::as_ptr(pool)
                 || begun.slot != pool.range(index, 1)?.start
-                || in_pass != scope.is_some()
+                || in_pass != place.is_some()
             {
                 return Err(INVALID);
             }
-            match scope {
-                Some(scope) => scope.vk.as_mut().ok_or(UNSUPPORTED)?.end_query(begun),
+            match place {
+                Some(place) => place.open()?.0.end_query(begun),
                 None => stream.samples(Command::End(begun), &[]).map_err(error)?,
             }
             Ok(())

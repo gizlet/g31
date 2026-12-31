@@ -30,6 +30,8 @@ impl Drop for Commands {
 struct Bindings {
     graphics: graphics::State,
     scope: Option<rendering::Scope>,
+    /// What a secondary command buffer records for a pass that it is in.
+    continued: Option<rendering::Inside>,
     pipeline: Option<Arc<Kernel>>,
     address: Option<Arc<address::Kernel>>,
     sets: [Option<Bound>; MAX_SETS],
@@ -44,6 +46,7 @@ impl Default for Bindings {
         Self {
             graphics: graphics::State::default(),
             scope: None,
+            continued: None,
             pipeline: None,
             address: None,
             sets: std::array::from_fn(|_| None),
@@ -61,6 +64,14 @@ pub(super) struct Command {
     pub(super) dynamic_rendering: bool,
     pub stream: Arc<queue::Buffer>,
     state: Mutex<Bindings>,
+    /// The commands of a secondary command buffer that continues a pass.
+    part: Mutex<Option<Arc<rendering::Inside>>>,
+}
+impl Command {
+    fn forget(&self) {
+        *self.state.lock().unwrap() = Bindings::default();
+        *self.part.lock().unwrap() = None;
+    }
 }
 impl Object for vk::CommandBuffer {
     type Data = Command;
@@ -126,6 +137,7 @@ unsafe extern "system" fn allocate(
                         synchronization2: owner.synchronization2,
                         stream,
                         state: Mutex::default(),
+                        part: Mutex::default(),
                     },
                     owner.allocator,
                     vk::SystemAllocationScope::OBJECT,
@@ -179,7 +191,7 @@ unsafe extern "system" fn reset_pool(
         let owner = pool.get()?;
         owner.pool.lock().unwrap().reset().map_err(error)?;
         for handle in owner.children.lock().unwrap().iter() {
-            *handle.get()?.state.lock().unwrap() = Bindings::default();
+            handle.get()?.forget();
         }
         Ok(())
     })
@@ -191,10 +203,18 @@ unsafe extern "system" fn begin(
 ) -> vk::Result {
     status(|| unsafe {
         let cmd = cmd.get()?;
-        cmd.stream
-            .begin(info.as_ref().ok_or(INVALID)?.flags)
-            .map_err(error)?;
-        *cmd.state.lock().unwrap() = Bindings::default();
+        let info = info.as_ref().ok_or(INVALID)?;
+        let continues = info
+            .flags
+            .contains(vk::CommandBufferUsageFlags::RENDER_PASS_CONTINUE);
+        let continued = if continues && !cmd.stream.primary() {
+            Some(rendering::continued(cmd.device, info.p_inheritance_info)?)
+        } else {
+            None
+        };
+        cmd.stream.begin(info.flags).map_err(error)?;
+        cmd.forget();
+        cmd.state.lock().unwrap().continued = continued;
         Ok(())
     })
 }
@@ -209,6 +229,7 @@ unsafe extern "system" fn end(cmd: vk::CommandBuffer) -> vk::Result {
             return Err(e);
         }
         cmd.stream.end().map_err(error)?;
+        *cmd.part.lock().unwrap() = state.continued.map(Arc::new);
         #[cfg(all(test, target_os = "linux"))]
         if !cmd.stream.primary() {
             crate::queue::sealed::observe(&cmd.stream);
@@ -224,7 +245,7 @@ unsafe extern "system" fn reset(
     status(|| unsafe {
         let cmd = cmd.get()?;
         cmd.stream.reset().map_err(error)?;
-        *cmd.state.lock().unwrap() = Bindings::default();
+        cmd.forget();
         Ok(())
     })
 }
@@ -245,7 +266,7 @@ pub(super) unsafe fn record_op(
 ) {
     unsafe {
         record(cmd, |stream, state| {
-            if state.scope.is_some() {
+            if state.in_pass() {
                 return Err(UNSUPPORTED);
             }
             f(stream, cmd.get()?.synchronization2)
@@ -255,14 +276,19 @@ pub(super) unsafe fn record_op(
 
 pub(super) unsafe fn record_graphics(
     cmd: vk::CommandBuffer,
-    f: impl FnOnce(&queue::Buffer, &mut graphics::State, Option<&mut rendering::Scope>) -> Result,
+    f: impl FnOnce(&queue::Buffer, &mut graphics::State, Option<rendering::Place<'_>>) -> Result,
 ) {
     unsafe {
         record(cmd, |stream, state| {
             if !stream.is_recording() {
                 return Err(INVALID);
             }
-            f(stream, &mut state.graphics, state.scope.as_mut())
+            let place = match (&mut state.scope, &mut state.continued) {
+                (Some(scope), _) => Some(rendering::Place::Pass(scope)),
+                (None, Some(inside)) => Some(rendering::Place::Any(inside)),
+                (None, None) => None,
+            };
+            f(stream, &mut state.graphics, place)
         })
     }
 }
@@ -302,9 +328,7 @@ fn finish_subpass(
 pub(super) unsafe fn next_subpass(cmd: vk::CommandBuffer, contents: vk::SubpassContents) {
     unsafe {
         record(cmd, |stream, state| {
-            if contents != vk::SubpassContents::INLINE {
-                return Err(UNSUPPORTED);
-            }
+            rendering::known(contents)?;
             let mut scope = state.scope.take().ok_or(INVALID)?;
             let mut next = scope.remaining.pop_front().ok_or(INVALID)?;
             next.remaining = std::mem::take(&mut scope.remaining);
@@ -444,6 +468,9 @@ unsafe extern "system" fn push(
 }
 
 impl Bindings {
+    fn in_pass(&self) -> bool {
+        self.scope.is_some() || self.continued.is_some()
+    }
     fn check_push(
         &self,
         layout: &pipeline::PipelineLayout,
@@ -470,7 +497,7 @@ impl Bindings {
         maintenance4: bool,
         indirect: Option<(std::sync::Weak<memory::Backing>, u64)>,
     ) -> Result {
-        if self.scope.is_some() {
+        if self.in_pass() {
             return Err(INVALID);
         }
         if let Some(k) = &self.address {
@@ -492,7 +519,7 @@ impl Bindings {
         maintenance4: bool,
         indirect: Option<(std::sync::Weak<memory::Backing>, u64)>,
     ) -> Result<Recorded> {
-        if self.scope.is_some() {
+        if self.in_pass() {
             return Err(INVALID);
         }
         let kernel = self.pipeline.as_ref().ok_or(INVALID)?.clone();
@@ -528,7 +555,7 @@ impl Bindings {
 unsafe extern "system" fn dispatch(cmd: vk::CommandBuffer, x: u32, y: u32, z: u32) {
     unsafe {
         record(cmd, |stream, state| {
-            if state.scope.is_some() {
+            if state.in_pass() {
                 return Err(INVALID);
             }
             if x > 65535
@@ -587,13 +614,28 @@ unsafe extern "system" fn execute(
     unsafe {
         record(cmd, |stream, state| {
             // No feature lets secondary buffers count for a query out here.
-            if state.scope.is_some() || state.graphics.query.is_some() {
+            if state.graphics.query.is_some() {
                 return Err(UNSUPPORTED);
             }
             for s in items(secondary, count)? {
-                stream.execute(&s.get()?.stream).map_err(error)?;
+                let other = s.get()?;
+                let part = other.part.lock().unwrap().clone();
+                match (&mut state.scope, part) {
+                    (None, None) => {}
+                    (Some(scope), Some(part)) => {
+                        let (inside, area) = rendering::Place::Pass(scope).open()?;
+                        inside.execute(&part, area)?;
+                    }
+                    _ => return Err(INVALID),
+                }
+                // It has no other commands then, but it must not change.
+                stream.execute(&other.stream).map_err(error)?;
             }
-            *state = Bindings::default();
+            // The state is undefined now. The pass goes on.
+            *state = Bindings {
+                scope: state.scope.take(),
+                ..Bindings::default()
+            };
             Ok(())
         })
     }

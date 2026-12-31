@@ -789,12 +789,14 @@ pub(in crate::device) struct DepthTarget {
     pub clear_stencil: u8,
 }
 
+#[derive(Clone)]
 struct RecordedVb {
     binding: Weak<memory::Backing>,
     offset: u64,
     end: u64,
 }
 
+#[derive(Clone)]
 pub(super) struct RecordedDraw {
     pipeline: Weak<VkPipeline>,
     push: Option<Arc<[u8]>>,
@@ -894,43 +896,88 @@ fn both<A, B>(a: &Option<A>, b: &Option<B>, same: impl FnOnce(&A, &B) -> bool) -
 
 type Inputs = Vec<Option<(rendering::Target, vk::ImageLayout)>>;
 
-pub(in crate::device) struct ScopeData {
+/// What commands know of the pass that they are in, and what they leave there.
+/// A secondary command buffer has this before there is any pass.
+pub(in crate::device) struct Inside {
     pub(in crate::device) slot: rendering::Slot,
-    inputs: Inputs,
-    size: [u32; 2],
     samples: vk::SampleCountFlags,
-    colors: Vec<ColorTarget>,
-    depth: Option<DepthTarget>,
+    colors: usize,
+    depth: Option<vk::Format>,
     depth_clears: Vec<abi::DepthClear>,
     draws: Vec<RecordedItem>,
     queries: Vec<Arc<Begun>>,
-    pub required: bool,
-    pub used: bool,
+    pub(in crate::device) used: bool,
 }
 
-impl ScopeData {
+impl Inside {
     pub(in crate::device) fn new(
-        size: [u32; 2],
-        samples: vk::SampleCountFlags,
-        colors: Vec<ColorTarget>,
-        depth: Option<DepthTarget>,
-        required: bool,
         slot: rendering::Slot,
-        inputs: Inputs,
+        samples: vk::SampleCountFlags,
+        colors: usize,
+        depth: Option<vk::Format>,
     ) -> Self {
         Self {
             slot,
-            inputs,
-            size,
             samples,
             colors,
             depth,
             depth_clears: Vec::new(),
             draws: Vec::new(),
             queries: Vec::new(),
-            required,
             used: false,
         }
+    }
+
+    /// Whether the pass of `other` has the same targets.
+    fn like(&self, other: &Self) -> bool {
+        self.slot == other.slot
+            && (self.samples, self.colors, self.depth) == (other.samples, other.colors, other.depth)
+    }
+
+    /// Add what a secondary command buffer has recorded for such a pass. Only
+    /// now is it known which part of the targets the pass draws to.
+    pub(in crate::device) fn execute(&mut self, other: &Self, area: [u32; 4]) -> Result {
+        if !self.like(other) {
+            return Err(INVALID);
+        }
+        if other.draws.len() + self.draws.len() > queue::MAX_OPS
+            || other.depth_clears.len() + self.depth_clears.len() > abi::MAX_DEPTH_CLEARS
+        {
+            return Err(OOM);
+        }
+        let within = |rect: [u32; 4]| {
+            let inner = draw::intersection(rect, area) == rect;
+            inner.then_some(()).ok_or(INVALID)
+        };
+        let mut clears = other.depth_clears.iter().peekable();
+        for place in 0..=other.draws.len() {
+            while let Some(clear) = clears.next_if(|c| c.before_draw as usize == place) {
+                within(clear.rect)?;
+                self.depth_clears.push(abi::DepthClear {
+                    before_draw: self.draws.len() as u32,
+                    ..*clear
+                });
+            }
+            match other.draws.get(place) {
+                Some(RecordedItem::Clear(clear)) => {
+                    within(clear.rect)?;
+                    self.draws.push(RecordedItem::Clear(*clear));
+                }
+                Some(RecordedItem::Draw(draw)) => {
+                    let part = draw::intersection(draw.scissor.map(|v| v as u32), area);
+                    if part[2] == 0 || part[3] == 0 {
+                        continue;
+                    }
+                    let mut draw = draw.clone();
+                    draw.scissor = part.map(|v| v as i32);
+                    self.draws.push(RecordedItem::Draw(draw));
+                }
+                None => {}
+            }
+        }
+        self.queries.extend(other.queries.iter().cloned());
+        self.used |= other.used;
+        Ok(())
     }
 
     /// The result of the query is there once this pass is done.
@@ -939,79 +986,15 @@ impl ScopeData {
         self.queries.push(query);
     }
 
-    /// A native load op covers the whole framebuffer. A partial pass must
-    /// keep untouched pixels, even when the application discards the area, and
-    /// clears it with the first commands. False if a clear of the color is
-    /// left to the caller, which can do that without this pass.
-    pub(in crate::device) fn partial_load(&mut self, area: [u32; 4]) -> Result<bool> {
-        let taken = |op: &mut u32| std::mem::replace(op, abi::LOAD_OP_LOAD) == abi::LOAD_OP_CLEAR;
-        let colors: Vec<_> = self
-            .colors
-            .iter_mut()
-            .zip(0..)
-            .map(|(c, slot)| taken(&mut c.load_op).then_some((slot, c.clear)))
-            .collect();
-        let mut depth = None;
-        let mut stencil = None;
-        if let Some(d) = &mut self.depth {
-            depth = taken(&mut d.load_op).then_some(d.clear_depth);
-            stencil = taken(&mut d.stencil_load_op).then_some(d.clear_stencil);
-        }
-        if !self.required && depth.is_none() && stencil.is_none() {
-            return Ok(false);
-        }
-        if depth.is_some() && self.depth_format() == Some(vk::Format::D16_UNORM) {
-            self.clear_depth(&[area], depth.unwrap_or_default())?;
-            depth = None;
-        }
-        for color in colors.into_iter().flatten() {
-            self.clear_inline(InlineClear {
-                rect: area,
-                color: Some(color),
-                depth: depth.take(),
-                stencil: stencil.take(),
-            })?;
-        }
-        if depth.is_some() || stencil.is_some() {
-            self.clear_inline(InlineClear {
-                rect: area,
-                color: None,
-                depth,
-                stencil,
-            })?;
-        }
-        Ok(true)
-    }
-
-    #[cfg(test)]
-    pub(in crate::device) fn color_load(&self) -> u32 {
-        self.colors[0].load_op
-    }
-
-    #[cfg(test)]
-    pub(in crate::device) fn inline_clears(&self) -> Vec<InlineClear> {
-        let clear = |item: &RecordedItem| match item {
-            RecordedItem::Clear(clear) => Some(*clear),
-            RecordedItem::Draw(_) => None,
-        };
-        self.draws.iter().filter_map(clear).collect()
-    }
-
+    /// Clear parts of a target that has 16 bits of depth and nothing else.
     pub(in crate::device) fn clear_depth(&mut self, rects: &[[u32; 4]], depth: f32) -> Result {
-        let target = self
-            .depth
-            .as_ref()
-            .ok_or(UNSUPPORTED)?
-            .target
-            .resolve_depth()
-            .map_err(error)?;
-        if target.format != vk::Format::D16_UNORM || self.samples != vk::SampleCountFlags::TYPE_1 {
+        if self.depth != Some(vk::Format::D16_UNORM) || self.samples != vk::SampleCountFlags::TYPE_1
+        {
             return Err(UNSUPPORTED);
         }
         if rects.is_empty()
             || !(0.0..=1.0).contains(&depth)
             || rects.len() > abi::MAX_DEPTH_CLEARS - self.depth_clears.len()
-            || !rects.iter().all(|r| g31_abi::rect_fits(*r, self.size))
         {
             return Err(INVALID);
         }
@@ -1030,23 +1013,21 @@ impl ScopeData {
     }
 
     pub(in crate::device) fn color_count(&self) -> usize {
-        self.colors.len()
+        self.colors
     }
 
     pub(in crate::device) fn depth_format(&self) -> Option<vk::Format> {
         self.depth
-            .as_ref()
-            .and_then(|d| d.target.resolve_depth().ok().map(|b| b.format))
     }
 
     pub(in crate::device) fn clear_inline(&mut self, clear: InlineClear) -> Result {
         if let Some((idx, _)) = clear.color
-            && idx as usize >= self.colors.len()
+            && idx as usize >= self.colors
         {
             return Err(UNSUPPORTED);
         }
         if clear.depth.is_some() || clear.stencil.is_some() {
-            let fmt = self.depth_format().ok_or(UNSUPPORTED)?;
+            let fmt = self.depth.ok_or(UNSUPPORTED)?;
             if clear.stencil.is_some() && fmt != vk::Format::D24_UNORM_S8_UINT {
                 return Err(UNSUPPORTED);
             }
@@ -1054,9 +1035,6 @@ impl ScopeData {
         if let Some(z) = clear.depth
             && !(0.0..=1.0).contains(&z)
         {
-            return Err(INVALID);
-        }
-        if !g31_abi::rect_fits(clear.rect, self.size) {
             return Err(INVALID);
         }
         if self.draws.len() >= queue::MAX_OPS {
@@ -1083,22 +1061,111 @@ impl ScopeData {
         let draw = Box::new(state.draw(arguments));
         self.draws.push(RecordedItem::Draw(draw));
     }
+}
+
+pub(in crate::device) struct ScopeData {
+    pub(in crate::device) inside: Inside,
+    inputs: Inputs,
+    size: [u32; 2],
+    colors: Vec<ColorTarget>,
+    depth: Option<DepthTarget>,
+    pub required: bool,
+}
+
+impl ScopeData {
+    pub(in crate::device) fn new(
+        inside: Inside,
+        size: [u32; 2],
+        colors: Vec<ColorTarget>,
+        depth: Option<DepthTarget>,
+        required: bool,
+        inputs: Inputs,
+    ) -> Self {
+        Self {
+            inside,
+            inputs,
+            size,
+            colors,
+            depth,
+            required,
+        }
+    }
+
+    /// A native load op covers the whole framebuffer. A partial pass must
+    /// keep untouched pixels, even when the application discards the area, and
+    /// clears it with the first commands. False if a clear of the color is
+    /// left to the caller, which can do that without this pass.
+    pub(in crate::device) fn partial_load(&mut self, area: [u32; 4]) -> Result<bool> {
+        let taken = |op: &mut u32| std::mem::replace(op, abi::LOAD_OP_LOAD) == abi::LOAD_OP_CLEAR;
+        let colors: Vec<_> = self
+            .colors
+            .iter_mut()
+            .zip(0..)
+            .map(|(c, slot)| taken(&mut c.load_op).then_some((slot, c.clear)))
+            .collect();
+        let mut depth = None;
+        let mut stencil = None;
+        if let Some(d) = &mut self.depth {
+            depth = taken(&mut d.load_op).then_some(d.clear_depth);
+            stencil = taken(&mut d.stencil_load_op).then_some(d.clear_stencil);
+        }
+        if !self.required && depth.is_none() && stencil.is_none() {
+            return Ok(false);
+        }
+        if depth.is_some() && self.inside.depth_format() == Some(vk::Format::D16_UNORM) {
+            self.inside
+                .clear_depth(&[area], depth.unwrap_or_default())?;
+            depth = None;
+        }
+        for color in colors.into_iter().flatten() {
+            self.inside.clear_inline(InlineClear {
+                rect: area,
+                color: Some(color),
+                depth: depth.take(),
+                stencil: stencil.take(),
+            })?;
+        }
+        if depth.is_some() || stencil.is_some() {
+            self.inside.clear_inline(InlineClear {
+                rect: area,
+                color: None,
+                depth,
+                stencil,
+            })?;
+        }
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(in crate::device) fn color_load(&self) -> u32 {
+        self.colors[0].load_op
+    }
+
+    #[cfg(test)]
+    pub(in crate::device) fn inline_clears(&self) -> Vec<InlineClear> {
+        let clear = |item: &RecordedItem| match item {
+            RecordedItem::Clear(clear) => Some(*clear),
+            RecordedItem::Draw(_) => None,
+        };
+        self.inside.draws.iter().filter_map(clear).collect()
+    }
 
     pub(in crate::device) fn should_emit(&self) -> bool {
-        self.used || self.required
+        self.inside.used || self.required
     }
 
     pub(in crate::device) fn finish(self) -> RecordedPass {
+        let inside = self.inside;
         RecordedPass {
-            slot: self.slot,
+            slot: inside.slot,
             inputs: self.inputs,
             size: self.size,
-            samples: self.samples,
+            samples: inside.samples,
             colors: self.colors,
             depth: self.depth,
-            depth_clears: self.depth_clears,
-            draws: self.draws,
-            queries: self.queries,
+            depth_clears: inside.depth_clears,
+            draws: inside.draws,
+            queries: inside.queries,
         }
     }
 }
@@ -1106,25 +1173,22 @@ impl ScopeData {
 pub(super) fn record_draw(
     p: &Arc<VkPipeline>,
     state: &mut State,
-    scope: &mut rendering::Scope,
+    place: rendering::Place<'_>,
     arguments: Arguments<Weak<memory::Backing>>,
     indexed: bool,
 ) -> Result {
-    let vk_scope = scope.vk.as_mut().ok_or(UNSUPPORTED)?;
-    if vk_scope.slot != p.slot
-        || vk_scope.samples != p.samples
-        || vk_scope.colors.len() != p.color_count
-        || vk_scope.depth.is_some() != p.has_depth
+    let (inside, area) = place.open()?;
+    if inside.slot != p.slot
+        || inside.samples != p.samples
+        || inside.colors != p.color_count
+        || inside.depth.is_some() != p.has_depth
     {
         return Err(INVALID);
     }
     let viewport = p.static_viewport.or(state.vk_viewport).ok_or(INVALID)?;
     // Keep the application viewport and therefore the interpolation domain.
     // Only the effective scissor limits rasterization to the active region.
-    let rect = draw::intersection(
-        p.static_scissor.or(state.scissor).ok_or(INVALID)?,
-        scope.area,
-    );
+    let rect = draw::intersection(p.static_scissor.or(state.scissor).ok_or(INVALID)?, area);
     if rect[2] == 0 || rect[3] == 0 {
         return Ok(());
     }
@@ -1218,7 +1282,7 @@ pub(super) fn record_draw(
         stencil_back,
         query: state.query.as_ref().map(|Active { begun, .. }| begun),
     };
-    vk_scope.push_draw(captured, arguments);
+    inside.push_draw(captured, arguments);
     Ok(())
 }
 

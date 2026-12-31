@@ -271,7 +271,7 @@ unsafe fn schedule<const INDEXED: bool>(
     // SAFETY: command recording borrows handles only for this call. The
     // sealed stream owns weak generations. No client pointer escapes.
     unsafe {
-        command::record_graphics(cmd, |stream, state, scope| {
+        command::record_graphics(cmd, |stream, state, place| {
             let d = cmd.get()?.device;
             let logical = d.get()?;
             if !logical.queue.backend.render.as_ref().is_some_and(|r| {
@@ -283,7 +283,7 @@ unsafe fn schedule<const INDEXED: bool>(
             }) {
                 return Err(UNSUPPORTED);
             }
-            let scope = scope.ok_or(INVALID)?;
+            let pass = place.ok_or(INVALID)?;
             if let Some(p) = state.vk_pipeline.upgrade() {
                 // The core draws them like any other draws.
                 if counter.is_none() && count > 1 && !logical.multi_draw_indirect {
@@ -293,11 +293,14 @@ unsafe fn schedule<const INDEXED: bool>(
                 return match place {
                     Some(place) => {
                         let place = vk_fast::Arguments::Indirect(Box::new(place));
-                        vk_fast::record_draw(&p, state, scope, place, INDEXED)
+                        vk_fast::record_draw(&p, state, pass, place, INDEXED)
                     }
                     None => Ok(()),
                 };
             }
+            let rendering::Place::Pass(scope) = pass else {
+                return Err(UNSUPPORTED);
+            };
             let (p, vertex_stride, rect) = state.draw_state(scope)?;
             let [w, h] = scope.target.size;
             if p.sampled.is_some() || rect != [0, 0, w, h] {

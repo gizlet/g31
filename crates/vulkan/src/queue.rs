@@ -565,8 +565,9 @@ impl Buffer {
     }
 
     pub fn begin(&self, usage: Usage) -> Result<()> {
+        // A primary command buffer continues no pass, whatever it says.
+        let usage = usage & !Usage::RENDER_PASS_CONTINUE;
         let allowed = Usage::ONE_TIME_SUBMIT | Usage::SIMULTANEOUS_USE;
-        // Only out-of-render-pass commands are implemented on this path.
         if !allowed.contains(usage) || (self.level == Level::PRIMARY && usage.contains(allowed)) {
             return Err(Error::InvalidSync);
         }
@@ -892,6 +893,16 @@ pub(crate) fn inspect_vk_passes(buffer: &Arc<Buffer>) -> Result<Vec<vk_fast::Res
         Work::VkPass(pass) => Some(pass),
         _ => None,
     })
+}
+
+/// The same where there is other work as well.
+#[cfg(test)]
+pub(crate) fn find_vk_passes(buffer: &Arc<Buffer>) -> Result<Vec<vk_fast::ResolvedPass>> {
+    let pass = |work| match work {
+        Work::VkPass(pass) => Some(pass),
+        _ => None,
+    };
+    Ok((inspect_work(buffer, Some)?.into_iter().filter_map(pass)).collect())
 }
 
 #[cfg(test)]

@@ -303,7 +303,7 @@ fn record_depth_only(format: F, aspects: Aspect, pitch: u32, tag: u8) {
         assert!(scope.clear.is_none() && scope.extra_layouts.is_empty());
         let vk_scope = scope.vk.as_ref().unwrap();
         assert!(vk_scope.required);
-        assert_eq!(vk_scope.slot.waits(0), (true, true));
+        assert_eq!(vk_scope.inside.slot.waits(0), (true, true));
         drop(scope);
         let partial = begin.render_area(vk::Rect2D {
             extent: vk::Extent2D {

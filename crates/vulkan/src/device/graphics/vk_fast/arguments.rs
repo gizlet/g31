@@ -44,6 +44,7 @@ pub(in crate::device) struct Place<M> {
     pub(in crate::device) counter: Option<(M, u64)>,
 }
 
+#[derive(Clone)]
 pub(in crate::device) enum Arguments<M> {
     Direct(Numbers),
     /// Draws one after the other.

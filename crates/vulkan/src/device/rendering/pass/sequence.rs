@@ -199,6 +199,13 @@ impl Subpass {
         })
     }
 
+    /// What draws in it have to know.
+    pub(super) fn inside(&self, slot: Slot) -> Result<Inside> {
+        let samples = self.primary()?.description.samples;
+        let depth = self.depth.as_ref().map(|z| z.description.format);
+        Ok(Inside::new(slot, samples, self.colors.len(), depth))
+    }
+
     /// Resolve after load/store transitions have been assigned during assembly.
     pub(in crate::device::rendering) fn primary(&self) -> Result<&Attachment> {
         self.colors

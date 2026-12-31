@@ -70,13 +70,13 @@ unsafe fn record(
     first_instance: u32,
 ) {
     unsafe {
-        command::record_graphics(cmd, |stream, state, scope| {
-            let scope = scope.ok_or(INVALID)?;
+        command::record_graphics(cmd, |stream, state, place| {
+            let place = place.ok_or(INVALID)?;
             if let Some(vp) = state.vk_pipeline.upgrade() {
                 return vk_fast::record_draw(
                     &vp,
                     state,
-                    scope,
+                    place,
                     vk_fast::Arguments::Direct(vk_fast::Numbers {
                         count,
                         instances,
@@ -87,7 +87,10 @@ unsafe fn record(
                     base.is_some(),
                 );
             }
-            if scope.vk.as_ref().is_some_and(|v| v.used) {
+            let rendering::Place::Pass(scope) = place else {
+                return Err(UNSUPPORTED);
+            };
+            if scope.vk.as_ref().is_some_and(|v| v.inside.used) {
                 return Err(UNSUPPORTED);
             }
             let (p, active_stride, rect) = state.draw_state(scope)?;

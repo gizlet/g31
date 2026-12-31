@@ -350,7 +350,7 @@ fn reads_previous_output_at_fragment_coordinates_and_loads_each_attachment_once(
         );
         assert!(scope.remaining[1].final_layout == Some(L::GENERAL));
         assert!(scope.remaining[1].initial == Some(L::SHADER_READ_ONLY_OPTIMAL));
-        let slot = &scope.remaining[0].vk.as_ref().unwrap().slot;
+        let slot = &scope.remaining[0].vk.as_ref().unwrap().inside.slot;
         assert_eq!(slot.waits(1 << 1), (false, false));
         assert_eq!(slot.waits(0), (true, false));
         drop(scope);
