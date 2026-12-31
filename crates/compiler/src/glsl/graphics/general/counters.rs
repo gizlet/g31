@@ -14,7 +14,7 @@ pub const MAX_COUNTERS: u32 = 1024;
 /// Their buffers follow the others where an access names its memory.
 pub(in crate::glsl::graphics) const FIRST: usize = 128;
 
-/// A counter that a shader uses, or an array of them.
+/// A counter that a shader uses, or an array of them. An array of arrays is several.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Counter {
     pub name: String,
@@ -51,8 +51,9 @@ pub(in crate::glsl::graphics) struct Counters {
 impl Counters {
     /// Forget those that nothing names.
     pub(super) fn keep(&mut self, used: impl Fn(&str) -> bool) {
+        let variable = |c: &Counter| c.name.split('[').next().is_some_and(&used);
         for buffer in &mut self.buffers {
-            buffer.retain(|c| used(&c.name));
+            buffer.retain(variable);
         }
     }
 
@@ -73,26 +74,42 @@ impl Counters {
         known.map(buffer).collect()
     }
 
-    fn declare(&mut self, binding: usize, offset: Option<u32>, counter: Counter) -> Option<u32> {
+    /// The place of the first of a variable's counters.
+    fn declare(
+        &mut self,
+        binding: usize,
+        offset: Option<u32>,
+        name: &str,
+        lengths: Lengths,
+    ) -> Option<u32> {
         let offset = offset.unwrap_or(self.next[binding]);
-        let counter = Counter { offset, ..counter };
-        let end = counter.end();
+        let new = lengths.all() as u32;
+        let end = offset.checked_add(4 * new)?;
         let apart = |other: &Counter| other.end() <= offset || end <= other.offset;
-        let count: u32 = self
-            .buffers
-            .iter()
-            .flatten()
-            .map(|c| c.array.unwrap_or(1))
-            .sum();
+        let known = self.buffers.iter().flatten();
+        let count: u32 = known.map(|c| c.array.unwrap_or(1)).sum();
         let fits = offset.is_multiple_of(4)
             && end <= COUNTER_BYTES
-            && count + counter.array.unwrap_or(1) <= MAX_COUNTERS
+            && count + new <= MAX_COUNTERS
             && self.buffers[binding].iter().all(apart);
         if !fits {
             return None;
         }
         self.next[binding] = end;
-        self.buffers[binding].push(counter);
+        let array = lengths.list().last().map(|&length| u32::from(length));
+        let mut names = vec![name.to_owned()];
+        for &length in lengths.around().list() {
+            let elements = |name: String| (0..length).map(move |k| format!("{name}[{k}]"));
+            names = names.into_iter().flat_map(elements).collect();
+        }
+        let step = 4 * array.unwrap_or(1) as usize;
+        let offsets = (offset..end).step_by(step);
+        let counters = names.into_iter().zip(offsets);
+        self.buffers[binding].extend(counters.map(|(name, offset)| Counter {
+            name,
+            offset,
+            array,
+        }));
         Some(offset)
     }
 }
@@ -134,19 +151,12 @@ impl<'a> Reader<'a> {
         loop {
             let name = self.language.identifier(&mut self.p)?;
             let ty = self.array_of(Ty::plain(Class::Counter, 2, 1), common, line)?;
-            if ty.array.is_open() || ty.element().is_array() {
-                return Err(error(line, "unsupported array of atomic counters"));
+            if ty.array.is_open() {
+                return Err(error(line, "an array of atomic counters without a length"));
             }
             self.blocks.global(name, line)?;
-            let counter = Counter {
-                name: name.to_owned(),
-                offset: 0,
-                array: ty.is_array().then_some(ty.array.all() as u32),
-            };
-            let place = self
-                .compute
-                .counters
-                .declare(binding, offset.take(), counter);
+            let counters = &mut self.compute.counters;
+            let place = counters.declare(binding, offset.take(), name, ty.array);
             let first = place.ok_or(wrong)?;
             let block = self.word((FIRST + binding) as u32, line)?;
             let mut lanes = Vec::new();
@@ -160,7 +170,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The counter that a name stands for, with a subscript behind an array.
+    /// The counter that a name stands for, with subscripts behind an array.
     fn counter(&mut self, depth: usize) -> Result<Reference> {
         let name = self.p.take()?;
         let wrong = error(name.line, "expected an atomic counter");
@@ -171,9 +181,12 @@ impl<'a> Reader<'a> {
                 (&elements[0], Some(elements.len()))
             }
         };
-        if counter.class != Class::Counter || counter.is_array() {
+        if counter.class != Class::Counter {
             return Err(wrong);
         }
+        let inner = counter.ty().array;
+        let outer = length.map_or(Lengths::NONE, Lengths::one);
+        let mut lengths = inner.within(outer).ok_or(wrong)?;
         let (block, start) = (counter.idx[0], counter.idx[1]);
         let Expr::Literal(_, block) = self.p.nodes[block] else {
             return Err(wrong);
@@ -183,12 +196,15 @@ impl<'a> Reader<'a> {
             Expr::Literal(_, offset) => (offset, None),
             _ => (0, Some(start)),
         };
-        if let Some(length) = length {
+        while !lengths.is_empty() {
             self.p.expect("[")?;
+            let length = lengths.outer();
+            lengths = lengths.inner();
+            let step = 4 * lengths.all() as u32;
             match self.subscript(length, depth)? {
-                Subscript::Constant(k) => offset += 4 * k as u32,
+                Subscript::Constant(k) => offset += step * k as u32,
                 Subscript::Node(node) => {
-                    let steps = self.steps(node, 4, name.line)?;
+                    let steps = self.steps(node, step, name.line)?;
                     moving = Some(match moving {
                         Some(before) => self.p.push(Expr::IAdd(before, steps), name.line)?,
                         None => steps,
