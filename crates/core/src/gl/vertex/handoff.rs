@@ -2259,7 +2259,7 @@ fn execute_mrt_work(work: &MrtWork) -> io::Result<(g31_linux::Fence, PreparedRea
     let targets = work.colors.each_ref().map(|p| {
         p.as_ref().map(|plane| g31_linux::MrtColor {
             opaque: plane.opaque(),
-            rg16f: plane.rg16f(),
+            format: plane.target_format(),
             target: stream::color(plane),
             offset: u64::from(plane.offset),
             load,

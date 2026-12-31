@@ -72,7 +72,7 @@ fn check(program: &Program, layout: Layout, mode: SampleMode) {
         stride: 256,
         bgra: false,
         opaque: false,
-        rg16f: false,
+        format: crate::TargetFormat::Rgba8,
         clear: INPUT.clear,
     };
     frame.slots[0] = Some(plane);
@@ -314,7 +314,7 @@ fn geometry_list_fetch_preserves_native_depth_and_one_primitive_per_slot() {
         stride: INPUT.stride,
         bgra: false,
         opaque: false,
-        rg16f: false,
+        format: crate::TargetFormat::Rgba8,
         clear: INPUT.clear,
     });
     let route = frame.routes(1, [15; 8], [BlendMode::Replace; 8]);
@@ -545,7 +545,7 @@ fn fs_push_uses_original_primitive_id_across_expanded_slots_and_batch_restart() 
         stride: INPUT.stride,
         bgra: false,
         opaque: false,
-        rg16f: false,
+        format: crate::TargetFormat::Rgba8,
         clear: INPUT.clear,
     });
     let route = frame.routes(1, [15; 8], [BlendMode::Replace; 8]);

@@ -213,6 +213,23 @@ pub(in crate::triangle) struct Pass<'a> {
     pub frame: Frame,
     budget: Budget,
 }
+/// What a pass draws into, or what one of its images takes up.
+struct Span<'a> {
+    buffer: &'a Buffer,
+    bytes: std::ops::Range<u64>,
+}
+impl Span<'_> {
+    /// Images can share a buffer, but none of its bytes.
+    fn meets(&self, other: &Self) -> bool {
+        let [a, b] = [self.buffer, other.buffer];
+        if a.handle() != b.handle() {
+            return a.shares_image(b);
+        }
+        // A compressed image takes up the whole buffer.
+        a.is_afbc() || self.bytes.start < other.bytes.end && other.bytes.start < self.bytes.end
+    }
+}
+
 fn aliases_attachment(
     colors: &[Option<MrtColor<'_>>],
     depth: Option<DepthStencil<'_>>,
@@ -225,32 +242,33 @@ fn aliases_attachment(
         || depth.is_some_and(|z| z.buffer.handle() == bo.handle())
 }
 
-fn check(
+fn check<'a>(
     device: &Device,
-    target: ColorAttachment<'_>,
+    target: ColorAttachment<'a>,
     at: u64,
+    bytes_per_pixel: u32,
     mode: SampleMode,
-) -> io::Result<u32> {
+) -> io::Result<Span<'a>> {
     let offset = u32::try_from(at).map_err(io::Error::other)?;
-    target.validate(device, offset)?;
+    target.validate_texels(device, offset, bytes_per_pixel)?;
     let plane_bytes = if target.buffer.is_afbc() {
         g31_bifrost::afbc_tiled_layout(target.size, 4)
             .map_err(io::Error::other)?
             .total_bytes
     } else {
-        crate::triangle::pass::plane_bytes(
-            target.size,
-            target.stride,
-            target.buffer.target_format().bytes_per_pixel(),
-        )?
+        crate::triangle::pass::plane_bytes(target.size, target.stride, bytes_per_pixel)?
     };
     let bytes = plane_bytes
         .checked_mul(mode.color_planes())
         .ok_or(invalid("MRT plane exceeds the GPU address space"))?;
-    if !target.buffer.transfer_data() || at + u64::from(bytes) > target.buffer.size() {
+    let end = at + u64::from(bytes);
+    if !target.buffer.transfer_data() || end > target.buffer.size() {
         return Err(invalid("invalid MRT storage"));
     }
-    Ok(offset)
+    Ok(Span {
+        buffer: target.buffer,
+        bytes: at..end,
+    })
 }
 
 impl<'a> Pass<'a> {
@@ -285,28 +303,30 @@ impl<'a> Pass<'a> {
             slots: [None; 8],
         };
         let feedback = |bo: &Buffer| aliases_attachment(colors, depth, bo);
+        let mut spans: Vec<Span<'_>> = Vec::with_capacity(9);
+        let mut add = |span: Span<'a>| {
+            if spans.iter().any(|old| old.meets(&span)) {
+                return Err(invalid("images of a pass overlap"));
+            }
+            spans.push(span);
+            Ok(())
+        };
         let mut seeds = n * usize::from(restore);
         for (i, slot) in colors.iter().copied().enumerate() {
             let Some(MrtColor {
                 target,
                 offset,
                 opaque,
-                rg16f,
+                format,
                 load,
             }) = slot
             else {
                 continue;
             };
-            let offset = check(device, target, offset, mode)?;
-            let handle = target.buffer.handle();
-            if target.size != size
-                || colors[..i]
-                    .iter()
-                    .flatten()
-                    .any(|s| s.target.buffer.handle() == handle)
-                || depth.is_some_and(|z| z.buffer.handle() == handle)
-            {
-                return Err(invalid("incompatible or aliased MRT storage"));
+            let texel = format.bytes_per_pixel();
+            add(check(device, target, offset, texel, mode)?)?;
+            if target.size != size {
+                return Err(invalid("images of a pass differ in size"));
             }
             let clear = match load {
                 ColorLoad::Clear(value) => value,
@@ -320,7 +340,8 @@ impl<'a> Pass<'a> {
                     } else {
                         0
                     };
-                    check(device, src, u64::from(at), SampleMode::Single)?;
+                    let texel = src.buffer.target_format().bytes_per_pixel();
+                    check(device, src, u64::from(at), texel, SampleMode::Single)?;
                     if src.size != size || feedback(src.buffer) {
                         return Err(invalid("MRT import feedback or extent"));
                     }
@@ -330,11 +351,11 @@ impl<'a> Pass<'a> {
             };
             frame.slots[i] = Some(Plane {
                 mapping: target.buffer.mapping(),
-                offset,
+                offset: offset as u32,
                 stride: target.stride,
                 bgra: target.bgra,
                 opaque,
-                rg16f,
+                format,
                 layout: target.buffer.storage_layout(),
                 clear,
             });
@@ -345,32 +366,28 @@ impl<'a> Pass<'a> {
             }
             if z.format == crate::DepthFormat::D16 {
                 d16::validate(device, z, size, mode)?;
-                if colors
-                    .iter()
-                    .flatten()
-                    .any(|c| c.target.buffer.shares_image(z.buffer))
-                    || ops.iter().any(|op| match op {
-                        MrtOp::Draw { draw, .. } | MrtOp::Expanded { draw, .. } => {
-                            !d16::valid_draw(draw)
-                        }
-                        MrtOp::Clear { clear, .. } => clear.stencil.is_some(),
-                    })
-                {
+                if ops.iter().any(|op| match op {
+                    MrtOp::Draw { draw, .. } | MrtOp::Expanded { draw, .. } => {
+                        !d16::valid_draw(draw)
+                    }
+                    MrtOp::Clear { clear, .. } => clear.stencil.is_some(),
+                }) {
                     return Err(invalid("invalid MRT D16 depth or stencil operation"));
                 }
-            } else {
-                check(
-                    device,
-                    ColorAttachment {
-                        buffer: z.buffer,
-                        stride: z.stride,
-                        size,
-                        bgra: false,
-                    },
-                    u64::from(z.offset),
-                    mode,
-                )?;
             }
+            let plane = ColorAttachment {
+                buffer: z.buffer,
+                stride: z.stride,
+                size,
+                bgra: false,
+            };
+            add(check(
+                device,
+                plane,
+                z.offset.into(),
+                z.format.bytes(),
+                mode,
+            )?)?;
         }
         let active = frame.active();
         let budget = Budget {
@@ -647,6 +664,87 @@ mod tests {
             },
             blend: &[BlendMode::Replace; 8],
             masks: [15; 8],
+        }
+    }
+    #[test]
+    fn images_of_a_pass_can_share_a_buffer_but_none_of_its_bytes() {
+        use crate::{DepthFormat, MemoryKind, TargetFormat as Format, submit::faults};
+        let device = faults::fixture();
+        let buffer = |id| Buffer::batch_fixture(&device, id, MemoryKind::Data, 1 << 16);
+        let (whole, other) = (buffer(10), buffer(11));
+        // What the buffer remembers is that of the last image.
+        whole.set_target_format(Format::Rg8);
+        let color = |buffer, format: Format, offset| {
+            Some(MrtColor {
+                target: ColorAttachment {
+                    buffer,
+                    size: [64, 32],
+                    stride: 64 * format.bytes_per_pixel(),
+                    bgra: false,
+                },
+                opaque: false,
+                format,
+                offset,
+                load: ColorLoad::Clear([9; 4]),
+            })
+        };
+        let depth = |buffer, format: DepthFormat, offset| DepthStencil {
+            buffer,
+            format,
+            offset,
+            stride: 64 * format.bytes(),
+            clear_depth: 1.,
+            clear_stencil: 0,
+        };
+        let new = |colors: &[Option<MrtColor<'_>>], depth| {
+            let pass = Pass::new(&device, colors, depth, false, 0, &[])?;
+            Ok::<_, io::Error>((
+                pass.frame.formats(),
+                pass.frame.slots.map(|s| s.map(|p| p.offset)),
+            ))
+        };
+        let (wide, one, two) = (Format::Rgba16Float, Format::R8, Format::Rgba8);
+        // 16 KiB, 2 KiB and 8 KiB, one right behind the other.
+        let colors = [
+            color(&whole, wide, 64),
+            None,
+            color(&whole, one, 64 + 16384),
+            color(&whole, two, 64 + 18432),
+        ];
+        for (format, bytes) in [(DepthFormat::D24S8, 8192), (DepthFormat::D16, 4096)] {
+            let end = 64 + 26624;
+            let (formats, offsets) = new(&colors, Some(depth(&whole, format, end))).unwrap();
+            assert_eq!(formats[..4], [wide, two, one, two]);
+            assert_eq!(offsets[..4], [Some(64), None, Some(16448), Some(18496)]);
+            for (at, fits) in [
+                (end - 64, false),
+                (0, false),
+                (16448, false),
+                ((1 << 16) - bytes, true),
+                ((1 << 16) - bytes + 64, false),
+            ] {
+                assert_eq!(
+                    new(&colors, Some(depth(&whole, format, at))).is_ok(),
+                    fits,
+                    "{at}"
+                );
+                let elsewhere = at + bytes <= 1 << 16;
+                let result = new(&colors, Some(depth(&other, format, at)));
+                assert_eq!(result.is_ok(), elsewhere, "{at}");
+            }
+        }
+        for (format, at, fits) in [
+            (one, 64 + 26624, true),
+            (one, 64 + 26560, false),
+            (one, 0, false),
+            (two, 64, false),
+            (two, 1 << 15, true),
+        ] {
+            let mut colors = colors;
+            colors[1] = color(&whole, format, at);
+            assert_eq!(new(&colors, None).is_ok(), fits, "{format:?} at {at}");
+            colors[1] = color(&other, format, at);
+            assert!(new(&colors, None).is_ok());
         }
     }
     #[test]

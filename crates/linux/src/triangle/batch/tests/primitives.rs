@@ -194,7 +194,7 @@ fn clipped_point_and_line_exports_keep_all_interpolation_lanes_and_mrt_addresses
         stride: 256,
         bgra: false,
         opaque: false,
-        rg16f: false,
+        format: crate::TargetFormat::Rgba8,
         clear: INPUT.clear,
     };
     frame.slots[0] = Some(first);

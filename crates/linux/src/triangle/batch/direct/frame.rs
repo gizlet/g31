@@ -75,14 +75,11 @@ impl Frame {
     }
 
     pub fn several(pass: &mrt::Pass<'_>) -> Self {
-        let first = pass.primary.target.buffer;
-        let colors = pass.colors.iter().flatten();
-        let others: Vec<&Buffer> = colors.skip(1).map(|c| c.target.buffer).collect();
         Self {
             size: pass.frame.extent,
             mode: pass.mode,
             count: pass.frame.count,
-            formats: pass.frame.target_formats_for(first, &others),
+            formats: pass.frame.formats(),
             depth: pass.depth.map(DepthInfo::from),
             opts: packed::ListSubmitOpts {
                 allow_crc: false,
@@ -161,7 +158,7 @@ impl Frame {
             let Kind::Several(frame) = &self.kind else {
                 unreachable!()
             };
-            return frame.encode_with_formats(addresses, self.depth, self.mode, &self.formats, out);
+            return frame.encode(addresses, self.depth, self.mode, out);
         };
         let whole = Triangle {
             size: self.size,

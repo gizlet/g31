@@ -762,6 +762,13 @@ impl Plane {
     pub fn rg16f(&self) -> bool {
         self.format == RG16F_FOURCC
     }
+    /// How the plane stores its colors as a target.
+    pub fn target_format(&self) -> g31_linux::TargetFormat {
+        match self.rg16f() {
+            true => g31_linux::TargetFormat::Rg16Float,
+            false => self.buffer.target_format(),
+        }
+    }
     pub fn bpp(&self) -> usize {
         match self.format {
             R8_FOURCC => 1,

@@ -134,16 +134,22 @@ impl DepthStencil<'_> {
 
 impl ColorAttachment<'_> {
     pub(super) fn validate(self, device: &Device, offset: u32) -> io::Result<()> {
+        let texel = self.buffer.target_format().bytes_per_pixel();
+        self.validate_texels(device, offset, texel)
+    }
+    /// As `validate` for an image with texels of this size. The buffer knows
+    /// the format of only one of its images.
+    pub(super) fn validate_texels(
+        self,
+        device: &Device,
+        offset: u32,
+        texel: u32,
+    ) -> io::Result<()> {
+        let bytes = plane_bytes(self.size, self.stride, texel)?;
         if self.buffer.file_id() != device.id()
             || self.buffer.is_heap()
             || !offset.is_multiple_of(64)
-            || self.buffer.size()
-                < u64::from(offset)
-                    + u64::from(plane_bytes(
-                        self.size,
-                        self.stride,
-                        self.buffer.target_format().bytes_per_pixel(),
-                    )?)
+            || self.buffer.size() < u64::from(offset) + u64::from(bytes)
         {
             return Err(invalid("invalid linear render target"));
         }
@@ -214,7 +220,15 @@ impl ColorAttachment<'_> {
             crate::TargetFormat::Rg16Float => *b"RF16",
             crate::TargetFormat::Rgba16Float => *b"AB4H",
         };
-        let mut view = self.sample_at_format(device, offset, fourcc, Sampler::NEAREST)?;
+        self.validate_texels(device, offset, format.bytes_per_pixel())?;
+        let mut view = device.sample_linear_with_sampler(
+            self.buffer,
+            offset,
+            self.size,
+            self.stride,
+            u32::from_le_bytes(fourcc),
+            Sampler::NEAREST,
+        )?;
         view.attachment_load = true;
         Ok(view)
     }

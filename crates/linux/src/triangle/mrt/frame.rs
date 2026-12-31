@@ -14,7 +14,7 @@ pub(in crate::triangle) struct Plane {
     pub stride: u32,
     pub bgra: bool,
     pub opaque: bool,
-    pub rg16f: bool,
+    pub format: crate::TargetFormat,
     pub layout: crate::StorageLayout,
     pub clear: [u8; 4],
 }
@@ -75,26 +75,8 @@ impl Plane {
         }
         color
     }
-    fn span(self, size: [u32; 2], mode: SampleMode) -> io::Result<u64> {
-        self.span_format(
-            size,
-            mode,
-            self.effective_format(crate::TargetFormat::Rgba8),
-        )
-    }
-    fn effective_format(self, fallback: crate::TargetFormat) -> crate::TargetFormat {
-        if self.rg16f {
-            crate::TargetFormat::Rg16Float
-        } else {
-            fallback
-        }
-    }
-    fn span_format(
-        self,
-        size: [u32; 2],
-        mode: SampleMode,
-        format: crate::TargetFormat,
-    ) -> io::Result<u64> {
+    /// Bytes of all samples.
+    fn bytes(self, size: [u32; 2], mode: SampleMode) -> io::Result<u64> {
         let bytes = if self.layout.is_afbc() {
             u64::from(
                 g31_bifrost::afbc_tiled_layout(size, 4)
@@ -102,7 +84,7 @@ impl Plane {
                     .total_bytes,
             )
         } else {
-            let cpp = format.bytes_per_pixel();
+            let cpp = self.format.bytes_per_pixel();
             u64::from(crate::triangle::pass::plane_bytes(size, self.stride, cpp)?)
                 * u64::from(mode.color_planes())
         };
@@ -111,19 +93,20 @@ impl Plane {
         }
         Ok(bytes)
     }
-    fn target(
-        self,
-        size: [u32; 2],
-        mode: SampleMode,
-        format: crate::TargetFormat,
-    ) -> io::Result<Target> {
-        let format = self.effective_format(format);
+    /// Whether this image and `size` bytes of another one have memory in common.
+    fn meets(self, bytes: u64, other: Mapping, at: u64, size: u64) -> bool {
+        let start = u64::from(self.offset);
+        let same =
+            self.mapping.handle == other.handle || self.mapping.reservation == other.reservation;
+        same && (self.mapping != other || at < start + bytes && start < at + size)
+    }
+    fn target(self, size: [u32; 2], mode: SampleMode) -> io::Result<Target> {
         let gpu = self
             .mapping
             .gpu_va
             .checked_add(u64::from(self.offset))
             .ok_or(invalid("MRT address overflow"))?;
-        let clear = match format {
+        let clear = match self.format {
             crate::TargetFormat::Rg16Float => Color::Raw32(pack_rg16f_clear(self.clear)),
             crate::TargetFormat::R8 => Color::R8(self.clear[0]),
             crate::TargetFormat::Rg8 => Color::Rg8([self.clear[0], self.clear[1]]),
@@ -141,7 +124,7 @@ impl Plane {
         Ok(Target {
             surface: Surface {
                 gpu,
-                bytes: self.span_format(size, mode, format)?,
+                bytes: self.bytes(size, mode)?,
                 layout: self.layout.to_bifrost(self.stride),
             },
             clear,
@@ -151,27 +134,10 @@ impl Plane {
 }
 
 impl Frame {
-    pub(in crate::triangle) fn target_formats_for(
-        &self,
-        primary: &Buffer,
-        extra: &[&Buffer],
-    ) -> [crate::TargetFormat; 8] {
-        std::array::from_fn(|slot| {
-            let Some(plane) = self.slots[slot] else {
-                return crate::TargetFormat::Rgba8;
-            };
-            if plane.rg16f {
-                return crate::TargetFormat::Rg16Float;
-            }
-            let handle = plane.mapping.handle;
-            if primary.handle() == handle {
-                return primary.target_format();
-            }
-            extra
-                .iter()
-                .find(|b| b.handle() == handle)
-                .map_or(crate::TargetFormat::Rgba8, |b| b.target_format())
-        })
+    pub(in crate::triangle) fn formats(&self) -> [crate::TargetFormat; 8] {
+        let format = |plane: Plane| plane.format;
+        self.slots
+            .map(|slot| slot.map_or(crate::TargetFormat::Rgba8, format))
     }
     pub(super) fn opaque(&self) -> u8 {
         self.slots
@@ -207,23 +173,11 @@ impl Frame {
         })
     }
 
-    #[allow(dead_code)]
     pub fn encode(
         &self,
         a: Addresses,
         depth: Option<DepthInfo>,
         mode: SampleMode,
-        out: &mut [u8],
-    ) -> io::Result<()> {
-        self.encode_with_formats(a, depth, mode, &[crate::TargetFormat::Rgba8; 8], out)
-    }
-
-    pub fn encode_with_formats(
-        &self,
-        a: Addresses,
-        depth: Option<DepthInfo>,
-        mode: SampleMode,
-        formats: &[crate::TargetFormat; 8],
         out: &mut [u8],
     ) -> io::Result<()> {
         if !(1..=8).contains(&self.count)
@@ -235,7 +189,7 @@ impl Frame {
         let mut colors = [None; 8];
         for (i, slot) in self.slots.iter().copied().enumerate() {
             if let Some(plane) = slot {
-                colors[i] = Some(plane.target(self.extent, mode, formats[i])?);
+                colors[i] = Some(plane.target(self.extent, mode)?);
             }
         }
         if colors
@@ -271,7 +225,7 @@ impl Frame {
         clippy::too_many_arguments,
         reason = "Verify FBD bytes against both mapping identities and the attachment contract"
     )]
-    pub fn reference_with_formats(
+    pub fn reference(
         &self,
         space: &mut AddressSpace,
         chain: &mut Chain,
@@ -279,7 +233,6 @@ impl Frame {
         mappings: [Mapping; 5],
         depth: Option<DepthInfo>,
         mode: SampleMode,
-        formats: &[crate::TargetFormat; 8],
         image: &[u8],
     ) -> io::Result<()> {
         let [geom, frag, code, heap, dst] = mappings;
@@ -299,28 +252,37 @@ impl Frame {
                 .checked_add(u64::from(primary.offset))
                 .ok_or(invalid("invalid MRT suballocation"))?,
         };
-        self.encode_with_formats(a, depth, mode, formats, &mut expected[..image.len()])?;
+        self.encode(a, depth, mode, &mut expected[..image.len()])?;
         if image != &expected[..image.len()] {
             return Err(invalid("inconsistent MRT descriptor"));
         }
         let start = 224 + 64 * usize::from(depth.is_some());
+        let mut keys = Vec::with_capacity(8);
         for (i, slot) in self.slots.iter().copied().enumerate() {
             if let Some(plane) = slot {
                 let m = plane.mapping;
+                let span = plane.bytes(self.extent, mode)?;
+                let mut meets = false;
+                for other in self.slots[..i].iter().flatten() {
+                    let bytes = other.bytes(self.extent, mode)?;
+                    meets |= plane.meets(span, other.mapping, other.offset.into(), bytes);
+                }
                 if [geom, frag, code, heap]
                     .iter()
                     .any(|b| b.handle == m.handle)
-                    || self.slots[..i].iter().flatten().any(|b| {
-                        b.mapping.handle == m.handle || b.mapping.reservation == m.reservation
-                    })
+                    || meets
                     || depth.is_some_and(|z| {
                         z.mapping.handle == m.handle || z.mapping.reservation == m.reservation
                     })
                 {
                     return Err(invalid("overlapping MRT resources"));
                 }
-                let key = space.insert(m).map_err(io::Error::other)?;
-                let span = plane.span(self.extent, mode)?;
+                let known = keys.iter().find(|(old, _)| *old == m);
+                let key = match known {
+                    Some(&(_, key)) => key,
+                    None => space.insert(m).map_err(io::Error::other)?,
+                };
+                keys.push((m, key));
                 let addr_at = if plane.layout.is_afbc() {
                     start - 16 + 64 * i
                 } else {

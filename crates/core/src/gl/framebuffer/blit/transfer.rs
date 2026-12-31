@@ -425,7 +425,7 @@ impl Copy {
                 target: attachment(image),
                 offset: image.offset.into(),
                 opaque: image.opaque(),
-                rg16f: image.rg16f(),
+                format: image.target_format(),
                 load,
             });
         }

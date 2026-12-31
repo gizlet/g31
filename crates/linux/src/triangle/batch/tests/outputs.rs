@@ -36,7 +36,7 @@ fn plane(handle: u32, slot: u32, mode: SampleMode) -> Plane {
         stride,
         bgra: !slot.is_multiple_of(2),
         opaque: false,
-        rg16f: false,
+        format: crate::TargetFormat::Rgba8,
         clear: [3 + slot as u8, 17, 55, 239],
     }
 }
