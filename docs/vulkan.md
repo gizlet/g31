@@ -227,6 +227,21 @@ table of the draw. Only the encoder above has a table for vertex shaders.
 `vkcheck push indirect- depthbias- samples4- input- pulled- repeat-` tests this
 on a board, and `vkcheck -s` runs all checks in a single allocation.
 
+### Secondary command buffers in passes
+
+Draws and clears of a secondary command buffer that continues a pass go into a
+[list of its own](../crates/vulkan/src/device/graphics/vk_fast.rs) (`Inside`). It
+knows the subpass, the formats and the number of samples from the render pass
+that the application names, but no image. `vkCmdExecuteCommands` adds this list
+to that of the pass, which has to be compatible, and limits the draws to the
+render area. From there on nothing tells these draws from others. The primary
+buffer also keeps the identity of the secondary one, so that it becomes invalid
+when that is recorded again. Dynamic rendering takes no secondary buffers, and
+no query goes on in them.
+
+`vkcheck parted-` tests this on a board, and `vkcheck -2` puts the commands of
+every pass of the other checks into a secondary buffer.
+
 ## Texel buffers
 
 A [view](../crates/vulkan/src/device/texels.rs) of a buffer is a texture with a
