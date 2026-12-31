@@ -635,7 +635,7 @@ impl<'a> Direct<'a> {
                 let Some(end) = attr.offset.checked_add(bytes) else {
                     return Ok(None);
                 };
-                if bytes > stride || stride > usize::from(u16::MAX) {
+                if bytes > stride || stride > usize::from(u16::MAX) || !attr.is_aligned(stride) {
                     return Ok(None);
                 }
                 // The GPU counts in vertices, which a large one would exceed.

@@ -2854,6 +2854,9 @@ fn try_build_raw_mesh(
         let ui = slot_store[s];
         let data = guards[ui].as_ref().unwrap().data.as_slice();
         let stride = attr_stride_and_bounds(attr, elem_bytes, max_v, data.len())?;
+        if !attr.is_aligned(stride) {
+            return Ok(None);
+        }
         let start = attr
             .offset
             .checked_add(min_v.checked_mul(stride).ok_or(INVALID_OPERATION)?)

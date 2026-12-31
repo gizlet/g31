@@ -38,6 +38,16 @@ pub(super) struct Attribute {
 }
 
 impl Attribute {
+    /// Whether the components of all vertices start at multiples of their size. The GPU
+    /// reads no others.
+    fn is_aligned(&self, stride: usize) -> bool {
+        let size = match self.ty {
+            0x1400 | 0x1401 => 1,
+            0x1402 | 0x1403 | HALF => 2,
+            _ => 4usize,
+        };
+        (self.offset | stride).is_multiple_of(size)
+    }
     pub(super) fn with_offset(&self, offset: usize) -> Self {
         Self {
             buffer: None,
