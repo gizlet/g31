@@ -4,6 +4,7 @@ use super::*;
 mod clear;
 mod depth_only;
 mod imageless;
+mod layers;
 mod msaa;
 mod queries;
 mod repeats;
@@ -410,7 +411,7 @@ fn empty_load_passes_validate_layouts_at_submission_and_do_not_hide_dead_views()
                 .unwrap()
                 .binding(api.handle(), U::COLOR_ATTACHMENT)
                 .unwrap();
-            *binding.layout.lock().unwrap()
+            *binding.layout_at(0).unwrap().lock().unwrap()
         };
         let colors = [app.dynamic().load_op(Load::LOAD)];
         let info = vk::RenderingInfo::default()

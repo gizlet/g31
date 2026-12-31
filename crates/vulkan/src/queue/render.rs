@@ -360,9 +360,7 @@ impl Active {
                 {
                     // Publish a new generation only after the writer's fence.
                     // A following sampled use must drop its old texture view.
-                    image
-                        .generation
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    image.written();
                 }
                 if let Work::Transfer(transfer) = &self.work {
                     transfer.bump_image_generation();

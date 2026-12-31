@@ -340,11 +340,11 @@ impl Batch {
                     if let Some(mut draw) = packet.resolve()? {
                         // Validate the view selected at queue admission, including
                         // update-after-bind replacements and every visible mip.
-                        if let Some((image, levels, layout)) = draw.sampled_levels() {
-                            for mip in levels {
+                        if let Some((image, parts, layout)) = draw.sampled_parts() {
+                            for part in parts.iter() {
                                 self.layouts.apply(&layouts::Transition::new(
                                     image,
-                                    mip,
+                                    part,
                                     Some(layout),
                                     None,
                                 ))?;
@@ -377,21 +377,18 @@ impl Batch {
                 }
                 Op::VkPass(pass) => {
                     let resolved = pass.resolve(Some(&mut uses))?;
-                    for (image, levels, layout) in resolved.sampled_levels() {
-                        for mip in levels {
-                            self.layouts.apply_ref(image, mip, Some(layout), None)?;
+                    for (image, parts, layout) in resolved.sampled_parts() {
+                        for part in parts.iter() {
+                            self.layouts.apply_ref(image, part, Some(layout), None)?;
                         }
                     }
                     self.work.push(Work::VkPass(resolved));
                 }
                 Op::VkBlit(blit) => {
                     let resolved = blit.resolve()?;
-                    self.layouts.apply_ref(
-                        &resolved.src,
-                        resolved.src_mip,
-                        Some(resolved.src_layout),
-                        None,
-                    )?;
+                    let (image, part) = resolved.src.place(resolved.src_mip);
+                    let layout = Some(resolved.src_layout);
+                    self.layouts.apply_ref(&image, part, layout, None)?;
                     if let Some(Work::VkBlit(prev)) = self.work.last_mut()
                         && prev.try_merge(&resolved)
                     {
@@ -406,9 +403,9 @@ impl Batch {
                 Op::Layout(layout) => self.layouts.apply(layout)?,
                 Op::Event(event) => {
                     let job = event.resolve()?;
-                    event.wait_images(|image, mip, before, after| {
+                    event.wait_images(|image, part, before, after| {
                         self.layouts
-                            .wait(&layouts::Transition::new(image, mip, before, after))
+                            .wait(&layouts::Transition::new(image, part, before, after))
                     })?;
                     self.work.push(Work::Event(job));
                 }
@@ -680,15 +677,15 @@ impl Buffer {
     pub(crate) fn image_layout_at(
         &self,
         image: &Arc<crate::device::image::Binding>,
-        mip: u32,
+        part: u32,
         before: Option<vk::ImageLayout>,
         after: Option<vk::ImageLayout>,
     ) -> Result<()> {
-        if mip >= image.levels() {
+        if part >= image.parts() {
             return Err(Error::InvalidRange);
         }
         self.data.lock().unwrap().push(
-            Op::Layout(layouts::Transition::new(image, mip, before, after)),
+            Op::Layout(layouts::Transition::new(image, part, before, after)),
             &[],
         )
     }
@@ -893,6 +890,14 @@ pub(crate) fn inspect_addresses(buffer: &Arc<Buffer>) -> Result<Vec<address::Inv
 pub(crate) fn inspect_vk_passes(buffer: &Arc<Buffer>) -> Result<Vec<vk_fast::ResolvedPass>> {
     inspect_work(buffer, |work| match work {
         Work::VkPass(pass) => Some(pass),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn inspect_vk_blits(buffer: &Arc<Buffer>) -> Result<Vec<vk_fast::ResolvedBlit>> {
+    inspect_work(buffer, |work| match work {
+        Work::VkBlit(blit) => Some(blit),
         _ => None,
     })
 }

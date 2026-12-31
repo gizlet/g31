@@ -41,20 +41,21 @@ type LayoutMap =
 
 pub(super) struct Transition {
     image: Weak<Binding>,
-    mip: u32,
+    part: u32,
     before: Option<ImageLayout>,
     after: Option<ImageLayout>,
 }
 impl Transition {
     pub(super) fn new(
         image: &Arc<Binding>,
-        mip: u32,
+        part: u32,
         before: Option<ImageLayout>,
         after: Option<ImageLayout>,
     ) -> Self {
+        let (image, part) = image.place(part);
         Self {
-            image: Arc::downgrade(image),
-            mip,
+            image: Arc::downgrade(&image),
+            part,
             before,
             after,
         }
@@ -78,7 +79,7 @@ impl Pending {
         self.apply(t)
     }
     pub(super) fn apply(&mut self, t: &Transition) -> Result<()> {
-        let id = (t.image.as_ptr() as usize, t.mip);
+        let id = (t.image.as_ptr() as usize, t.part);
         if let Some((image, layout)) = self.images.get_mut(&id) {
             if !image.live() {
                 return Err(Error::StaleObject);
@@ -101,18 +102,19 @@ impl Pending {
             return Ok(());
         }
         let image = t.resolve()?;
-        self.apply_image(image, t.mip, t.before, t.after)
+        self.apply_image(image, t.part, t.before, t.after)
     }
     pub(super) fn apply_ref(
         &mut self,
         image: &Arc<Binding>,
-        mip: u32,
+        part: u32,
         before: Option<ImageLayout>,
         after: Option<ImageLayout>,
     ) -> Result<()> {
+        debug_assert_eq!(image.place(part).1, part);
         // Fast hit path: avoid cloning/dropping `Arc<Binding>` and calling
-        // `try_reserve` when `(image, mip)` is already tracked in this batch.
-        let id = (Arc::as_ptr(image) as usize, mip);
+        // `try_reserve` when `(image, part)` is already tracked in this batch.
+        let id = (Arc::as_ptr(image) as usize, part);
         if let Some((_, layout)) = self.images.get_mut(&id) {
             match &image.acquired {
                 Some(flag) if !flag.load(Ordering::Acquire) => return Err(Error::InvalidSync),
@@ -131,12 +133,12 @@ impl Pending {
             }
             return Ok(());
         }
-        self.apply_image(Arc::clone(image), mip, before, after)
+        self.apply_image(Arc::clone(image), part, before, after)
     }
     fn apply_image(
         &mut self,
         image: Arc<Binding>,
-        mip: u32,
+        part: u32,
         before: Option<ImageLayout>,
         after: Option<ImageLayout>,
     ) -> Result<()> {
@@ -151,13 +153,13 @@ impl Pending {
             }
             _ => (),
         }
-        let id = (Arc::as_ptr(&image) as usize, mip);
+        let id = (Arc::as_ptr(&image) as usize, part);
         self.images.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
         // The strong reference in each entry prevents pointer reuse.
         let (_, layout) = match self.images.entry(id) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
-                let (value, pending) = image.projected.read(&image, mip)?;
+                let (value, pending) = image.projected.read(&image, part)?;
                 self.deferred |= pending;
                 e.insert((image, value))
             }
@@ -171,9 +173,13 @@ impl Pending {
         Ok(())
     }
     pub(super) fn publish(self) {
-        for ((_, mip), (image, layout)) in self.images {
-            // Mip storage is immutable and the entry pins the binding.
-            *image.layout_at(mip).expect("validated mip").lock().unwrap() = layout;
+        for ((_, part), (image, layout)) in self.images {
+            // The parts are immutable and the entry pins the binding.
+            *image
+                .layout_at(part)
+                .expect("validated part")
+                .lock()
+                .unwrap() = layout;
         }
     }
 }
@@ -202,25 +208,25 @@ impl Admission {
     }
 }
 struct Entry {
-    mip: u32,
+    part: u32,
     value: ImageLayout,
     ticket: Arc<Admission>,
 }
 #[derive(Default)]
 pub(crate) struct Projections(Mutex<Vec<Entry>>);
 impl Projections {
-    pub(crate) fn read(&self, image: &Binding, mip: u32) -> Result<(ImageLayout, bool)> {
+    pub(crate) fn read(&self, image: &Binding, part: u32) -> Result<(ImageLayout, bool)> {
         let rows = self.0.lock().unwrap();
         if let Some(row) = rows
             .iter()
             .rev()
-            .find(|r| r.mip == mip && r.ticket.visible())
+            .find(|r| r.part == part && r.ticket.visible())
         {
             return Ok((row.value, true));
         }
         Ok((
             *image
-                .layout_at(mip)
+                .layout_at(part)
                 .ok_or(Error::InvalidRange)?
                 .lock()
                 .unwrap(),
@@ -231,7 +237,7 @@ impl Projections {
 
 struct Update {
     image: Arc<Binding>,
-    mip: u32,
+    part: u32,
     value: ImageLayout,
 }
 
@@ -252,12 +258,12 @@ impl Pending {
         updates
             .try_reserve_exact(self.images.len())
             .map_err(|_| Error::OutOfMemory)?;
-        for ((_, mip), (image, value)) in self.images.drain() {
-            updates.push(Update { image, mip, value });
+        for ((_, part), (image, value)) in self.images.drain() {
+            updates.push(Update { image, part, value });
         }
-        // Group mips by their pinned image. Acquire each projection lock
+        // Group parts by their pinned image. Acquire each projection lock
         // exactly once, in the same deterministic order for every batch.
-        updates.sort_unstable_by_key(|u| (Arc::as_ptr(&u.image).addr(), u.mip));
+        updates.sort_unstable_by_key(|u| (Arc::as_ptr(&u.image).addr(), u.part));
         let commit = Commit {
             ticket: Arc::new(Admission {
                 state: AtomicU8::new(RESERVED),
@@ -270,7 +276,7 @@ impl Pending {
             rows.try_reserve(group.len())
                 .map_err(|_| Error::OutOfMemory)?;
             rows.extend(group.iter().map(|u| Entry {
-                mip: u.mip,
+                part: u.part,
                 value: u.value,
                 ticket: commit.ticket.clone(),
             }));
@@ -321,12 +327,12 @@ impl Commit {
                 // was validated at admission, not again at retirement.
                 if rows
                     .iter()
-                    .find(|r| r.mip == edit.mip)
+                    .find(|r| r.part == edit.part)
                     .is_none_or(|r| !Arc::ptr_eq(&r.ticket, &self.ticket))
                 {
                     return Err(Error::DeviceLost);
                 }
-                let Some(cell) = attempt(image.layout_at(edit.mip).ok_or(Error::InvalidRange)?)?
+                let Some(cell) = attempt(image.layout_at(edit.part).ok_or(Error::InvalidRange)?)?
                 else {
                     return Ok(false);
                 };
@@ -362,9 +368,9 @@ impl Drop for Commit {
             for edit in group {
                 if let Some(i) = rows
                     .iter()
-                    .position(|r| r.mip == edit.mip && Arc::ptr_eq(&r.ticket, &self.ticket))
+                    .position(|r| r.part == edit.part && Arc::ptr_eq(&r.ticket, &self.ticket))
                 {
-                    for r in rows[i..].iter().filter(|r| r.mip == edit.mip) {
+                    for r in rows[i..].iter().filter(|r| r.part == edit.part) {
                         r.ticket.state.store(CANCELLED, Ordering::Release);
                     }
                 }

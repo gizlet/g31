@@ -380,7 +380,7 @@ fn projected_layouts_and_allocation_pins_belong_to_the_accepted_execution() {
                 .unwrap()
                 .binding(c.api.handle(), U::empty())
                 .unwrap();
-            *b.layout.lock().unwrap()
+            *b.layout_at(0).unwrap().lock().unwrap()
         };
         for (one, layout_value) in [(src, READ), (dst, WRITE)] {
             c.record(|_, _| {
@@ -708,10 +708,7 @@ fn gpu_blit_destinations_bypass_staging_without_reclassifying_static_uploads() {
     assert!(!copy.sample_in_place() && !upload.sample_in_place());
     for generation in 1..=3 {
         copy.blit_submitted();
-        assert_eq!(
-            copy.generation.load(std::sync::atomic::Ordering::Acquire),
-            generation
-        );
+        assert_eq!(copy.writes(), generation);
         assert!(copy.sample_in_place());
         assert!(!upload.sample_in_place());
         assert_eq!(

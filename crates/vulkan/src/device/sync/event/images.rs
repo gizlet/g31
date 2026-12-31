@@ -1,6 +1,7 @@
 //! Preserve the exact barrier for matching. Resolved mip indices alone
 //! would make REMAINING_MIP_LEVELS compare equal to an explicit count.
 use super::*;
+use image::Parts;
 use std::{collections::HashMap, sync::atomic::Ordering};
 use vk::ImageLayout as L;
 
@@ -13,7 +14,7 @@ pub(super) struct ImageScope {
     range: [u32; 5],
     old: L,
     new: L,
-    mips: u32,
+    parts: Parts,
     before: Option<L>,
     after: Option<L>,
 }
@@ -42,14 +43,14 @@ impl ImageScope {
             ],
             old: b.old_layout,
             new: b.new_layout,
-            mips: checked.mips,
+            parts: checked.parts,
             before: checked.before,
             after: checked.after,
         })
     }
 
     pub(super) fn levels(&self) -> usize {
-        self.mips.count_ones() as usize
+        self.parts.len()
     }
 
     pub(super) fn live(&self) -> bool {
@@ -82,19 +83,21 @@ impl ImageScope {
 #[derive(Default)]
 pub(super) struct Overlaps(HashMap<(usize, u32), (L, L)>);
 impl Overlaps {
-    pub(super) fn unique(&mut self, image: &ImageScope) -> Execution<u32> {
+    pub(super) fn unique(&mut self, image: &ImageScope) -> Execution<Parts> {
         if image.after.is_none() {
-            return Ok(image.mips);
+            return Ok(image.parts);
         }
-        let mut fresh = image.mips;
-        for mip in image_ops::selected(image.mips) {
+        let mut fresh = image.parts;
+        for part in image.parts.iter() {
             self.0.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
             let pair = (image.old, image.new);
-            if let Some(old) = self.0.insert((image.image.0.as_ptr().addr(), mip), pair) {
+            if let Some(old) = self.0.insert((image.image.0.as_ptr().addr(), part), pair) {
                 if old != pair {
                     return Err(Error::InvalidSync);
                 }
-                fresh &= !(1 << mip);
+                let mut known = Parts::default();
+                known.insert(part);
+                fresh.remove(known);
             }
         }
         Ok(fresh)
@@ -112,8 +115,8 @@ impl Recorded {
             for scope in deps.iter().flat_map(|d| &d.0) {
                 if let Barrier::Image(b) = &scope.resource {
                     let image = b.resolve()?;
-                    for mip in image_ops::selected(seen.unique(b)?) {
-                        apply(&image, mip, b.before, b.after)?;
+                    for part in seen.unique(b)?.iter() {
+                        apply(&image, part, b.before, b.after)?;
                     }
                 }
             }
