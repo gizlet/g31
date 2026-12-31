@@ -293,6 +293,10 @@ mod tests {
                 native += row.next_multiple_of(64) * rows;
                 fallback += (w * cpp).next_multiple_of(64) * h;
             }
+            // Lookups can read behind the last row of such blocks.
+            if matches!(bh, 5 | 6 | 10) {
+                native += 64;
+            }
             assert_eq!(r["raw_bytes"], raw);
             assert_eq!(r["decoded_bytes"], decoded);
             assert_eq!(r["native_upload_bytes"], native);

@@ -7667,6 +7667,7 @@ static void drawn_in_parts(int arg) {
 // ------------------------------------------------ images in compute shaders
 
 #include "images_gl.h"
+#include "blocks_gl.h"
 
 // ---------------------------------------------------------------------- main
 
@@ -7864,6 +7865,7 @@ int main(int argc, char **argv) {
     add_floats();
     add_signed();
     add_images();
+    add_blocks();
     add(facing, 0, "sides");
     add(facing, 1, "sides-clockwise");
     add(facing, 2, "sides-point");

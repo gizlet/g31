@@ -83,6 +83,9 @@ impl Plan {
         let bytes = image
             .checked_mul(surfaces as u32)
             .and_then(|bytes| bytes.checked_add(first))
+            .and_then(|bytes| {
+                bytes.checked_add(upload::behind(&levels[count - 1].1, images.texels.format()))
+            })
             .ok_or_else(large)?;
         Ok(Self {
             images,

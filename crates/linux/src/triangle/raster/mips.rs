@@ -38,6 +38,20 @@ fn complete_fifteen_level_layout_checks_every_rounded_row_and_srgb_usage() {
     }
 }
 
+#[test]
+fn some_blocks_need_memory_behind_their_last_row() {
+    use g31_bifrost::texture::BlockFormat;
+    let level = [LinearMip {
+        offset: 64,
+        row_pitch: 192,
+    }];
+    for (height, bytes) in [(8, 5 * 192), (5, 9 * 192), (6, 8 * 192)] {
+        let format = Format::Block(BlockFormat::Astc { width: 8, height });
+        assert!(validate_mips([80, 40], &level, format, 64 + bytes).is_ok());
+        assert!(validate_mips([80, 40], &level, format, 63 + bytes).is_err());
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LinearMip {
     pub offset: u32,
@@ -75,12 +89,19 @@ pub fn validate_mips(
 ) -> io::Result<()> {
     texture_bytes(size, levels.len(), format)?;
     let mut stop = 0;
+    let behind = match levels.last() {
+        Some(last) if format.reads_behind() => u64::from(last.row_pitch),
+        _ => 0,
+    };
     for (i, &level) in levels.iter().enumerate() {
         let range = level.range(size, i, format)?;
         if range.start < stop || range.end > bytes {
             return Err(invalid("overlapping, unordered or truncated image levels"));
         }
         stop = range.end;
+    }
+    if stop + behind > bytes {
+        return Err(invalid("no memory behind the last row of blocks"));
     }
     Ok(())
 }

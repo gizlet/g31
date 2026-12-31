@@ -224,17 +224,28 @@ pub(super) fn layout([w, h]: [u32; 2], mip: usize, format: Format) -> io::Result
     })
 }
 
+/// Bytes behind the last level that have to be mapped as well.
+pub(super) fn behind(last: &Level, format: Format) -> u32 {
+    if format.reads_behind() { last.pitch } else { 0 }
+}
+
 /// Byte span of a contiguous mip chain with the paired texture/sampler
 /// descriptors. Round the result up to the device page size for GEM.
 pub fn texture_bytes(size: [u32; 2], levels: usize, format: Format) -> io::Result<u32> {
     if !format.fits(size) || levels == 0 || levels > size[0].max(size[1]).ilog2() as usize + 1 {
         return Err(invalid("invalid texture extent or mip count"));
     }
-    (0..levels).try_fold(sampled::PIXELS as u32, |bytes, i| {
-        bytes
-            .checked_add(layout(size, i, format)?.bytes)
-            .ok_or_else(|| invalid("mip storage overflow"))
-    })
+    let mut bytes = sampled::PIXELS as u32;
+    let mut last = Level::default();
+    for i in 0..levels {
+        last = layout(size, i, format)?;
+        bytes = bytes
+            .checked_add(last.bytes)
+            .ok_or_else(|| invalid("mip storage overflow"))?;
+    }
+    bytes
+        .checked_add(behind(&last, format))
+        .ok_or_else(|| invalid("mip storage overflow"))
 }
 
 pub(super) fn chain_size(
