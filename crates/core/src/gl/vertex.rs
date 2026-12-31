@@ -1918,7 +1918,10 @@ impl Draw {
     /// Every client stream selected by this draw stays readable until return.
     unsafe fn record(self, c: &mut Binding, mode: u32) -> Result<()> {
         // SAFETY: the caller has made the same promise.
-        if c.repeat.is_some() && unsafe { self.record_again(c, mode)? } {
+        if c.repeat.is_some()
+            && !c.inputs.feedback_running()
+            && unsafe { self.record_again(c, mode)? }
+        {
             return Ok(());
         }
         let Self {
@@ -2000,6 +2003,15 @@ impl Draw {
         if primitives == 0 || instances == 0 {
             return c.inputs.vaos.validate_empty_draw(index.is_some());
         }
+        let apart = c.captures_apart();
+        if apart {
+            // SAFETY: the caller has made the same promise.
+            unsafe { self.capture(c, mode)? };
+            if discard {
+                return Ok(());
+            }
+        }
+        let feedback = c.inputs.feedback_running() && !apart;
         let count = if !restart && matches!(mode, 1 | TRIANGLES | PATCHES) {
             primitives * width
         } else {
@@ -2043,7 +2055,7 @@ impl Draw {
             && instances == 1
             && !restart
             && !c.raster.polygon_mode()
-            && !c.inputs.feedback_running()
+            && !feedback
             && state.texture.is_some()
             && state.program.direct_clip_xy()
             && c.inputs.vaos.static_xyuv(state.all_locations, count)
@@ -2053,18 +2065,12 @@ impl Draw {
         } else {
             None
         };
-        if dense
-            && (mode != TRIANGLES
-                || geometry.is_some()
-                || c.raster.polygon_mode()
-                || c.inputs.feedback_running())
+        if dense && (mode != TRIANGLES || geometry.is_some() || c.raster.polygon_mode() || feedback)
         {
             return Err(INVALID_OPERATION);
         }
         if general
-            && (geometry.is_some()
-                || class == TRIANGLES && c.raster.polygon_mode()
-                || c.inputs.feedback_running())
+            && (geometry.is_some() || class == TRIANGLES && c.raster.polygon_mode() || feedback)
         {
             return Err(INVALID_OPERATION);
         }
@@ -2074,7 +2080,7 @@ impl Draw {
                 || geometry.is_some()
                 || discard
                 || c.raster.polygon_mode()
-                || c.inputs.feedback_running()
+                || feedback
                 || !state.program.buffer_sampler()
                 || state.program.position_components() != 2)
         {
@@ -2097,7 +2103,7 @@ impl Draw {
             && mode <= 6
             && !discard
             && geometry.is_none()
-            && !c.inputs.feedback_running()
+            && !feedback
             && c.mesh_lists
             // SAFETY: the application keeps its arrays until the call returns.
             && let Some((capture, _static_hit, next_usage)) = unsafe {
@@ -2175,7 +2181,7 @@ impl Draw {
             && !discard
             && !restart
             && geometry.is_none()
-            && !c.inputs.feedback_running()
+            && !feedback
             && c.inputs.queries.can_detach()
             && !c.raster.first_provoking()
             && !c.raster.polygon_mode()
@@ -2216,7 +2222,7 @@ impl Draw {
             && !discard
             && !restart
             && geometry.is_none()
-            && !c.inputs.feedback_running()
+            && !feedback
             && c.indexed_lists
             && let Some(idx_spec) = index
             && instances >= 2
@@ -2242,7 +2248,11 @@ impl Draw {
             let vertices = unsafe { arrays.vertices(&order, &state)? };
             return geometry::draw(c, gs, state, &vertices, instances, discard);
         }
-        let plan = c.inputs.feedback.plan(class, total, &state.program)?;
+        let plan = if apart {
+            feedback::Capture::none()
+        } else {
+            c.plan_capture(class, total, &state.program)?
+        };
         if discard {
             c.inputs
                 .check_capture(total, order.indices.len(), scratch)?;

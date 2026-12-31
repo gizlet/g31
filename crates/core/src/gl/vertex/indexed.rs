@@ -22,7 +22,7 @@ fn eligible_program(c: &Binding, state: &Recorded, triangles: usize) -> bool {
         && !p.may_discard()
         && !p.writes_point_size()
         && !p.reads_point_coord()
-        && p.feedback().is_none()
+        && p.draws_apart()
         && !p.dual_source()
         && p.output_mask() == 1
         && p.sampler().is_none()

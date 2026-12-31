@@ -515,9 +515,9 @@ static int legacy(const struct g31_gl_api *gl) {
     LOAD_AS(ret, name, #name, __VA_ARGS__); \
     if (!name) return 21
 
-/* Capacity is four bytes short of one whole clip-space triangle. The draw
- * still generates one primitive. A writable full triangle must reach the
- * missing-render-device boundary, without advancing either count. */
+/* Capacity is four bytes short of one whole clip-space triangle, which ES
+ * refuses in advance. A writable full triangle must reach the
+ * missing-render-device boundary. Neither draw advances a count. */
 static int feedback(const struct g31_gl_api *gl, uint32_t program) {
     typedef uint32_t U;
     enum { BUFFER=0x8c8e, DISCARD=0x8c89, ANY=0x8c2f, GENERATED=0x8c87, WRITTEN=0x8c88 };
@@ -562,7 +562,7 @@ static int feedback(const struct g31_gl_api *gl, uint32_t program) {
         glBeginTransformFeedback(4);
         if (glGetError()) return 97;
         glDrawArrays(4,0,3);
-        if (glGetError()!=(full ? 0x502u : 0u)) return 98;
+        if (glGetError()!=0x502) return 98;
         glEndTransformFeedback();
     }
     glEndQuery(ANY);
@@ -572,7 +572,7 @@ static int feedback(const struct g31_gl_api *gl, uint32_t program) {
     glGetQueryObjectuiv(q[0],0x8866,counts);
     glGetQueryObjectuiv(q[1],0x8866,counts+1);
     glGetQueryObjectuiv(q[2],0x8866,counts+2);
-    if (glGetError() || counts[0]!=1 || counts[1] || counts[2] || gl->pending()) return 99;
+    if (glGetError() || counts[0] || counts[1] || counts[2] || gl->pending()) return 99;
     void *data=glMapBufferRange(BUFFER,0,sizeof guard,1);
     if (!data || memcmp(data,guard,sizeof guard) || !glUnmapBuffer(BUFFER)) return 100;
     glDisable(DISCARD);

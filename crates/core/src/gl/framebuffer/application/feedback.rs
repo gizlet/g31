@@ -226,9 +226,11 @@ fn staged_strips_fans_and_full_buffers_use_complete_primitives() {
         let q = start();
         begin(TRIANGLES);
         draw_mode(TRIANGLES, 0, 6);
+        // ES refuses a draw if there is no room for all of it.
+        expect(if es { 0x502 } else { 0 });
         draw_mode(TRIANGLES, 3, 5);
         end();
-        assert_eq!(results(q), [3, 1]);
+        assert_eq!(results(q), if es { [1, 1] } else { [3, 1] });
         current(|c| {
             let t = c.inputs.feedback.trace.as_ref().unwrap();
             assert_eq!(t.len(), 3);
@@ -555,8 +557,9 @@ fn overflow_with_no_room_never_submits_even_without_a_device() {
         let q = start();
         begin(TRIANGLES);
         draw_mode(5, 0, 6);
+        expect(if es { 0x502 } else { 0 });
         end();
-        assert_eq!(results(q), [4, 0]);
+        assert_eq!(results(q), [if es { 0 } else { 4 }, 0]);
         assert!(!pending());
         current(|c| {
             let object = lock(&c.objects);

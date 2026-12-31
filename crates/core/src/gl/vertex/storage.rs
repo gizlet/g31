@@ -12,7 +12,7 @@ mod indirect;
 mod texels;
 pub(super) mod uniform;
 use g31_compiler::ScalarKernel;
-use g31_linux::{Buffer, Device, Fence, MemoryKind, Status};
+use g31_linux::{Buffer, Device, Fence, MemoryKind, Spares, Status};
 pub(super) use geometry::{GeometryJob, preflight_geometry, publish_geometry};
 pub(in crate::gl) use indirect::dispatch_indirect;
 use std::{
@@ -71,6 +71,8 @@ pub(super) struct Bindings {
     // A discarded raster packet and an unobserved output have no Write
     // to retain their submission. Track each final JS1 fence separately.
     generated: VecDeque<Fence>,
+    /// Outputs of earlier captures.
+    spares: Arc<Spares>,
     issued: u64,
     last_feedback: u64,
     failed: Arc<AtomicBool>,
@@ -201,6 +203,17 @@ pub(super) struct Write {
     // loss latch independent of queue membership and client buffer names.
     failed: Arc<AtomicBool>,
     _charge: Arc<Charge>,
+    /// Who takes the buffer once nothing needs the bytes any more.
+    heir: Option<Arc<Spares>>,
+}
+impl Drop for Write {
+    fn drop(&mut self) {
+        if let Some(heir) = &self.heir
+            && !self.failed.load(Ordering::Acquire)
+        {
+            heir.give(self.buffer.clone());
+        }
+    }
 }
 impl Write {
     fn wait(&self, timeout: Duration) -> Result<()> {
@@ -213,6 +226,23 @@ impl Write {
 }
 
 impl Bytes {
+    /// Where the GPU has these bytes from its last job for them, or is going to
+    /// have them. Jobs that read them there wait for it by themselves.
+    pub(super) fn written_on(&self, device: &Device, range: Range<usize>) -> Option<(Buffer, u64)> {
+        let overlaps = |w: &&Arc<Write>| w.target.start < range.end && range.start < w.target.end;
+        let write = self.writes.iter().rev().find(overlaps)?;
+        let whole = covered(&range, &write.target)
+            && write.projection.is_none()
+            && write.buffer.file_id() == device.id()
+            && !write.failed.load(Ordering::Acquire);
+        whole.then(|| {
+            (
+                write.buffer.clone(),
+                (range.start - write.target.start) as u64,
+            )
+        })
+    }
+
     pub(super) fn sync_range(&mut self, range: Range<usize>) -> Result<()> {
         if self.writes.is_empty() {
             return Ok(());
@@ -836,6 +866,7 @@ pub(in crate::gl) fn dispatch(
         fence,
         failed: buffers.failed.clone(),
         _charge: Arc::new(charge),
+        heir: None,
     });
     // Discard a superseded readback only after the replacement has been
     // accepted. The dispatching context still observes every fence.
@@ -851,27 +882,29 @@ pub(in crate::gl) fn dispatch(
 /// A single vertex job produces up to four streams. Acquire distinct stores
 /// in pointer order, but bind GPU outputs in variation order. The same GL
 /// buffer may be used for disjoint ranges in separate streams.
+///
+/// `run` starts the job. It gets a buffer for each target, with room for `room`
+/// vertices, of which the store takes the first `vertices`.
 pub(super) fn capture(
     buffers: &mut Bindings,
     device: &Device,
     targets: &[feedback::Target],
-    program: &g31_compiler::graphics::Program,
-    values: &[f32],
-    vertices: &[g31_linux::Vertex],
+    strides: &[u32],
+    [vertices, room]: [usize; 2],
+    run: impl FnOnce(&[&Buffer], &[&Fence]) -> std::io::Result<Fence>,
 ) -> Result<()> {
-    if targets.is_empty() || targets.len() > 4 || vertices.is_empty() {
+    if targets.is_empty() || targets.len() > 4 || vertices == 0 || room < vertices {
         return Err(INVALID_OPERATION);
     }
     if buffers.failed.load(Ordering::Acquire) || device.is_lost() {
         return Err(CONTEXT_LOST);
     }
     buffers.poll(buffers.pending.len() + targets.len() > MAX_PENDING)?;
-    let strides = program.feedback().ok_or(INVALID_OPERATION)?.strides();
     if strides.len() != targets.len()
         || targets
             .iter()
             .zip(strides)
-            .any(|(t, &s)| vertices.len().checked_mul(s as usize) != Some(t.range.len()))
+            .any(|(t, &s)| vertices.checked_mul(s as usize) != Some(t.range.len()))
     {
         return Err(INVALID_OPERATION);
     }
@@ -948,8 +981,8 @@ pub(super) fn capture(
     outputs
         .try_reserve_exact(targets.len())
         .map_err(|_| OUT_OF_MEMORY)?;
-    for t in targets {
-        let len = t.range.len();
+    for (t, &stride) in targets.iter().zip(strides) {
+        let len = room * stride as usize;
         let size = len.next_multiple_of(device.info().page_size as usize);
         let budget = &locked[which(t)].gpu_budget;
         let charge = match Charge::reserve(budget, size) {
@@ -963,9 +996,12 @@ pub(super) fn capture(
                 Charge::reserve(&locked[which(t)].gpu_budget, size)?
             }
         };
-        let bo = device
-            .allocate(len as u32, MemoryKind::Data)
-            .map_err(|e| classify(device, e))?;
+        let bo = match buffers.spares.take(device, len as u32) {
+            Some(bo) => bo,
+            None => device
+                .allocate(len as u32, MemoryKind::Data)
+                .map_err(|e| classify(device, e))?,
+        };
         outputs.push((bo, charge));
     }
     // Each previous queue entry is ordered after its store's predecessor.
@@ -983,9 +1019,7 @@ pub(super) fn capture(
             .filter_map(|b| b.writes.back().map(|w| &w.fence)),
     );
     dst.extend(outputs.iter().map(|(buffer, _)| buffer));
-    let fence = device
-        .transform_feedback(program, values, vertices, &dst, &deps)
-        .map_err(|e| classify(device, e))?;
+    let fence = run(&dst, &deps).map_err(|e| classify(device, e))?;
     for (t, (buffer, charge)) in targets.iter().zip(outputs) {
         let bytes = &mut locked[which(t)];
         let w = Arc::new(Write {
@@ -995,6 +1029,7 @@ pub(super) fn capture(
             fence: fence.clone(),
             failed: buffers.failed.clone(),
             _charge: Arc::new(charge),
+            heir: Some(buffers.spares.clone()),
         });
         bytes.writes.retain(|old| !covered(&old.target, &t.range));
         bytes.writes.push_back(w.clone());
