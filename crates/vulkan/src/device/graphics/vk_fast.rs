@@ -803,6 +803,82 @@ pub(super) enum RecordedItem {
     Clear(InlineClear),
 }
 
+/// What a draw takes from the state of its command buffer.
+struct Captured<'a> {
+    pipeline: &'a Arc<VkPipeline>,
+    push: Option<Arc<[u8]>>,
+    sets: [Option<&'a binding::Bound>; pipeline::MAX_SETS],
+    vbs: [Option<&'a Input>; abi::MAX_VERTEX_BINDINGS],
+    index: Option<&'a (Input, u32)>,
+    viewport: ([f32; 4], [f32; 2]),
+    scissor: [i32; 4],
+    depth_bias: Option<[f32; 2]>,
+    blend_constants: [f32; 4],
+    stencil: abi::StencilDesc,
+    stencil_back: abi::StencilDesc,
+    query: Option<&'a Arc<Begun>>,
+}
+
+impl Captured<'_> {
+    /// Whether `draw` has been recorded with the same state.
+    fn is_that_of(&self, draw: &RecordedDraw) -> bool {
+        let push = |a: &Arc<[u8]>, b: &Arc<[u8]>| Arc::ptr_eq(a, b);
+        let buffer = |a: &Input, b: &RecordedVb| {
+            a.binding.ptr_eq(&b.binding) && (a.offset, a.end) == (b.offset, b.end)
+        };
+        let index = |(input, width): &(Input, u32), b: &(Weak<memory::Backing>, u64, u64, u32)| {
+            input.binding.ptr_eq(&b.0) && (input.offset, input.end, *width) == (b.1, b.2, b.3)
+        };
+        std::ptr::eq(Arc::as_ptr(self.pipeline), draw.pipeline.as_ptr())
+            && both(&self.push, &draw.push, push)
+            && self.viewport == draw.viewport
+            && self.scissor == draw.scissor
+            && self.depth_bias == draw.depth_bias
+            && self.blend_constants == draw.blend_constants
+            && self.stencil == draw.stencil
+            && self.stencil_back == draw.stencil_back
+            && both(&self.query, &draw.query, |a, b| Arc::ptr_eq(a, b))
+            && both(&self.index, &draw.index, |a, b| index(a, b))
+            && (self.vbs.iter().zip(&draw.vbs)).all(|(a, b)| both(a, b, |a, b| buffer(a, b)))
+            && (self.sets.iter().zip(&draw.sets)).all(|(a, b)| both(a, b, |a, b| a.same(b)))
+    }
+
+    fn draw(self, arguments: Arguments<Weak<memory::Backing>>) -> RecordedDraw {
+        RecordedDraw {
+            pipeline: Arc::downgrade(self.pipeline),
+            push: self.push,
+            sets: self.sets.map(Option::<&_>::cloned),
+            vbs: self.vbs.map(|input| {
+                input.map(|input| RecordedVb {
+                    binding: input.binding.clone(),
+                    offset: input.offset,
+                    end: input.end,
+                })
+            }),
+            index: self
+                .index
+                .map(|(input, width)| (input.binding.clone(), input.offset, input.end, *width)),
+            viewport: self.viewport,
+            scissor: self.scissor,
+            depth_bias: self.depth_bias,
+            blend_constants: self.blend_constants,
+            stencil: self.stencil,
+            stencil_back: self.stencil_back,
+            arguments,
+            query: self.query.cloned(),
+        }
+    }
+}
+
+/// Whether there is neither, or `same` says that they are.
+fn both<A, B>(a: &Option<A>, b: &Option<B>, same: impl FnOnce(&A, &B) -> bool) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => same(a, b),
+        _ => false,
+    }
+}
+
 type Inputs = Vec<Option<(rendering::Target, vk::ImageLayout)>>;
 
 pub(in crate::device) struct ScopeData {
@@ -978,9 +1054,21 @@ impl ScopeData {
         Ok(())
     }
 
-    pub(super) fn push_draw(&mut self, draw: RecordedDraw) {
+    /// Draws without a change of the state between them become one item.
+    fn push_draw(&mut self, state: Captured<'_>, arguments: Arguments<Weak<memory::Backing>>) {
         self.used = true;
-        self.draws.push(RecordedItem::Draw(Box::new(draw)));
+        let place = self.draws.len() as u32;
+        let cleared = self.depth_clears.last().map(|c| c.before_draw) == Some(place);
+        if let Arguments::Direct(numbers) = arguments
+            && !cleared
+            && let Some(RecordedItem::Draw(last)) = self.draws.last_mut()
+            && state.is_that_of(last)
+            && last.arguments.push(numbers)
+        {
+            return;
+        }
+        let draw = Box::new(state.draw(arguments));
+        self.draws.push(RecordedItem::Draw(draw));
     }
 
     pub(in crate::device) fn should_emit(&self) -> bool {
@@ -1028,36 +1116,30 @@ pub(super) fn record_draw(
         return Ok(());
     }
     let scissor = rect.map(|v| v as i32);
+    let pinfo = &p.program.info;
+    let ubos = &pinfo.ubos[..pinfo.ubo_count as usize];
+    let pushes = ubos.iter().any(|u| u.set == abi::PUSH_SET);
+    let push = pushes.then(|| state.push.share(&p.layout));
+    let state = &*state;
     let index = if indexed {
-        let (inp, width) = state.index.as_ref().ok_or(INVALID)?;
-        Some((inp.binding.clone(), inp.offset, inp.end, *width))
+        Some(state.index.as_ref().ok_or(INVALID)?)
     } else {
         None
     };
-    let mut vbs: [Option<RecordedVb>; abi::MAX_VERTEX_BINDINGS] = std::array::from_fn(|_| None);
+    let mut vbs = [None; abi::MAX_VERTEX_BINDINGS];
     for bi in &p.bindings {
         let slot = bi.binding as usize;
-        if slot < abi::MAX_VERTEX_BINDINGS
-            && let Some(inp) = &state.inputs[slot]
-        {
-            vbs[slot] = Some(RecordedVb {
-                binding: inp.binding.clone(),
-                offset: inp.offset,
-                end: inp.end,
-            });
+        if slot < abi::MAX_VERTEX_BINDINGS {
+            vbs[slot] = state.inputs[slot].as_ref();
         }
     }
     if p.coverage.mask == 0 {
         // The attachment load and resolve still run for an empty pass.
         return Ok(());
     }
-    let pinfo = &p.program.info;
     let mut set_mask = 0u32;
-    let mut push = None;
-    for u in &pinfo.ubos[..pinfo.ubo_count as usize] {
-        if u.set == abi::PUSH_SET {
-            push = Some(state.push.share(&p.layout));
-        } else if (u.set as usize) < state.sets.len() {
+    for u in ubos {
+        if (u.set as usize) < state.sets.len() {
             set_mask |= 1u32 << u.set;
         }
     }
@@ -1070,11 +1152,8 @@ pub(super) fn record_draw(
         }
     }
     let sets = std::array::from_fn(|si| {
-        if set_mask & (1u32 << si) != 0 {
-            state.sets[si].clone()
-        } else {
-            None
-        }
+        let used = set_mask & (1u32 << si) != 0;
+        state.sets[si].as_ref().filter(|_| used)
     });
     let depth_bias = match p.depth_bias {
         Bias::None => None,
@@ -1112,8 +1191,8 @@ pub(super) fn record_draw(
             stencil_back.reference = r;
         }
     }
-    vk_scope.push_draw(RecordedDraw {
-        pipeline: Arc::downgrade(p),
+    let captured = Captured {
+        pipeline: p,
         push,
         sets,
         vbs,
@@ -1124,12 +1203,9 @@ pub(super) fn record_draw(
         blend_constants,
         stencil,
         stencil_back,
-        arguments,
-        query: state
-            .query
-            .as_ref()
-            .map(|Active { begun, .. }| begun.clone()),
-    });
+        query: state.query.as_ref().map(|Active { begun, .. }| begun),
+    };
+    vk_scope.push_draw(captured, arguments);
     Ok(())
 }
 
@@ -1687,6 +1763,13 @@ impl ResolvedPass {
     }
 
     #[cfg(test)]
+    pub(in crate::device) fn draws_of_items(&self) -> Vec<usize> {
+        let plan = self.plan().unwrap();
+        let draws = |item| plan.as_slice().iter().filter(|(i, _)| *i == item).count();
+        (0..self.draws.len() as u32).map(draws).collect()
+    }
+
+    #[cfg(test)]
     pub(in crate::device) fn draw_rectangles(&self) -> Vec<([f32; 4], [i32; 4])> {
         self.draws
             .iter()
@@ -2003,7 +2086,22 @@ impl ResolvedPass {
         let ubos_slice = all_ubos.as_slice();
         let texs_slice = all_texs.as_slice();
         let mut draw_descs: InlineVec<abi::DrawDesc, 4> = InlineVec::with_cap(plan.len());
+        let mut last = u32::MAX;
         for &(i, numbers) in plan {
+            if i == last
+                && let Some(&draw) = draw_descs.as_slice().last()
+            {
+                draw_descs.push(abi::DrawDesc {
+                    count: numbers.count,
+                    instances: numbers.instances,
+                    first: numbers.first,
+                    vertex_offset: numbers.vertex_offset,
+                    first_instance: numbers.first_instance,
+                    ..draw
+                });
+                continue;
+            }
+            last = i;
             let (u0, un, t0, tn) = ranges.as_slice()[i as usize];
             let d = match &self.draws[i as usize] {
                 ResolvedItem::Clear(c) => {
