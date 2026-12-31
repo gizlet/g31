@@ -125,7 +125,7 @@ static const struct format formats[] = {
     {"rgba32f", GL_RGBA32F, GL_RGBA, GL_FLOAT, 4, 1, 0, 2},
     {"r11g11b10f", GL_R11F_G11F_B10F, GL_RGB, GL_FLOAT, 3, 3, 0, 2},
 };
-enum { FORMATS = sizeof formats / sizeof *formats, RGBA8 = 0, SRGB = 7, RG16F = 10 };
+enum { FORMATS = sizeof formats / sizeof *formats, RGBA8 = 0, SRGB = 7, RG16F = 10, RGBA16F = 11 };
 
 static const color A = {0.2f, 0.6f, 0.4f, 1}, B = {0.8f, 0.2f, 0.6f, 1};
 static const color C = {0.4f, 0.8f, 0.2f, 1}, D = {0.6f, 0.4f, 0.8f, 1};
@@ -3975,7 +3975,7 @@ static void mixed_parts(int seed_) {
 // Colors with ten bits. The checks of all formats only see eight of them.
 enum { TEN = 8 };
 static GLuint ten_word(int k) { // different ones for all pixels of the target
-    return (k & 1023) | (GLuint)(k * 7 + 5 & 1023) << 10 | (GLuint)(k * 3 / 4 & 1023) << 20 | (GLuint)(k * 5 >> 3) << 30;
+    return (k & 1023) | (GLuint)((k * 7 + 5) & 1023) << 10 | (GLuint)(k * 3 / 4 & 1023) << 20 | (GLuint)(k * 5 >> 3) << 30;
 }
 static int ten_near(GLuint a, GLuint b, int most) {
     for (int i = 0; i < 4; i++) if (abs((int)(a >> 10 * i & 1023) - (int)(b >> 10 * i & 1023)) > (i == 3 ? 0 : most)) return 0;
@@ -4085,6 +4085,162 @@ static void ten_bits(int way) {
         return;
     }
     ten_check(t.fbo, W, H, words, way == TEN_BLENDED ? 1 : 0, "in the texture");
+}
+
+// The numbers in a texture, bit by bit.
+static void read_floats(GLuint tex, color (*out)[W]) {
+    static GLuint p, fbo;
+    static unsigned char got[H][W][4];
+    if (!p) {
+        p = program(RECT_VS, "#version 300 es\nprecision highp float;\nprecision highp int;\nuniform highp sampler2D t;\nuniform int part;\nout vec4 o;\nvoid main() {\n"
+                             "  vec4 v = texelFetch(t, ivec2(gl_FragCoord.xy), 0);\n"
+                             "  uint b = floatBitsToUint(part == 0 ? v.x : part == 1 ? v.y : part == 2 ? v.z : v.w);\n"
+                             "  o = vec4(b & 255u, b >> 8 & 255u, b >> 16 & 255u, b >> 24) / 255.0; }\n");
+        fbo = framebuffer(texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE), 0);
+    }
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(1, 1, 1, 1);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glViewport(0, 0, W, H);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    for (int k = 0; k < 4; k++) {
+        glUseProgram(p);
+        glUniform1i(glGetUniformLocation(p, "part"), k);
+        draw_rect(p, 0, 0, W, H, 0);
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, got);
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) memcpy(&out[y][x][k], got[y][x], 4);
+    }
+    no_error("reading the numbers");
+}
+
+// Blending into half floats, whose values have no limits, beside bytes, which
+// go from zero to one. A model on the CPU does the same in random order.
+struct mixing {
+    int on;
+    GLenum eq[2], from[2], to[2]; // for colors and for alpha
+    color constant;
+    int mask;
+};
+static float stored_as(const struct format *f, float v) {
+    if (f->type != GL_FLOAT) return roundf(fminf(fmaxf(v, 0), 1) * 255) / 255;
+    int e;
+    float m = frexpf(v, &e);
+    return ldexpf(roundf(m * 2048), e - 11); // no value here is too small or too large
+}
+// `top` is the largest number that a pixel has seen, which its errors depend on.
+static void mix(const struct format *f, const struct mixing *m, const color source, float *d, float *top) {
+    color s, k, out;
+    int bytes = f->type != GL_FLOAT;
+    for (int i = 0; i < 4; i++) {
+        s[i] = bytes ? fminf(fmaxf(source[i], 0), 1) : source[i];
+        k[i] = bytes ? fminf(fmaxf(m->constant[i], 0), 1) : m->constant[i];
+    }
+    for (int i = 0; i < 4; i++) {
+        int a = i == 3;
+        float x = s[i], y = d[i], v = s[i];
+        if (m->on && m->eq[a] != GL_MIN && m->eq[a] != GL_MAX) {
+            x *= mix_factor(m->from[a], i, s, d, k), y *= mix_factor(m->to[a], i, s, d, k);
+            v = m->eq[a] == GL_FUNC_ADD ? x + y : m->eq[a] == GL_FUNC_SUBTRACT ? x - y : y - x;
+        } else if (m->on) {
+            v = m->eq[a] == GL_MIN ? fminf(x, y) : fmaxf(x, y);
+        }
+        out[i] = m->mask >> i & 1 ? stored_as(f, v) : d[i];
+        if (i < f->parts) *top = fmaxf(*top, fmaxf(fabsf(x), fmaxf(fabsf(y), fabsf(out[i]))));
+    }
+    for (int i = 0; i < f->parts; i++) d[i] = out[i];
+}
+enum { FM_FOUR, FM_TWO, FM_AFTER, FM_BEFORE, FM_KINDS };
+static const char *const mix_kinds[FM_KINDS] = {"rgba16f", "rg16f", "rgba8-rgba16f", "rg16f-rgba8"};
+static void float_mix(int arg) {
+    static const int kinds[FM_KINDS][2] = {{RGBA16F, -1}, {RG16F, -1}, {RGBA8, RGBA16F}, {RG16F, RGBA8}};
+    static const GLenum equations[] = {GL_FUNC_ADD, GL_FUNC_ADD, GL_FUNC_ADD, GL_FUNC_SUBTRACT, GL_FUNC_REVERSE_SUBTRACT, GL_MIN, GL_MAX};
+    static const GLenum factors[] = {GL_ZERO, GL_ONE, GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_DST_COLOR, GL_ONE_MINUS_DST_COLOR, GL_SRC_ALPHA,
+        GL_ONE_MINUS_SRC_ALPHA, GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA, GL_CONSTANT_COLOR, GL_ONE_MINUS_CONSTANT_COLOR, GL_CONSTANT_ALPHA,
+        GL_ONE_MINUS_CONSTANT_ALPHA, GL_SRC_ALPHA_SATURATE};
+    static color want[2][H][W], got[H][W];
+    static float top[2][H][W];
+    const int *formats_ = kinds[arg % FM_KINDS], count = formats_[1] < 0 ? 1 : 2;
+    unsigned seed = 1234 + 77 * arg;
+#define RANDOM(n) (int)((seed = seed * 1103515245 + 12345) / 65536 % (n))
+    GLuint tex[2] = {0}, fbo;
+    GLuint p = program(RECT_VS, count == 1 ? "#version 300 es\nprecision highp float;\nuniform vec4 color[2];\nout vec4 o;\nvoid main() { o = color[0]; }\n"
+        : "#version 300 es\nprecision highp float;\nuniform vec4 color[2];\nlayout(location = 0) out vec4 a;\nlayout(location = 1) out vec4 b;\n"
+          "void main() { a = color[0]; b = color[1]; }\n");
+    glGenFramebuffers(1, &fbo);
+    for (int i = 0; i < count; i++) {
+        const struct format *f = &formats[formats_[i]];
+        tex[i] = texture(f->internal, f->format, f->type);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, tex[i], 0);
+    }
+    glDrawBuffers(count, (const GLenum[]){GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1});
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) skip("cannot be rendered to");
+    glViewport(0, 0, W, H);
+    for (int step = 0, fresh = 1; step < 60; step++) {
+        struct mixing m = {0, {GL_FUNC_ADD, GL_FUNC_ADD}, {GL_ONE, GL_ONE}, {GL_ZERO, GL_ZERO}, {0}, 15};
+        color c[2];
+        int box[4] = {0, 0, W, H};
+        for (int i = 0; i < 2; i++)
+            for (int k = 0; k < 4; k++) c[i][k] = RANDOM(29) / 8.f - 1; // from -1 to 2.5
+        if (!fresh && RANDOM(8)) {
+            for (int k = 0; k < 2; k++) box[k] = RANDOM(6) * 8, box[k + 2] = box[k] + 8 + RANDOM((64 - box[k]) / 8) * 8;
+            if (RANDOM(3) == 0) m.mask = RANDOM(16);
+        }
+        if (!fresh && RANDOM(6)) {
+            m.on = RANDOM(5) != 0;
+            for (int k = 0; k < 2; k++) m.eq[k] = equations[RANDOM(7)], m.from[k] = factors[RANDOM(15)], m.to[k] = factors[RANDOM(14)];
+            for (int k = 0; k < 4; k++) m.constant[k] = RANDOM(13) / 4.f - 1;
+            if (m.on) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+            glBlendEquationSeparate(m.eq[0], m.eq[1]);
+            glBlendFuncSeparate(m.from[0], m.to[0], m.from[1], m.to[1]);
+            glBlendColor(m.constant[0], m.constant[1], m.constant[2], m.constant[3]);
+            glColorMask(m.mask & 1, m.mask >> 1 & 1, m.mask >> 2 & 1, m.mask >> 3 & 1);
+            glUseProgram(p);
+            glUniform4fv(glGetUniformLocation(p, "color"), 2, c[0]);
+            draw_rect(p, box[0], box[1], box[2], box[3], 0);
+        } else { // colors that eight bits have
+            for (int k = 0; k < 4; k++) c[0][k] = c[1][k] = RANDOM(2);
+            glClearColor(c[0][0], c[0][1], c[0][2], c[0][3]);
+            glColorMask(m.mask & 1, m.mask >> 1 & 1, m.mask >> 2 & 1, m.mask >> 3 & 1);
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(box[0], box[1], box[2] - box[0], box[3] - box[1]);
+            if (fresh) glDisable(GL_SCISSOR_TEST);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glDisable(GL_SCISSOR_TEST);
+            if (fresh) memset(top, 0, sizeof top);
+        }
+        float most = 0;
+        for (int i = 0; i < count; i++) {
+            const struct format *f = &formats[formats_[i]];
+            for (int y = 0; y < H; y++)
+                for (int x = 0; x < W; x++) {
+                    float *d = want[i][y][x];
+                    if (fresh) memcpy(d, (color){0, 0, 0, 1}, sizeof(color));
+                    if (x >= box[0] && x < box[2] && y >= box[1] && y < box[3]) mix(f, &m, c[i], d, &top[i][y][x]);
+                    most = fmaxf(most, top[i][y][x]);
+                }
+        }
+        fresh = most > 100; // before they are too large
+        if (RANDOM(12) == 0) glFlush();
+        if (step == 59 || fresh || RANDOM(20) == 0) {
+            for (int i = 0; i < count; i++) {
+                const struct format *f = &formats[formats_[i]];
+                read_floats(tex[i], got);
+                for (int at = 0; at < H * W * 4; at++) {
+                    int y = at / 4 / W, x = at / 4 % W, k = at % 4;
+                    float off = f->type == GL_FLOAT ? .004f * fmaxf(top[i][y][x], 1) : 5 / 255.f;
+                    if (!(fabsf(got[y][x][k] - want[i][y][x][k]) <= off))
+                        return fail("part %d of pixel %d,%d in target %d is %g instead of %g in step %d", k, x, y, i, got[y][x][k], want[i][y][x][k], step);
+                }
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        }
+    }
+    no_error("blending");
+#undef RANDOM
 }
 
 // Smaller levels of a texture that a pass has drawn. 1: it has had them before,
@@ -7500,6 +7656,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 24; i++) add(mixed_parts, i, "part-mixed-%d", i);
     for (int i = 0; i < TEN_WAYS; i++) add(ten_bits, i, "ten-%s", ten_ways[i]);
     for (int i = 0; i < 4 * FORMATS; i++) add(drawn_mipmap, i, "drawnmipmap-%s%s%s", formats[i / 4].name, i & 1 ? "-again" : "", i & 2 ? "-left" : "");
+    for (int i = 0; i < 8 * FM_KINDS; i++) add(float_mix, i, "floatmix-%s-%d", mix_kinds[i % FM_KINDS], i / FM_KINDS);
     for (int i = 0; i < R_FORMS * R_WAYS * R_SIZES; i++)
         add(rows, i, "row-%s-%s-%d%s%s%s", i & R_FAN ? "fan" : "strip", row_ways[i / R_FORMS % R_WAYS], row_sizes[i / R_FORMS / R_WAYS],
             i & R_FIRST ? "-first" : "", i & R_INSTANCES ? "-instances" : "", i & R_NUMBER ? "-number" : "");

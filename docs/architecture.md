@@ -1984,6 +1984,16 @@ another one gets a program. Targets without alpha read one in its place: the
 [state of a draw](../crates/core/src/gl/raster.rs) knows which these are and
 replaces the factors before it chooses the equation.
 
+The blend unit can store half floats, but it cannot blend them or leave some of
+their channels as they are. All draws into RG16F and RGBA16F except those that
+replace whole colors use a blend program, and so do clears with a color mask.
+Nothing limits the colors, the blend constant and the result to the range from
+zero to one there, and logical operations have no effect. The state of a draw
+knows these targets as well, because the fragment
+program also has to return its color in registers of 32 bits then. In the same
+pass other targets use the blend unit as usual. The checks `floatmix-*` of
+`glcheck` compare random draws and clears with a model on the CPU.
+
 Desktop GLSL 3.30 can assign two vectors to location zero through explicit
 indices or `glBindFragDataLocationIndexed`. Both feed one blend operation.
 The limit for secondary sources is one draw buffer. Ordinary draws can
