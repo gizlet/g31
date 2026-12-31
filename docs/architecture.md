@@ -1872,8 +1872,8 @@ colors that can be drawn to except half floats, and for depth24 with or without
 stencil8. A positive minimum of up to four selects four samples. Ordinary
 storage reports zero. Color and depth/stencil sample counts must agree. A draw
 captures its sample mask and coverage settings. Masked clears and fullscreen
-restoration use their own state. Formats smaller than RGBA8 are stored as RGBA8,
-the only one that passes with four samples can write.
+restoration use their own state. Formats with fewer than four bytes are stored
+as RGBA8.
 
 For passes a [texture with samples](../crates/core/src/gl/texture/samples.rs) is
 a renderbuffer that belongs to the texture. For a shader the planes of its
@@ -1971,7 +1971,10 @@ The desktop path also supports the 16 logical operations on RGBA8.
 The common replace, alpha and additive combinations use fixed-function
 descriptors. Other combinations use a [Bifrost blend program](../crates/bifrost/src/isa/blend.rs)
 that reads the current sample with `LD_TILE`, preserves masked channels
-and writes through an immediate opaque `BLEND` descriptor. A four-sample
+and writes through an immediate opaque `BLEND` descriptor. Both convert as the
+[format of the target](../crates/bifrost/src/raster.rs) says: the equations get
+linear colors, also for sRGB, and the logical operations get the bits of the
+tile, eight for each channel or ten and two for alpha. A four-sample
 draw with a programmable blend and multisampling enabled requests
 sample-frequency execution and the sample ID preload.
 
