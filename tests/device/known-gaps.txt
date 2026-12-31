@@ -2,19 +2,15 @@
 # or wrong is described in README.md. Remove a name once its check passes.
 
 # glcheck
-opaque-rg16f
 blend-rg16f-alpha
 blend-rg16f-keepalpha
 blend-rg16f-premult
 blend-rg16f-add
 blend-rg16f-modulate
 blend-rg16f-screen
-blend-rg16f-dstalpha
 blend-rg16f-constant
 blend-rg16f-subtract
 blend-rg16f-revsubtract
-blend-rg16f-max
-blend-rg16f-min
 blend-rg16f-masked
 blend-rg16f-maskonly
 blend-rgba16f-alpha
@@ -27,8 +23,6 @@ blend-rgba16f-dstalpha
 blend-rgba16f-constant
 blend-rgba16f-subtract
 blend-rgba16f-revsubtract
-blend-rgba16f-max
-blend-rgba16f-min
 blend-rgba16f-masked
 blend-rgba16f-maskonly
 types-rgb5a1-1010102

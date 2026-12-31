@@ -68,6 +68,7 @@
     X(glActiveShaderProgram, ACTIVESHADERPROGRAM) X(glBindProgramPipeline, BINDPROGRAMPIPELINE) \
     X(glCreateShaderProgramv, CREATESHADERPROGRAMV) X(glDeleteProgram, DELETEPROGRAM) \
     X(glDeleteProgramPipelines, DELETEPROGRAMPIPELINES) X(glGenProgramPipelines, GENPROGRAMPIPELINES) \
+    X(glGetIntegeri_v, GETINTEGERI_V) X(glReadBuffer, READBUFFER) \
     X(glGetProgramInfoLog, GETPROGRAMINFOLOG) X(glGetProgramPipelineiv, GETPROGRAMPIPELINEIV) \
     X(glIsProgram, ISPROGRAM) X(glIsProgramPipeline, ISPROGRAMPIPELINE) X(glProgramUniform1f, PROGRAMUNIFORM1F) \
     X(glUseProgramStages, USEPROGRAMSTAGES) X(glValidateProgramPipeline, VALIDATEPROGRAMPIPELINE) \
@@ -645,6 +646,157 @@ static void blended(int arg) {
     if (coarse_alpha) c[3] = roundf(c[3]); // not compared closely below
     put(&t, 10, 10, 40, 40, c);
     check_blended(&t, coarse_alpha ? 130 : t.f->tol + 2, "after blending");
+}
+
+static float mix_factor(GLenum f, int i, const float *s, const float *d, const float *k) {
+    switch (f) {
+    case GL_ZERO: return 0;
+    case GL_SRC_COLOR: return s[i];
+    case GL_ONE_MINUS_SRC_COLOR: return 1 - s[i];
+    case GL_DST_COLOR: return d[i];
+    case GL_ONE_MINUS_DST_COLOR: return 1 - d[i];
+    case GL_SRC_ALPHA: return s[3];
+    case GL_ONE_MINUS_SRC_ALPHA: return 1 - s[3];
+    case GL_DST_ALPHA: return d[3];
+    case GL_ONE_MINUS_DST_ALPHA: return 1 - d[3];
+    case GL_CONSTANT_COLOR: return k[i];
+    case GL_ONE_MINUS_CONSTANT_COLOR: return 1 - k[i];
+    case GL_CONSTANT_ALPHA: return k[3];
+    case GL_ONE_MINUS_CONSTANT_ALPHA: return 1 - k[3];
+    case GL_SRC_ALPHA_SATURATE: return i == 3 ? 1 : fminf(s[3], 1 - d[3]);
+    default: return 1;
+    }
+}
+
+// Every target has a way to blend and a mask of its own, and a draw leaves some
+// of them out. A model on the CPU does the same in random order.
+static void own_blending(int arg) {
+    enum { TARGETS = 4, RGB = 1, R = 2, RG = 3 };
+    static const int kinds[][TARGETS] = {{RGBA8, RGBA8, RGBA8, RGBA8}, {RGBA8, RG, RGB, R}, {RG, RGBA8, R, RGB}, {RGB, R, RGBA8, RG}};
+    static const GLenum equations[] = {GL_FUNC_ADD, GL_FUNC_ADD, GL_FUNC_ADD, GL_FUNC_SUBTRACT, GL_FUNC_REVERSE_SUBTRACT, GL_MIN, GL_MAX};
+    static const GLenum factors[] = {GL_ZERO, GL_ONE, GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_DST_COLOR, GL_ONE_MINUS_DST_COLOR, GL_SRC_ALPHA,
+        GL_ONE_MINUS_SRC_ALPHA, GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA, GL_CONSTANT_COLOR, GL_ONE_MINUS_CONSTANT_COLOR, GL_CONSTANT_ALPHA,
+        GL_ONE_MINUS_CONSTANT_ALPHA, GL_SRC_ALPHA_SATURATE, GL_CONSTANT_COLOR, GL_CONSTANT_ALPHA};
+    static color want[TARGETS][H][W];
+    static unsigned char got[H][W][4];
+    const char *suffix = arg & 1 ? "EXT" : "OES";
+    char name[64];
+    snprintf(name, sizeof name, "GL_%s_draw_buffers_indexed", suffix);
+    if (!strstr((const char *)glGetString(GL_EXTENSIONS), name)) skip("no ways to blend for single targets");
+#define FIND(result, function, ...) \
+    snprintf(name, sizeof name, "gl" #function "i%s", suffix); \
+    result (*function)(__VA_ARGS__) = (void *)eglGetProcAddress(name); \
+    if (!function) fail("%s is missing", name)
+    FIND(void, Enable, GLenum, GLuint);
+    FIND(void, Disable, GLenum, GLuint);
+    FIND(GLboolean, IsEnabled, GLenum, GLuint);
+    FIND(void, ColorMask, GLuint, GLboolean, GLboolean, GLboolean, GLboolean);
+    FIND(void, BlendFunc, GLuint, GLenum, GLenum);
+    FIND(void, BlendFuncSeparate, GLuint, GLenum, GLenum, GLenum, GLenum);
+    FIND(void, BlendEquation, GLuint, GLenum);
+    FIND(void, BlendEquationSeparate, GLuint, GLenum, GLenum);
+#undef FIND
+    unsigned seed = 77 + 131 * arg;
+#define RANDOM(n) (int)((seed = seed * 1103515245 + 12345) / 65536 % (n))
+    GLuint fbo, p = program(RECT_VS, "#version 300 es\nprecision highp float;\nuniform vec4 color[4];\nlayout(location = 0) out vec4 a;\nlayout(location = 1) out vec4 b;\n"
+        "layout(location = 2) out vec4 c;\nlayout(location = 3) out vec4 d;\nvoid main() { a = color[0]; b = color[1]; c = color[2]; d = color[3]; }\n");
+    const int *kind = kinds[arg / 2 % 4];
+    GLenum all[TARGETS];
+    glGenFramebuffers(1, &fbo);
+    for (int i = 0; i < TARGETS; i++) {
+        const struct format *f = &formats[kind[i]];
+        GLuint tex = texture(f->internal, f->format, f->type);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, all[i] = GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, tex, 0);
+        for (int at = 0; at < H * W; at++)
+            for (int k = 0; k < 4; k++) want[i][at / W][at % W][k] = k == 3 ? 1 : k < f->parts ? 64 / 255.f : 0;
+    }
+    glViewport(0, 0, W, H);
+    glDrawBuffers(TARGETS, all);
+    glClearColor(64 / 255.f, 64 / 255.f, 64 / 255.f, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    no_error("four targets");
+    int on[TARGETS] = {0}, masks[TARGETS] = {15, 15, 15, 15};
+    GLenum eq[TARGETS][2], from[TARGETS][2], to[TARGETS][2];
+    for (int i = 0; i < TARGETS; i++)
+        for (int a = 0; a < 2; a++) eq[i][a] = GL_FUNC_ADD, from[i][a] = GL_ONE, to[i][a] = GL_ZERO;
+    for (int step = 0; step < 48; step++) {
+        color c[TARGETS], constant;
+        GLenum drawn[TARGETS];
+        int x0 = RANDOM(6) * 8, y0 = RANDOM(6) * 8, x1 = x0 + 8 + RANDOM((64 - x0) / 8) * 8, y1 = y0 + 8 + RANDOM((64 - y0) / 8) * 8;
+        float grey = RANDOM(9) / 8.f;
+        for (int k = 0; k < 4; k++) constant[k] = k < 3 && RANDOM(4) ? grey : RANDOM(9) / 8.f;
+        for (int i = 0; i < TARGETS; i++) {
+            for (int k = 0; k < 4; k++) c[i][k] = RANDOM(9) / 8.f;
+            drawn[i] = RANDOM(5) ? all[i] : GL_NONE;
+            if (RANDOM(3)) continue; // the rest keeps its ways
+            on[i] = RANDOM(4) != 0, masks[i] = RANDOM(3) ? 15 : RANDOM(16);
+            if (on[i]) Enable(GL_BLEND, i); else Disable(GL_BLEND, i);
+            ColorMask(i, masks[i] & 1, masks[i] >> 1 & 1, masks[i] >> 2 & 1, masks[i] >> 3 & 1);
+            int both = RANDOM(2);
+            for (int a = 0; a < 2; a++) {
+                eq[i][a] = both && a ? eq[i][0] : equations[RANDOM(7)];
+                from[i][a] = both && a ? from[i][0] : factors[RANDOM(17)], to[i][a] = both && a ? to[i][0] : factors[RANDOM(17)];
+                if (to[i][a] == GL_SRC_ALPHA_SATURATE) to[i][a] = GL_ONE;
+            }
+            if (both) BlendEquation(i, eq[i][0]), BlendFunc(i, from[i][0], to[i][0]);
+            else BlendEquationSeparate(i, eq[i][0], eq[i][1]), BlendFuncSeparate(i, from[i][0], to[i][0], from[i][1], to[i][1]);
+        }
+        no_error("ways to blend");
+        glBlendColor(constant[0], constant[1], constant[2], constant[3]);
+        glDrawBuffers(TARGETS, drawn);
+        glUseProgram(p);
+        glUniform4fv(glGetUniformLocation(p, "color"), TARGETS, c[0]);
+        draw_rect(p, x0, y0, x1, y1, 0);
+        no_error("a draw");
+        for (int i = 0; i < TARGETS; i++) {
+            if (drawn[i] == GL_NONE) continue;
+            for (int y = y0; y < y1; y++)
+                for (int x = x0; x < x1; x++) {
+                    color out;
+                    float *d = want[i][y][x];
+                    for (int k = 0; k < 4; k++) {
+                        int a = k == 3;
+                        float u = c[i][k], v = d[k], w = u;
+                        if (on[i] && eq[i][a] == GL_MIN) w = fminf(u, v);
+                        else if (on[i] && eq[i][a] == GL_MAX) w = fmaxf(u, v);
+                        else if (on[i]) {
+                            u *= mix_factor(from[i][a], k, c[i], d, constant), v *= mix_factor(to[i][a], k, c[i], d, constant);
+                            w = eq[i][a] == GL_FUNC_ADD ? u + v : eq[i][a] == GL_FUNC_SUBTRACT ? u - v : v - u;
+                        }
+                        out[k] = masks[i] >> k & 1 ? roundf(fminf(fmaxf(w, 0), 1) * 255) / 255 : d[k];
+                    }
+                    memcpy(d, out, formats[kind[i]].parts * sizeof *d);
+                }
+        }
+        if (step % 6 != 5) continue;
+        for (int i = 0; i < TARGETS; i++) {
+            glReadBuffer(all[i]);
+            glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, got);
+            for (int at = 0; at < H * W * 4; at++) {
+                int y = at / 4 / W, x = at / 4 % W, k = at % 4, w = lroundf(want[i][y][x][k] * 255);
+                if (abs(got[y][x][k] - w) > 5)
+                    return fail("part %d of pixel %d,%d in target %d (%s) is %d instead of %d after step %d", k, x, y, i, formats[kind[i]].name, got[y][x][k], w, step);
+                want[i][y][x][k] = got[y][x][k] / 255.f; // errors do not add up
+            }
+        }
+    }
+    for (int i = 0; i < TARGETS; i++) {
+        static const GLenum keys[] = {GL_BLEND_EQUATION_RGB, GL_BLEND_EQUATION_ALPHA, GL_BLEND_SRC_RGB, GL_BLEND_SRC_ALPHA, GL_BLEND_DST_RGB, GL_BLEND_DST_ALPHA};
+        const GLenum set[] = {eq[i][0], eq[i][1], from[i][0], from[i][1], to[i][0], to[i][1]};
+        for (int k = 0; k < 6; k++) {
+            GLint v = -1;
+            glGetIntegeri_v(keys[k], i, &v);
+            if (v != (GLint)set[k]) return fail("key 0x%x of target %d is 0x%x instead of 0x%x", keys[k], i, v, set[k]);
+        }
+        GLint m[4] = {-1, -1, -1, -1};
+        glGetIntegeri_v(GL_COLOR_WRITEMASK, i, m);
+        for (int k = 0; k < 4; k++)
+            if (m[k] != (masks[i] >> k & 1)) return fail("part %d of the mask of target %d is %d", k, i, m[k]);
+        if (IsEnabled(GL_BLEND, i) != on[i]) return fail("target %d is%s blended", i, on[i] ? " not" : "");
+    }
+    no_error("the queries");
+#undef RANDOM
 }
 
 struct upload {
@@ -7259,6 +7411,7 @@ int main(int argc, char **argv) {
         for (int j = 0; j < BLENDS; j++) add(blended, i * BLENDS + j, "blend-%s-%s", f, blends[j].name);
         add(frames, i, "frames-%s", f);
     }
+    for (int i = 0; i < 16; i++) add(own_blending, i, "ownblend-%d", i);
     for (int i = 0; i < UPLOADS; i++) add(types, i, "types-%s", uploads[i].name);
     add(blue_first, 0, "bgra-renderbuffer");
     add(blue_first, 1, "bgra-texture");
