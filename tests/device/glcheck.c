@@ -2237,7 +2237,6 @@ static void resolved(int arg) { // the average of the samples in every format, w
     int format = arg / 2, texture = arg % 2;
     static struct target t;
     GLuint names[2];
-    if (formats[format].renders != 1) skip("not always renderable");
     if (!make(&t, format, 0)) return;
     GLuint from = samples_target(texture, t.f->internal, 0, names);
     edge_scene();
@@ -2262,8 +2261,7 @@ static GLuint fetch_samples(void) {
 static void fetched(int format) { // single samples of a texture
     static struct target t;
     GLuint names[2], p = fetch_samples();
-    if (formats[format].renders != 1) skip("not always renderable");
-    if (!make(&t, RGBA8, 0)) return;
+    if (!make(&t, format, 0) || !make(&t, RGBA8, 0)) return;
     GLuint fbo = samples_target(1, formats[format].internal, 0, names);
     t.f = &formats[format];
     for (int round = 0; round < 2; round++) {
@@ -7717,6 +7715,7 @@ static void drawn_in_parts(int arg) {
 #include "stencil_gl.h"
 #include "copies_gl.h"
 #include "depths_gl.h"
+#include "samples_gl.h"
 
 // ---------------------------------------------------------------------- main
 
@@ -7922,6 +7921,7 @@ int main(int argc, char **argv) {
     add_stencils();
     add_copies();
     add_depths();
+    add_raw_samples();
     add(facing, 0, "sides");
     add(facing, 1, "sides-clockwise");
     add(facing, 2, "sides-point");

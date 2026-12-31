@@ -1982,12 +1982,15 @@ still need independent validation on a board.
 ## Multisample framebuffers
 
 Renderbuffers and textures have a storage mode with four samples for all
-colors that can be drawn to except half floats, and for all formats of depths and
-stencils. A positive minimum of up to four selects four samples. Ordinary
-storage reports zero. Color and depth/stencil sample counts must agree. A draw
-captures its sample mask and coverage settings. Masked clears and fullscreen
-restoration use their own state. Formats with fewer than four bytes are stored
-as RGBA8.
+colors that can be drawn to and for all formats of depths and stencils. A
+positive minimum of up to four selects four samples. Ordinary storage reports
+zero. Color and depth/stencil sample counts must agree. A draw captures its
+sample mask and coverage settings. Masked clears and fullscreen restoration use
+their own state. Normalized colors with fewer than four bytes are stored as
+RGBA8. Integers and floats of all sizes keep the texels of their format, and a
+resolve draws them with a
+[program of its own](../crates/core/src/gl/framebuffer/blit/transfer.rs): it
+averages floats and takes the first sample of integers.
 
 For passes a [texture with samples](../crates/core/src/gl/texture/samples.rs) is
 a renderbuffer that belongs to the texture. For a shader the planes of its

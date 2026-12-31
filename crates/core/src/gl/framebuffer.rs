@@ -108,10 +108,11 @@ pub(super) fn fourcc_for_gl(format: u32) -> u32 {
     }
 }
 /// How the plane of an image stores its colors. Passes with samples have no
-/// format smaller than eight bits for each of four channels, which has room for
-/// all colors of the smaller ones.
+/// normalized format smaller than eight bits for each of four channels, which has
+/// room for all colors of the smaller ones.
 fn stored_fourcc(format: u32, samples: u32) -> u32 {
-    if samples != 0 && target_format_for_gl(format).bytes_per_pixel() <= 2 {
+    let target = target_format_for_gl(format);
+    if samples != 0 && target.bytes_per_pixel() <= 2 && target.raw().is_none() {
         u32::from_le_bytes(*b"XB24")
     } else {
         fourcc_for_gl(format)
@@ -570,7 +571,7 @@ impl Plane {
             // The GPU has no compressed form of floats.
             Depths::Float | Depths::FloatStencil => {
                 let (buffer, stride) = device
-                    .allocate_depth(size, depths.target(), samples)
+                    .allocate_rows(size, depths.bytes() as u32, samples)
                     .map_err(|_| OUT_OF_MEMORY)?;
                 Self::owned(size, samples, buffer, stride)
             }
@@ -603,8 +604,8 @@ impl Plane {
             plane.format = fourcc_for_gl(gl_format);
             return Ok(plane);
         }
-        if samples != 0 {
-            if target_fmt.bytes_per_pixel() > 2 || target_fmt.raw().is_some() {
+        if samples != 0 && target_fmt.raw().is_none() {
+            if target_fmt.bytes_per_pixel() > 2 {
                 return Err(INVALID_OPERATION);
             }
             let mut plane = Self::storage_for_format(device, size, samples, true)?;
@@ -612,9 +613,10 @@ impl Plane {
             return Ok(plane);
         }
         let (buffer, stride) = device
-            .allocate_color_format(size, target_fmt)
+            .allocate_rows(size, target_fmt.bytes_per_pixel(), samples)
             .map_err(|_| OUT_OF_MEMORY)?;
-        let mut plane = Self::owned(size, 0, buffer, stride);
+        buffer.set_target_format(target_fmt);
+        let mut plane = Self::owned(size, samples, buffer, stride);
         plane.format = fourcc_for_gl(gl_format);
         Ok(plane)
     }
@@ -846,9 +848,11 @@ impl Plane {
         self.format == RG16F_FOURCC
     }
     /// Whether passes take the path for several targets even if this is the only
-    /// one. The other path knows only colors and half floats.
+    /// one. The other path knows only colors, and half floats without samples.
     pub fn raw(&self) -> bool {
-        matches!(self.target_format(), g31_linux::TargetFormat::Raw(_))
+        let format = self.target_format();
+        matches!(format, g31_linux::TargetFormat::Raw(_))
+            || self.samples != 0 && format.raw().is_some()
     }
     /// How the plane stores its colors as a target.
     pub fn target_format(&self) -> g31_linux::TargetFormat {

@@ -134,8 +134,7 @@ fn limit(c: &Binding, name: u32) -> Option<Answer> {
         0x8dfa => one(1),
         // None of the old targets, and no arrays of images with samples.
         0x9105 | 0x8068 | 0x84f6 | 0x8c1c => one(0),
-        0x910e | 0x910f => one(4),
-        0x9110 => one(1),
+        0x910e..=0x9110 => one(4),
         // Nanoseconds, which the wait does not count.
         0x9111 => Some(Answer::numbers([i32::MAX])),
         0x9315 | 0x9316 => one(MAX_SIZE),

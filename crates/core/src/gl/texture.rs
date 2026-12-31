@@ -1005,15 +1005,17 @@ impl Sample {
                 // Colors without alpha have some in memory.
                 let format = match level.internal {
                     format if is_depth_format(format) => self.depth_format(),
-                    RGB10_A2 => TextureFormat::Rgb10A2Unorm,
+                    format if native_bpp(format).is_some() => host_format(format),
                     _ if local.opaque() => TextureFormat::Rgbx8,
                     _ => TextureFormat::Rgba8,
                 };
                 let mut params = self.params;
                 let known = components(level.internal) as u8;
+                let stored =
+                    is_depth_format(level.internal) || native_bpp(level.internal).is_some();
                 for channel in &mut params.swizzle {
                     // Green and blue of a texture that has only red are zero.
-                    if (known..3).contains(channel) && !is_depth_format(level.internal) {
+                    if (known..3).contains(channel) && !stored {
                         *channel = 4;
                     }
                 }

@@ -141,18 +141,16 @@ pub(super) unsafe extern "C" fn formats(
         if !matches!(target, RBO | texture::MULTISAMPLED) || !known {
             return Err(INVALID_ENUM);
         }
-        // Passes with samples have no floats or integers.
-        let raw = target_format_for_gl(internal).raw().is_some();
         if n < 0 || (n > 0 && out.is_null()) {
             return Err(INVALID_VALUE);
         }
         let v = match key {
-            0x9380 => i32::from(!raw),
+            0x9380 => 1,
             0x80a9 => 4,
             _ => return Err(INVALID_ENUM),
         };
-        // SAFETY: the only nonzero supported sample count is four.
-        if n > 0 && !(raw && key == 0x80a9) {
+        if n > 0 {
+            // SAFETY: the only nonzero supported sample count is four.
             unsafe { out.write_unaligned(v) };
         }
         Ok(())

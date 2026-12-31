@@ -9,7 +9,7 @@ use g31_linux::ClearColor;
 use g31_linux::{
     BatchDraw, BlendMode, ColorAttachment, ColorLoad, ColorState, Fence, Filter, MrtColor, MrtOp,
     RasterDraw, RasterState, RawFormat, SampledImage, Sampler, SamplerParams, TargetFormat,
-    TexelClass, Triangle, raw_fourcc, raw_of_fourcc,
+    TexelClass, TextureFormat, Triangle, raw_fourcc, raw_of_fourcc,
 };
 use std::{fmt::Write, io, sync::OnceLock, time::Duration};
 
@@ -107,9 +107,16 @@ fn view_format(keep: Keep, from: u32, to: u32) -> u32 {
 }
 /// Draws a texture to so many targets, with all bits of each number: integers,
 /// or floats of 32 bits. The targets can have another kind of integers. Those
-/// that they do not have become the nearest ones.
-fn exact_program(count: usize, from: TexelClass, to: TexelClass) -> Result<&'static Program> {
-    static PROGRAMS: [[OnceLock<Program>; 8]; 5] = [const { [const { OnceLock::new() }; 8] }; 5];
+/// that they do not have become the nearest ones. A texture with `samples` gives
+/// the average of its floats, and of integers those of the first sample. The
+/// places in it are pixels.
+fn exact_program(
+    count: usize,
+    from: TexelClass,
+    to: TexelClass,
+    samples: bool,
+) -> Result<&'static Program> {
+    static PROGRAMS: [[OnceLock<Program>; 8]; 10] = [const { [const { OnceLock::new() }; 8] }; 10];
     use TexelClass::{Float, Sint, Uint};
     let (kind, sampler, out, value) = match (from, to) {
         (Float, Float) => (0, "sampler2D", "vec4", "texel"),
@@ -119,30 +126,40 @@ fn exact_program(count: usize, from: TexelClass, to: TexelClass) -> Result<&'sta
         (Uint, Sint) => (4, "usampler2D", "ivec4", "ivec4(min(texel, 0x7fffffffu))"),
         (Float, _) | (_, Float) => return Err(INVALID_OPERATION),
     };
-    let entry = PROGRAMS[kind].get(count.wrapping_sub(1));
+    let entry = PROGRAMS[kind + if samples { 5 } else { 0 }].get(count.wrapping_sub(1));
     let entry = entry.ok_or(INVALID_OPERATION)?;
     if let Some(p) = entry.get() {
         return Ok(p);
     }
-    let vertex = "#version 300 es
+    let vertex = "#version 310 es
         layout(location = 0) in vec2 position;
         layout(location = 1) in vec2 coords;
         out vec2 uv;
         void main() { uv = coords; gl_Position = vec4(position, 0.0, 1.0); }";
     let mut fragment = format!(
-        "#version 300 es
+        "#version 310 es
         precision highp float;
         precision highp int;
         in vec2 uv;
-        uniform highp {sampler} source;
-        "
+        uniform highp {sampler}{} source;
+        ",
+        if samples { "MS" } else { "" }
     );
     let vector = match from {
         Float => "vec4",
         Sint => "ivec4",
         Uint => "uvec4",
     };
-    let mut body = format!("void main() {{ {vector} texel = texture(source, uv);");
+    let lookup = match (samples, from) {
+        (false, _) => "texture(source, uv)",
+        (true, Float) => {
+            "0.25 * texelFetch(source, at, 0) + 0.25 * texelFetch(source, at, 1)
+            + 0.25 * texelFetch(source, at, 2) + 0.25 * texelFetch(source, at, 3)"
+        }
+        (true, _) => "texelFetch(source, at, 0)",
+    };
+    let place = if samples { "ivec2 at = ivec2(uv);" } else { "" };
+    let mut body = format!("void main() {{ {place} {vector} texel = {lookup};");
     for index in 0..count {
         fragment += &format!("layout(location = {index}) out highp {out} dst{index};");
         body += &format!("dst{index} = {value};");
@@ -336,8 +353,9 @@ impl Copy {
             channels,
         )
         .for_views(src.opaque(), dst.opaque(), targets.len());
-        // The direct jobs read each plane in its own format.
-        let direct = depth || !bits && copy_view(src.format, dst.format) == src.format;
+        // The direct jobs read each plane in its own format, and resolve colors.
+        let raw = src.target_format().raw().is_some() && dst.samples == 0;
+        let direct = depth || !bits && !raw && copy_view(src.format, dst.format) == src.format;
         let route = if direct { route } else { Route::Draw };
         let copy = Self {
             src,
@@ -389,12 +407,21 @@ impl Copy {
         let to = formats().next().ok_or(INVALID_OPERATION)?.class();
         match (from, to) {
             (TexelClass::Float, TexelClass::Float)
-                if !formats().any(TargetFormat::has_wide_floats) =>
+                if !self.reads_samples() && !formats().any(TargetFormat::has_wide_floats) =>
             {
                 program(self.targets.len())
             }
-            _ => exact_program(self.targets.len(), from, to),
+            _ => exact_program(self.targets.len(), from, to, self.reads_samples()),
         }
+    }
+
+    /// Whether a draw finds the color among the samples of the source. That is
+    /// for numbers that the GPU stores as they are.
+    fn reads_samples(&self) -> bool {
+        self.src.samples == 4
+            && self.targets[0].samples == 0
+            && self.keep != Keep::Depth
+            && self.src.target_format().raw().is_some()
     }
 
     /// A newly allocated texture has no previous pixels to load. Missing
@@ -426,7 +453,9 @@ impl Copy {
         let route = self.route;
         let depth = self.keep == Keep::Depth;
         let linear = self.linear;
-        let reduce = !depth && src.samples == 4 && dst.samples == 0 && route != Route::Resolve;
+        let samples = self.reads_samples();
+        let reduce =
+            !depth && !samples && src.samples == 4 && dst.samples == 0 && route != Route::Resolve;
         if reduce || self.aliases() {
             // Desktop GL allows non-overlapping rectangles of one image.
             // An aliased source is already reserved for exclusive access.
@@ -473,7 +502,30 @@ impl Copy {
             textures
                 .try_reserve_exact(count)
                 .map_err(|_| OUT_OF_MEMORY)?;
-            for i in 0..count {
+            let params = SamplerParams {
+                swizzle: self.swizzle,
+                ..SamplerParams::default()
+            };
+            if samples {
+                let raw = raw_of_fourcc(format).map(RawFormat::texture);
+                let format = raw.unwrap_or(match src.target_format() {
+                    TargetFormat::Rg16Float => TextureFormat::Rg16Float,
+                    _ => TextureFormat::Rgba16Float,
+                });
+                let (offset, stride) = (src.offset, src.stride);
+                let view = device
+                    .sample_samples(
+                        &src.buffer,
+                        offset,
+                        src.size,
+                        stride,
+                        (format, false),
+                        params,
+                    )
+                    .map_err(error)?;
+                textures.push(view);
+            }
+            for i in (0..count).skip(textures.len()) {
                 let offset = layer_offset(src.offset, src.stride, src.size[1], i as u32)?;
                 let view = device
                     .sample_linear_with_sampler(
@@ -485,10 +537,6 @@ impl Copy {
                         sampler,
                     )
                     .map_err(error)?;
-                let params = SamplerParams {
-                    swizzle: self.swizzle,
-                    ..SamplerParams::default()
-                };
                 textures.push(if params == SamplerParams::default() {
                     view
                 } else {
@@ -508,7 +556,7 @@ impl Copy {
         let depths = (self.keep == Keep::Depth).then(|| Depths::of_plane(target.format));
         let ColorState { blend, mask } = writes(depths, self.channels);
         match self.route {
-            Route::Copy if self.has_float_depths() => {
+            Route::Copy if self.has_float_depths() || target.target_format().raw().is_some() => {
                 return copy_bits(d, &self.src, target);
             }
             Route::Copy => {
@@ -534,8 +582,13 @@ impl Copy {
             [[1., -1.], [1., 1.], [-1., 1.]],
         ];
         // Programs for integers have their attributes in another place.
+        let scale = match self.reads_samples() {
+            true => self.src.size.map(|n| n as f32),
+            false => [1.; 2],
+        };
         let extra = [0, 1].map(|triangle| {
-            let places = corners(self.region, triangle).map(|[u, v]| [u, v, 0., 1.]);
+            let places = corners(self.region, triangle);
+            let places = places.map(|[u, v]| [u * scale[0], v * scale[1], 0., 1.]);
             [places, [[0.; 4]; 3], [[0.; 4]; 3]]
         });
         let blends = [blend; 8];
@@ -810,6 +863,27 @@ mod tests {
         for depth in [&Z24X8_FOURCC.to_le_bytes(), b"AB24"] {
             assert_eq!(&view(Keep::Depth, depth, depth), b"AB24");
         }
+    }
+    #[test]
+    fn programs_for_exact_copies_take_nothing_but_a_texture() {
+        use TexelClass::{Float, Sint, Uint};
+        for (from, to) in [
+            (Float, Float),
+            (Sint, Sint),
+            (Sint, Uint),
+            (Uint, Uint),
+            (Uint, Sint),
+        ] {
+            for samples in [false, true] {
+                let copy = exact_program(1, from, to, samples).unwrap();
+                assert!(copy.is_general());
+                // The caller has no uniforms to give, not even a size.
+                assert_eq!(copy.uniform_words(), 0, "{from:?}, {to:?}, {samples}");
+                assert_eq!(copy.sampler_count(), 1);
+                assert_eq!(copy.output_mask(), 1);
+            }
+        }
+        assert!(exact_program(1, Float, Uint, false).is_err());
     }
     #[test]
     fn a_part_of_a_texel_with_a_float_takes_a_shader() {
