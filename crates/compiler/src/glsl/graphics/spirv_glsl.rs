@@ -1066,6 +1066,28 @@ enum SampleSource {
     Input(u32),
 }
 
+/// What moves an address in a uniform block at run time: so many vectors and
+/// words further.
+#[derive(Clone, Debug, Default)]
+struct Moving {
+    vec4: Vec<String>,
+    words: Vec<String>,
+}
+
+impl Moving {
+    /// `index` times so many bytes further.
+    fn add(&mut self, index: &str, stride: u32) {
+        let (list, by) = match stride.is_multiple_of(16) {
+            true => (&mut self.vec4, stride / 16),
+            false => (&mut self.words, stride / 4),
+        };
+        list.push(match by {
+            1 => format!("int({index})"),
+            _ => format!("(int({index}) * {by})"),
+        });
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Addr {
     Input(InputAttachment),
@@ -1081,7 +1103,7 @@ enum Addr {
         var_id: u32,
         pointee_ty: u32,
         base_bytes: u32,
-        dyn_vec4: Vec<String>,
+        moving: Moving,
         mat_layout: Option<MatLayout>,
         vec_stride: u32,
     },
@@ -1111,7 +1133,7 @@ enum Val {
         var_id: u32,
         ty_id: u32,
         base_bytes: u32,
-        dyn_vec4: Vec<String>,
+        moving: Moving,
         mat_layout: Option<MatLayout>,
         vec_stride: u32,
     },
@@ -1410,7 +1432,7 @@ impl<'a> Emitter<'a> {
         var_id: u32,
         ty_id: u32,
         base_bytes: u32,
-        dyn_vec4: &[String],
+        moving: &Moving,
         mat_layout: Option<MatLayout>,
         vec_stride: u32,
     ) -> Result<String> {
@@ -1422,9 +1444,17 @@ impl<'a> Emitter<'a> {
             .clone();
         match ty {
             Ty::Scalar(s) => {
-                let v4 = self.ubo_vec4_expr(var_id, base_bytes / 16, dyn_vec4);
-                let c = COMP_CHARS[((base_bytes % 16) / 4) as usize];
-                let raw = format!("{v4}.{c}");
+                let raw = if moving.words.is_empty() {
+                    let v4 = self.ubo_vec4_expr(var_id, base_bytes / 16, &moving.vec4);
+                    let c = COMP_CHARS[((base_bytes % 16) / 4) as usize];
+                    format!("{v4}.{c}")
+                } else {
+                    let word = format!("({} + {})", moving.words.join(" + "), base_bytes / 4);
+                    let mut vectors = moving.vec4.clone();
+                    vectors.push(format!("({word} >> 2)"));
+                    let v4 = self.ubo_vec4_expr(var_id, 0, &vectors);
+                    format!("{v4}[{word} & 3]")
+                };
                 Ok(match s {
                     ScalarTy::Float(32) => raw,
                     ScalarTy::Int(32, true) => format!("floatBitsToInt({raw})"),
@@ -1435,7 +1465,8 @@ impl<'a> Emitter<'a> {
             }
             Ty::Vec(et, n) => {
                 let start = ((base_bytes % 16) / 4) as usize;
-                let contiguous_in_vec4 = vec_stride == 4 && start + n as usize <= 4;
+                let contiguous_in_vec4 =
+                    vec_stride == 4 && start + n as usize <= 4 && moving.words.is_empty();
                 if !contiguous_in_vec4 {
                     let mut comps = Vec::with_capacity(n as usize);
                     for k in 0..n {
@@ -1443,7 +1474,7 @@ impl<'a> Emitter<'a> {
                             var_id,
                             et,
                             base_bytes + k * vec_stride,
-                            dyn_vec4,
+                            moving,
                             None,
                             4,
                         )?);
@@ -1451,7 +1482,7 @@ impl<'a> Emitter<'a> {
                     let vt = self.m.glsl_type(ty_id, &mut self.structs)?;
                     return Ok(format!("{vt}({})", comps.join(", ")));
                 }
-                let v4 = self.ubo_vec4_expr(var_id, base_bytes / 16, dyn_vec4);
+                let v4 = self.ubo_vec4_expr(var_id, base_bytes / 16, &moving.vec4);
                 let swiz: String = (start..start + n as usize).map(|k| COMP_CHARS[k]).collect();
                 let raw = if start == 0 && n == 4 {
                     v4
@@ -1466,7 +1497,7 @@ impl<'a> Emitter<'a> {
                             .map(|c| {
                                 format!(
                                     "floatBitsToInt({}.{})",
-                                    self.ubo_vec4_expr(var_id, base_bytes / 16, dyn_vec4),
+                                    self.ubo_vec4_expr(var_id, base_bytes / 16, &moving.vec4),
                                     c
                                 )
                             })
@@ -1479,7 +1510,7 @@ impl<'a> Emitter<'a> {
                             .map(|c| {
                                 format!(
                                     "floatBitsToUint({}.{})",
-                                    self.ubo_vec4_expr(var_id, base_bytes / 16, dyn_vec4),
+                                    self.ubo_vec4_expr(var_id, base_bytes / 16, &moving.vec4),
                                     c
                                 )
                             })
@@ -1499,11 +1530,12 @@ impl<'a> Emitter<'a> {
                     && cols == 4
                     && !self.m.is_non_square_mat(ty_id)
                     && base_bytes.is_multiple_of(64)
+                    && moving.words.is_empty()
                 {
                     let (set, binding) = (plan.set, plan.binding);
                     let mut idx_parts: Vec<String> = Vec::new();
                     let mut ok = true;
-                    for d in dyn_vec4 {
+                    for d in &moving.vec4 {
                         if let Some(inner) =
                             d.strip_prefix('(').and_then(|s| s.strip_suffix(" * 4)"))
                         {
@@ -1528,7 +1560,7 @@ impl<'a> Emitter<'a> {
                             var_id,
                             ct,
                             base_bytes + c * 4,
-                            dyn_vec4,
+                            moving,
                             None,
                             stride,
                         )?);
@@ -1537,7 +1569,7 @@ impl<'a> Emitter<'a> {
                             var_id,
                             ct,
                             base_bytes + c * stride,
-                            dyn_vec4,
+                            moving,
                             None,
                             4,
                         )?);
@@ -1555,7 +1587,7 @@ impl<'a> Emitter<'a> {
                         .and_then(|d| d.member_offset.get(&(fi as u32)).copied())
                         .unwrap_or(0);
                     let ml = self.m.member_mat_layout(ty_id, fi as u32);
-                    parts.push(self.load_ubo(var_id, ft, base_bytes + off, dyn_vec4, ml, 4)?);
+                    parts.push(self.load_ubo(var_id, ft, base_bytes + off, moving, ml, 4)?);
                 }
                 let st = self.m.glsl_type(ty_id, &mut self.structs)?;
                 Ok(format!("{st}({})", parts.join(", ")))
@@ -1631,7 +1663,7 @@ impl<'a> Emitter<'a> {
                     var_id: g.id,
                     pointee_ty: g.pointee,
                     base_bytes: 0,
-                    dyn_vec4: Vec::new(),
+                    moving: Moving::default(),
                     mat_layout: None,
                     vec_stride: 4,
                 },
@@ -1670,12 +1702,12 @@ impl<'a> Emitter<'a> {
                 var_id,
                 ty_id,
                 base_bytes,
-                dyn_vec4,
+                moving,
                 mat_layout,
                 vec_stride,
             } => {
                 let e =
-                    self.load_ubo(var_id, ty_id, base_bytes, &dyn_vec4, mat_layout, vec_stride)?;
+                    self.load_ubo(var_id, ty_id, base_bytes, &moving, mat_layout, vec_stride)?;
                 Ok((e, ty_id))
             }
             _ => Err(error(1, "expected value expression for SPIR-V id")),
@@ -1947,7 +1979,7 @@ impl<'a> Emitter<'a> {
                             var_id,
                             pointee_ty,
                             base_bytes,
-                            dyn_vec4,
+                            moving,
                             mat_layout,
                             vec_stride,
                         }) => {
@@ -1959,14 +1991,13 @@ impl<'a> Emitter<'a> {
                                     var_id,
                                     ty_id: pointee_ty,
                                     base_bytes,
-                                    dyn_vec4,
+                                    moving,
                                     mat_layout,
                                     vec_stride,
                                 }
                             } else {
                                 let e = self.load_ubo(
-                                    var_id, pointee_ty, base_bytes, &dyn_vec4, mat_layout,
-                                    vec_stride,
+                                    var_id, pointee_ty, base_bytes, &moving, mat_layout, vec_stride,
                                 )?;
                                 let t = self.fresh_tmp("t");
                                 let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
@@ -2154,7 +2185,7 @@ impl<'a> Emitter<'a> {
                                 var_id,
                                 pointee_ty,
                                 mut base_bytes,
-                                mut dyn_vec4,
+                                mut moving,
                                 mat_layout,
                                 vec_stride,
                             } => match self.m.types.get(&pointee_ty) {
@@ -2175,7 +2206,7 @@ impl<'a> Emitter<'a> {
                                         var_id,
                                         pointee_ty: ft,
                                         base_bytes,
-                                        dyn_vec4,
+                                        moving,
                                         mat_layout: ml,
                                         vec_stride: 4,
                                     }
@@ -2189,25 +2220,14 @@ impl<'a> Emitter<'a> {
                                     if let Some(c) = self.m.const_u32(idx_id) {
                                         base_bytes += c * stride;
                                     } else {
-                                        if !stride.is_multiple_of(16) {
-                                            return Err(error(
-                                                1,
-                                                "dynamic UBO array stride must be a multiple of 16",
-                                            ));
-                                        }
                                         let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
-                                        let sv = stride / 16;
-                                        if sv == 1 {
-                                            dyn_vec4.push(format!("int({ie})"));
-                                        } else {
-                                            dyn_vec4.push(format!("(int({ie}) * {sv})"));
-                                        }
+                                        moving.add(&ie, stride);
                                     }
                                     Addr::Ubo {
                                         var_id,
                                         pointee_ty: *elem,
                                         base_bytes,
-                                        dyn_vec4,
+                                        moving,
                                         mat_layout,
                                         vec_stride: 4,
                                     }
@@ -2216,15 +2236,17 @@ impl<'a> Emitter<'a> {
                                     let stride = mat_layout.map_or(16, |ml| ml.stride);
                                     let row_major = mat_layout.is_some_and(|ml| ml.row_major);
                                     if row_major {
-                                        let c = self.m.const_u32(idx_id).ok_or_else(|| {
-                                            error(1, "dynamic column index on row-major UBO matrix")
-                                        })?;
-                                        base_bytes += c * 4;
+                                        if let Some(c) = self.m.const_u32(idx_id) {
+                                            base_bytes += c * 4;
+                                        } else {
+                                            let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
+                                            moving.add(&ie, 4);
+                                        }
                                         Addr::Ubo {
                                             var_id,
                                             pointee_ty: *ct,
                                             base_bytes,
-                                            dyn_vec4,
+                                            moving,
                                             mat_layout: None,
                                             vec_stride: stride,
                                         }
@@ -2232,41 +2254,31 @@ impl<'a> Emitter<'a> {
                                         if let Some(c) = self.m.const_u32(idx_id) {
                                             base_bytes += c * stride;
                                         } else {
-                                            if !stride.is_multiple_of(16) {
-                                                return Err(error(
-                                                    1,
-                                                    "dynamic UBO matrix stride must be a multiple of 16",
-                                                ));
-                                            }
                                             let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
-                                            let sv = stride / 16;
-                                            if sv == 1 {
-                                                dyn_vec4.push(format!("int({ie})"));
-                                            } else {
-                                                dyn_vec4.push(format!("(int({ie}) * {sv})"));
-                                            }
+                                            moving.add(&ie, stride);
                                         }
                                         Addr::Ubo {
                                             var_id,
                                             pointee_ty: *ct,
                                             base_bytes,
-                                            dyn_vec4,
+                                            moving,
                                             mat_layout: None,
                                             vec_stride: 4,
                                         }
                                     }
                                 }
                                 Some(Ty::Vec(et, _)) => {
-                                    let c = self
-                                        .m
-                                        .const_u32(idx_id)
-                                        .ok_or_else(|| error(1, "dynamic UBO vector lane"))?;
-                                    base_bytes += c * vec_stride;
+                                    if let Some(c) = self.m.const_u32(idx_id) {
+                                        base_bytes += c * vec_stride;
+                                    } else {
+                                        let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
+                                        moving.add(&ie, vec_stride);
+                                    }
                                     Addr::Ubo {
                                         var_id,
                                         pointee_ty: *et,
                                         base_bytes,
-                                        dyn_vec4,
+                                        moving,
                                         mat_layout: None,
                                         vec_stride: 4,
                                     }
@@ -2528,7 +2540,7 @@ impl<'a> Emitter<'a> {
                         var_id,
                         ty_id: mut ct,
                         mut base_bytes,
-                        dyn_vec4,
+                        moving,
                         mut mat_layout,
                         mut vec_stride,
                     } = self.resolve_val(w[2], &ctx.env)?
@@ -2585,14 +2597,14 @@ impl<'a> Emitter<'a> {
                                     var_id,
                                     ty_id: ct,
                                     base_bytes,
-                                    dyn_vec4,
+                                    moving,
                                     mat_layout,
                                     vec_stride,
                                 },
                             );
                         } else {
                             let e = self.load_ubo(
-                                var_id, ct, base_bytes, &dyn_vec4, mat_layout, vec_stride,
+                                var_id, ct, base_bytes, &moving, mat_layout, vec_stride,
                             )?;
                             let t = format!("_e{}_{}", ctx.call_id, res);
                             let dt = self.m.glsl_type(ty_id, &mut self.structs)?;

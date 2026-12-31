@@ -3402,6 +3402,18 @@ static void flow_pixel(int x, int y, uint8_t c[4]) {
     }
     memcpy(c, (uint8_t[]){found(x, y & 3), section(y % 6, x), rounds(x & 15, y), 255}, 4);
 }
+// Compare every pixel with what a function gives for it.
+static void same_pixels(struct image *t, void (*pixel)(int, int, uint8_t[4])) {
+    struct buffer b = fetch(t);
+    int wrong = 0;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            uint8_t want[4] = {51, 51, 51, 255}, *got = (uint8_t *)b.map + 4 * (y * W + x);
+            pixel(x, y, want);
+            if (memcmp(got, want, 4) && !wrong++) fail("pixel %d,%d is %d %d %d %d, not %d %d %d %d", x, y, got[0], got[1], got[2], got[3], want[0], want[1], want[2], want[3]);
+        }
+    if (wrong > 1) fail("%d pixels are wrong", wrong);
+}
 static void flow(int small) {
     struct image *t = target(&formats[RGBA8]);
     struct pass pass = make_pass(t, 0, 0, 0);
@@ -3415,15 +3427,46 @@ static void flow(int small) {
     vkCmdDraw(cmd, 3, 1, 0, 0);
     leave();
     run();
-    struct buffer b = fetch(t);
-    int wrong = 0;
-    for (int y = 0; y < H; y++)
-        for (int x = 0; x < W; x++) {
-            uint8_t want[4] = {51, 51, 51, 255}, *got = (uint8_t *)b.map + 4 * (y * W + x);
-            flow_pixel(x, y, want);
-            if (memcmp(got, want, 4) && !wrong++) fail("pixel %d,%d is %d %d %d %d, not %d %d %d %d", x, y, got[0], got[1], got[2], got[3], want[0], want[1], want[2], want[3]);
-        }
-    if (wrong > 1) fail("%d pixels are wrong", wrong);
+    same_pixels(t, flow_pixel);
+}
+
+// Elements, columns and components of uniform blocks that are known at run time.
+static struct lanes { float w[4][4], r[4][4], c[3][4]; int32_t n[2][4]; float s[3][3][4]; } lane_block;
+static struct { float few[8]; int32_t pairs[3][2]; } lane_push;
+static void lane_pixel(int x, int y, uint8_t c[4]) {
+    c[0] = (uint8_t)(lane_block.w[x >> 2 & 3][x & 3] + lane_block.r[x & 3][y & 3]);
+    c[1] = (uint8_t)(lane_block.c[x % 3][y % 3] + (float)lane_block.n[y & 1][x & 3]);
+    c[2] = (uint8_t)(lane_push.few[(x + y) & 7] + lane_block.s[x % 3][(x >> 3) % 3][y & 1]);
+    c[3] = (uint8_t)lane_push.pairs[y % 3][x & 1];
+}
+static void lanes(int small) {
+    for (int i = 0; i < 16; i++) lane_block.w[i / 4][i % 4] = (float)(i * 3), lane_block.r[i / 4][i % 4] = (float)(100 + i * 7);
+    for (int i = 0; i < 9; i++) lane_block.c[i / 3][i % 3] = (float)(i * 11);
+    for (int i = 0; i < 8; i++) lane_block.n[i / 4][i % 4] = 90 + i, lane_push.few[i] = (float)(i * 5);
+    for (int i = 0; i < 18; i++) lane_block.s[i / 6][i / 2 % 3][i % 2] = (float)(50 + i * 9);
+    for (int i = 0; i < 6; i++) lane_push.pairs[i / 2][i % 2] = 200 + i * 7;
+    struct image *t = target(&formats[RGBA8]);
+    struct pass pass = make_pass(t, 0, 0, 0);
+    struct pipe d = PIPE(LANES_VS, LANES_FS);
+    if (small) d.fs = LANES_FSS, d.fs_size = sizeof LANES_FSS;
+    VkDescriptorType type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    VkDescriptorSetLayout l = set_layout(1, type, VK_SHADER_STAGE_FRAGMENT_BIT);
+    VkDescriptorSet set = descriptors(l, 1, type);
+    struct buffer b = buffer(sizeof lane_block, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &lane_block);
+    describe(set, 0, type, &b);
+    VkPushConstantRange r = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof lane_push};
+    VkPipelineLayoutCreateInfo i = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &l, .pushConstantRangeCount = 1, .pPushConstantRanges = &r};
+    must(vkCreatePipelineLayout(dev, &i, 0, &d.layout), "vkCreatePipelineLayout");
+    VkPipeline p = build(&d, &pass);
+    begin();
+    enter(&pass);
+    use(p);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.layout, 0, 1, &set, 0, 0);
+    vkCmdPushConstants(cmd, d.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof lane_push, &lane_push);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    leave();
+    run();
+    same_pixels(t, lane_pixel);
 }
 
 // The limits that Vulkan 1.0 asks of every device. Optional features that the
@@ -3529,6 +3572,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < FORMATS; i++) add(parted, i * P_WAYS + P_DRAWN, "parts-%s", formats[i].name);
     for (int i = 1; i < FORMATS; i++) add(parted, i * P_WAYS + P_COPIES, "parts-copies-%s", formats[i].name);
     for (int i = 0; i < 4; i++) add(flow, i, "flow%s%s", i & 1 ? "-small" : "", i & 2 ? "-smallvertex" : "");
+    add(lanes, 0, "lanes");
+    add(lanes, 1, "lanes-small");
     add(many_indirect, 65, "indirect-65");
     add(many_indirect, 1500, "indirect-1500");
     add(many_indirect, 12000, "indirect-12000");

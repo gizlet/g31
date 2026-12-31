@@ -272,6 +272,10 @@ no query goes on in them.
 `vkcheck parted-` tests this on a board, and `vkcheck -2` puts the commands of
 every pass of the other checks into a secondary buffer.
 
+An index into a uniform block or into push constants can be known at run time only,
+for elements of any size, columns, rows and single components.
+`vkcheck lanes` tests that.
+
 ## Texel buffers
 
 A [view](../crates/vulkan/src/device/texels.rs) of a buffer is a texture with a
