@@ -4443,9 +4443,20 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
     Ok(())
 }
 
-/// `BLEND` (when backed by a blend shader) may clobber `r0..r15` and link reg `r48`,
-/// while higher work registers (`r16..r47`, `r49..r59`) survive across MRT exports.
-const BLEND_CLOBBER_MASK: u64 = ((1u64 << 16) - 1) | (1u64 << 48);
+/// Registers that lose their value with every color but the last. `BLEND` writes
+/// its return address to r48, and a blend shader (`isa::blend`) works with r0 to r3
+/// and r8 to r15. Those for colors with two sources or for advanced equations also
+/// change r4 to r7, but no other color follows them.
+pub const LOST_WITH_BLEND: u64 = 0xff0f | 1 << 48;
+
+/// The registers that have another value behind a message.
+fn lost_with(tail: MsgKind) -> u64 {
+    let blend = match tail {
+        MsgKind::Blend(_) | MsgKind::BlendF16(_) => LOST_WITH_BLEND,
+        _ => 0,
+    };
+    blend | tail.async_write_mask() | tail.reg_write().map_or(0, |r| 1u64 << r)
+}
 
 fn compute_liveness(blocks: &mut [Block], has_cfg: bool) -> Result<(), Error> {
     if !has_cfg {
@@ -4454,7 +4465,7 @@ fn compute_liveness(blocks: &mut [Block], has_cfg: bool) -> Result<(), Error> {
             let mut live = live_in_next;
             if let Some(msg) = b.tail {
                 if matches!(msg, MsgKind::Blend(_) | MsgKind::BlendF16(_)) {
-                    live &= !BLEND_CLOBBER_MASK;
+                    live &= !LOST_WITH_BLEND;
                 }
                 live &= !msg.async_write_mask();
                 live |= msg.read_mask();
@@ -4493,7 +4504,7 @@ fn compute_liveness(blocks: &mut [Block], has_cfg: bool) -> Result<(), Error> {
                     }
                     Some(MsgKind::Blend(_) | MsgKind::BlendF16(_)) => {
                         if bi + 1 < nb {
-                            out_mask |= live_in[bi + 1] & !BLEND_CLOBBER_MASK;
+                            out_mask |= live_in[bi + 1] & !LOST_WITH_BLEND;
                         }
                     }
                     _ => {
@@ -5182,7 +5193,7 @@ pub fn encode(
         // A register that one path writes can hold the varying in another one,
         // so that only writes in front of all branches count.
         let mut straight = true;
-        'scan: for b in &blocks[1..] {
+        for b in &blocks[1..] {
             straight &= b.labels.is_empty();
             for inst in &b.alu {
                 for &s in inst.srcs() {
@@ -5208,14 +5219,11 @@ pub fn encode(
                         used |= bit;
                     }
                 }
-                let wmask = tail.async_write_mask() | tail.reg_write().map_or(0, |r| 1u64 << r);
+                let wmask = lost_with(tail);
                 for k in 0..4u8 {
                     if straight && (wmask & (1u64 << (var_base + k))) != 0 {
                         written |= 1u8 << k;
                     }
-                }
-                if straight && matches!(tail, MsgKind::Blend(_) | MsgKind::BlendF16(_)) {
-                    break 'scan;
                 }
                 straight &= !matches!(tail, MsgKind::BranchZ { .. } | MsgKind::Jump { .. });
             }
@@ -5263,8 +5271,7 @@ pub fn encode(
                                 break 'check;
                             }
                         }
-                        let wmask =
-                            tail.async_write_mask() | tail.reg_write().map_or(0, |r| 1u64 << r);
+                        let wmask = lost_with(tail);
                         for k in 0..comps {
                             if (wmask & (1u64 << k)) != 0 {
                                 clobbered |= 1u8 << k;
@@ -5272,9 +5279,6 @@ pub fn encode(
                             if (wmask & (1u64 << (var_base + k))) != 0 {
                                 active &= !(1u8 << k);
                             }
-                        }
-                        if matches!(tail, MsgKind::Blend(_) | MsgKind::BlendF16(_)) {
-                            active = 0;
                         }
                     }
                 }
@@ -5298,15 +5302,11 @@ pub fn encode(
                             }
                         }
                         if let Some(tail) = b.tail {
-                            let wmask =
-                                tail.async_write_mask() | tail.reg_write().map_or(0, |r| 1u64 << r);
+                            let wmask = lost_with(tail);
                             for k in 0..comps {
                                 if (wmask & (1u64 << (var_base + k))) != 0 {
                                     active &= !(1u8 << k);
                                 }
-                            }
-                            if matches!(tail, MsgKind::Blend(_) | MsgKind::BlendF16(_)) {
-                                active = 0;
                             }
                         }
                     }
@@ -6275,6 +6275,43 @@ mod tests {
         let mut ops = vec![load, sample([0, 1]), sample([2, 3])];
         ops.extend(end);
         assert_eq!(components(&ops), Some(2));
+    }
+
+    #[test]
+    fn values_can_stay_in_registers_that_no_blend_shader_uses() {
+        use GraphicsOp::*;
+        let color = |from: u8| {
+            (0..4).map(move |dst| Move {
+                dst,
+                src: from + dst,
+            })
+        };
+        let code = |keep: u8, saved: bool| {
+            let mut ops = vec![InterpolateInto {
+                slot: 0,
+                dst_base: 0,
+                lanes: 4,
+                flat: false,
+            }];
+            if saved {
+                ops.extend((0..4).map(|lane| Move {
+                    dst: keep + lane,
+                    src: lane,
+                }));
+            }
+            ops.extend((0..4).map(|dst| Literal { dst, bits: 0 }));
+            ops.extend([AlphaTest, BlendTarget(0)]);
+            ops.extend(color(keep));
+            ops.push(BlendTarget(1));
+            let mut code = Vec::new();
+            let encoded = encode(&ops, true, &mut code).unwrap().unwrap();
+            (encoded.ld_var_preload, code)
+        };
+        for keep in [4, 52, 56] {
+            let (varying, saved) = code(keep, true);
+            assert_eq!(varying, Some(4), "r{keep}");
+            assert_ne!(saved, code(keep, false).1, "r{keep}");
+        }
     }
 
     #[test]

@@ -5899,6 +5899,9 @@ fn build_general_stage(
                                 }
                             }
                         }
+                        if idx + 1 < targets.len() {
+                            emitter.vacate_mask(sched::LOST_WITH_BLEND, 0x0f, 1)?;
+                        }
                         emitter.emit(Op::BlendTarget(*slot))?;
                     }
                 }

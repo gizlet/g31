@@ -177,6 +177,7 @@ fn pair(src: [f32; 4], dst: [u8; 4]) -> Inputs {
         link: 0,
         conversion: 237 << 12 | 1 << 24,
         tile: None,
+        alone: true,
     }
 }
 
