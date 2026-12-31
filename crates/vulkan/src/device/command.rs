@@ -299,7 +299,6 @@ pub(super) unsafe fn begin_render(cmd: vk::CommandBuffer, scope: Result<renderin
                 return Err(INVALID);
             }
             let mut scope = scope?;
-            scope.begin(stream)?;
             scope.begin_load(stream, cmd.get()?.device.get()?)?;
             state.scope = Some(scope);
             Ok(())
@@ -333,7 +332,6 @@ pub(super) unsafe fn next_subpass(cmd: vk::CommandBuffer, contents: vk::SubpassC
             let mut next = scope.remaining.pop_front().ok_or(INVALID)?;
             next.remaining = std::mem::take(&mut scope.remaining);
             finish_subpass(stream, &state.graphics, scope)?;
-            next.begin(stream)?;
             next.begin_load(stream, cmd.get()?.device.get()?)?;
             state.scope = Some(next);
             Ok(())
@@ -717,15 +715,7 @@ pub(super) unsafe extern "system" fn barrier(
                 barriers,
             )?;
             for m in barriers {
-                image_ops::transition(
-                    stream,
-                    device,
-                    m.image,
-                    m.subresource_range,
-                    m.old_layout,
-                    m.new_layout,
-                    sync2,
-                )?;
+                image_ops::transition(device, m.image, m.subresource_range)?;
             }
             Ok(())
         })

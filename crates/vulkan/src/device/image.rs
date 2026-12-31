@@ -9,19 +9,15 @@ use super::{
     memory::{Allocation, Backing},
     *,
 };
-use std::{
-    ops::Range,
-    sync::{
-        OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+use std::sync::{
+    OnceLock, Weak,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 static NEXT_IMAGE_UID: AtomicU64 = AtomicU64::new(1);
 use vk::{Format as F, ImageLayout as Layout, ImageUsageFlags as Usage};
 
 const ALIGNMENT: u64 = 64;
 pub(crate) const MAX_DIMENSION: u32 = 16384;
-const MAX_LEVELS: u32 = MAX_DIMENSION.ilog2() + 1;
 const MAX_LAYERS: u32 = 15;
 const FORMATS: [F; 4] = [
     F::R8G8B8A8_UNORM,
@@ -70,47 +66,17 @@ impl Level {
     }
 }
 
-/// Some levels of some layers. Each level of each layer has a layout.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Parts([u64; 4]);
-
-const _: () = assert!(MAX_LEVELS * MAX_LAYERS <= 256);
-impl Parts {
-    pub(crate) fn insert(&mut self, part: u32) {
-        self.0[part as usize / 64] |= 1 << (part % 64);
-    }
-    pub(crate) fn remove(&mut self, other: Self) {
-        self.0 = std::array::from_fn(|i| self.0[i] & !other.0[i]);
-    }
-    pub(crate) fn add(&mut self, other: Self) {
-        self.0 = std::array::from_fn(|i| self.0[i] | other.0[i]);
-    }
-    pub(crate) fn meets(self, other: Self) -> bool {
-        self.0.iter().zip(other.0).any(|(a, b)| a & b != 0)
-    }
-    pub(crate) fn len(self) -> usize {
-        self.0.iter().map(|word| word.count_ones() as usize).sum()
-    }
-    pub(crate) fn iter(self) -> impl Iterator<Item = u32> {
-        (0..256).filter(move |&i| self.0[i as usize / 64] >> (i % 64) & 1 != 0)
-    }
-}
-
 pub(crate) struct Binding {
     // A queued invocation can retain storage after image destruction.
     // Existing work stays pinned, but its Arc is not a new live VkImage.
     live: AtomicBool,
     pub(crate) samples: vk::SampleCountFlags,
-    pub(crate) acquired: Option<std::sync::atomic::AtomicBool>,
     pub(crate) usage: Usage,
     pub(crate) backing: Arc<Backing>,
-    /// The levels of the first layer, then those of the next one.
-    layouts: Vec<Mutex<Layout>>,
-    pub(crate) projected: queue::Projections,
     base_bytes: u64,
     tail: Vec<Level>,
-    /// The image that this is a part of, and which one.
-    whole: Option<(Weak<Binding>, u32)>,
+    /// The image that this is a part of.
+    whole: Option<Weak<Binding>>,
     singles: Mutex<Vec<(u32, Arc<Binding>)>>,
     pub(crate) size: [u32; 2],
     pub(crate) stride: u64,
@@ -149,15 +115,7 @@ impl Binding {
     }
 
     fn whole(&self) -> Option<Arc<Self>> {
-        self.whole.as_ref().and_then(|(whole, _)| whole.upgrade())
-    }
-
-    /// The image that keeps the layout of this part, and its number there.
-    pub(crate) fn place(self: &Arc<Self>, part: u32) -> (Arc<Self>, u32) {
-        match (self.whole(), &self.whole) {
-            (Some(whole), Some((_, at))) => (whole, *at),
-            _ => (self.clone(), part),
-        }
+        self.whole.as_ref().and_then(Weak::upgrade)
     }
 
     /// How often the image has been written, at least.
@@ -202,14 +160,11 @@ impl Binding {
         let single = Arc::new(Self {
             live: AtomicBool::new(true),
             samples: self.samples,
-            acquired: None,
             usage: self.usage,
             backing: self.backing.at(offset),
-            layouts: Vec::new(),
-            projected: queue::Projections::default(),
             base_bytes: place.bytes,
             tail: Vec::new(),
-            whole: Some((Arc::downgrade(self), part)),
+            whole: Some(Arc::downgrade(self)),
             singles: Mutex::default(),
             size: place.size,
             stride: place.stride,
@@ -255,19 +210,6 @@ impl Binding {
     pub(crate) fn part(&self, level: u32, layer: u32) -> u32 {
         layer * self.levels() + level
     }
-    /// The parts of these levels and layers, all of which exist.
-    pub(crate) fn parts_of(&self, levels: Range<u32>, layers: Range<u32>) -> Parts {
-        let mut parts = Parts::default();
-        for layer in layers {
-            for level in levels.clone() {
-                parts.insert(self.part(level, layer));
-            }
-        }
-        parts
-    }
-    pub(crate) fn layout_at(&self, part: u32) -> Option<&Mutex<Layout>> {
-        self.layouts.get(part as usize)
-    }
     pub(crate) fn level(&self, mip: u32) -> Result<Level> {
         match mip {
             0 => Ok(Level {
@@ -292,7 +234,6 @@ pub(super) struct Image {
     format: F,
     view_format: Option<F>,
     usage: Usage,
-    initial: Layout,
     size: [u32; 2],
     stride: u64,
     bytes: u64,
@@ -324,7 +265,7 @@ impl Image {
         frame: crate::wsi::Frame,
         stride: u32,
         allocation: Arc<Allocation>,
-    ) -> Result<(Self, Arc<Binding>)> {
+    ) -> Result<Self> {
         let image = Self {
             samples: vk::SampleCountFlags::TYPE_1,
             tiling: vk::ImageTiling::LINEAR,
@@ -332,7 +273,6 @@ impl Image {
             format: frame.format,
             view_format: None,
             usage,
-            initial: Layout::UNDEFINED,
             size: frame.size,
             stride: u64::from(stride),
             mip_levels: 1,
@@ -348,7 +288,6 @@ impl Image {
         let binding = Arc::new(Binding {
             live: AtomicBool::new(true),
             samples: image.samples,
-            acquired: Some(std::sync::atomic::AtomicBool::new(false)),
             usage,
             format: frame.format,
             view_format: image.view_format,
@@ -365,15 +304,13 @@ impl Image {
             size: frame.size,
             stride: image.stride,
             backing: Backing::bind(device, &allocation, 0, image.requirements())?,
-            layouts: vec![Mutex::new(Layout::UNDEFINED)],
-            projected: queue::Projections::default(),
             base_bytes: image.bytes,
             tail: Vec::new(),
             whole: None,
             singles: Mutex::default(),
         });
-        image.bound.set(binding.clone()).map_err(|_| INVALID)?;
-        Ok((image, binding))
+        image.bound.set(binding).map_err(|_| INVALID)?;
+        Ok(image)
     }
     pub(super) fn binding(&self, device: vk::Device, usage: Usage) -> Result<&Arc<Binding>> {
         let binding = self.bound.get().ok_or(INVALID)?;
@@ -422,10 +359,6 @@ impl Image {
             level = level.next(block);
             tail.push(level);
         }
-        let parts = (self.mip_levels * self.array_layers) as usize;
-        let mut layouts = Vec::new();
-        layouts.try_reserve_exact(parts).map_err(|_| OOM)?;
-        layouts.resize_with(parts, || Mutex::new(self.initial));
         let backing = Backing::bind(device, memory, offset, self.requirements())?;
         // Only enable BO-wide AFBC when this image exclusively owns the BO
         // (dedicated or single-image allocation), never on a shared VMA pool.
@@ -447,11 +380,8 @@ impl Image {
         Ok(Arc::new(Binding {
             live: AtomicBool::new(true),
             samples: self.samples,
-            acquired: None,
             usage: self.usage,
             backing,
-            layouts,
-            projected: queue::Projections::default(),
             base_bytes: base.bytes,
             tail,
             whole: None,
@@ -673,7 +603,6 @@ impl Image {
             format: info.format,
             view_format,
             usage: info.usage,
-            initial: info.initial_layout,
             size: [width, height],
             stride: base.stride,
             mip_levels: info.mip_levels,
@@ -984,7 +913,6 @@ mod tests {
                     (64, [17, 3], 128)
                 );
                 assert!(binding.format == format);
-                assert!(*binding.layout_at(0).unwrap().lock().unwrap() == Layout::PREINITIALIZED);
                 let relative = api.get_image_subresource_layout(image, color);
                 assert_eq!(relative.offset, 0);
                 let weak = Arc::downgrade(binding);
@@ -1097,11 +1025,8 @@ mod tests {
                 .unwrap()
                 .binding(api.handle(), Usage::TRANSFER_DST)
                 .unwrap();
-            assert!(*input.layout_at(0).unwrap().lock().unwrap() == Layout::UNDEFINED);
             assert!(Arc::ptr_eq(&input.backing.memory, &output.backing.memory));
             assert_eq!(output.backing.offset, 384);
-            *input.layout_at(0).unwrap().lock().unwrap() = Layout::GENERAL;
-            assert!(*output.layout_at(0).unwrap().lock().unwrap() == Layout::UNDEFINED);
             let retained = Arc::downgrade(&input.backing.memory);
             api.free_memory(mem, None);
             assert!(src.binding(api.handle(), Usage::TRANSFER_SRC).is_err());

@@ -163,15 +163,11 @@ impl Dependency {
                     ),
                 });
             }
-            let mut seen = images::Overlaps::default();
-            let mut remaining_mips = queue::MAX_OPS - 1;
             for b in items(
                 info.p_image_memory_barriers,
                 info.image_memory_barrier_count,
             )? {
-                let image = images::ImageScope::copy(device, b, true)?;
-                remaining_mips = remaining_mips.checked_sub(image.levels()).ok_or(OOM)?;
-                seen.unique(&image).map_err(error)?;
+                let image = images::ImageScope::copy(device, b)?;
                 scopes.push(Scope {
                     src: b.src_stage_mask,
                     read: b.src_access_mask,

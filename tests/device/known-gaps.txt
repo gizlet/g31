@@ -3,9 +3,7 @@
 
 # vkcheck
 owndepth-d16
-owndepth-d24s8
 owndepth-d16-shared
-owndepth-d24s8-shared
 samples4-part
 limit-maxImageDimension1D
 limit-maxImageDimensionCube

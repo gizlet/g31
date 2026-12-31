@@ -2536,8 +2536,9 @@ static void repeated(int arg) {
 }
 
 // A texture written by a copy, then sampled.
+enum { WRONG_LAYOUT = 1 << 8 }; // no barrier brings the image into the layout of its descriptor
 static void sampled(int arg) {
-    const struct format *f = &formats[arg];
+    const struct format *f = &formats[arg & ~WRONG_LAYOUT];
     if (!(can(f) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) skip("%s is not sampled", f->name);
     if (f->f == VK_FORMAT_R16G16_SFLOAT || f->f == VK_FORMAT_R16G16B16A16_SFLOAT || f->srgb) skip("not made");
     struct image *t = target(&formats[RGBA8]), *tex = image(f, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1);
@@ -2561,7 +2562,7 @@ static void sampled(int arg) {
     move(tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy c = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {W, H, 1}};
     vkCmdCopyBufferToImage(cmd, from.b, tex->i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
-    move(tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    move(tex, arg & WRONG_LAYOUT ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     enter(&pass);
     use(pipeline);
     bind(0, &vb, 0);
@@ -3545,6 +3546,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < E_SHAPES * E_KINDS * E_WAYS; i++)
         add(repeated, i, "repeat-%s%s%s", repeat_shapes[i % E_SHAPES], repeat_kinds[i / E_SHAPES % E_KINDS], repeat_ways[i / E_SHAPES / E_KINDS]);
     for (int i = 0; i < FORMATS; i++) add(sampled, i, "sample-%s", formats[i].name);
+    add(sampled, RGBA8 | WRONG_LAYOUT, "sample-wrong-layout");
     for (int i = 0; i < U_WAYS; i++) add(looked_up, i, "lookup-%s", lookup_ways[i].name);
     for (int i = 0; i < 6; i++) add(flat, i, "flat-%s%s", (const char *[]){"list", "strip", "fan"}[i % 3], i < 3 ? "" : "-indexed");
     add(odd_inputs, 0, "inputs-ints");

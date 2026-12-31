@@ -260,12 +260,11 @@ fn descriptor_admission_uses_the_view_range_and_snapshots_sampler_and_image_life
     let image = c.image(U::SAMPLED);
     let view = c.view(image, 1, 3);
     let sampler = c.sampler(Filter::LINEAR);
-    let mut input = info(view, sampler).image_layout(L::READ_ONLY_OPTIMAL);
+    let mut input = info(view, sampler);
     let recorded = unsafe { Descriptor::read(c.api.handle(), &input, None) }.unwrap();
     input = vk::DescriptorImageInfo::default();
     let _ = std::hint::black_box(input);
     let accepted = recorded.resolve().unwrap();
-    assert!(accepted.layout == L::READ_ONLY_OPTIMAL);
     assert_eq!(accepted.range().unwrap(), 1088..1600);
     let sentinel = g31_abi::GraphicsMip {
         offset: u64::MAX,
@@ -508,10 +507,6 @@ fn invalid_layouts_sampler_parameters_and_cross_device_handles_never_resolve() {
         assert!(bound.sampled(&pipeline, 0).is_err());
     };
     for bad in [
-        good.image_layout(L::UNDEFINED),
-        good.image_layout(L::TRANSFER_DST_OPTIMAL),
-        good.image_layout(L::COLOR_ATTACHMENT_OPTIMAL),
-        good.image_layout(L::READ_ONLY_OPTIMAL),
         good.image_view(vk::ImageView::null()),
         good.image_view(outside),
         good.sampler(vk::Sampler::null()),
@@ -519,15 +514,12 @@ fn invalid_layouts_sampler_parameters_and_cross_device_handles_never_resolve() {
     ] {
         check(bad);
     }
-    c.write(set, good.image_layout(L::GENERAL));
-    assert!(
-        capture(set, &pipeline)
-            .unwrap()
-            .sampled(&pipeline, 0)
-            .unwrap()
-            .layout
-            == L::GENERAL
-    );
+    // The layout says nothing about the memory.
+    for layout in [L::GENERAL, L::READ_ONLY_OPTIMAL, L::UNDEFINED] {
+        c.write(set, good.image_layout(layout));
+        let bound = capture(set, &pipeline).unwrap();
+        assert!(bound.sampled(&pipeline, 0).is_ok());
+    }
     let base = sampler_info();
     unsafe {
         for bad in [

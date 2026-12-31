@@ -68,10 +68,8 @@ fn unsupported_or_inconsistent_depth_passes_are_rejected_before_recording() {
     let d = &app.api;
     for bad in [
         a.format(F::D16_UNORM).samples(Samples::TYPE_4),
-        a.format(F::D16_UNORM).load_op(Load::LOAD),
         a.format(RGBA),
         a.samples(Samples::TYPE_4),
-        a.load_op(Load::LOAD),
         a.initial_layout(ACTIVE).stencil_load_op(Load::LOAD),
     ] {
         assert!(create(d, bad, &dependencies()).is_err());
@@ -262,19 +260,14 @@ fn record_depth_only(format: F, aspects: Aspect, pitch: u32, tag: u8) {
             .aspect_mask(Aspect::DEPTH)
             .level_count(1)
             .layer_count(1);
-        let transition = |r, old, new, sync2| {
-            image_ops::validate_transition(d.handle(), depth, r, old, new, sync2)
-        };
-        assert!(transition(range, ACTIVE, READ, false).is_ok());
-        assert!(transition(range, READ, L::ATTACHMENT_OPTIMAL, true).is_ok());
-        assert!(transition(range, READ, L::ATTACHMENT_OPTIMAL, false).is_err());
-        assert!(transition(range, L::ATTACHMENT_OPTIMAL, L::READ_ONLY_OPTIMAL, true).is_ok());
-        assert!(transition(range, READ, L::COLOR_ATTACHMENT_OPTIMAL, true).is_err());
+        let transition = |r| image_ops::transition(d.handle(), depth, r);
+        assert!(transition(range).is_ok());
+        assert!(transition(range.aspect_mask(Aspect::COLOR)).is_err());
         if format == F::D16_UNORM {
             assert_eq!(binding.level(0).unwrap().bytes, 3 * 64);
             assert_eq!(required.size, 3 * 64);
             assert!(!binding.afbc);
-            assert!(transition(range.aspect_mask(Aspect::STENCIL), READ, ACTIVE, false).is_err());
+            assert!(transition(range.aspect_mask(Aspect::STENCIL)).is_err());
             assert!(make_view(depth, Aspect::STENCIL).is_err());
             assert!(make_view(depth, Aspect::DEPTH | Aspect::STENCIL).is_err());
             assert!(make_view(depth, Aspect::COLOR).is_err());
@@ -297,10 +290,7 @@ fn record_depth_only(format: F, aspects: Aspect, pitch: u32, tag: u8) {
             .clear_values(&clear);
         let scope = pass::scope(d.handle(), &begin, vk::SubpassContents::INLINE).unwrap();
         assert!(Arc::ptr_eq(&scope.target, &binding));
-        assert!(
-            scope.initial.is_none() && scope.active == ACTIVE && scope.final_layout == Some(READ)
-        );
-        assert!(scope.clear.is_none() && scope.extra_layouts.is_empty());
+        assert!(scope.clear.is_none());
         let vk_scope = scope.vk.as_ref().unwrap();
         assert!(vk_scope.required);
         assert_eq!(vk_scope.inside.slot.waits(0), (true, true));
@@ -554,7 +544,6 @@ fn d16_color_subpasses_clear_once_then_load_without_stencil() {
         let mut first = pass::scope(d.handle(), &begin, vk::SubpassContents::INLINE).unwrap();
         let second = first.remaining.pop_front().unwrap();
         for (scope, op) in [(first, abi::LOAD_OP_CLEAR), (second, abi::LOAD_OP_LOAD)] {
-            assert_eq!(scope.extra_layouts.len(), 1);
             let recorded = scope.vk.unwrap().finish();
             let resolved = recorded.resolve(None).unwrap();
             resolved

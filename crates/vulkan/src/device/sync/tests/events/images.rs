@@ -1,7 +1,6 @@
 //! No render node. Exercise the public commands, queue and ordered event
 //! reservations with the same weak image generations as real submissions.
 use super::*;
-mod retirement;
 use vk::{ImageLayout as L, ImageMemoryBarrier2 as Barrier, ImageUsageFlags as U};
 
 const READ: L = L::TRANSFER_SRC_OPTIMAL;
@@ -77,21 +76,6 @@ impl Image {
                     .layer_count(1),
             )
     }
-    fn check(&self, committed: L, tail: L) {
-        for n in 0..3 {
-            let actual = *self.pin.layout_at(n).unwrap().lock().unwrap();
-            let projected = self.pin.projected.read(&self.pin, n).unwrap().0;
-            let expected = if n == 0 {
-                (L::UNDEFINED, L::UNDEFINED)
-            } else {
-                (committed, tail)
-            };
-            assert_eq!(
-                (actual.as_raw(), projected.as_raw()),
-                (expected.0.as_raw(), expected.1.as_raw())
-            );
-        }
-    }
     fn idle(&self, s: &Session) {
         unsafe {
             self.d.queue_wait_idle(s.q).unwrap();
@@ -118,26 +102,17 @@ fn split(s: &Session, e: &Event, b: Barrier<'_>, set: bool) -> vk::CommandBuffer
         }
     })
 }
-fn layout(s: &Session, b: Barrier<'_>) -> vk::CommandBuffer {
-    s.record(
-        &vk::DependencyInfo::default().image_memory_barriers(&[b]),
-        OK,
-    )
-}
-
 #[test]
-fn setter_preserves_layout_and_wait_compares_identity_and_exact_public_fields() {
+fn a_wait_compares_identity_and_exact_public_fields() {
     let s = Session::configured(true, true);
     let a = Image::new(&s);
     let other = Image::new(&s);
     let event = Event::new(s.d, false);
-    let init = layout(&s, a.barrier(L::UNDEFINED, WRITE));
     let b = a.barrier(WRITE, READ);
     let set = split(&s, &event, b, true);
-    assert_eq!(run(&s, &[init, set]), OK);
+    assert_eq!(run(&s, &[set]), OK);
     a.idle(&s);
     assert_eq!(event.get(), R::EVENT_SET);
-    a.check(WRITE, WRITE);
     for wrong in [
         b.image(other.image),
         b.old_layout(L::UNDEFINED),
@@ -151,16 +126,13 @@ fn setter_preserves_layout_and_wait_compares_identity_and_exact_public_fields() 
         b.subresource_range(b.subresource_range.layer_count(vk::REMAINING_ARRAY_LAYERS)),
     ] {
         assert_eq!(run(&s, &[split(&s, &event, wrong, false)]), INVALID);
-        a.check(WRITE, WRITE);
     }
+    // The layout of the image itself says nothing.
     let wait = split(&s, &event, b, false);
-    let conflict = layout(&s, a.barrier(WRITE, L::GENERAL));
-    assert_eq!(run(&s, &[wait, conflict]), INVALID);
-    a.check(WRITE, WRITE);
-    assert_eq!(run(&s, &[wait]), OK);
-    a.idle(&s);
-    a.check(READ, READ);
-    assert_eq!(run(&s, &[wait]), INVALID);
+    for _ in 0..2 {
+        assert_eq!(run(&s, &[wait]), OK);
+        a.idle(&s);
+    }
     assert_eq!(event.reset(), OK);
 }
 
@@ -174,10 +146,6 @@ fn host_wait_needs_a_prior_host_signal_and_no_device_source() {
         .src_stage_mask(S::HOST)
         .src_access_mask(A::HOST_WRITE);
     let wait = split(&s, &event, host, false);
-    assert_eq!(
-        run(&s, &[layout(&s, a.barrier(L::UNDEFINED, L::GENERAL))]),
-        OK
-    );
     assert_eq!(run(&s, &[wait]), INVALID);
     assert_eq!(event.set(), OK);
     for wrong in [
@@ -189,7 +157,6 @@ fn host_wait_needs_a_prior_host_signal_and_no_device_source() {
     }
     assert_eq!(run(&s, &[wait]), OK);
     a.idle(&s);
-    a.check(READ, READ);
     for wrong in [
         host,
         a.barrier(READ, WRITE)
@@ -203,45 +170,6 @@ fn host_wait_needs_a_prior_host_signal_and_no_device_source() {
                 &vk::DependencyInfo::default().image_memory_barriers(&[wrong]),
             );
         });
-    }
-}
-
-#[test]
-fn ordered_layout_projections_survive_only_successful_wait_retirement() {
-    for cancel in [false, true] {
-        let mut s = Session::configured(true, true);
-        let gate = s.sem(Some(0));
-        let fence = s.fence(false);
-        let a = Image::new(&s);
-        let event = Event::new(s.d, false);
-        let b = a.barrier(L::UNDEFINED, READ);
-        let commands = [split(&s, &event, b, true), split(&s, &event, b, false)]
-            .map(|cmd| vk::CommandBufferSubmitInfo::default().command_buffer(cmd));
-        let waits = [point(gate, 1, S::ALL_COMMANDS)];
-        let submit = vk::SubmitInfo2::default()
-            .command_buffer_infos(&commands)
-            .wait_semaphore_infos(&waits);
-        assert_eq!(s.send(&[submit], fence), OK);
-        a.check(L::UNDEFINED, READ);
-        assert_eq!(event.get(), R::EVENT_RESET);
-        assert_eq!(
-            run(&s, &[layout(&s, a.barrier(WRITE, L::GENERAL))]),
-            INVALID
-        );
-        assert_eq!(run(&s, &[layout(&s, a.barrier(READ, L::GENERAL))]), OK);
-        a.check(L::UNDEFINED, L::GENERAL);
-        unsafe {
-            if cancel {
-                s.d.get().unwrap().queue.backend.sync().lose();
-                a.check(L::UNDEFINED, L::UNDEFINED);
-            } else {
-                a.d.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(gate).value(1))
-                    .unwrap();
-                a.idle(&s);
-                a.check(L::GENERAL, L::GENERAL);
-                assert_eq!(event.get(), R::EVENT_SET);
-            }
-        }
     }
 }
 
@@ -292,17 +220,15 @@ fn shared_secondary_snapshots_each_dependency_and_replay_uses_fresh_reservations
             assert_eq!(run(&s, &primaries), OK);
             a.idle(&s);
             assert_eq!(e.get(), R::EVENT_RESET);
-            a.check(READ, READ);
         }
         d.reset_command_buffer(child[1], vk::CommandBufferResetFlags::empty())
             .unwrap();
         assert_eq!(run(&s, &primaries), INVALID);
-        a.check(READ, READ);
     }
 }
 
 #[test]
-fn one_wait_cannot_chain_conflicting_transitions_or_accept_a_partial_event_list() {
+fn one_wait_needs_the_signals_of_all_its_events() {
     let s = Session::configured(true, true);
     let a = Image::new(&s);
     let x = Event::new(s.d, false);
@@ -323,21 +249,14 @@ fn one_wait_cannot_chain_conflicting_transitions_or_accept_a_partial_event_list(
             a.d.cmd_wait_events2(cmd, &[x.1, y.1], &deps);
         })
     };
-    let init = layout(&s, a.barrier(L::UNDEFINED, WRITE));
     let both = wait(b);
-    assert_eq!(run(&s, &[init, set_x, both]), INVALID);
-    assert_eq!(run(&s, &[init, set_x, different, wait(other)]), INVALID);
-    assert_eq!(run(&s, &[init, set_x, different, both]), INVALID);
-    a.check(L::UNDEFINED, L::UNDEFINED);
+    assert_eq!(run(&s, &[set_x, both]), INVALID);
+    assert_eq!(run(&s, &[set_x, set_y, wait(other)]), INVALID);
+    assert_eq!(run(&s, &[set_x, different, both]), INVALID);
     assert_eq!(x.get(), R::EVENT_RESET);
     assert_eq!(y.get(), R::EVENT_RESET);
-    let duplicate = vk::DependencyInfo::default();
-    s.record_with(INVALID, |cmd| unsafe {
-        a.d.cmd_set_event2(cmd, x.1, &duplicate.image_memory_barriers(&[b, other]));
-    });
-    assert_eq!(run(&s, &[init, set_x, set_y, both]), OK);
+    assert_eq!(run(&s, &[set_x, set_y, both]), OK);
     a.idle(&s);
-    a.check(READ, READ);
 }
 
 #[test]
@@ -359,9 +278,8 @@ fn stale_image_or_allocation_refuses_an_old_command_even_with_storage_pinned() {
             }
         }
         assert!(!a.pin.live());
-        let replacement = Image::new(&s);
+        let _replacement = Image::new(&s);
         assert_eq!(run(&s, &commands), INVALID);
-        replacement.check(L::UNDEFINED, L::UNDEFINED);
         assert_eq!(e.get(), R::EVENT_RESET);
     }
 }
@@ -411,26 +329,16 @@ fn wait_and_render_consumer_reject_replaced_view_before_publishing_any_event() {
         let replacement = d.create_image_view(&view, None).unwrap();
         assert_eq!(run(&s, &commands), INVALID);
         assert_eq!(e.get(), R::EVENT_RESET);
-        a.check(L::UNDEFINED, L::UNDEFINED);
         d.destroy_image_view(replacement, None);
     }
 }
 
 #[test]
-fn equal_layout_is_memory_only_and_invalid_shapes_fail_at_record_time() {
+fn invalid_shapes_fail_at_record_time() {
     let s = Session::configured(true, true);
     let a = Image::new(&s);
     let e = Event::new(s.d, false);
-    let same = a.barrier(L::UNDEFINED, L::UNDEFINED);
     let b = a.barrier(L::UNDEFINED, WRITE);
-    let commands = [
-        layout(&s, b),
-        split(&s, &e, same, true),
-        split(&s, &e, same, false),
-    ];
-    assert_eq!(run(&s, &commands), OK);
-    a.idle(&s);
-    a.check(WRITE, WRITE);
     for invalid in [
         b.subresource_range(b.subresource_range.base_mip_level(3)),
         b.subresource_range(b.subresource_range.level_count(u32::MAX - 1)),
@@ -468,7 +376,6 @@ fn full_queue_discards_image_and_signal_reservations_then_replay_can_succeed() {
     let wait = vk::SubmitInfo2::default().wait_semaphore_infos(&blocked);
     assert_eq!(s.send(&[wait; 8], vk::Fence::null()), OK);
     assert_eq!(run(&s, &commands), OOM);
-    a.check(L::UNDEFINED, L::UNDEFINED);
     assert_eq!(e.get(), R::EVENT_RESET);
     assert_eq!(e.reset(), OK);
     unsafe {
@@ -478,21 +385,4 @@ fn full_queue_discards_image_and_signal_reservations_then_replay_can_succeed() {
     a.idle(&s);
     assert_eq!(run(&s, &commands), OK);
     a.idle(&s);
-    a.check(READ, READ);
-}
-
-#[test]
-fn per_level_reservations_count_towards_the_expanded_command_budget() {
-    let s = Session::configured(true, true);
-    let a = Image::new(&s);
-    let e = Event::new(s.d, false);
-    let images = vec![a.barrier(L::UNDEFINED, READ); queue::MAX_OPS / 2];
-    s.record_with(OOM, |cmd| unsafe {
-        a.d.cmd_set_event2(
-            cmd,
-            e.1,
-            &vk::DependencyInfo::default().image_memory_barriers(&images),
-        );
-    });
-    a.check(L::UNDEFINED, L::UNDEFINED);
 }

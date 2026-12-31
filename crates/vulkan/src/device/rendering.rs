@@ -4,8 +4,8 @@
 use super::*;
 use std::sync::Weak;
 use vk::{
-    AttachmentLoadOp as Load, AttachmentStoreOp as Store, Format as F, ImageLayout as L,
-    ImageUsageFlags as U, SampleCountFlags as Samples,
+    AttachmentLoadOp as Load, AttachmentStoreOp as Store, Format as F, ImageUsageFlags as U,
+    SampleCountFlags as Samples,
 };
 
 // Independent limits apply to color outputs, input slots and depth/stencil.
@@ -48,14 +48,6 @@ fn depth_format_vk(logical: &Logical, format: F) -> Result {
         F::D16_UNORM if logical.d16_support() => Ok(()),
         F::D24_UNORM_S8_UINT => Ok(()),
         _ => Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED),
-    }
-}
-
-fn attachment_layout(layout: L, sync2: bool) -> Result {
-    match layout {
-        L::GENERAL | L::COLOR_ATTACHMENT_OPTIMAL => Ok(()),
-        L::ATTACHMENT_OPTIMAL if sync2 => Ok(()),
-        _ => Err(UNSUPPORTED),
     }
 }
 
@@ -463,24 +455,13 @@ impl Target {
     }
 }
 
-pub(super) struct ExtraLayout {
-    pub(super) image: Arc<image::Binding>,
-    pub(super) initial: Option<L>,
-    pub(super) active: L,
-    pub(super) final_layout: Option<L>,
-}
-
 pub(super) struct Scope {
     pub area: [u32; 4],
     pub target: Arc<image::Binding>,
     pub clear: Option<u32>,
     pub dynamic: bool,
-    pub final_layout: Option<L>,
-    initial: Option<L>,
-    active: L,
     references: Target,
-    resolve: Option<Resolve>,
-    pub(super) extra_layouts: Vec<ExtraLayout>,
+    resolve: Option<Target>,
     pub(super) vk: Option<graphics::vk_fast::ScopeData>,
     // Fully captured at begin, so vkCmdNextSubpass borrows no caller arrays.
     pub(super) remaining: std::collections::VecDeque<Scope>,
@@ -506,14 +487,6 @@ impl<'a> Place<'a> {
             Self::Any(inside) => Ok((inside, EVERYWHERE)),
         }
     }
-}
-
-struct Resolve {
-    image: Arc<image::Binding>,
-    references: Target,
-    initial: Option<L>,
-    active: L,
-    final_layout: Option<L>,
 }
 
 impl Scope {
@@ -562,48 +535,18 @@ impl Scope {
     pub fn capture(&self) -> Target {
         self.references.clone()
     }
-    pub fn begin(&self, stream: &queue::Buffer) -> Result {
-        stream
-            .image_layout(
-                &self.target,
-                self.initial,
-                (!self.dynamic).then_some(self.active),
-            )
-            .map_err(error)?;
-        if let Some(r) = &self.resolve {
-            stream
-                .image_layout(&r.image, r.initial, (!self.dynamic).then_some(r.active))
-                .map_err(error)?;
-        }
-        for ex in &self.extra_layouts {
-            stream
-                .image_layout(&ex.image, ex.initial, (!self.dynamic).then_some(ex.active))
-                .map_err(error)?;
-        }
-        Ok(())
-    }
     pub fn end(&self, stream: &queue::Buffer) -> Result {
-        if let Some(r) = &self.resolve {
-            // command::end_render already emitted finish(), including the
-            // deferred load-op clear of an otherwise empty render pass.
-            stream
-                .graphics(graphics::Recorded::resolve_color(
-                    self.capture(),
-                    r.references.clone(),
-                    self.partial().then_some(self.area),
-                ))
-                .map_err(error)?;
-            stream
-                .image_layout(&r.image, Some(r.active), r.final_layout)
-                .map_err(error)?;
-        }
-        for ex in &self.extra_layouts {
-            stream
-                .image_layout(&ex.image, Some(ex.active), ex.final_layout)
-                .map_err(error)?;
-        }
+        let Some(resolve) = &self.resolve else {
+            return Ok(());
+        };
+        // command::end_render already emitted finish(), including the
+        // deferred load-op clear of an otherwise empty render pass.
         stream
-            .image_layout(&self.target, Some(self.active), self.final_layout)
+            .graphics(graphics::Recorded::resolve_color(
+                self.capture(),
+                resolve.clone(),
+                self.partial().then_some(self.area),
+            ))
             .map_err(error)
     }
 }
@@ -649,7 +592,6 @@ unsafe fn dynamic_scope(
     if !a.p_next.is_null() {
         return Err(UNSUPPORTED);
     }
-    attachment_layout(a.image_layout, device.synchronization2)?;
     load_store(a.load_op, a.store_op)?;
     let view = unsafe { a.image_view.get()? };
     let target = view.binding(cmd.device)?;
@@ -661,19 +603,11 @@ unsafe fn dynamic_scope(
         // The resolve view and layout are ignored for NONE.
         vk::ResolveModeFlags::NONE => None,
         vk::ResolveModeFlags::AVERAGE => {
-            attachment_layout(a.resolve_image_layout, device.synchronization2)?;
             let view = unsafe { a.resolve_image_view.get()? };
-            let image = view.binding(cmd.device)?;
-            resolve_pair(&target, &image)?;
-            Some(Resolve {
-                image,
-                references: Target {
-                    view: Arc::downgrade(view),
-                    traditional: None,
-                },
-                initial: Some(a.resolve_image_layout),
-                active: a.resolve_image_layout,
-                final_layout: None,
+            resolve_pair(&target, &*view.binding(cmd.device)?)?;
+            Some(Target {
+                view: Arc::downgrade(view),
+                traditional: None,
             })
         }
         _ => return Err(UNSUPPORTED),
@@ -684,15 +618,11 @@ unsafe fn dynamic_scope(
         target,
         clear,
         dynamic: true,
-        final_layout: None,
-        initial: Some(a.image_layout),
-        active: a.image_layout,
         references: Target {
             view: Arc::downgrade(view),
             traditional: None,
         },
         resolve,
-        extra_layouts: Vec::new(),
         vk: None,
         remaining: Default::default(),
     })

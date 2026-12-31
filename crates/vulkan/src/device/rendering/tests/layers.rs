@@ -1,5 +1,5 @@
 //! Commands that name one level of one layer. Nothing is drawn. The tests
-//! look at the memory and the layouts that the recorded work would use.
+//! look at the memory that the recorded work would use.
 use super::*;
 
 const LEVELS: u32 = 3;
@@ -51,30 +51,6 @@ impl Arrays {
     fn stream(&self) -> Arc<queue::Buffer> {
         // SAFETY: the command buffer lives as long as the app.
         unsafe { self.app.cmd.get().unwrap().stream.clone() }
-    }
-    fn barrier(&self, image: usize, range: vk::ImageSubresourceRange, old: L, new: L) {
-        let barrier = [vk::ImageMemoryBarrier::default()
-            .image(self.images[image])
-            .subresource_range(range)
-            .old_layout(old)
-            .new_layout(new)];
-        unsafe {
-            self.app.api.cmd_pipeline_barrier(
-                self.app.cmd,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &barrier,
-            );
-        }
-    }
-    /// All levels and layers of both images.
-    fn prepare(&self, layouts: [L; 2]) {
-        for (image, layout) in layouts.into_iter().enumerate() {
-            self.barrier(image, range(0..LEVELS, 0..LAYERS), L::UNDEFINED, layout);
-        }
     }
     /// What the recorded blits read and write.
     fn blits(&self) -> std::result::Result<Vec<[u64; 2]>, Error> {
@@ -167,30 +143,18 @@ fn a_pass_draws_into_the_level_and_the_layer_of_its_view() {
                 }
                 api.cmd_end_render_pass(a.app.cmd);
             };
-            // Only what the pass drew into has its final layout.
             let at = place(level, layer);
-            for (other, fits) in [((level, layer), true), ((level, (layer + 1) % 4), false)] {
-                let record = |used| {
-                    let after = || {
-                        pass(used);
-                        let range = range(other.0..other.0 + 1, other.1..other.1 + 1);
-                        a.barrier(0, range, L::TRANSFER_SRC_OPTIMAL, L::GENERAL);
-                    };
-                    a.app.record(after).unwrap();
-                    a.stream()
-                };
-                let work = queue::inspect_vk_passes(&record(true));
-                assert_eq!(work.is_ok(), fits);
-                for work in work.iter().flatten() {
-                    assert_eq!(work.targets(), [(at, [size.width, size.height])]);
-                }
-                // The same command clears if there is nothing else to do.
-                let work = queue::inspect_graphics(&record(false));
-                assert_eq!(work.is_ok(), fits);
-                for work in work.iter().flatten() {
-                    let bytes = [1536, 384, 192][level as usize];
-                    assert_eq!(work.accesses().1.bytes, at..at + bytes);
-                }
+            let record = |used| {
+                a.app.record(|| pass(used)).unwrap();
+                a.stream()
+            };
+            for work in queue::inspect_vk_passes(&record(true)).unwrap() {
+                assert_eq!(work.targets(), [(at, [size.width, size.height])]);
+            }
+            // The same command clears if there is nothing else to do.
+            for work in queue::inspect_graphics(&record(false)).unwrap() {
+                let bytes = [1536, 384, 192][level as usize];
+                assert_eq!(work.accesses().1.bytes, at..at + bytes);
             }
             a.app.record(|| pass(true)).unwrap();
             api.destroy_framebuffer(fb, None);
@@ -207,46 +171,31 @@ fn a_pass_draws_into_the_level_and_the_layer_of_its_view() {
 }
 
 #[test]
-fn each_layer_of_a_level_has_a_layout() {
+fn a_wrong_layout_is_no_reason_to_refuse_a_command() {
     let a = Arrays::new();
-    let copy = |layer| {
-        let region = vk::ImageCopy::default()
-            .src_subresource(layers(1, layer..layer + 1))
-            .dst_subresource(layers(1, 0..1))
-            .extent(vk::Extent3D {
-                width: 10,
-                height: 6,
-                depth: 1,
-            });
-        let [from, to] = a.images;
-        let (read, write) = (L::TRANSFER_SRC_OPTIMAL, L::TRANSFER_DST_OPTIMAL);
-        unsafe {
-            a.app
-                .api
-                .cmd_copy_image(a.app.cmd, from, read, to, write, &[region]);
-        }
-    };
-    let read = L::TRANSFER_SRC_OPTIMAL;
-    for (layer, fits) in [(0, false), (1, true), (2, true), (3, false)] {
-        a.app
-            .record(|| {
-                a.prepare([L::GENERAL, L::TRANSFER_DST_OPTIMAL]);
-                a.barrier(0, range(1..2, 1..3), L::GENERAL, read);
-                copy(layer);
-            })
-            .unwrap();
-        assert_eq!(a.blits().is_ok(), fits, "layer {layer}");
-    }
-    // The other levels of the layers stay as they were.
-    for (level, fits) in [(0, true), (1, false), (2, true)] {
-        a.app
-            .record(|| {
-                a.prepare([L::GENERAL, L::GENERAL]);
-                a.barrier(0, range(1..2, 1..3), L::GENERAL, read);
-                a.barrier(0, range(level..level + 1, 0..LAYERS), L::GENERAL, read);
-            })
-            .unwrap();
-        assert_eq!(a.blits().is_ok(), fits, "level {level}");
+    let [from, to] = a.images;
+    let region = vk::ImageCopy::default()
+        .src_subresource(layers(1, 0..1))
+        .dst_subresource(layers(1, 1..2))
+        .extent(vk::Extent3D {
+            width: 10,
+            height: 6,
+            depth: 1,
+        });
+    let (read, write) = (L::TRANSFER_SRC_OPTIMAL, L::TRANSFER_DST_OPTIMAL);
+    // Nothing has given the images these layouts, and the last ones are not
+    // even for copies.
+    for (read, write) in [
+        (read, write),
+        (write, read),
+        (L::PREINITIALIZED, L::UNDEFINED),
+    ] {
+        let copy = || unsafe {
+            let (api, cmd) = (&a.app.api, a.app.cmd);
+            api.cmd_copy_image(cmd, from, read, to, write, &[region]);
+        };
+        a.app.record(copy).unwrap();
+        assert_eq!(a.blits().unwrap(), [[place(1, 0), place(1, 1)]]);
     }
 }
 
@@ -265,7 +214,6 @@ fn copies_and_blits_of_several_layers_go_from_layer_to_layer() {
         });
     let copy = |region| {
         a.app.record(|| unsafe {
-            a.prepare([read, write]);
             let (api, cmd) = (&a.app.api, a.app.cmd);
             api.cmd_copy_image(cmd, from, read, to, write, &[region]);
         })
@@ -305,9 +253,6 @@ fn copies_and_blits_of_several_layers_go_from_layer_to_layer() {
     };
     let blit = |region: vk::ImageBlit| {
         a.app.record(|| unsafe {
-            a.prepare([read, L::GENERAL]);
-            let level = region.dst_subresource.mip_level;
-            a.barrier(0, range(level..level + 1, 0..LAYERS), read, write);
             let (api, cmd) = (&a.app.api, a.app.cmd);
             api.cmd_blit_image(cmd, from, read, from, write, &[region], vk::Filter::LINEAR);
         })
@@ -328,20 +273,13 @@ fn copies_and_blits_of_several_layers_go_from_layer_to_layer() {
         sub(half(0), layers(0, 0..2), layers(1, 0..3)),
         sub(half(0), layers(0, 0..0), layers(1, 0..0)),
         sub(half(0), layers(0, 0..2), layers(1, 3..5)),
-        // Layers 1 and 2 are read and written.
-        vk::ImageBlit {
-            src_subresource: layers(0, 0..3),
-            dst_subresource: layers(0, 1..4),
-            dst_offsets: half(0).src_offsets,
-            ..half(0)
-        },
     ] {
         assert!(blit(bad).is_err());
     }
 }
 
 #[test]
-fn a_part_shares_its_layout_and_its_writes_with_the_image() {
+fn a_part_shares_its_writes_with_the_image() {
     let a = Arrays::new();
     let whole = unsafe {
         let image = a.images[0].get().unwrap();
@@ -357,9 +295,6 @@ fn a_part_shares_its_layout_and_its_writes_with_the_image() {
     assert_eq!(part.range(), place(1, 2)..place(1, 2) + 384);
     assert_eq!((part.parts(), part.levels()), (1, 1));
     assert!(Arc::ptr_eq(&part, &part.single(0, 0).unwrap()));
-    let (image, at) = part.place(0);
-    assert!(Arc::ptr_eq(&image, &whole));
-    assert_eq!(at, whole.part(1, 2));
 
     // Whoever samples either of them sees that the other one was written.
     let seen = |i: &image::Binding, last: &mut u64| {

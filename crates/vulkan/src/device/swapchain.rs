@@ -83,15 +83,7 @@ enum Ownership {
 }
 struct Slot {
     frame: Frame,
-    binding: Arc<image::Binding>,
     owner: Ownership,
-}
-impl Slot {
-    fn mark(&self, acquired: bool) {
-        if let Some(v) = &self.binding.acquired {
-            v.store(acquired, Ordering::Release)
-        }
-    }
 }
 struct Cycle {
     slots: Vec<Slot>,
@@ -128,7 +120,6 @@ impl Drop for Chain {
         {
             let platform = self.shared.surface.platform.lock().unwrap();
             for slot in &slots {
-                slot.mark(false);
                 if let Some(p) = &*platform {
                     p.retire(slot.frame.key)
                 }
@@ -209,7 +200,7 @@ fn allocate(
         return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
     }
     let backing = memory::Allocation::presentation(device, render, bo, bytes);
-    let (image, binding) = image::Image::presentation(device, usage, frame, stride, backing)?;
+    let image = image::Image::presentation(device, usage, frame, stride, backing)?;
     if external.is_none() {
         let fd = unsafe { (render.api.export)(bo) };
         if fd < 0 {
@@ -223,7 +214,6 @@ fn allocate(
         handle,
         Slot {
             frame,
-            binding,
             owner: Ownership::Available,
         },
     ))

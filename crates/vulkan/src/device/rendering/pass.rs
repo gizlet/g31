@@ -20,28 +20,10 @@ pub(super) struct Compatibility {
 pub(super) struct Attachment {
     index: usize,
     pub(super) description: vk::AttachmentDescription,
-    active: L,
-    usage: U,
     role: U,
 }
 impl Object for vk::RenderPass {
     type Data = Arc<Pass>;
-}
-
-fn layout_usage(layout: L, sync2: bool, vk_fast: bool) -> Result<U> {
-    match layout {
-        L::PRESENT_SRC_KHR | L::GENERAL => Ok(U::empty()),
-        L::ATTACHMENT_OPTIMAL if sync2 => Ok(U::empty()),
-        L::TRANSFER_SRC_OPTIMAL => Ok(U::TRANSFER_SRC),
-        L::TRANSFER_DST_OPTIMAL => Ok(U::TRANSFER_DST),
-        L::SHADER_READ_ONLY_OPTIMAL if vk_fast => Ok(U::SAMPLED),
-        L::READ_ONLY_OPTIMAL if sync2 && vk_fast => Ok(U::SAMPLED),
-        L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL if vk_fast => Ok(U::DEPTH_STENCIL_ATTACHMENT),
-        _ => {
-            attachment_layout(layout, sync2)?;
-            Ok(U::COLOR_ATTACHMENT)
-        }
-    }
 }
 
 impl Attachment {
@@ -51,11 +33,9 @@ impl Attachment {
         descriptions: &[vk::AttachmentDescription],
         reference: vk::AttachmentReference,
     ) -> Result<Self> {
-        let sync2 = logical.synchronization2;
         let vk_fast = logical.vk_fast;
         let index = reference.attachment as usize;
         let mut a = *descriptions.get(index).ok_or(INVALID)?;
-        let active = reference.layout;
         let is_depth = role == U::DEPTH_STENCIL_ATTACHMENT;
         if !a.flags.is_empty()
             || !matches!(a.samples, Samples::TYPE_1 | Samples::TYPE_4)
@@ -76,17 +56,8 @@ impl Attachment {
             }
             load_store(a.load_op, a.store_op)?;
             load_store(a.stencil_load_op, a.stencil_store_op)?;
-            if !matches!(active, L::GENERAL | L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-                && !(sync2 && active == L::ATTACHMENT_OPTIMAL)
-            {
-                return Err(UNSUPPORTED);
-            }
         } else if role == U::INPUT_ATTACHMENT {
-            if !vk_fast
-                || a.samples != Samples::TYPE_1
-                || !(matches!(active, L::SHADER_READ_ONLY_OPTIMAL | L::GENERAL)
-                    || sync2 && active == L::READ_ONLY_OPTIMAL)
-            {
+            if !vk_fast || a.samples != Samples::TYPE_1 {
                 return Err(UNSUPPORTED);
             }
             color_format_vk(a.format)?;
@@ -98,23 +69,10 @@ impl Attachment {
                 color_format(a.format)?;
             }
             load_store(a.load_op, a.store_op)?;
-            attachment_layout(active, sync2)?;
-        }
-        let mut usage = role | layout_usage(a.final_layout, sync2, vk_fast)?;
-        match a.initial_layout {
-            L::UNDEFINED
-                if a.load_op == Load::LOAD || (is_depth && a.stencil_load_op == Load::LOAD) =>
-            {
-                return Err(INVALID);
-            }
-            L::UNDEFINED | L::PREINITIALIZED => (),
-            other => usage |= layout_usage(other, sync2, vk_fast)?,
         }
         Ok(Self {
             index,
             description: a,
-            active,
-            usage,
             role,
         })
     }
@@ -122,28 +80,13 @@ impl Attachment {
     fn binding(&self, fb: &Framebuffer, views: &framebuffer::Views) -> Result<Arc<image::Binding>> {
         let target = fb.binding_kind(views, self.index, self.role)?;
         let a = self.description;
-        if target.acquired.is_none()
-            && (a.initial_layout == L::PRESENT_SRC_KHR || a.final_layout == L::PRESENT_SRC_KHR)
-        {
-            return Err(INVALID);
-        }
-        let mut required = self.usage;
-        // Read-only layouts accept either of the two image read usages.
-        if target.usage.contains(U::INPUT_ATTACHMENT) {
-            required &= !U::SAMPLED;
-        }
         if a.format != target.format
             || a.samples != target.samples
-            || !target.usage.contains(required)
+            || !target.usage.contains(self.role)
         {
             return Err(INVALID);
         }
         Ok(target)
-    }
-
-    fn initial(&self) -> Option<L> {
-        let layout = self.description.initial_layout;
-        (layout != L::UNDEFINED).then_some(layout)
     }
 }
 
@@ -612,39 +555,22 @@ fn prepare_scope(
             return Err(UNSUPPORTED);
         }
         resolve_pair(&target, &image)?;
-        Some(Resolve {
-            image,
-            references: references(r),
-            initial: r.initial(),
-            active: r.active,
-            final_layout: Some(r.description.final_layout),
-        })
+        Some((image, references(r)))
     } else {
         None
     };
-    let mut extra_layouts = Vec::new();
-    for att in pass
-        .colors
-        .iter()
-        .chain(&pass.depth)
-        .skip(1)
-        .chain(pass.inputs.iter().flatten())
-    {
-        let image = att.binding(fb, views)?;
-        extra_layouts.push(ExtraLayout {
-            image,
-            initial: att.initial(),
-            active: att.active,
-            final_layout: Some(att.description.final_layout),
-        });
+    for att in pass.colors.iter().chain(pass.inputs.iter().flatten()) {
+        att.binding(fb, views)?;
     }
+    let depth = pass.depth.as_ref().map(|z| z.binding(fb, views));
+    let depth = depth.transpose()?;
     let vk_data = if pass.vk_fast {
         // Only full, discard-only multisample attachments can live in tile
         // memory for the whole pass. Record the original resolve as well so
         // admission and non-packed draws keep their ordinary fallback.
         let tile_resolve = resolve
             .as_ref()
-            .filter(|r| {
+            .filter(|(image, _)| {
                 target.samples == Samples::TYPE_4
                     && area == [0, 0, target.size[0], target.size[1]]
                     && !slot.split()
@@ -655,24 +581,20 @@ fn prepare_scope(
                         a.description.load_op == Load::DONT_CARE
                             && a.description.store_op == Store::STORE
                     })
-                    && !Arc::ptr_eq(&target.backing.memory, &r.image.backing.memory)
+                    && !Arc::ptr_eq(&target.backing.memory, &image.backing.memory)
                     && pass.depth.as_ref().is_none_or(|z| {
                         let d = z.description;
                         d.load_op != Load::LOAD
                             && d.stencil_load_op != Load::LOAD
                             && d.store_op == Store::DONT_CARE
                             && d.stencil_store_op == Store::DONT_CARE
-                            && extra_layouts.first().is_some_and(|e| {
-                                e.image.usage
-                                    == (U::DEPTH_STENCIL_ATTACHMENT | U::TRANSIENT_ATTACHMENT)
-                                    && !Arc::ptr_eq(
-                                        &e.image.backing.memory,
-                                        &r.image.backing.memory,
-                                    )
+                            && depth.as_ref().is_some_and(|z| {
+                                z.usage == (U::DEPTH_STENCIL_ATTACHMENT | U::TRANSIENT_ATTACHMENT)
+                                    && !Arc::ptr_eq(&z.backing.memory, &image.backing.memory)
                             })
                     })
             })
-            .map(|r| r.image.uid);
+            .map(|(image, _)| image.uid);
         let mut vk_colors = Vec::with_capacity(pass.colors.len());
         for att in &pass.colors {
             let load_op = match att.description.load_op {
@@ -739,7 +661,7 @@ fn prepare_scope(
         let inputs = pass
             .inputs
             .iter()
-            .map(|a| a.as_ref().map(|att| (references(att), att.active)))
+            .map(|a| a.as_ref().map(references))
             .collect();
         let required = slot.split()
             || pass.colors.len() > 1
@@ -769,12 +691,8 @@ fn prepare_scope(
         target,
         clear,
         dynamic: false,
-        initial: primary.initial(),
-        active: primary.active,
-        final_layout: Some(primary.description.final_layout),
         references: references(primary),
-        resolve,
-        extra_layouts,
+        resolve: resolve.map(|(_, target)| target),
         vk: vk_data,
         remaining: Default::default(),
     })

@@ -464,7 +464,7 @@ fn only_discarded_full_transient_draws_can_consume_their_matching_resolve() {
                     // must preserve the surrounding pixels.
                     let partial = graphics::Recorded::resolve_color(
                         scope.capture(),
-                        scope.resolve.as_ref().unwrap().references.clone(),
+                        scope.resolve.clone().unwrap(),
                         Some([0, 0, 8, 2]),
                     )
                     .resolve()

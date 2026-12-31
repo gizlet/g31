@@ -6,13 +6,11 @@ use vk::{
 };
 
 const DST: L = L::TRANSFER_DST_OPTIMAL;
-const SRC: L = L::TRANSFER_SRC_OPTIMAL;
 
 struct Target {
     d: ash::Device,
     image: vk::Image,
     memory: vk::DeviceMemory,
-    binding: Arc<image::Binding>,
 }
 impl Target {
     fn new(s: &Session) -> Self {
@@ -42,18 +40,7 @@ impl Target {
                 .unwrap();
             let memory = memory::fixture(4096);
             d.bind_image_memory(image, memory, 64).unwrap();
-            let binding = image
-                .get()
-                .unwrap()
-                .binding(s.d, U::empty())
-                .unwrap()
-                .clone();
-            Self {
-                d,
-                image,
-                memory,
-                binding,
-            }
+            Self { d, image, memory }
         }
     }
     fn barrier(&self, old: L, new: L) -> Barrier<'static> {
@@ -71,12 +58,6 @@ impl Target {
                     .layer_count(vk::REMAINING_ARRAY_LAYERS),
             )
             .dst_access_mask(Access::TRANSFER_WRITE)
-    }
-    fn check(&self, second: L) {
-        for (mip, expected) in [L::UNDEFINED, second].into_iter().enumerate() {
-            let layout = *self.binding.layout_at(mip as u32).unwrap().lock().unwrap();
-            assert_eq!(layout.as_raw(), expected.as_raw());
-        }
     }
 }
 impl Drop for Target {
@@ -119,7 +100,7 @@ fn wait_for(
 }
 
 #[test]
-fn mixed_signal_union_and_shared_layout_are_rechecked_on_each_replay() {
+fn a_mixed_signal_union_is_rechecked_on_each_replay() {
     for sync2 in [false, true] {
         let s = Session::configured(sync2, true);
         let a = Target::new(&s);
@@ -139,55 +120,20 @@ fn mixed_signal_union_and_shared_layout_are_rechecked_on_each_replay() {
         for wait in wrong {
             assert_eq!(run(&s, &[set, wait]), INVALID);
             assert_eq!(event.get(), R::EVENT_RESET);
-            a.check(L::UNDEFINED);
         }
         assert_eq!(run(&s, &[set]), OK);
         assert_eq!(unsafe { queue_idle(s.q) }, OK);
-        a.check(L::UNDEFINED);
         assert_eq!(run(&s, &[valid]), OK);
         assert_eq!(unsafe { queue_idle(s.q) }, OK);
-        a.check(DST);
         assert_eq!(event.reset(), OK);
         assert_eq!(run(&s, &[valid]), INVALID);
         assert_eq!(run(&s, &[set, valid]), OK);
         assert_eq!(unsafe { queue_idle(s.q) }, OK);
-        a.check(DST);
     }
 }
 
 #[test]
-fn old_layout_and_alias_rules_follow_the_enabled_synchronization_model() {
-    for sync2 in [false, true] {
-        let s = Session::configured(sync2, true);
-        let a = Target::new(&s);
-        let host = Event::new(s.d, false);
-        assert_eq!(host.set(), OK);
-        let encode = |b, expected| wait_for(&s, &[host.1], Old::HOST, &[b], expected);
-        let same = encode(a.barrier(SRC, SRC), OK);
-        assert_eq!(run(&s, &[same]), if sync2 { OK } else { INVALID });
-        if sync2 {
-            assert_eq!(unsafe { queue_idle(s.q) }, OK);
-        }
-        let unspecified = encode(
-            a.barrier(L::UNDEFINED, L::UNDEFINED),
-            if sync2 { OK } else { UNSUPPORTED },
-        );
-        let generic = encode(
-            a.barrier(L::UNDEFINED, L::READ_ONLY_OPTIMAL),
-            if sync2 { OK } else { UNSUPPORTED },
-        );
-        if sync2 {
-            assert_eq!(run(&s, &[unspecified, generic]), OK);
-            assert_eq!(unsafe { queue_idle(s.q) }, OK);
-            a.check(L::READ_ONLY_OPTIMAL);
-        } else {
-            a.check(L::UNDEFINED);
-        }
-    }
-}
-
-#[test]
-fn conflicting_layout_malformed_range_and_wrong_signal_api_cannot_publish() {
+fn malformed_ranges_and_the_wrong_signal_api_are_refused() {
     let s = Session::configured(true, true);
     let a = Target::new(&s);
     let other = Session::configured(true, true);
@@ -195,7 +141,6 @@ fn conflicting_layout_malformed_range_and_wrong_signal_api_cannot_publish() {
     let e = Event::new(s.d, false);
     let b = a.barrier(L::UNDEFINED, DST);
     let check = |images: &[Barrier<'_>], r| wait_for(&s, &[e.1], Old::TRANSFER, images, r);
-    check(&[b, b.new_layout(SRC)], INVALID);
     check(&[b.image(foreign.image)], INVALID);
     check(
         &[b.subresource_range(b.subresource_range.base_mip_level(2))],
@@ -210,10 +155,6 @@ fn conflicting_layout_malformed_range_and_wrong_signal_api_cannot_publish() {
     let legacy = check(&[b], OK);
     assert_eq!(run(&s, &[modern, legacy]), INVALID);
     assert_eq!(e.get(), R::EVENT_RESET);
-    a.check(L::UNDEFINED);
-    let wrong = check(&[b.old_layout(SRC)], OK);
-    assert_eq!(run(&s, &[set(&s, &e), wrong]), INVALID);
-    a.check(L::UNDEFINED);
     assert_eq!(e.get(), R::EVENT_RESET);
 }
 
@@ -318,22 +259,7 @@ fn legacy_secondary_held_by_timeline_does_not_commit_after_cancellation() {
             ),
             OK
         );
-        a.check(L::UNDEFINED);
         assert_eq!(e.get(), R::EVENT_RESET);
         s.d.get().unwrap().queue.backend.sync().lose();
-        a.check(L::UNDEFINED);
     }
-}
-
-#[test]
-fn expanded_mips_still_cost_budget_even_for_repeated_identical_barriers() {
-    let s = Session::configured(false, true);
-    let a = Target::new(&s);
-    let e = Event::new(s.d, false);
-    let b = a.barrier(L::UNDEFINED, DST);
-    let full = b.subresource_range(b.subresource_range.base_mip_level(0).level_count(2));
-    let scopes = vec![full; queue::MAX_OPS / 2];
-    wait_for(&s, &[e.1], Old::TRANSFER, &scopes, OOM);
-    assert_eq!(e.get(), R::EVENT_RESET);
-    a.check(L::UNDEFINED);
 }

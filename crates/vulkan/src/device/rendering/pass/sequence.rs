@@ -1,5 +1,5 @@
 //! Split inline render passes on subpass boundaries. An attachment is loaded
-//! once, stored between jobs, then transitioned to its final layout once.
+//! once and stored between jobs.
 use super::*;
 
 pub(in crate::device::rendering) struct Subpass {
@@ -206,7 +206,6 @@ impl Subpass {
         Ok(Inside::new(slot, samples, self.colors.len(), depth))
     }
 
-    /// Resolve after load/store transitions have been assigned during assembly.
     pub(in crate::device::rendering) fn primary(&self) -> Result<&Attachment> {
         self.colors
             .first()
@@ -247,7 +246,7 @@ impl Pass {
         dependencies: Vec<[u32; 7]>,
     ) -> Result<Arc<Self>> {
         let split = subpasses.len() > 1 || subpasses.iter().any(|s| !s.inputs.is_empty());
-        let mut previous = [None; MAX_ATTACHMENTS];
+        let mut used = [false; MAX_ATTACHMENTS];
         let mut refs = Vec::with_capacity(subpasses.len());
         for s in &mut subpasses {
             if split
@@ -265,8 +264,7 @@ impl Pass {
                 preserve: std::mem::take(&mut s.preserve),
             });
             for a in s.attachments_mut() {
-                if let Some(layout) = previous[a.index].replace(a.active) {
-                    a.description.initial_layout = layout;
+                if std::mem::replace(&mut used[a.index], true) {
                     a.description.load_op = Load::LOAD;
                     if a.role == U::DEPTH_STENCIL_ATTACHMENT
                         && a.description.format == F::D24_UNORM_S8_UINT
@@ -279,16 +277,8 @@ impl Pass {
                 }
             }
         }
-        if previous[..descriptions.len()].contains(&None) {
+        if used[..descriptions.len()].contains(&false) {
             return Err(UNSUPPORTED);
-        }
-        let mut seen = [false; MAX_ATTACHMENTS];
-        for s in subpasses.iter_mut().rev() {
-            for a in s.attachments_mut() {
-                if std::mem::replace(&mut seen[a.index], true) {
-                    a.description.final_layout = a.active;
-                }
-            }
         }
         Ok(Arc::new(Self {
             device,

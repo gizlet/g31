@@ -298,7 +298,6 @@ enum Texture {
     Blit {
         source: Weak<image::Binding>,
         mip: u32,
-        layout: vk::ImageLayout,
         filter: vk::Filter,
         region: g31_abi::GraphicsBlit,
     },
@@ -567,7 +566,6 @@ impl Recorded {
             Some(Texture::Blit {
                 source,
                 mip,
-                layout,
                 filter,
                 region,
             }) => {
@@ -579,7 +577,6 @@ impl Recorded {
                     image,
                     first: *mip,
                     count: 1,
-                    layout: *layout,
                     settings: sampling::Settings::blit(*filter),
                 };
                 (Some(sample), Some(*region))
@@ -611,14 +608,6 @@ impl Recorded {
 }
 
 impl Invocation {
-    pub(crate) fn sampled_parts(
-        &self,
-    ) -> Option<(&Arc<image::Binding>, image::Parts, vk::ImageLayout)> {
-        self.sample.as_ref().map(|s| {
-            let parts = s.image.parts_of(s.first..s.first + s.count, 0..1);
-            (&s.image, parts, s.layout)
-        })
-    }
     pub(crate) fn sampled_access(&self) -> std::result::Result<Option<Access>, Error> {
         let Some(s) = &self.sample else {
             return Ok(None);

@@ -76,7 +76,7 @@ impl<'a> Sets<'a> {
     pub(in crate::device) fn texture(
         &mut self,
         s: &abi::SamplerBinding,
-        input: impl FnOnce(&rendering::View, vk::ImageLayout) -> Resolve<Arc<image::Binding>>,
+        input: impl FnOnce(&rendering::View) -> Resolve<Arc<image::Binding>>,
     ) -> Resolve<Texture> {
         let stale = |_| Error::StaleObject;
         let set = self.set(s.img_set)?;
@@ -84,9 +84,9 @@ impl<'a> Sets<'a> {
             let texels = set.texels(s.img_binding, self.device).map_err(stale)?;
             return Ok(Texture::Buffer(texels));
         }
-        let (view, layout) = set.image_view(s.img_binding).map_err(stale)?;
+        let view = set.image_view(s.img_binding).map_err(stale)?;
         let image = match s.kind {
-            abi::KIND_INPUT_ATTACHMENT => input(&view, layout)?,
+            abi::KIND_INPUT_ATTACHMENT => input(&view)?,
             _ => view.sample_vk(self.device).map_err(stale)?,
         };
         let sampler = match self.last {
@@ -122,7 +122,6 @@ impl<'a> Sets<'a> {
         Ok(Texture::Image {
             image,
             view,
-            layout,
             sampler,
         })
     }
@@ -133,7 +132,6 @@ pub(in crate::device) enum Texture {
     Image {
         image: Arc<image::Binding>,
         view: Arc<rendering::View>,
-        layout: vk::ImageLayout,
         sampler: Option<sampling::Settings>,
     },
     Buffer(texels::Resolved),
@@ -145,24 +143,6 @@ impl Texture {
             Self::Image { image, .. } => &image.backing.memory,
             Self::Buffer(texels) => &texels.memory,
         }
-    }
-
-    /// The parts of an image, and the layout that they have to be in.
-    pub(in crate::device) fn parts(
-        &self,
-    ) -> Option<(&Arc<image::Binding>, image::Parts, vk::ImageLayout)> {
-        let Self::Image {
-            image,
-            view,
-            layout,
-            ..
-        } = self
-        else {
-            return None;
-        };
-        let layers = view.base_layer..view.base_layer + view.layer_count;
-        let parts = image.parts_of(view.first..view.first + view.count, layers);
-        Some((image, parts, *layout))
     }
 
     pub(in crate::device) fn describe(&self) -> Resolve<abi::BoundTexture> {

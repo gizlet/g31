@@ -477,12 +477,8 @@ pub(super) fn encode(
     }))
 }
 
-/// Follow a submission to its end, and publish the layouts it held back.
-pub(super) fn finish(
-    handover: &Handover,
-    mut layouts: Option<super::layouts::Commit>,
-    waker: g31_execution::Waker,
-) -> Poll {
+/// Follow a submission to its end.
+pub(super) fn finish(handover: &Handover, waker: g31_execution::Waker) -> Poll {
     let mut mark = handover.lock().unwrap().take();
     Box::new(move || {
         if let Some(end) = &mark {
@@ -490,15 +486,6 @@ pub(super) fn finish(
                 return Ok(false);
             }
             mark = None;
-        }
-        if let Some(commit) = &mut layouts {
-            if !commit.try_finish()? {
-                // Someone only looks at a layout right now.
-                std::thread::yield_now();
-                waker.wake();
-                return Ok(false);
-            }
-            layouts = None;
         }
         Ok(true)
     })

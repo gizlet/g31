@@ -1,6 +1,7 @@
 //! No render device. Exercise the public handle and command APIs, and
 //! inspect captured state without ever sending a graphics job to hardware.
 use super::*;
+use vk::ImageLayout as L;
 mod clear;
 mod depth_only;
 mod imageless;
@@ -244,17 +245,6 @@ fn views_must_be_bound_single_layer_identity_color_targets_on_their_device() {
             .layers(1);
         assert!(api.create_framebuffer(&base.layers(2), None).is_err());
         assert!(api.create_framebuffer(&base.width(16), None).is_err());
-        let pass = create_pass(
-            api,
-            attachment(RGBA).final_layout(L::TRANSFER_DST_OPTIMAL),
-            L::GENERAL,
-        )
-        .unwrap();
-        assert!(
-            api.create_framebuffer(&base.render_pass(pass), None)
-                .is_err()
-        );
-        api.destroy_render_pass(pass, None);
     }
 }
 
@@ -328,8 +318,6 @@ fn classic_and_dynamic_copy_the_same_logical_clear_and_partial_area() {
             assert_eq!(clear_word(colors[0].clear_value), Ok(0));
             assert_eq!(dynamic.clear, Some(u32::from_le_bytes([255, 128, 0, 255])));
             assert_eq!(scope.clear, dynamic.clear);
-            assert!(scope.final_layout == Some(L::TRANSFER_SRC_OPTIMAL));
-            assert!(dynamic.final_layout.is_none());
             assert!(Arc::ptr_eq(&dynamic.target, &scope.target));
             assert_eq!(
                 (scope.target.backing.offset, scope.target.stride),
@@ -337,7 +325,6 @@ fn classic_and_dynamic_copy_the_same_logical_clear_and_partial_area() {
             );
             assert!(scope.capture().resolve().is_ok() && dynamic.capture().resolve().is_ok());
             for invalid in [
-                app.dynamic().image_layout(L::TRANSFER_SRC_OPTIMAL),
                 app.dynamic().load_op(Load::from_raw(-1)),
                 app.dynamic().store_op(Store::from_raw(-1)),
                 app.dynamic().resolve_mode(vk::ResolveModeFlags::AVERAGE),
@@ -378,9 +365,6 @@ fn render_pass_two_accepts_a_compatible_framebuffer_and_loads_without_clear_valu
         let begin = app.begin().render_pass(pass);
         let scope = pass::scope(app.api.handle(), &begin, vk::SubpassContents::INLINE).unwrap();
         assert_eq!(scope.clear, None);
-        assert!(scope.initial == Some(L::GENERAL));
-        assert!(scope.active == L::ATTACHMENT_OPTIMAL);
-        assert!(scope.final_layout == Some(L::GENERAL));
         app.record(|| {
             app.api
                 .cmd_begin_render_pass2(app.cmd, &begin, &vk::SubpassBeginInfo::default());
@@ -395,7 +379,7 @@ fn render_pass_two_accepts_a_compatible_framebuffer_and_loads_without_clear_valu
 }
 
 #[test]
-fn empty_load_passes_validate_layouts_at_submission_and_do_not_hide_dead_views() {
+fn empty_load_passes_do_not_hide_dead_views() {
     let mut app = App::new(RGBA, true);
     let api = &app.api;
     // No CLEAR or draw is present. Exercise queue admission and retirement
@@ -405,15 +389,6 @@ fn empty_load_passes_validate_layouts_at_submission_and_do_not_hide_dead_views()
         let buffers = [app.cmd];
         let submits = [vk::SubmitInfo::default().command_buffers(&buffers)];
         let submit = || api.queue_submit(q, &submits, vk::Fence::null());
-        let current = || {
-            let binding = app
-                .image
-                .get()
-                .unwrap()
-                .binding(api.handle(), U::COLOR_ATTACHMENT)
-                .unwrap();
-            *binding.layout_at(0).unwrap().lock().unwrap()
-        };
         let colors = [app.dynamic().load_op(Load::LOAD)];
         let info = vk::RenderingInfo::default()
             .layer_count(1)
@@ -423,70 +398,31 @@ fn empty_load_passes_validate_layouts_at_submission_and_do_not_hide_dead_views()
             api.cmd_begin_rendering(app.cmd, &info);
             api.cmd_end_rendering(app.cmd);
         };
+        // It does not matter that nothing has given the image its layout.
         app.record(dynamic).unwrap();
-        assert_eq!(submit(), Err(INVALID));
-        assert!(current() == L::UNDEFINED);
-
-        let load = create_pass(
-            api,
-            attachment(RGBA)
-                .load_op(Load::LOAD)
-                .initial_layout(L::GENERAL),
-            L::COLOR_ATTACHMENT_OPTIMAL,
-        )
-        .unwrap();
-        let transition = |old| {
-            let image = vk::ImageMemoryBarrier::default()
-                .old_layout(old)
-                .new_layout(L::GENERAL)
-                .image(app.image)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .subresource_range(view(app.image, RGBA).subresource_range);
-            api.cmd_pipeline_barrier(
-                app.cmd,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[image],
-            );
-        };
+        submit().unwrap();
+        api.queue_wait_idle(q).unwrap();
+        let load = attachment(RGBA)
+            .load_op(Load::LOAD)
+            .initial_layout(L::GENERAL);
+        let load = create_pass(api, load, L::COLOR_ATTACHMENT_OPTIMAL).unwrap();
         app.record(|| {
-            transition(L::UNDEFINED);
-            api.cmd_begin_render_pass(
-                app.cmd,
-                &app.begin().render_pass(load),
-                vk::SubpassContents::INLINE,
-            );
+            let begin = app.begin().render_pass(load);
+            api.cmd_begin_render_pass(app.cmd, &begin, vk::SubpassContents::INLINE);
             api.cmd_end_render_pass(app.cmd);
         })
         .unwrap();
-        assert!(current() == L::UNDEFINED);
         submit().unwrap();
         api.queue_wait_idle(q).unwrap();
-        assert!(current() == L::TRANSFER_SRC_OPTIMAL);
         api.destroy_render_pass(load, None);
-        app.record(dynamic).unwrap();
         assert_eq!(submit(), Err(INVALID));
-        assert!(current() == L::TRANSFER_SRC_OPTIMAL);
 
-        app.record(|| {
-            transition(L::TRANSFER_SRC_OPTIMAL);
-            dynamic();
-        })
-        .unwrap();
-        submit().unwrap();
-        api.queue_wait_idle(q).unwrap();
-        assert!(current() == L::GENERAL);
         app.record(dynamic).unwrap();
         api.destroy_framebuffer(app.fb, None);
         app.fb = vk::Framebuffer::null();
         api.destroy_image_view(app.view, None);
         app.view = vk::ImageView::null();
         assert_eq!(submit(), Err(INVALID));
-        assert!(current() == L::GENERAL);
     }
 }
 
@@ -504,8 +440,6 @@ fn feature_flags_pairing_and_ended_object_lifetimes_are_enforced() {
             app.record(|| api.cmd_begin_rendering(app.cmd, &info)),
             Err(UNSUPPORTED)
         );
-        assert!(create_pass(api, attachment(RGBA), L::ATTACHMENT_OPTIMAL).is_err());
-        assert!(create_pass(api, attachment(RGBA).load_op(Load::LOAD), L::GENERAL).is_err());
         assert!(
             create_pass(
                 api,

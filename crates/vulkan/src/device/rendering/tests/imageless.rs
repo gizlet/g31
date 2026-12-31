@@ -364,12 +364,6 @@ fn compatible_empty_loads_validate_only_the_begin_pass_and_its_selected_view() {
                 vk::Fence::null(),
             )
         };
-        let binding = app
-            .image
-            .get()
-            .unwrap()
-            .binding(api.handle(), U::COLOR_ATTACHMENT)
-            .unwrap();
         let record = |slot| {
             app.record(|| {
                 let barrier = vk::ImageMemoryBarrier::default()
@@ -403,11 +397,9 @@ fn compatible_empty_loads_validate_only_the_begin_pass_and_its_selected_view() {
         record(second);
         api.destroy_image_view(second, None);
         assert_eq!(submit(), Err(INVALID));
-        assert!(*binding.layout_at(0).unwrap().lock().unwrap() == L::UNDEFINED);
         record(app.view);
         submit().unwrap();
         api.queue_wait_idle(q).unwrap();
-        assert!(*binding.layout_at(0).unwrap().lock().unwrap() == L::TRANSFER_SRC_OPTIMAL);
         api.destroy_render_pass(load, None);
         assert_eq!(submit(), Err(INVALID));
         api.destroy_framebuffer(fb, None);

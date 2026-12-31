@@ -322,26 +322,10 @@ fn clear_formats_match_their_byte_order_and_numeric_type() {
 }
 
 #[test]
-fn rejected_submission_rolls_back_all_layout_changes_and_destroy_invalidates_replay() {
+fn destroying_an_image_invalidates_replay() {
     let mut c = Client::new(true);
     let a = c.image(desc(RGBA, 16, 1), 0);
-    let b = c.image(desc(RGBA, 16, 1), 0);
-    c.begin();
-    c.transition(a, L::UNDEFINED, WRITE);
-    c.finish();
-    c.run();
     let value = vk::ClearColorValue { float32: [1.; 4] };
-    c.begin();
-    unsafe {
-        c.api
-            .cmd_clear_color_image(c.cmd, a, WRITE, &value, &[range()]);
-    }
-    c.transition(a, WRITE, READ);
-    // b is still UNDEFINED at the preceding submit's tail.
-    c.transition(b, WRITE, READ);
-    c.finish();
-    assert!(c.submit().is_err());
-    assert!(c.trace().events.is_empty());
     c.begin();
     unsafe {
         c.api
@@ -383,7 +367,6 @@ fn invalid_regions_usage_subresources_and_expired_storage_never_dispatch() {
         }
         let color = vk::ClearColorValue::default();
         c.reject(|api, cmd| api.cmd_clear_color_image(cmd, read_only, WRITE, &color, &[range()]));
-        c.reject(|api, cmd| api.cmd_clear_color_image(cmd, a, READ, &color, &[range()]));
         c.reject(|api, cmd| {
             api.cmd_clear_color_image(cmd, a, WRITE, &color, &[range().level_count(2)])
         });
@@ -470,66 +453,6 @@ fn missing_handles_ranges_and_misaligned_structs_are_recording_errors() {
         });
     }
     assert!(c.trace().events.is_empty());
-}
-
-#[test]
-fn undefined_old_layout_discards_prior_state_but_equal_sync2_preserves_it() {
-    let mut c = Client::features(true, true);
-    let a = c.image(desc(RGBA, 16, 1).initial_layout(L::PREINITIALIZED), 0);
-    let buffer = c.bound(64, DST, 0);
-    let paint = vk::ClearColorValue {
-        float32: [1., 0., 0., 1.],
-    };
-    let all = range()
-        .level_count(vk::REMAINING_MIP_LEVELS)
-        .layer_count(vk::REMAINING_ARRAY_LAYERS);
-    c.begin();
-    c.transition(a, L::PREINITIALIZED, WRITE);
-    unsafe {
-        c.api.cmd_clear_color_image(c.cmd, a, WRITE, &paint, &[all]);
-    }
-    c.finish();
-    c.log.lock().unwrap().stall = true;
-    c.submit().unwrap();
-    // A second stream sees the projected queue tail even before the first
-    // fence signals. Equal sync2 layouts must not replace WRITE by UNDEFINED.
-    let alloc = vk::CommandBufferAllocateInfo::default()
-        .command_pool(c.pool)
-        .command_buffer_count(1);
-    c.cmd = unsafe { c.api.allocate_command_buffers(&alloc) }.unwrap()[0];
-    c.begin();
-    c.transition2(a, L::UNDEFINED, L::UNDEFINED);
-    c.transition2(a, WRITE, READ);
-    let row = vk::BufferImageCopy::default()
-        .image_subresource(layers())
-        .image_extent(extent(16, 1));
-    unsafe {
-        c.api
-            .cmd_copy_image_to_buffer(c.cmd, a, READ, buffer, &[row]);
-    }
-    c.finish();
-    c.submit().unwrap();
-    c.log.lock().unwrap().stall = false;
-    unsafe { c.api.queue_wait_idle(c.queue) }.unwrap();
-    assert_eq!(c.trace().events.len(), 2);
-    // PREINITIALIZED is a specific old state. Only UNDEFINED permits a
-    // discard regardless of which prior layout is tracked.
-    c.begin();
-    c.transition(a, L::PREINITIALIZED, WRITE);
-    c.finish();
-    assert!(c.submit().is_err());
-    c.begin();
-    c.transition(a, L::UNDEFINED, WRITE);
-    unsafe {
-        c.api.cmd_clear_color_image(c.cmd, a, WRITE, &paint, &[all]);
-    }
-    c.finish();
-    c.run();
-    let trace = c.trace();
-    assert_eq!(trace.events.len(), 3);
-    assert!(!trace.overlap);
-    assert_eq!(trace.events[0].dst, trace.events[1].src);
-    assert_eq!(trace.events[0], trace.events[2]);
 }
 
 #[test]
