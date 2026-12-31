@@ -1201,8 +1201,13 @@ static void depth_bias(int how) {
 }
 
 // Four samples in each pixel, which the end of the pass turns into one color.
-enum { S_DIRECT, S_INDIRECT, S_CLEARED, S_PART, S_EDGE, S_WAYS };
-static const char *const sampled_ways[] = {"direct", "indirect", "cleared", "part", "edge"};
+enum { S_DIRECT, S_INDIRECT, S_CLEARED, S_PART, S_EDGE, S_FIRST, S_ALONE, S_WAYS };
+static const char *const sampled_ways[] = {"direct", "indirect", "cleared", "part", "edge", "cleared-first", "cleared-alone"};
+static void clear_corner(struct image *t, const float c[4]) {
+    VkClearAttachment a = {VK_IMAGE_ASPECT_COLOR_BIT, 0, {.color = {.float32 = {c[0], c[1], c[2], c[3]}}}};
+    vkCmdClearAttachments(cmd, 1, &a, 1, &(VkClearRect){{{0, 0}, {24, 20}}, 0, 1});
+    fill(t, 0, 0, 24, 20, c);
+}
 static void multisampled(int how) {
     static const color red = {1, 0, 0, 1}, blue = {0, 0, 1, 1};
     struct image *t = target(&formats[RGBA8]), *m = image(&formats[RGBA8], VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 4);
@@ -1238,18 +1243,15 @@ static void multisampled(int how) {
         if (how == S_PART) b.renderArea = (VkRect2D){{0, 0}, {W, 2 * CELL}};
         vkCmdBeginRenderPass(cmd, &b, VK_SUBPASS_CONTENTS_INLINE);
         fill(t, 0, 0, W, how == S_PART ? 2 * CELL : H, GRAY);
+        if (how >= S_FIRST) clear_corner(t, blue);
+        if (how == S_ALONE) goto end;
         use(cells);
         if (how == S_INDIRECT && has.multiDrawIndirect) vkCmdDrawIndirect(cmd, args.b, 0, 3, 16);
         else if (how == S_INDIRECT) for (int k = 0; k < 3; k++) vkCmdDrawIndirect(cmd, args.b, 16 * k, 1, 16);
         else for (int k = 0; k < 3; k++) vkCmdDraw(cmd, 6, 1, records[k][2], 0);
         for (int k = 0; k < 3; k++)
             if (how != S_PART || k < 2) tint(t, records[k][2] / 6, 0);
-        if (how == S_CLEARED) {
-            VkClearAttachment ca = {VK_IMAGE_ASPECT_COLOR_BIT, 0, {.color = {.float32 = {1, 0, 0, 1}}}};
-            VkClearRect cr = {{{0, 0}, {24, 20}}, 0, 1};
-            vkCmdClearAttachments(cmd, 1, &ca, 1, &cr);
-            fill(t, 0, 0, 24, 20, red);
-        }
+        if (how == S_CLEARED) clear_corner(t, red);
         use(rects);
         rect(40, 4, 60, 28, blue, 0.5f);
         fill(t, 40, 4, 60, 28, blue);
@@ -1265,6 +1267,7 @@ static void multisampled(int how) {
             for (int y = 40; y < 48; y++)
                 for (int c = 0; c < 4; c++) t->want[y][20][c] = (red[c] + t->want[y][21][c]) / 2;
         }
+    end:
         vkCmdEndRenderPass(cmd);
         sync_all();
         t->at = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -1536,8 +1539,8 @@ static void cleared_parts(int kind) { // levels and layers, or a large target
 }
 
 // A clear gives a target the color that is nearest among those it can hold.
-enum { BY_LOAD, BY_LOAD_OF_TWO, IN_PASS, IN_PART, OF_IMAGE, CLEAR_WAYS };
-static const char *const clear_ways[CLEAR_WAYS] = {"load", "two", "inpass", "part", "image"};
+enum { BY_LOAD, BY_LOAD_OF_TWO, IN_PASS, IN_PART, OF_IMAGE, OF_AREA, CLEAR_WAYS };
+static const char *const clear_ways[CLEAR_WAYS] = {"load", "two", "inpass", "part", "image", "area"};
 static void exact(struct image *t) {
     static const int halves[] = {31, 63, 31}, tens[] = {1023, 1023, 1023, 3};
     struct buffer b = fetch(t);
@@ -1576,7 +1579,14 @@ static void exact_clear(int arg) {
             vkCmdClearColorImage(cmd, t->i, t->at, &v.color, 1, &(VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1});
             move(t, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         }
-        fill(t, 0, 0, W, rows, colors[i]);
+        if (way == OF_AREA) {
+            VkRenderPassBeginInfo b = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass.rp, .framebuffer = pass.fb,
+                .renderArea = {{8, 4}, {40, 48}}, .clearValueCount = 1, .pClearValues = &v};
+            vkCmdBeginRenderPass(cmd, &b, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdEndRenderPass(cmd);
+            sync_all();
+            fill(t, 8, 4, 48, 52, colors[i]);
+        } else fill(t, 0, 0, W, rows, colors[i]);
         run();
         exact(t);
         if (other) exact(other);
