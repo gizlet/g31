@@ -13,7 +13,7 @@
 //!   `0..=5`, and `td` (`terminate_discarded_threads`) on post-LOD fragment
 //!   clauses.
 use super::super::{
-    ADD_NOP, Alu, Bitwise, DiscardComparison, FMA_NOP, FloatCmp, GraphicsOp, PREFETCH_PADDING,
+    ADD_NOP, Alu, Bits, Bitwise, DiscardComparison, FMA_NOP, FloatCmp, GraphicsOp, PREFETCH_PADDING,
 };
 use crate::Error;
 pub(crate) mod compute;
@@ -114,6 +114,9 @@ enum AluKind {
     FrexpeLog,
     FAddLScale,
     FLogD,
+    Bits(Bits),
+    /// A float times two to the power of an integer.
+    Scale,
     LaneId,
     ClperOld,
 }
@@ -137,6 +140,7 @@ impl AluKind {
             | ClampIndex
             | USelectLt
             | FAddLScale
+            | Bits(_)
             | LaneId => Pipe::FmaOnly,
             FAdd | FSub | FAddV2F16 | FAbs | FloatCompare(_) | Move | Floor | RoundEven
             | FrexpeLog | IAdd => Pipe::Either,
@@ -153,6 +157,7 @@ impl AluKind {
             | FloatToIntNearest
             | FExp
             | FLogD
+            | Scale
             | ClperOld => Pipe::AddOnly,
         }
     }
@@ -171,7 +176,7 @@ impl AluKind {
         self.can_add()
             && !matches!(
                 self,
-                Reciprocal | ReciprocalSqrt | SinTable | CosTable | FExp | FLogD | ClperOld
+                Reciprocal | ReciprocalSqrt | SinTable | CosTable | FExp | FLogD | Scale | ClperOld
             )
     }
 
@@ -642,6 +647,8 @@ fn lower_alu(dst: u8, op: Alu, replace: Option<(u8, Src)>) -> Option<AluInst> {
         Alu::FAddLScale(a, b) => (AluKind::FAddLScale, [map(a)?, map(b)?, z, z], 2),
         Alu::FLogD(a) => (AluKind::FLogD, [map(a)?, z, z, z], 1),
         Alu::FAbs(a) => (AluKind::FAbs, [map(a)?, z, z, z], 1),
+        Alu::Bits(bits, a) => (AluKind::Bits(bits), [map(a)?, z, z, z], 1),
+        Alu::Scale { src, exponent } => (AluKind::Scale, [map(src)?, map(exponent)?, z, z], 2),
         Alu::FCompare(cmp, a, b) => {
             if matches!(replace, Some((_, Src::Push(_)))) {
                 return None;
@@ -2381,6 +2388,9 @@ fn pack_tuple_bits(
                 AluKind::RoundEven => 0x70c028 | s0,
                 AluKind::FrexpeLog => 0x701e28 | s0,
                 AluKind::FAddLScale => 0x70f400 | s0 | (s1 << 3),
+                AluKind::Bits(Bits::Reversed) => 0x701fc0 | s0,
+                AluKind::Bits(Bits::Ones) => 0x73c6d8 | s0,
+                AluKind::Bits(Bits::LeadingZeros) => 0x701fd0 | s0,
                 // Bifrost v7 IADDC.i32 with a zero carry-in (FMA selector 3)
                 // is the wrapping 32-bit sum on either signedness.
                 AluKind::IAdd => 0x27fc00 | s0 | (s1 << 3) | (3 << 6),
@@ -2465,6 +2475,7 @@ fn pack_tuple_bits(
                 AluKind::FExp => 0x66ac0 | s0 | (s1 << 3),
                 AluKind::FrexpeLog => 0x3de28 | s0,
                 AluKind::FLogD => 0x66340 | s0,
+                AluKind::Scale => 0x74c00 | s0 | (s1 << 3),
                 AluKind::ClperOld => 0x3f0c0 | s0 | (s1 << 3),
                 _ => return None,
             }

@@ -5,6 +5,7 @@ use interp::{Env, outputs};
 use std::collections::HashMap;
 
 mod forms;
+mod integers;
 pub(in crate::glsl::graphics) mod interp;
 mod machine;
 mod pairs;

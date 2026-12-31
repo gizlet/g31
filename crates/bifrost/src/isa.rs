@@ -33,6 +33,26 @@ pub enum Bitwise {
     Xor,
 }
 
+/// What one instruction finds in the bits of a word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Bits {
+    /// All of them in the opposite order.
+    Reversed,
+    /// The number of ones.
+    Ones,
+    /// The number of zeros above the highest one.
+    LeadingZeros,
+}
+impl Bits {
+    pub fn of(self, word: u32) -> u32 {
+        match self {
+            Self::Reversed => word.reverse_bits(),
+            Self::Ones => word.count_ones(),
+            Self::LeadingZeros => word.leading_zeros(),
+        }
+    }
+}
+
 /// Floating-point and integer comparison mode for Bifrost `CSEL.<type>.<cmp>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -79,6 +99,13 @@ pub enum Alu {
     FLogD(u8),
     /// Bifrost hardware `*FADD.f32 dst, src.abs, #0.neg` (`general::encode`).
     FAbs(u8),
+    /// `BITREV.i32`, `POPCOUNT.i32` or `CLZ.u32` (`general::encode`).
+    Bits(Bits, u8),
+    /// A float times a power of two, `+LDEXP.f32` (`general::encode`).
+    Scale {
+        src: u8,
+        exponent: u8,
+    },
     /// `CSEL.f32.<cmp>(a, b, 1.0, 0.0)` (`general::encode`).
     FCompare(FloatCmp, u8, u8),
     /// `CSEL.f32.gt(cond, 0.0, yes, no)` (`general::encode`).
@@ -386,6 +413,8 @@ fn encode_alu(
         | FAddLScale(..)
         | FLogD(_)
         | FAbs(_)
+        | Bits(..)
+        | Scale { .. }
         | FCompare(..)
         | FSelect { .. }
         | ClampIndex { .. }

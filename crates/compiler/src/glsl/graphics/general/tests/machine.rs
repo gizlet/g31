@@ -1,7 +1,7 @@
 //! Runs the instructions of a linked shader for one vertex or pixel. This
 //! covers register allocation, branches and loops. Scheduling and encoding
 //! come after it.
-use super::interp::{TEXELS, split, table, texel};
+use super::interp::{TEXELS, scaled, split, table, texel};
 use crate::glsl::graphics::emit::Push;
 use g31_bifrost::isa::{Alu, Bitwise, DiscardComparison, FloatCmp, GraphicsOp as Op};
 use g31_bifrost::triangle::list::Integers;
@@ -112,6 +112,8 @@ impl Machine<'_> {
             Alu::FloatToInt { src, .. } => v(src) as u32,
             Alu::FloatToIntNearest(a) => v(a).round_ties_even() as i32 as u32,
             Alu::FAbs(a) => v(a).abs().to_bits(),
+            Alu::Bits(bits, a) => bits.of(i(a)),
+            Alu::Scale { src, exponent } => scaled(v(src), i(exponent) as i32).to_bits(),
             Alu::FCompare(cmp, a, b) => truth(match cmp {
                 FloatCmp::Eq => v(a) == v(b),
                 FloatCmp::Gt => v(a) > v(b),

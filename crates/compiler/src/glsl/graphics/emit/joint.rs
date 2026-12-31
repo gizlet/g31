@@ -32,6 +32,11 @@ pub(super) fn arithmetic(e: Expr, r: impl Fn(usize) -> u8, line: usize) -> Resul
         Expr::FAddLScale(a, b) => Alu::FAddLScale(r(a), r(b)),
         Expr::FLogD(x) => Alu::FLogD(r(x)),
         Expr::FAbs(x) => Alu::FAbs(r(x)),
+        Expr::Bits(bits, x) => Alu::Bits(bits, r(x)),
+        Expr::Scale(x, exponent) => Alu::Scale {
+            src: r(x),
+            exponent: r(exponent),
+        },
         Expr::FCompare(cmp, x, y) => Alu::FCompare(cmp, r(x), r(y)),
         Expr::FSelect { cond, yes, no } => Alu::FSelect {
             cond: r(cond),

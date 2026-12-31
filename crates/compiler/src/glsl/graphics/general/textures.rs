@@ -46,7 +46,7 @@ fn form(name: &str, language: Language) -> Option<(Form, Option<&'static [Sample
     if let Some(rest) = name.strip_prefix("textureGather") {
         form.task = Task::Gather(0);
         form.offset = rest == "Offset";
-        return (language.gathers() && matches!(rest, "" | "Offset")).then_some((form, None));
+        return (language.es310() && matches!(rest, "" | "Offset")).then_some((form, None));
     }
     if name == "textureQueryLod" {
         // ES has it only in an extension, and in what comes from SPIR-V.

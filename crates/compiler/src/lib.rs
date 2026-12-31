@@ -127,6 +127,10 @@ pub enum Expr {
     FLogD(usize),
     /// Bifrost hardware `*FADD.f32 dst, src.abs, #0.neg` (`abs(x)`).
     FAbs(usize),
+    /// What the hardware finds in the bits of a word.
+    Bits(isa::Bits, usize),
+    /// A float times two to the power of a signed integer.
+    Scale(usize, usize),
     /// Unsigned bounds clamp: `input >= limit ? 0 : input` (`U32`/`I32`).
     ClampIndex {
         input: usize,
@@ -155,9 +159,10 @@ impl Expr {
             FloatToInt { signed: true, .. } | FloatToIntNearest(_) | FrexpeLog(_) => Type::I32,
             FloatToInt { signed: false, .. } | ClampIndex { .. } => Type::U32,
             ToUnsigned(..) | GlobalInvocationX | LaneId | IAdd(..) | ISub(..) | IMul(..)
-            | Bitwise(..) => Type::U32,
+            | Bitwise(..) | Bits(..) => Type::U32,
             IntegerToFloat { .. }
             | UniformLoad { .. }
+            | Scale(..)
             | ClperOld(..)
             | FExp { .. }
             | FAddLScale(..)
@@ -205,6 +210,7 @@ impl Expr {
             | FrexpeLog(input)
             | FLogD(input)
             | FAbs(input)
+            | Bits(_, input)
             | ClampIndex { input, .. }
             | Reciprocal(input)
             | ReciprocalSqrt(input)
@@ -233,6 +239,7 @@ impl Expr {
                 scaled: b,
             }
             | FAddLScale(a, b)
+            | Scale(a, b)
             | ClperOld(a, b) => {
                 src[..2].copy_from_slice(&[a, b]);
                 2
@@ -281,6 +288,8 @@ impl Expr {
             FAddLScale(a, b) => FAddLScale(map[a], map[b]),
             FLogD(a) => FLogD(map[a]),
             FAbs(a) => FAbs(map[a]),
+            Bits(bits, a) => Bits(bits, map[a]),
+            Scale(a, b) => Scale(map[a], map[b]),
             ClampIndex { input, limit } => ClampIndex {
                 input: map[input],
                 limit,
@@ -323,6 +332,11 @@ impl Expr {
 
     fn fold(self, nodes: &[Expr]) -> Self {
         use Expr::*;
+        if let Bits(bits, a) = self
+            && let Literal(_, word) = nodes[a]
+        {
+            return Literal(Type::U32, bits.of(word));
+        }
         let (x, y) = match self {
             SAdd(a, b)
             | SSub(a, b)
@@ -680,6 +694,8 @@ fn emit(
             | Expr::FAddLScale(..)
             | Expr::FLogD(_)
             | Expr::FAbs(_)
+            | Expr::Bits(..)
+            | Expr::Scale(..)
             | Expr::ClampIndex { .. }
             | Expr::UniformLoad { .. }
             | Expr::LaneId

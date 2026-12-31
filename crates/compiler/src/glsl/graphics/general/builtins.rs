@@ -2,32 +2,63 @@
 //! has those that need an instruction or an approximation of their own.
 use super::*;
 
-/// The functions here, with their number of arguments.
-fn arguments(name: &str) -> Option<usize> {
+/// The functions here, with the number of their arguments and how many further
+/// results they have.
+fn arguments(name: &str) -> Option<(usize, usize)> {
     Some(match name {
         "radians" | "degrees" | "tan" | "asin" | "acos" | "sinh" | "cosh" | "tanh" | "asinh"
         | "acosh" | "atanh" | "ceil" | "trunc" | "roundEven" | "isnan" | "isinf"
         | "packSnorm2x16" | "unpackSnorm2x16" | "packHalf2x16" | "unpackHalf2x16" | "transpose"
-        | "determinant" | "inverse" => 1,
-        "modf" | "reflect" | "matrixCompMult" | "outerProduct" => 2,
-        "faceforward" | "refract" => 3,
+        | "determinant" | "inverse" => (1, 0),
+        "modf" => (1, 1),
+        "reflect" | "matrixCompMult" | "outerProduct" => (2, 0),
+        "faceforward" | "refract" => (3, 0),
         _ => return None,
     })
 }
 
 impl<'a> Reader<'a> {
-    fn number(&mut self, v: f32, line: usize) -> Result<usize> {
+    pub(super) fn number(&mut self, v: f32, line: usize) -> Result<usize> {
         self.p.push(Expr::Literal(Type::F32, v.to_bits()), line)
     }
-    fn word(&mut self, v: u32, line: usize) -> Result<usize> {
+    pub(super) fn word(&mut self, v: u32, line: usize) -> Result<usize> {
         self.p.push(Expr::Literal(Type::U32, v), line)
+    }
+
+    /// The arguments of a builtin function whose name has been read, and the
+    /// variables that get its further results.
+    pub(super) fn call_arguments(
+        &mut self,
+        inputs: usize,
+        outputs: usize,
+        depth: usize,
+        line: usize,
+    ) -> Result<(Vec<Value>, Vec<Target>)> {
+        self.p.expect("(")?;
+        let mut values = Vec::with_capacity(inputs);
+        let mut targets = Vec::with_capacity(outputs);
+        for i in 0..inputs + outputs {
+            if i > 0 {
+                self.p.expect(",")?;
+            }
+            if i < inputs {
+                values.push(self.general_expr(0, depth + 1)?);
+            } else {
+                let target = self.target(depth)?;
+                let missing = error(line, "a builtin function needs a variable for its result");
+                targets.push(target.ok_or(missing)?);
+            }
+        }
+        self.p.expect(")")?;
+        Ok((values, targets))
     }
 
     /// Call one of the functions here, or return None without reading anything.
     pub(super) fn builtin(&mut self, depth: usize) -> Result<Option<Value>> {
         let name = self.p.current();
         let next = self.p.tokens.get(self.p.at + 1);
-        let Some(count) = arguments(name.text).filter(|_| next.is_some_and(|t| t.text == "("))
+        let Some((inputs, outputs)) =
+            arguments(name.text).filter(|_| next.is_some_and(|t| t.text == "("))
         else {
             return Ok(None);
         };
@@ -50,36 +81,20 @@ impl<'a> Reader<'a> {
             return Ok(None);
         }
         self.p.take()?;
-        self.p.expect("(")?;
-        let mut args = Vec::with_capacity(count);
-        let mut target = None;
-        for i in 0..count {
-            if i > 0 {
-                self.p.expect(",")?;
-            }
-            if name.text == "modf" && i == 1 {
-                target = self.target(depth)?;
-                if target.is_none() {
-                    return Err(error(line, "modf needs a variable"));
-                }
-                continue;
-            }
-            args.push(self.general_expr(0, depth + 1)?);
-        }
-        self.p.expect(")")?;
+        let (mut args, targets) = self.call_arguments(inputs, outputs, depth, line)?;
         if !name.text.starts_with("unpack") && self.converts(name.text, &args) {
             for arg in args.iter_mut().filter(|a| a.class.is_integer()) {
                 *arg = self.cast_float(*arg, line)?;
             }
         }
         let value = self.combined(name.text, &args, line)?;
-        if let Some(target) = target {
+        if let [target] = &targets[..] {
             // `modf` returns the fraction and stores the rest.
             let mut fraction = args[0];
             for (dst, whole) in fraction.idx.iter_mut().zip(value.idx).take(value.len) {
                 *dst = self.p.push(Expr::FSub(*dst, whole), line)?;
             }
-            self.store(&target, value, line)?;
+            self.store(target, value, line)?;
             return Ok(Some(fraction));
         }
         Ok(Some(value))
@@ -138,7 +153,7 @@ impl<'a> Reader<'a> {
                     *dst = if name == "unpackHalf2x16" {
                         self.unpack_half(a.idx[0], i as u32 * 16, line)?
                     } else {
-                        self.unpack_snorm(a.idx[0], i as u32 * 16, line)?
+                        self.unpack_snorm(a.idx[0], i as u32 * 16, 16, line)?
                     };
                 }
                 return Ok(out);
@@ -158,7 +173,7 @@ impl<'a> Reader<'a> {
                     *dst = if name == "packHalf2x16" {
                         self.pack_half(v, line)?
                     } else {
-                        self.pack_snorm(v, line)?
+                        self.pack_snorm(v, 16, line)?
                     };
                 }
                 let shift = self.word(16, line)?;
@@ -460,27 +475,66 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    fn pack_snorm(&mut self, x: usize, line: usize) -> Result<usize> {
-        let (low, high) = (self.number(-1.0, line)?, self.number(1.0, line)?);
+    /// A number from `low` to 1 as an integer up to `most`.
+    fn scale_up(&mut self, x: usize, low: f32, most: u32, line: usize) -> Result<usize> {
+        let (low, high) = (self.number(low, line)?, self.number(1.0, line)?);
         let x = self.p.push(Expr::FMax(x, low), line)?;
         let x = self.p.push(Expr::FMin(x, high), line)?;
-        let scale = self.number(32767.0, line)?;
+        let scale = self.number(most as f32, line)?;
         let x = self.p.push(Expr::FMul(x, scale), line)?;
         let x = self.p.push(Expr::RoundEven(x), line)?;
-        let x = self.p.push(
-            Expr::FloatToInt {
-                input: x,
-                signed: true,
-            },
-            line,
-        )?;
-        let mask = self.word(0xffff, line)?;
+        let whole = Expr::FloatToInt {
+            input: x,
+            signed: true,
+        };
+        self.p.push(whole, line)
+    }
+
+    /// A number from 0 to 1 in the lowest `bits`.
+    pub(super) fn pack_unorm(&mut self, x: usize, bits: u32, line: usize) -> Result<usize> {
+        self.scale_up(x, 0.0, (1 << bits) - 1, line)
+    }
+
+    /// A number from -1 to 1 in the lowest `bits`.
+    pub(super) fn pack_snorm(&mut self, x: usize, bits: u32, line: usize) -> Result<usize> {
+        let x = self.scale_up(x, -1.0, (1 << (bits - 1)) - 1, line)?;
+        let mask = self.word((1 << bits) - 1, line)?;
         self.p.push(Expr::Bitwise(Bitwise::And, x, mask), line)
     }
 
-    fn unpack_snorm(&mut self, word: usize, shift: u32, line: usize) -> Result<usize> {
-        let up = self.word(16 - shift, line)?;
-        let down = self.word(16, line)?;
+    /// The number from 0 to 1 that `bits` of a word from `shift` on stand for.
+    pub(super) fn unpack_unorm(
+        &mut self,
+        word: usize,
+        shift: u32,
+        bits: u32,
+        line: usize,
+    ) -> Result<usize> {
+        let shift = self.word(shift, line)?;
+        let v = self
+            .p
+            .push(Expr::Bitwise(Bitwise::Shr, word, shift), line)?;
+        let mask = self.word((1 << bits) - 1, line)?;
+        let v = self.p.push(Expr::Bitwise(Bitwise::And, v, mask), line)?;
+        let whole = Expr::IntegerToFloat {
+            input: v,
+            signed: false,
+        };
+        let v = self.p.push(whole, line)?;
+        let scale = self.number(1.0 / ((1 << bits) - 1) as f32, line)?;
+        self.p.push(Expr::FMul(v, scale), line)
+    }
+
+    /// The same for a number from -1 to 1.
+    pub(super) fn unpack_snorm(
+        &mut self,
+        word: usize,
+        shift: u32,
+        bits: u32,
+        line: usize,
+    ) -> Result<usize> {
+        let up = self.word(32 - bits - shift, line)?;
+        let down = self.word(32 - bits, line)?;
         let v = self.p.push(Expr::Bitwise(Bitwise::Shl, word, up), line)?;
         let v = self.p.push(Expr::Bitwise(Bitwise::AShr, v, down), line)?;
         let v = self.p.push(
@@ -490,7 +544,7 @@ impl<'a> Reader<'a> {
             },
             line,
         )?;
-        let scale = self.number(1.0 / 32767.0, line)?;
+        let scale = self.number(1.0 / ((1 << (bits - 1)) - 1) as f32, line)?;
         let v = self.p.push(Expr::FMul(v, scale), line)?;
         let low = self.number(-1.0, line)?;
         self.p.push(Expr::FMax(v, low), line)
