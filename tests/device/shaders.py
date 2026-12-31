@@ -208,6 +208,35 @@ def SHADE_FS(s):
     s.output(("float", 4), 0).store(s.input(("float", 4), 0) * shade)
 
 
+def cell_of(at):
+    """Column and row of a cell, and the place in it."""
+    x, y = at.x * 4.0, at.y * 4.0
+    column, row = x.to("int"), y.to("int")
+    return column, row, x - column.to("float"), y - row.to("float")
+
+
+@shader("fragment")
+def LAYERS_FS(s):
+    """Each column shows a layer, each row every second level."""
+    column, row, x, y = cell_of(s.input(("float", 2), 0))
+    t = s.texture(0, 0, "sampler2darray")
+    s.output(("float", 4), 0).store(s.sample_level(t, s.vec(x, y, column.to("float")), (row * 2).to("float")))
+
+
+@shader("fragment")
+def SIDES_FS(s):
+    """Six sides of a cube and two of them again, in two levels."""
+    column, row, x, y = cell_of(s.input(("float", 2), 0))
+    side = (row % 2 * 4 + column) % 6
+    u, v = x * 2.0 - 1.0, y * 2.0 - 1.0
+    zero = s.wrap(0.0, "float")
+    left, up = zero - u, zero - v
+    where = s.vec(side.eq(0).pick(1.0, side.eq(1).pick(-1.0, side.eq(5).pick(left, u))),
+                  side.eq(2).pick(1.0, side.eq(3).pick(-1.0, up)),
+                  side.eq(4).pick(1.0, side.eq(5).pick(-1.0, side.eq(0).pick(left, side.eq(1).pick(u, side.eq(2).pick(v, up))))))
+    s.output(("float", 4), 0).store(s.sample_level(s.texture(0, 0, "samplercube"), where, (row // 2 * 2).to("float")))
+
+
 def first_texel(s):
     return s.member(s.block("Row", ["int"], [0], PUSH), 0, "int").load()
 

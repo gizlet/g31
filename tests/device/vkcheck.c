@@ -635,7 +635,7 @@ static void vertex_input(struct pipe *p) {
 static void rect(int x0, int y0, int x1, int y1, const color c, float z) {
     static struct buffer b;
     static int used;
-    if (!b.b) b = buffer(64 * 6 * sizeof(struct vertex), VERTICES, 0);
+    if (!b.b) b = buffer(256 * 6 * sizeof(struct vertex), VERTICES, 0);
     quad_at((struct vertex *)b.map + used * 6, x0, y0, x1, y1, z, c);
     bind(0, &b, 0);
     vkCmdDraw(cmd, 6, 1, 6 * used++, 0);
@@ -2359,6 +2359,257 @@ static void stage_textures(int count) {
     compare(t, "picture");
 }
 
+// Images whose levels and layers are drawn, copied and shrunk one by one. Each
+// part has one color, and another one in its upper left quarter.
+enum { P_DRAWN, P_BLITS, P_PASSES, P_LAYERS, P_COPIES, P_WITHIN, P_MIXED, P_CUBE, P_WAYS };
+static const char *const part_ways[] = {"drawn", "blits", "passes", "layers", "copies", "within", "mixed", "cube"};
+enum { PART_LEVELS = 7 };
+struct parts {
+    VkImage i;
+    int layers;
+    struct image *one[PART_LEVELS][6]; // each part as a picture
+    VkImageView show[2];               // all levels, and all but the first
+    color look[PART_LEVELS][6][2];
+};
+static VkImageView part_view(VkImage i, const struct format *f, VkImageViewType type, int level, int levels, int layer, int layers) {
+    VkImageViewCreateInfo c = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = i, .viewType = type, .format = f->f,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, levels, layer, layers}};
+    VkImageView v;
+    must(vkCreateImageView(dev, &c, 0, &v), "vkCreateImageView");
+    return v;
+}
+static struct parts *parts_of(const struct format *f, int layers, VkImageUsageFlags usage) {
+    struct parts *p = calloc(1, sizeof *p);
+    p->layers = layers;
+    int cube = layers == 6;
+    usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    VkImageCreateInfo c = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, .imageType = VK_IMAGE_TYPE_2D,
+        .format = f->f, .extent = {W, H, 1}, .mipLevels = PART_LEVELS, .arrayLayers = layers, .samples = 1, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage};
+    must(vkCreateImage(dev, &c, 0, &p->i), "vkCreateImage");
+    VkMemoryRequirements q;
+    vkGetImageMemoryRequirements(dev, p->i, &q);
+    VkDeviceSize at;
+    VkDeviceMemory m = back(&q, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &at);
+    must(vkBindImageMemory(dev, p->i, m, at), "vkBindImageMemory");
+    for (int l = 0; l < PART_LEVELS; l++)
+        for (int k = 0; k < layers; k++) {
+            struct image *o = p->one[l][k] = calloc(1, sizeof *o);
+            *o = (struct image){.i = p->i, .f = f, .w = W >> l, .h = H >> l, .samples = 1, .aspect = VK_IMAGE_ASPECT_COLOR_BIT};
+            o->v = part_view(p->i, f, k % 2 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, l, 1, k, 1);
+        }
+    VkImageViewType type = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    for (int i = 0; i < 2; i++) p->show[i] = part_view(p->i, f, type, i, PART_LEVELS - i, 0, layers);
+    return p;
+}
+static void turn(struct parts *p, int level, int levels, int layer, int layers, VkImageLayout from, VkImageLayout to) {
+    VkImageMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, .oldLayout = from, .newLayout = to,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = p->i,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, levels, layer, layers}};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, 0, 0, 0, 1, &b);
+}
+static void part_color(int n, color c) {
+    c[0] = (n * 7 + 3) % 32 / 31.f, c[1] = (n * 11 + 5) % 32 / 31.f, c[2] = (n * 13 + 9) % 32 / 31.f, c[3] = 1;
+}
+// The color that is left of one in a small format.
+static void stored(const struct format *f, const color in, color out) {
+    int short_ = f->f == VK_FORMAT_R4G4B4A4_UNORM_PACK16, mixed = f->f == VK_FORMAT_R5G6B5_UNORM_PACK16;
+    memcpy(out, (color){0, 0, 0, 1}, sizeof(color));
+    for (int i = 0; i < f->parts; i++) {
+        float most = short_ ? 15 : i == 1 ? 63 : 31;
+        out[i] = short_ || mixed ? roundf(in[i] * most) / most : in[i];
+    }
+}
+static void look_like(struct parts *p, int level, int layer, int n) {
+    part_color(n, p->look[level][layer][0]);
+    part_color(n + 17, p->look[level][layer][1]);
+}
+static void mix_last(struct parts *p, int layer) { // the last level is a single texel
+    float *a = p->look[PART_LEVELS - 1][layer][0], *b = p->look[PART_LEVELS - 1][layer][1];
+    for (int i = 0; i < 4; i++) a[i] = b[i] = (a[i] * 3 + b[i]) / 4;
+}
+
+struct part_tools {
+    struct pipe cells, copy;
+    VkPipeline cell[PART_LEVELS], again[PART_LEVELS]; // for the size of each level
+    VkDescriptorSetLayout l;
+    VkSampler nearest, linear;
+    struct buffer vb;
+};
+static VkSampler part_sampler(VkFilter f) {
+    VkSamplerCreateInfo s = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .minFilter = f, .magFilter = f, .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = PART_LEVELS};
+    VkSampler r;
+    must(vkCreateSampler(dev, &s, 0, &r), "vkCreateSampler");
+    return r;
+}
+static VkDescriptorSet part_set(struct part_tools *t, VkImageView v, VkSampler s) {
+    VkDescriptorType type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    VkDescriptorSet set = descriptors(t->l, 1, type);
+    VkDescriptorImageInfo i = {s, v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .descriptorCount = 1, .descriptorType = type, .pImageInfo = &i};
+    vkUpdateDescriptorSets(dev, 1, &w, 0, 0);
+    return set;
+}
+static void part_place(struct pipe *p, VkDescriptorSetLayout l) {
+    p->b[p->bindings++] = (VkVertexInputBindingDescription){0, 8, VK_VERTEX_INPUT_RATE_VERTEX};
+    p->a[p->attrs++] = (VkVertexInputAttributeDescription){0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
+    p->layout = layout(l);
+}
+static struct part_tools part_tools(void) {
+    struct pipe cells = PIPE(RECT_VS, COLOR_FS), copy = PIPE(PLACE_VS, TEXTURE_FS);
+    struct part_tools t = {.cells = cells, .copy = copy, .l = set_layout(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT),
+        .nearest = part_sampler(VK_FILTER_NEAREST), .linear = part_sampler(VK_FILTER_LINEAR), .vb = buffer(sizeof corners, VERTICES, corners)};
+    vertex_input(&t.cells);
+    part_place(&t.copy, t.l);
+    return t;
+}
+static void whole_target(VkPipeline p, VkPipelineLayout l, VkDescriptorSet set, struct buffer *vb) {
+    use(p);
+    bind(0, vb, 0);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, l, 0, 1, &set, 0, 0);
+    vkCmdDraw(cmd, 6, 1, 0, 0);
+}
+// Clear a part and draw its quarter. With a set, it starts as another part.
+static void draw_part(struct parts *p, struct part_tools *t, int level, int layer, VkDescriptorSet from) {
+    struct pass pass = make_pass(p->one[level][layer], 0, 0, 0);
+    if (!t->cell[level]) t->cell[level] = build(&t->cells, &pass), t->again[level] = build(&t->copy, &pass);
+    enter_with(&pass, p->look[level][layer][0], 1, 0);
+    if (from) whole_target(t->again[level], t->copy.layout, from, &t->vb);
+    if (level < PART_LEVELS - 1) { // a single texel has no quarter
+        use(t->cell[level]);
+        rect(0, 0, W / 2, H / 2, p->look[level][layer][1], 0.5f);
+    } else if (!from) memcpy(p->look[level][layer][1], p->look[level][layer][0], sizeof(color));
+    leave();
+}
+// All parts in two pictures, as a shader sees them.
+static void show_parts(struct parts *p, struct part_tools *t, struct image *out, int round) {
+    static struct pass pass;
+    static VkPipeline seen;
+    static struct pipe show;
+    int cube = p->layers == 6;
+    if (!seen) {
+        struct pipe layers = PIPE(PLACE_VS, LAYERS_FS), sides = PIPE(PLACE_VS, SIDES_FS);
+        show = cube ? sides : layers;
+        part_place(&show, t->l);
+        pass = make_pass(out, 0, 0, 0);
+        seen = build(&show, &pass);
+    }
+    for (int i = 0; i < 2; i++) {
+        if (i) begin();
+        enter(&pass);
+        whole_target(seen, show.layout, part_set(t, p->show[i], t->nearest), &t->vb);
+        leave();
+        run();
+        for (int n = 0; n < 16; n++) {
+            int level = i + (cube ? n / 8 * 2 : n / 4 * 2), layer = cube ? n % 8 % 6 : n % 4, x = n % 4 * CELL, y = n / 4 * CELL;
+            if (level >= PART_LEVELS) level = PART_LEVELS - 1;
+            for (int k = 0; k < 2; k++) {
+                color c;
+                int size = k ? CELL / 2 : CELL;
+                stored(p->one[0][0]->f, p->look[level][layer][k], c);
+                fill(out, x, y, x + size, y + size, c);
+            }
+        }
+        char what[80];
+        snprintf(what, sizeof what, "round %d, levels from %d", round, i);
+        compare(out, what);
+    }
+}
+static void parted(int arg) {
+    int way = arg % P_WAYS, layers = way == P_CUBE ? 6 : 4;
+    const struct format *f = &formats[arg / P_WAYS];
+    struct image *out = target(&formats[RGBA8]);
+    if (!(can(f) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) skip("%s is not a color target", f->name);
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (way == P_BLITS || way == P_WITHIN || way == P_COPIES) usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (way == P_BLITS || way == P_WITHIN || way == P_MIXED) usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    struct parts *p = parts_of(f, layers, usage), *copy = way == P_COPIES ? parts_of(f, layers, VK_IMAGE_USAGE_TRANSFER_DST_BIT) : 0;
+    struct part_tools t = part_tools();
+    const VkImageLayout drawn = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, from = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        to = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, any = VK_IMAGE_LAYOUT_GENERAL, none = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkDescriptorSet before[PART_LEVELS][6] = {{0}};
+    for (int l = 0; l < PART_LEVELS; l++)
+        for (int k = 0; k < layers; k++) before[l][k] = part_set(&t, part_view(p->i, f, VK_IMAGE_VIEW_TYPE_2D, l, 1, k, 1), t.linear);
+    for (int round = 0; round < 3; round++) {
+        for (int l = 0; l < PART_LEVELS; l++)
+            for (int k = 0; k < layers; k++) look_like(p, l, k, l * layers + k + round * 5);
+        begin();
+        switch (way) {
+        case P_DRAWN: case P_CUBE:
+            for (int l = PART_LEVELS; l--;)
+                for (int k = 0; k < layers; k++) draw_part(p, &t, l, k, 0);
+            turn(p, 0, PART_LEVELS, 0, layers, drawn, read);
+            break;
+        case P_BLITS: // all layers of a level at once
+            for (int k = 0; k < layers; k++) draw_part(p, &t, 0, k, 0);
+            turn(p, 0, 1, 0, layers, drawn, from);
+            for (int l = 1; l < PART_LEVELS; l++) {
+                turn(p, l, 1, 0, layers, none, to);
+                VkImageBlit b = {{VK_IMAGE_ASPECT_COLOR_BIT, l - 1, 0, layers}, {{0}, {W >> (l - 1), H >> (l - 1), 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, layers}, {{0}, {W >> l, H >> l, 1}}};
+                vkCmdBlitImage(cmd, p->i, from, p->i, to, 1, &b, VK_FILTER_LINEAR);
+                turn(p, l, 1, 0, layers, to, from);
+                memcpy(p->look[l], p->look[0], sizeof p->look[l]);
+            }
+            for (int k = 0; k < layers; k++) mix_last(p, k);
+            turn(p, 0, PART_LEVELS, 0, layers, from, read);
+            break;
+        case P_PASSES: // each level from the one before it
+            for (int l = 0; l < PART_LEVELS; l++)
+                for (int k = 0; k < layers; k++) {
+                    if (l) memcpy(p->look[l][k][0], p->look[l - 1][k][0], sizeof(color));
+                    if (l == PART_LEVELS - 1) memcpy(p->look[l][k][1], p->look[l - 1][k][1], sizeof(color)), mix_last(p, k);
+                    draw_part(p, &t, l, k, l ? before[l - 1][k] : 0);
+                    turn(p, l, 1, k, 1, drawn, read);
+                }
+            break;
+        case P_LAYERS: // each layer from the one before it
+            for (int l = 0; l < PART_LEVELS; l++)
+                for (int k = 0; k < layers; k++) {
+                    if (k) memcpy(p->look[l][k][0], p->look[l][k - 1][0], sizeof(color));
+                    if (k && l == PART_LEVELS - 1) memcpy(p->look[l][k][1], p->look[l][k - 1][1], sizeof(color));
+                    draw_part(p, &t, l, k, k ? before[l][k - 1] : 0);
+                    turn(p, l, 1, k, 1, drawn, read);
+                }
+            break;
+        case P_COPIES: case P_WITHIN: {
+            int within = way == P_WITHIN, count = within ? layers / 2 : layers;
+            struct parts *q = within ? p : copy;
+            for (int l = 0; l < PART_LEVELS; l++)
+                for (int k = 0; k < count; k++) draw_part(p, &t, l, k, 0);
+            VkImageCopy all[PART_LEVELS];
+            for (int l = 0; l < PART_LEVELS; l++)
+                all[l] = (VkImageCopy){{VK_IMAGE_ASPECT_COLOR_BIT, l, 0, count}, {0}, {VK_IMAGE_ASPECT_COLOR_BIT, l, layers - count, count}, {0}, {W >> l, H >> l, 1}};
+            turn(p, 0, PART_LEVELS, 0, count, drawn, within ? any : from);
+            turn(q, 0, PART_LEVELS, layers - count, count, none, within ? any : to);
+            vkCmdCopyImage(cmd, p->i, within ? any : from, q->i, within ? any : to, PART_LEVELS, all);
+            turn(q, 0, PART_LEVELS, 0, layers, within ? any : to, read);
+            for (int l = 0; l < PART_LEVELS; l++) memcpy(q->look[l][layers - count], p->look[l][0], count * sizeof q->look[l][0]);
+            break;
+        }
+        case P_MIXED: // every other layer comes from a buffer
+            for (int l = 0; l < PART_LEVELS; l++)
+                for (int k = 0; k < layers; k++) {
+                    if ((k + round) % 2) {
+                        draw_part(p, &t, l, k, 0);
+                        turn(p, l, 1, k, 1, drawn, read);
+                        continue;
+                    }
+                    int w = W >> l;
+                    struct buffer b = buffer(w * w * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0);
+                    for (int n = 0; n < w * w * 4; n++) ((uint8_t *)b.map)[n] = roundf(p->look[l][k][n / 4 % w < w / 2 && n / 4 / w < w / 2][n % 4] * 255);
+                    if (w == 1) memcpy(p->look[l][k][1], p->look[l][k][0], sizeof(color));
+                    VkBufferImageCopy c = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, k, 1}, .imageExtent = {w, w, 1}};
+                    turn(p, l, 1, k, 1, none, to);
+                    vkCmdCopyBufferToImage(cmd, b.b, p->i, to, 1, &c);
+                    turn(p, l, 1, k, 1, to, read);
+                }
+            break;
+        }
+        show_parts(copy ? copy : p, &t, out, round);
+    }
+}
+
 // Draws that read the depth buffer they are tested against, as soft particles do.
 static void own_depth(int arg) {
     const struct format *f = &depth_formats[arg % DEPTHS];
@@ -2892,6 +3143,9 @@ int main(int argc, char **argv) {
     for (int i = 0; i < V_WAYS; i++) add(pulled, i, "pulled-%s", pulled_ways[i]);
     add(stage_textures, 1, "stages-vertex");
     add(stage_textures, 2, "stages-each");
+    for (int i = 0; i < P_WAYS; i++) add(parted, i, "parts-%s", part_ways[i]);
+    for (int i = 1; i < FORMATS; i++) add(parted, i * P_WAYS + P_DRAWN, "parts-%s", formats[i].name);
+    for (int i = 1; i < FORMATS; i++) add(parted, i * P_WAYS + P_COPIES, "parts-copies-%s", formats[i].name);
     add(many_indirect, 65, "indirect-65");
     add(many_indirect, 1500, "indirect-1500");
     add(many_indirect, 12000, "indirect-12000");

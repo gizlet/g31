@@ -123,6 +123,10 @@ class Shader:
         if ty == "float": return self.define(ty, 22, 32)
         if ty == "image2d": return self.define(ty, 25, self.type("float"), 1, 0, 0, 0, 1, 0)
         if ty == "sampler2d": return self.define(ty, 27, self.type("image2d"))
+        if ty == "image2darray": return self.define(ty, 25, self.type("float"), 1, 0, 1, 0, 1, 0)
+        if ty == "sampler2darray": return self.define(ty, 27, self.type("image2darray"))
+        if ty == "imagecube": return self.define(ty, 25, self.type("float"), 3, 0, 0, 0, 1, 0)
+        if ty == "samplercube": return self.define(ty, 27, self.type("imagecube"))
         if ty[0] == "row": return self.define(ty, 25, self.type(ty[1]), 5, 0, 0, 0, 1, 0)  # texels in a buffer
         if ty[0] == "rows": return self.define(ty, 27, self.type(("row", ty[1])))
         if ty[0] == "ptr": return self.define(ty, 32, ty[1], self.type(ty[2]))
@@ -244,8 +248,8 @@ class Shader:
     def stride(self, ty, bytes):
         self.decor += self.words(71, [self.type(ty), 6, bytes])
 
-    def texture(self, set, binding):
-        v = self.variable("sampler2d", UNIFORM_CONSTANT)
+    def texture(self, set, binding, kind="sampler2d"):
+        v = self.variable(kind, UNIFORM_CONSTANT)
         self.decor += self.words(71, [v, 34, set]) + self.words(71, [v, 33, binding])
         return v
 
