@@ -2,10 +2,8 @@
 //! padding on both sides. Nothing reads or rewrites destination guards.
 use super::*;
 #[cfg(test)]
-mod clamp;
-use crate::{
-    ColorAttachment, ImageStoreSource, ResolveRegion, Stage, WordConversion, submit::ImageUse,
-};
+mod execution;
+use crate::{ColorAttachment, ImageStoreSource, ResolveRegion, Stage, submit::ImageUse};
 
 struct Runs(Vec<Plan>);
 impl Runs {
@@ -53,12 +51,6 @@ impl Runs {
     }
     fn count(&self) -> usize {
         self.0.iter().map(|p| p.work.chunks().count()).sum()
-    }
-    fn clamped(mut self, conversion: WordConversion) -> io::Result<Self> {
-        for plan in &mut self.0 {
-            plan.work = plan.work.clamped(conversion).map_err(io::Error::other)?;
-        }
-        Ok(self)
     }
     fn graph(
         &self,
@@ -189,28 +181,6 @@ impl Device {
         dst: ImageStoreSource<'_>,
         deps: &[&Fence],
     ) -> io::Result<Fence> {
-        self.transfer_image_words(src, dst, None, deps)
-    }
-
-    /// A fixed signed/unsigned conversion on JS1, with the same exact
-    /// row windows and leases as a raw integer image copy.
-    pub fn copy_image_words_clamped(
-        &self,
-        src: ImageStoreSource<'_>,
-        dst: ImageStoreSource<'_>,
-        conversion: WordConversion,
-        deps: &[&Fence],
-    ) -> io::Result<Fence> {
-        self.transfer_image_words(src, dst, Some(conversion), deps)
-    }
-
-    fn transfer_image_words(
-        &self,
-        src: ImageStoreSource<'_>,
-        dst: ImageStoreSource<'_>,
-        conversion: Option<WordConversion>,
-        deps: &[&Fence],
-    ) -> io::Result<Fence> {
         // The compute image grid is limited to 4096 per axis. Raw copies
         // instead use Runs::new's 16384 limit and validate each individual
         // row against its live mapping, including the last active byte.
@@ -227,10 +197,6 @@ impl Device {
             (dst.buffer.mapping(), dst.offset, dst.stride),
             src.size,
         )?;
-        let runs = match conversion {
-            Some(op) => runs.clamped(op)?,
-            None => runs,
-        };
         let rows = Rows::build(self, src.buffer, dst.buffer, runs)?;
         let checked = rows.space.check(&rows.chain).map_err(io::Error::other)?;
         self.submit_transfer(

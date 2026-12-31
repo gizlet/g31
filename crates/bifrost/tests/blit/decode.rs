@@ -12,7 +12,6 @@ pub(super) fn invoke(job: &[u8], code: &[u8], lane: u32, input: u32) -> (u64, u6
     let mut regs = [None; 64];
     regs[60] = Some(lane);
     let mut source = None;
-    let mut select = false;
     let mut next = 0;
     let mut at = 0;
     loop {
@@ -33,14 +32,8 @@ pub(super) fn invoke(job: &[u8], code: &[u8], lane: u32, input: u32) -> (u64, u6
             assert!(p0 < p1);
         }
         let fau = bits(8, 8);
-        let pair = if bits(6, 1) == 0 {
-            assert_eq!(fau >> 4, 4);
-            assert_eq!(code[at], 0x70);
-            let ext = u128::from_le_bytes(code[at..at + 16].try_into().unwrap());
-            let value = ((ext >> 4) as u64) & !15 | u64::from(fau & 15);
-            at += 16;
-            Some(value)
-        } else if fau != 0 {
+        assert_eq!(bits(6, 1), 1);
+        let pair = if fau != 0 {
             assert!((128..131).contains(&fau));
             Some(ptr(job, 320 + 8 * (fau - 128) as usize))
         } else {
@@ -76,7 +69,7 @@ pub(super) fn invoke(job: &[u8], code: &[u8], lane: u32, input: u32) -> (u64, u6
                 }
                 (6, 0x62c40) => {
                     assert_eq!(next, 0);
-                    assert_eq!(at, if select { 144 } else { 112 });
+                    assert_eq!(at, 112);
                     assert!(code[at..].iter().all(|&v| v == 0));
                     return (source.unwrap(), va, regs[stage].unwrap());
                 }
@@ -93,12 +86,6 @@ pub(super) fn invoke(job: &[u8], code: &[u8], lane: u32, input: u32) -> (u64, u6
             match fma {
                 n if n & !7 == 0x701968 => read(n),
                 n if n & !63 == 0x73c0c0 => read(n).wrapping_mul(read(n >> 3)),
-                n if n & !4095 == 0x2e7000 => {
-                    assert!(!select && source.is_some());
-                    assert_eq!((dst, next), (3, 6));
-                    select = true;
-                    read(n >> if read(n) >= read(n >> 3) { 6 } else { 9 })
-                }
                 _ => panic!("unexpected transfer FMA {fma:#x}"),
             }
         };
