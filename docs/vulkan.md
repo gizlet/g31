@@ -245,6 +245,21 @@ or the copy job, like an upload.
 
 `vkcheck clear-` tests this on a board.
 
+## Levels and layers
+
+An image has a layout for each level of each layer. Passes and blits know only
+plain images, so they get one level of one layer as an
+[image of its own](../crates/vulkan/src/device/image.rs). It shares the memory,
+the layout and the count of changes with the whole image, which also keeps it.
+So a view of any level and layer can be an attachment. Blits, copies and
+resolves take any number of layers, and do them one after the other.
+
+The GPU samples a view of a single layer where it is, like a plain image. For a
+view of several layers the core reads back what passes have drawn and makes a
+texture of it, which takes much longer.
+
+`vkcheck parts-` tests this on a board.
+
 ## Draw-uniform branches
 
 For supported translated fragment shaders, the [variant cache](../crates/compiler/src/glsl/graphics/spirv_glsl/variants.rs)
@@ -420,9 +435,9 @@ set's exact scope, including remaining-level and remaining-layer sentinels.
 The legacy path takes its barriers at `vkCmdWaitEvents`. It checks the
 union of the producer stages, including HOST for a prior host signal,
 and rejects a mismatched Sync2 set. Both paths attach transitions to the
-wait. A queue submission can validate
-later commands against the projected per-mip layouts while the wait is
-blocked. A rejected or cancelled wait must not publish those layouts.
+wait. A queue submission can validate later commands against the projected
+layouts of all levels and layers while the wait is blocked. A rejected or
+cancelled wait must not publish those layouts.
 Queue family ownership transfers remain outside this single-family path.
 
 The [image workload](../crates/vulkan/src/device/tests/draw/events.rs)
