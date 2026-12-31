@@ -864,7 +864,7 @@ fn halve_volume(
         slices.push(level.ok_or(INVALID_OPERATION)?);
     }
     let base = slices[0].clone();
-    if base.block().is_some() || !converts(base.internal) {
+    if base.block().is_some() || !makes_mipmaps(c.client, base.internal) {
         return Err(INVALID_OPERATION);
     }
     let immutable = lock(slot).immutable;
@@ -910,11 +910,17 @@ fn average(slices: &[Arc<Level>], i: usize, count: usize) -> Result<Arc<Level>> 
     let first = &slices[0];
     let budget = &parts[0].0.budget;
     let mut out = Pixels::level(budget, first.size, first.internal)?;
-    if half_float_bpp(first.internal).is_some() {
-        for (at, bits) in out.bytes.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            let value = |p: &Pixels| f16_to_f32(u16::from_le_bytes(p.bytes.as_chunks().0[at]));
-            let sum: f32 = parts.iter().map(|(p, w)| value(p) * *w as f32).sum();
-            *bits = f32_to_f16(sum / all as f32).to_le_bytes();
+    if let Some(floats) = Floats::of(first.internal) {
+        let bytes = floats.bytes();
+        for (at, texel) in out.bytes.chunks_exact_mut(bytes).enumerate() {
+            let mut sum = [0.0; 4];
+            for (pixels, weight) in &parts {
+                let color = floats.load(&pixels.bytes[at * bytes..][..bytes]);
+                for (sum, value) in sum.iter_mut().zip(color) {
+                    *sum += value * *weight as f32;
+                }
+            }
+            floats.store(sum.map(|v| v / all as f32), texel);
         }
     } else if first.internal == RGB10_A2 {
         for (at, texel) in out.bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {

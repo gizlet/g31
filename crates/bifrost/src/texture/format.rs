@@ -145,6 +145,8 @@ pub enum Format {
     Rgb10A2Unorm,
     Rgb10A2Uint,
     R11fG11fB10f,
+    /// Three times nine bits with one exponent.
+    Rgb9E5Float,
     R16Unorm,
     Rg16Unorm,
     R16Snorm,
@@ -256,6 +258,7 @@ impl Format {
             Self::Rgb10A2Unorm => (67, 0),
             Self::Rgb10A2Uint => (71, 0),
             Self::R11fG11fB10f => (89, 16),
+            Self::Rgb9E5Float => (91, 16),
             Self::R16Unorm => (164, 16),
             Self::Rg16Unorm => (172, 16),
             Self::R16Snorm => (100, 16),
@@ -286,6 +289,7 @@ impl Format {
                 channel.clamp(-1., 1.)
             }
             Self::R11fG11fB10f
+            | Self::Rgb9E5Float
             | Self::R16Float
             | Self::Rg16Float
             | Self::Rgba16Float
@@ -312,6 +316,7 @@ mod tests {
             (Format::Rgba8Snorm, 4, 123, 0),
             (Format::Rgb10A2Unorm, 4, 67, 0),
             (Format::R11fG11fB10f, 4, 89, 16),
+            (Format::Rgb9E5Float, 4, 91, 16),
             (Format::R16Float, 2, 199, 16),
             (Format::Rg16Float, 4, 207, 16),
             (Format::Rgba16Float, 8, 223, 0),

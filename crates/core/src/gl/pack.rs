@@ -1,6 +1,6 @@
 //! Pixel pack state is specific to the current GL context.
 use super::objects::{Binding, Client, INVALID_OPERATION, INVALID_VALUE, Result};
-use super::texture::Integers;
+use super::texture::{Floats, Integers};
 pub(super) use g31_abi::pixel::Pack;
 use g31_abi::pixel::{Request, Source};
 
@@ -41,13 +41,17 @@ pub(super) fn get(c: &Binding, name: u32) -> Result<i32> {
 /// GL_RGBA and GL_UNSIGNED_INT_2_10_10_10_REV.
 pub(super) const TEN_BITS: (u32, u32) = (0x1908, 0x8368);
 
-/// Whether the texels of an image are the words that a program asks for.
-pub(super) fn wants_words(internal: u32, request: Request) -> bool {
-    internal == super::texture::RGB10_A2 && (request.format, request.ty) == TEN_BITS
+/// Whether a program gets the texels of an image as they are, or all bits of
+/// their numbers. Otherwise they become colors of eight bits.
+pub(super) fn wants_raw(c: &Binding, internal: u32, request: Request) -> bool {
+    let Request { format, ty, .. } = request;
+    Integers::of(internal).is_some()
+        || internal == super::texture::RGB10_A2 && (format, ty) == TEN_BITS
+        || Floats::of(internal).is_some_and(|floats| floats.read_as(c.client, format, ty))
 }
 
-/// Read texels that are no colors of eight bits: integers, or words that the
-/// program asks for as they are.
+/// Read texels that are no colors of eight bits: integers, floats, or words that
+/// the program asks for as they are.
 ///
 /// # Safety
 /// The same as for `read`.
@@ -63,10 +67,16 @@ pub(super) unsafe fn read_raw(
     if c.legacy.in_begin() || integers.is_some_and(|i| !i.read_as(format, ty)) {
         return Err(INVALID_OPERATION);
     }
-    let texel = integers.map_or(4, |i| i.texture.block_bytes() as usize);
-    let convert = |row: &[u8], out: &mut [u8]| match integers {
-        Some(integers) => integers.unpack(row, format, ty, out),
-        None => out.copy_from_slice(row),
+    let floats = Floats::of(internal);
+    let texel = match (integers, floats) {
+        (Some(integers), _) => integers.texture.block_bytes() as usize,
+        (_, Some(floats)) => floats.bytes(),
+        _ => 4,
+    };
+    let convert = |row: &[u8], out: &mut [u8]| match (integers, floats) {
+        (Some(integers), _) => integers.unpack(row, format, ty, out),
+        (_, Some(floats)) => floats.unpack(row, format, ty, out),
+        _ => out.copy_from_slice(row),
     };
     super::vertex::with_pack(c, |dst| unsafe {
         g31_abi::pixel::read_raw_locked(c.pack, request, src, texel, dst, fetch, convert)

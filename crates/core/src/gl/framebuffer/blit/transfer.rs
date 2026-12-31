@@ -44,13 +44,14 @@ fn attachment(p: &Plane) -> ColorAttachment<'_> {
 }
 /// What a copy keeps of each texel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Keep {
+pub(super) enum Keep {
     /// The stored values, converted to the format of the destination. Bytes
     /// that encode sRGB stay as they are.
     Values,
     /// The color. An sRGB source is decoded and an sRGB target encodes.
     Colors,
-    /// The stored bits, for two color formats of the same texel size.
+    /// The stored bits, for a single target whose color format has texels of the
+    /// same size.
     Bits,
     /// Packed depth and stencil. Passes move them as four plain bytes.
     Depth,
@@ -88,23 +89,21 @@ fn view_format(keep: Keep, from: u32, to: u32) -> u32 {
         Keep::Bits => to,
     }
 }
-/// Draws a texture of integers to so many targets, which can have another kind of
-/// integers. Those that they do not have become the nearest ones.
-fn integer_program(count: usize, from: TexelClass, to: TexelClass) -> Result<&'static Program> {
-    static PROGRAMS: [[OnceLock<Program>; 8]; 4] = [const { [const { OnceLock::new() }; 8] }; 4];
-    let (sampler, vector) = match from {
-        TexelClass::Sint => ("isampler2D", "ivec4"),
-        TexelClass::Uint => ("usampler2D", "uvec4"),
-        TexelClass::Float => return Err(INVALID_OPERATION),
+/// Draws a texture to so many targets, with all bits of each number: integers,
+/// or floats of 32 bits. The targets can have another kind of integers. Those
+/// that they do not have become the nearest ones.
+fn exact_program(count: usize, from: TexelClass, to: TexelClass) -> Result<&'static Program> {
+    static PROGRAMS: [[OnceLock<Program>; 8]; 5] = [const { [const { OnceLock::new() }; 8] }; 5];
+    use TexelClass::{Float, Sint, Uint};
+    let (kind, sampler, out, value) = match (from, to) {
+        (Float, Float) => (0, "sampler2D", "vec4", "texel"),
+        (Sint, Sint) => (1, "isampler2D", "ivec4", "texel"),
+        (Sint, Uint) => (2, "isampler2D", "uvec4", "uvec4(max(texel, 0))"),
+        (Uint, Uint) => (3, "usampler2D", "uvec4", "texel"),
+        (Uint, Sint) => (4, "usampler2D", "ivec4", "ivec4(min(texel, 0x7fffffffu))"),
+        (Float, _) | (_, Float) => return Err(INVALID_OPERATION),
     };
-    let (out, value) = match (from, to) {
-        (_, TexelClass::Float) => return Err(INVALID_OPERATION),
-        (TexelClass::Sint, TexelClass::Uint) => ("uvec4", "uvec4(max(texel, 0))"),
-        (TexelClass::Uint, TexelClass::Sint) => ("ivec4", "ivec4(min(texel, 0x7fffffffu))"),
-        _ => (vector, "texel"),
-    };
-    let kind = |class| usize::from(class == TexelClass::Uint);
-    let entry = PROGRAMS[2 * kind(from) + kind(to)].get(count.wrapping_sub(1));
+    let entry = PROGRAMS[kind].get(count.wrapping_sub(1));
     let entry = entry.ok_or(INVALID_OPERATION)?;
     if let Some(p) = entry.get() {
         return Ok(p);
@@ -122,6 +121,11 @@ fn integer_program(count: usize, from: TexelClass, to: TexelClass) -> Result<&'s
         uniform highp {sampler} source;
         "
     );
+    let vector = match from {
+        Float => "vec4",
+        Sint => "ivec4",
+        Uint => "uvec4",
+    };
     let mut body = format!("void main() {{ {vector} texel = texture(source, uv);");
     for index in 0..count {
         fragment += &format!("layout(location = {index}) out highp {out} dst{index};");
@@ -131,6 +135,7 @@ fn integer_program(count: usize, from: TexelClass, to: TexelClass) -> Result<&'s
     let link = || {
         let mut vertex = graphics::compile_general_shader(graphics::Stage::Vertex, vertex)?;
         let mut fragment = graphics::compile_general_shader(graphics::Stage::Fragment, &fragment)?;
+        fragment.require_fp32_blend();
         vertex.enable_fast_opt();
         fragment.enable_fast_opt();
         graphics::link(&vertex, &fragment)
@@ -268,12 +273,15 @@ impl Copy {
         src: Plane,
         targets: Vec<Plane>,
         region: Region,
-        depth: bool,
+        keep: Keep,
         channels: u8,
         linear: bool,
     ) -> Result<Self> {
+        let depth = keep == Keep::Depth;
+        let bits = keep == Keep::Bits;
         let dst = targets.first().ok_or(INVALID_OPERATION)?;
-        if depth && targets.len() != 1
+        if (depth || bits) && targets.len() != 1
+            || bits && src.bpp() != dst.bpp()
             || targets.len() > 8
             || targets
                 .iter()
@@ -292,15 +300,12 @@ impl Copy {
         )
         .for_views(src.opaque(), dst.opaque(), targets.len());
         // The direct jobs read each plane in its own format.
-        let route = if depth || copy_view(src.format, dst.format) == src.format {
-            route
-        } else {
-            Route::Draw
-        };
+        let direct = depth || !bits && copy_view(src.format, dst.format) == src.format;
+        let route = if direct { route } else { Route::Draw };
         let copy = Self {
             src,
             targets,
-            keep: if depth { Keep::Depth } else { Keep::Values },
+            keep,
             linear,
             region,
             route,
@@ -337,10 +342,15 @@ impl Copy {
 
     fn program(&self) -> Result<&'static Program> {
         let from = raw_of_fourcc(self.view()).map_or(TexelClass::Float, RawFormat::class);
-        let to = self.target_format(&self.targets[0]).class();
+        let formats = || self.targets.iter().map(|target| self.target_format(target));
+        let to = formats().next().ok_or(INVALID_OPERATION)?.class();
         match (from, to) {
-            (TexelClass::Float, TexelClass::Float) => program(self.targets.len()),
-            _ => integer_program(self.targets.len(), from, to),
+            (TexelClass::Float, TexelClass::Float)
+                if !formats().any(TargetFormat::has_wide_floats) =>
+            {
+                program(self.targets.len())
+            }
+            _ => exact_program(self.targets.len(), from, to),
         }
     }
 
@@ -358,29 +368,6 @@ impl Copy {
             self.swizzle = swizzle;
             self.route = Route::Draw;
         }
-        Ok(self)
-    }
-
-    /// Copy colors instead of stored values. Depth is not affected.
-    pub(super) fn decode_srgb(mut self) -> Self {
-        if self.keep == Keep::Values {
-            self.keep = Keep::Colors;
-        }
-        self
-    }
-
-    /// Move the stored bits instead of the colors they stand for. Both
-    /// planes have texels of the same size.
-    pub(super) fn keep_bits(mut self) -> Result<Self> {
-        if self.keep == Keep::Depth
-            || self.targets.len() != 1
-            || self.src.bpp() != self.targets[0].bpp()
-        {
-            return Err(INVALID_OPERATION);
-        }
-        self.keep = Keep::Bits;
-        self.route = Route::Draw;
-        self.program()?;
         Ok(self)
     }
 

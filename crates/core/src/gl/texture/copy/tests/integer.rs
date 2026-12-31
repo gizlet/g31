@@ -25,10 +25,7 @@ fn level(format: u32, values: [u32; 12]) -> Arc<Level> {
 }
 
 fn source(format: u32) -> Read {
-    Read {
-        image: level(format, VALUES),
-        top_down: false,
-    }
+    Read::new(level(format, VALUES), false)
 }
 
 #[test]

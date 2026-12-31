@@ -7,7 +7,7 @@ mod mip;
 mod transfer;
 use super::{region::Region, *};
 use g31_abi::blit::{Request, Target};
-use transfer::{Copy, LOST};
+use transfer::{Copy, Keep, LOST};
 pub(in crate::gl) use transfer::{copy_raw, store_cleared_depth};
 
 const COLOR: u32 = 0x4000;
@@ -356,12 +356,12 @@ fn perform(c: &Binding, request: Request, source: Side<'_>, destination: Side<'_
             }
             targets.push(b);
         }
-        let copy = Copy::new(a, targets, region, depth, channels, linear)?;
-        Ok(if converts_srgb(c.client) {
-            copy.decode_srgb()
-        } else {
-            copy
-        })
+        let keep = match depth {
+            true => Keep::Depth,
+            false if converts_srgb(c.client) => Keep::Colors,
+            false => Keep::Values,
+        };
+        Copy::new(a, targets, region, keep, channels, linear)
     };
     let rgba = (slots != 0).then(|| prepare(false, 15)).transpose()?;
     let packed = (zs != 0).then(|| prepare(true, zs)).transpose()?;
@@ -505,6 +505,8 @@ unsafe fn try_defer_color_blit(
             || sel.dst.samples != 0
             // A draw always converts.
             || srgb && !converts_srgb(c.client)
+            // Its program has half floats.
+            || target_format_for_gl(sel.dst.color).has_wide_floats()
             || src.same_image(&dst, Some(0))
         {
             return Ok(None);
@@ -932,12 +934,9 @@ fn reinterprets(src: u32, dst: u32) -> Result<bool> {
     let class = |format| match format {
         R8 => Some(1),
         RG8 => Some(2),
-        RGB8 | texture::SRGB8 | texture::RGB8_SNORM => Some(3),
+        RGB8 | texture::SRGB8 => Some(3),
         RGBA8 | SRGB8_ALPHA8 => Some(4),
-        _ => match texture::Integers::of(format) {
-            Some(integers) => Some(integers.client_bytes()),
-            None => texture::native_bpp(format),
-        },
+        _ => texture::client_bytes(format),
     };
     if src != dst && (class(src).is_none() || class(src) != class(dst)) {
         return Err(INVALID_OPERATION);
@@ -1101,10 +1100,12 @@ fn copy_image_inner(
             }
         }
     };
-    let mut copy = Copy::new(src_plane, vec![dst_plane], region, src_depth, 15, false)?;
-    if reinterpret {
-        copy = copy.keep_bits()?;
-    }
+    let keep = match (src_depth, reinterpret) {
+        (true, _) => Keep::Depth,
+        (_, true) => Keep::Bits,
+        _ => Keep::Values,
+    };
+    let copy = Copy::new(src_plane, vec![dst_plane], region, keep, 15, false)?;
     if src_depth {
         transfer::execute(d, None, Some(copy))
     } else {

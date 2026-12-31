@@ -407,8 +407,8 @@ unsafe extern "C" fn get_level<const FLOAT_OUT: bool>(
                 };
                 data.bytes.len() as i32
             }
-            // Texels with one exponent for all colors do not exist here.
-            0x8c3f => 0,
+            // The bits of an exponent that all colors have.
+            0x8c3f => image.map_or(0, |v| i32::from(v.internal == RGB9_E5) * 5),
             _ => return Err(INVALID_ENUM),
         };
         store(value)

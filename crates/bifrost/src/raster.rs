@@ -790,6 +790,11 @@ impl TargetFormat {
             Self::Raw(format) => 8 + format as u8,
         }
     }
+    /// Whether it has floats of 32 bits, so that half floats lose something.
+    pub const fn has_wide_floats(self) -> bool {
+        use RawFormat::*;
+        matches!(self, Self::Raw(R32Float | Rg32Float | Rgba32Float))
+    }
     pub const fn bytes_per_pixel(self) -> u32 {
         match self {
             Self::R8 => 1,

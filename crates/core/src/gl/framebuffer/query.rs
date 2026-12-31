@@ -48,17 +48,10 @@ pub(in crate::gl) fn bits(format: u32) -> Result<[u32; 6]> {
         RGB565 => [5, 6, 5, 0, 0, 0],
         RGBA4 => [4, 4, 4, 4, 0, 0],
         RGB5_A1 => [5, 5, 5, 1, 0, 0],
-        texture::R16F => [16, 0, 0, 0, 0, 0],
-        texture::RG16F => [16, 16, 0, 0, 0, 0],
-        texture::RGBA16F => [16, 16, 16, 16, 0, 0],
-        texture::R32F => [32, 0, 0, 0, 0, 0],
-        texture::RG32F => [32, 32, 0, 0, 0, 0],
-        texture::RGB32F => [32, 32, 32, 0, 0, 0],
-        texture::RGBA32F => [32, 32, 32, 32, 0, 0],
         texture::RGB10_A2 => [10, 10, 10, 2, 0, 0],
-        texture::R11F_G11F_B10F => [11, 11, 10, 0, 0, 0],
         texture::R8_SNORM => [8, 0, 0, 0, 0, 0],
         texture::RG8_SNORM => [8, 8, 0, 0, 0, 0],
+        texture::RGB8_SNORM => [8, 8, 8, 0, 0, 0],
         texture::RGBA8_SNORM => [8, 8, 8, 8, 0, 0],
         RGBA | RGBA8 | SRGB8_ALPHA8 => [8, 8, 8, 8, 0, 0],
         DEPTH16 => [0, 0, 0, 0, 16, 0],
@@ -70,11 +63,15 @@ pub(in crate::gl) fn bits(format: u32) -> Result<[u32; 6]> {
         DEPTH32F => [0, 0, 0, 0, 32, 0],
         D32FS8 => [0, 0, 0, 0, 32, 8],
         _ => {
-            let integers = texture::Integers::of(format).ok_or(INVALID_OPERATION)?;
-            let [r, g, b, a] = integers.bits();
-            let mut bits = [r, g, b, a, 0, 0];
-            bits[integers.channels.into()..].fill(0);
-            bits
+            let floats = texture::Floats::of(format).map(texture::Floats::bits);
+            let known = floats.or_else(|| {
+                let integers = texture::Integers::of(format)?;
+                let mut bits = integers.bits();
+                bits[integers.channels.into()..].fill(0);
+                Some(bits)
+            });
+            let [r, g, b, a] = known.ok_or(INVALID_OPERATION)?;
+            [r, g, b, a, 0, 0]
         }
     })
 }
@@ -83,10 +80,10 @@ pub(in crate::gl) fn bits(format: u32) -> Result<[u32; 6]> {
 pub(in crate::gl) fn component_type(format: u32) -> u32 {
     match format {
         0 => 0,
-        texture::R16F | texture::RG16F | texture::RGBA16F | texture::R11F_G11F_B10F => 0x1406,
-        texture::R32F | texture::RG32F | texture::RGB32F | texture::RGBA32F => 0x1406,
         DEPTH32F | D32FS8 => 0x1406,
-        texture::R8_SNORM | texture::RG8_SNORM | texture::RGBA8_SNORM => 0x8f9c,
+        texture::R8_SNORM | texture::RG8_SNORM => 0x8f9c,
+        texture::RGB8_SNORM | texture::RGBA8_SNORM => 0x8f9c,
+        _ if texture::Floats::of(format).is_some() => 0x1406,
         _ => match texture::Integers::of(format) {
             Some(integers) if integers.signed => 0x1404,
             Some(_) => 0x1405,

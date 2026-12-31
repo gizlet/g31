@@ -45,11 +45,14 @@ pub(super) struct Targets {
     pub integers: u8,
     /// No blue either.
     pub narrow: u8,
+    /// Floats of 32 bits, for which a program has to keep all bits of its
+    /// colors.
+    pub wide: u8,
 }
 impl Targets {
     /// Whether all are alike.
     fn uniform(self) -> bool {
-        let all = [self.opaque, self.raw, self.integers, self.narrow];
+        let all = [self.opaque, self.raw, self.integers, self.narrow, self.wide];
         all.iter().all(|bits| matches!(bits, 0 | &u8::MAX))
     }
     /// Add the target with this number.
@@ -59,6 +62,7 @@ impl Targets {
             self.raw |= 1 << i;
             self.integers |= u8::from(raw.class != TexelClass::Float) << i;
             self.narrow |= u8::from(raw.channels < 3) << i;
+            self.wide |= u8::from(format.has_wide_floats()) << i;
         }
     }
     /// The same for the slots of a draw.
@@ -68,6 +72,7 @@ impl Targets {
             raw: route(self.raw),
             integers: route(self.integers),
             narrow: route(self.narrow),
+            wide: route(self.wide),
         }
     }
     /// What a blend shader has to know about a target. A single channel is as
@@ -421,6 +426,7 @@ impl State {
             self.blend_mask = if c.blend { 0xff } else { 0 };
             self.uniform_blend = true;
             self.fp32_blend = self.logic_enabled
+                || self.targets.wide != 0
                 || matches!(
                     first_mode,
                     BlendMode::Logic(_) | BlendMode::Arithmetic(_) | BlendMode::Advanced(_)
@@ -464,7 +470,7 @@ impl State {
         }
         self.blend_mask = mask;
         self.uniform_blend = uniform;
-        self.fp32_blend = self.logic_enabled || any_fp32;
+        self.fp32_blend = self.logic_enabled || self.targets.wide != 0 || any_fp32;
         self.dual_src_blend = any_dual;
         self.advanced_blend_any = any_adv;
     }
@@ -632,7 +638,7 @@ impl State {
         if !self.blend_dirty {
             return self.fp32_blend;
         }
-        if self.logic_enabled {
+        if self.logic_enabled || self.targets.wide != 0 {
             return true;
         }
         let slots = if self.uniform() { 1 } else { 8 };

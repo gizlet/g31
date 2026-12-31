@@ -8,6 +8,9 @@ mod tests;
 
 pub(in crate::gl) struct Read {
     image: Arc<Level>,
+    /// What the program calls the format of the image. A renderbuffer can have
+    /// room for more colors.
+    format: u32,
     top_down: bool,
 }
 impl Read {
@@ -16,17 +19,41 @@ impl Read {
         if !image.renderable() || image.size != size {
             return Err(0x506);
         }
-        Ok(Self {
-            image,
-            top_down: false,
-        })
+        Ok(Self::new(image, false))
     }
 
-    pub fn plane(plane: Plane, top_down: bool) -> Self {
+    fn new(image: Arc<Level>, top_down: bool) -> Self {
+        Self {
+            format: image.internal,
+            image,
+            top_down,
+        }
+    }
+
+    pub fn plane(plane: Plane, format: u32, top_down: bool) -> Self {
         let internal = super::super::framebuffer::gl_for_fourcc(plane.format);
         let image = Arc::new(Level::new(plane.size, internal, Source::Rendered(plane)));
-        Self { image, top_down }
+        Self {
+            image,
+            format,
+            top_down,
+        }
     }
+}
+
+/// Whether ES allows a new level of this format for a copy of colors with that
+/// one. A sized format has to have the same bits for all components that both
+/// have, and an unsized one has none for ten bits.
+fn defines(internal: u32, from: u32) -> bool {
+    if matches!(
+        internal,
+        RED | RG | RGB | RGBA | ALPHA | LUMINANCE | LUMINANCE_ALPHA
+    ) {
+        return from != RGB10_A2;
+    }
+    let bits = |format| super::super::framebuffer::query::bits(format).unwrap_or_default();
+    let mut pairs = bits(internal).into_iter().zip(bits(from));
+    pairs.all(|(new, old)| new == 0 || old == 0 || new == old)
 }
 
 /// Intersection in logical, lower-left coordinates. Clip the source only
@@ -104,9 +131,7 @@ impl Plan {
             // Depth and other formats kept as uploaded cannot store its colors.
             if old.block().is_some()
                 || is_depth_format(old.internal)
-                || is_extended_format(old.internal)
-                    && old.internal != RGB10_A2
-                    && Integers::of(old.internal).is_none()
+                || is_extended_format(old.internal) && !takes_copies(old.internal)
             {
                 return Err(INVALID_OPERATION);
             }
@@ -119,11 +144,11 @@ impl Plan {
                 return Err(INVALID_OPERATION);
             }
             match req.internal {
-                RED | RG | RGB | RGBA | R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8
-                | RGB10_A2 => (),
+                RED | RG | RGB | RGBA | R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8 | RGB565
+                | RGBA4 | RGB5_A1 => (),
                 ALPHA | LUMINANCE | LUMINANCE_ALPHA if c.client == Client::Es => (),
-                internal if Integers::of(internal).is_some() => (),
-                0x8c3d | 0x1902 | 0x84f9 | 0x81a5..=0x81a7 | 0x88f0 | 0x8cac | 0x8cad => {
+                internal if takes_copies(internal) => (),
+                RGB9_E5 | 0x1902 | 0x84f9 | 0x81a5..=0x81a7 | 0x88f0 | 0x8cac | 0x8cad => {
                     return Err(INVALID_OPERATION);
                 }
                 _ => return Err(INVALID_ENUM),
@@ -144,7 +169,11 @@ impl Plan {
             }
             (new, old) => new.is_none() && old.is_none(),
         };
-        if !suits || c.client == Client::Es && components(internal) > read.image.channels() {
+        let es = c.client == Client::Es;
+        if !suits
+            || es && components(internal) > read.image.channels()
+            || es && !req.sub && !defines(internal, read.format)
+        {
             return Err(INVALID_OPERATION);
         }
         let budget = lock(&c.objects).textures.budget.clone();
@@ -290,10 +319,7 @@ impl Plan {
                             .is_some_and(|p| matches!(p.source, Source::Owned(_))))
                 {
                     Source::Owned(self.host(pixels, area)?)
-                } else if Integers::of(self.internal).is_some()
-                    && raw_target(self.internal).is_none()
-                {
-                    // No pass can draw into this level, so it is in host memory.
+                } else if only_on_host(self.internal) {
                     let read = in_host_memory(&self.read.image, &self.budget)?;
                     let Source::Owned(pixels) = &read.source else {
                         return Err(INVALID_OPERATION);
@@ -345,27 +371,22 @@ impl Plan {
 }
 
 /// Store one row of colors in a level whose components have another type.
-/// Only a half-float level keeps values outside [0, 1].
+/// Only a level of floats keeps values outside [0, 1].
 pub(super) fn convert(from: &[u8], source: u32, to: &mut [u8], internal: u32) {
     let bpp = |format| native_bpp(format).unwrap_or(4);
     let count = components(internal) as usize;
     let texels = from.chunks_exact(bpp(source));
     for (src, dst) in texels.zip(to.chunks_exact_mut(bpp(internal))) {
-        let mut color = [0.0, 0.0, 0.0, 1.0];
-        if half_float_bpp(source).is_some() {
-            for (value, bits) in color.iter_mut().zip(src.as_chunks::<2>().0) {
-                *value = f16_to_f32(u16::from_le_bytes(*bits));
-            }
+        let color = if let Some(floats) = Floats::of(source) {
+            floats.load(src)
         } else if source == RGB10_A2 {
             let parts = ten::split(u32::from_le_bytes(std::array::from_fn(|i| src[i])));
-            color = std::array::from_fn(|i| parts[i] as f32 / ten::MOST[i] as f32);
+            std::array::from_fn(|i| parts[i] as f32 / ten::MOST[i] as f32)
         } else {
-            color = std::array::from_fn(|i| f32::from(src[i]) / 255.0);
-        }
-        if half_float_bpp(internal).is_some() {
-            for (bits, value) in dst.as_chunks_mut::<2>().0.iter_mut().zip(color) {
-                *bits = f32_to_f16(value).to_le_bytes();
-            }
+            std::array::from_fn(|i| f32::from(src[i]) / 255.0)
+        };
+        if let Some(floats) = Floats::of(internal) {
+            floats.store(color, dst);
         } else if internal == RGB10_A2 {
             let scaled = |i: usize| color[i].clamp(0.0, 1.0) * ten::MOST[i] as f32 + 0.5;
             let texel = ten::join(std::array::from_fn(|i| scaled(i) as u32));
