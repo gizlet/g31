@@ -7,6 +7,7 @@
 //   -k FILE   names of checks that are known to fail, one on a line
 #include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +42,12 @@ __attribute__((format(printf, 1, 2))) static void fail(const char *fmt, ...) {
     va_start(a, fmt);
     vsnprintf(why, sizeof why, fmt, a);
     va_end(a);
+}
+
+static uint32_t bits_of(float f) {
+    uint32_t bits;
+    memcpy(&bits, &f, 4);
+    return bits;
 }
 
 enum { PASSED, FAILED, SKIPPED, KNOWN, CRASHED, RESULTS };

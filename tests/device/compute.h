@@ -1,25 +1,35 @@
-// Checks of compute shaders, a part of glcheck.c. They compare the words that a
-// dispatch leaves in its buffers, or a picture that is drawn from them.
+// Checks of compute shaders for both APIs. They compare the words that dispatches
+// leave in buffers. kernels.py makes the modules that vkcheck needs.
+//
+// Vulkan has one set of names for all kinds of resources: storage blocks have the
+// bindings from 0 to 6, the texture 7, uniform blocks 8 and 9.
+
+// What compute_gl.h and compute_vk.h bring for them. Sizes and offsets are bytes.
+static unsigned kernel(const char *text); // a shader to go on with, from its GLSL
+static void use_kernel(unsigned kernel); // go on with an earlier one
+static void set_word(unsigned kernel, uint32_t value); // the word of WORD
+static unsigned storage(unsigned binding, size_t words, const void *data); // a new buffer, with guards if there is no data
+static void uniform_buffer(unsigned binding, size_t bytes, const void *data);
+static void bind_part(unsigned binding, unsigned buffer, size_t at, size_t bytes); // for a storage block
+static void bind_none(unsigned binding);
+static size_t offset_step(void); // offsets of these parts are multiples of it
+enum kind { FLAT, LAYERED, VOLUME, CUBE }; // five levels, four layers or six sides
+static void kernel_image(enum kind kind, int how, unsigned char (*texel)[16][16][4]); // the texture of TEXTURE
+static void dispatch(int x, int y, int z);
+static void dispatch_from(unsigned buffer, size_t at); // the numbers of workgroups are there
+static void change(unsigned buffer, size_t at, size_t bytes, const void *data); // in order with the dispatches
+static void copy_part(unsigned from, size_t at, unsigned to, size_t to_at, size_t bytes); // the same
+static const uint32_t *look_into(unsigned buffer, size_t first, size_t words); // wait, and see what is there now
+static void look_away(void);
+static const char *careless(void); // why accesses outside of buffers are not safe, or null
 
 // Words that nobody writes to.
 enum { GUARD = 0x6b8f3a51 };
+// A number that can change between dispatches.
+#define WORD "#ifdef VULKAN\nlayout(push_constant) uniform Word { uint k; };\n#else\nuniform uint k;\n#endif\n"
+#define TEXTURE "layout(binding = 7) uniform highp "
 
-static GLuint kernel(const char *text) {
-    char log[300] = "";
-    GLint ok = 0;
-    GLuint s = glCreateShader(GL_COMPUTE_SHADER), p = glCreateProgram();
-    glShaderSource(s, 1, &text, 0);
-    glCompileShader(s);
-    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) glGetShaderInfoLog(s, sizeof log, 0, log), fail("shader rejected: %s", log);
-    glAttachShader(p, s);
-    glLinkProgram(p);
-    glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    if (!ok) glGetProgramInfoLog(p, sizeof log, 0, log), fail("program does not link: %s", log);
-    glUseProgram(p);
-    return p;
-}
-__attribute__((format(printf, 1, 2))) static GLuint kernel_of(const char *format, ...) {
+__attribute__((format(printf, 1, 2))) static unsigned kernel_of(const char *format, ...) {
     static char text[8000];
     va_list a;
     va_start(a, format);
@@ -28,40 +38,14 @@ __attribute__((format(printf, 1, 2))) static GLuint kernel_of(const char *format
     return kernel(text);
 }
 
-// A buffer for the storage blocks of a binding. Without data it has guards.
-static GLuint storage(GLuint binding, size_t words, const void *data) {
-    GLuint b;
-    uint32_t *guards = 0;
-    if (!data) {
-        data = guards = malloc(4 * words);
-        for (size_t i = 0; i < words; i++) guards[i] = GUARD;
-    }
-    glGenBuffers(1, &b);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, b);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)(4 * words), data, GL_DYNAMIC_COPY);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, binding, b);
-    free(guards);
-    return b;
-}
-static void dispatch(int x, int y, int z) {
-    glDispatchCompute((GLuint)x, (GLuint)y, (GLuint)z);
-    no_error("glDispatchCompute");
-    glMemoryBarrier(GL_ALL_BARRIER_BITS);
-}
-static const uint32_t *look_into(GLuint buffer, size_t first, size_t words) {
-    glBindBuffer(GL_COPY_READ_BUFFER, buffer);
-    const uint32_t *got = glMapBufferRange(GL_COPY_READ_BUFFER, (GLintptr)(4 * first), (GLsizeiptr)(4 * words), GL_MAP_READ_BIT);
-    if (!got) fail("no mapping, GL error 0x%x", glGetError());
-    return got;
-}
-static void expect_from(GLuint buffer, size_t first, size_t words, const void *data, const char *what) {
+static void expect_from(unsigned buffer, size_t first, size_t words, const void *data, const char *what) {
     const uint32_t *want = data, *got = look_into(buffer, first, words);
     size_t wrong = 0, at = 0;
     for (size_t i = 0; got && i < words; i++) if (got[i] != want[i] && !wrong++) at = i;
     if (wrong) fail("%s: %zu of %zu words wrong, number %zu is %#x instead of %#x", what, wrong, words, first + at, got[at], want[at]);
-    if (got) glUnmapBuffer(GL_COPY_READ_BUFFER);
+    if (got) look_away();
 }
-static void expect(GLuint buffer, size_t words, const void *want, const char *what) { expect_from(buffer, 0, words, want, what); }
+static void expect(unsigned buffer, size_t words, const void *want, const char *what) { expect_from(buffer, 0, words, want, what); }
 static uint32_t mixed(uint32_t n) { // some number for each n
     n = (n ^ n >> 15) * 0x2c1b3c6du;
     n = (n ^ n >> 12) * 0x297a2d39u;
@@ -95,7 +79,7 @@ static void kernel_ids(int which) {
         }
         w[3] = w[4] + (uint32_t)l[0] * (w[5] + (uint32_t)l[1] * w[6]);
     }
-    GLuint b = storage(0, words, 0);
+    unsigned b = storage(0, words, 0);
     dispatch(g[0], g[1], g[2]);
     expect(b, words, want, "the numbers of the threads");
     free(want);
@@ -116,11 +100,9 @@ static void kernel_copy(int which) {
               "layout(std430, binding = 0) readonly buffer In { %s from[]; };\n"
               "layout(std430, binding = 1) writeonly buffer Out { %s to[]; };\n"
               "void main() { uint i = gl_GlobalInvocationID.x; to[i] = from[i * 7u %% 200u]; }\n", type, type);
-    GLint align = 0;
-    glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &align);
-    size_t length = (size_t)(COUNT * step);
-    for (int shift = 0; shift < 5; shift++) {
-        size_t skip_in = (size_t)(shift * align) / 4, skip_out = (size_t)((shift * 3 % 5) * align) / 4;
+    size_t length = (size_t)(COUNT * step), align = offset_step();
+    for (size_t shift = 0; shift < 5; shift++) {
+        size_t skip_in = shift * align / 4, skip_out = shift * 3 % 5 * align / 4;
         uint32_t *in = malloc(4 * (length + skip_in + 4)), *want = malloc(4 * (length + skip_out + 4));
         for (size_t i = 0; i < length + skip_in + 4; i++) in[i] = integers ? mixed((uint32_t)i) : bits_of((float)i + .5f);
         for (size_t i = 0; i < length + skip_out + 4; i++) want[i] = GUARD;
@@ -128,9 +110,9 @@ static void kernel_copy(int which) {
             int at = column == 3 ? k / 3 * 4 + k % 3 : k; // a column of three has room for four
             want[skip_out + (size_t)(i * step + at)] = in[skip_in + (size_t)(i * 7 % COUNT * step + at)];
         }
-        GLuint a = storage(0, length + skip_in + 4, in), b = storage(1, length + skip_out + 4, 0);
-        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, a, (GLintptr)(4 * skip_in), (GLsizeiptr)(4 * length));
-        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 1, b, (GLintptr)(4 * skip_out), (GLsizeiptr)(4 * length));
+        unsigned a = storage(0, length + skip_in + 4, in), b = storage(1, length + skip_out + 4, 0);
+        bind_part(0, a, 4 * skip_in, 4 * length);
+        bind_part(1, b, 4 * skip_out, 4 * length);
         dispatch(COUNT / 25, 1, 1);
         char what[60];
         snprintf(what, sizeof what, "from byte %zu to byte %zu", 4 * skip_in, 4 * skip_out);
@@ -150,9 +132,9 @@ static void kernel_layout(int std430) {
     const struct kernel_places *l = &kernel_layouts[std430];
     enum { TAIL = 9, MOST = 112 + 4 * TAIL };
 #define PARTS " { int before; Inner one; layout(row_major) mat4x2 rows; Inner two[2]; uvec2 after; float tail[]; }"
-    kernel_of("#version 310 es\nlayout(local_size_x = 1) in;\nstruct Inner { vec3 a; float b; mat3 m; ivec2 c[3]; bool d; };\n"
+    unsigned p = kernel_of("#version 310 es\nlayout(local_size_x = 1) in;\nstruct Inner { vec3 a; float b; mat3 m; ivec2 c[3]; bool d; };\n"
               "layout(%s, binding = 0) readonly buffer From" PARTS " from;\nlayout(%s, binding = 1) buffer To" PARTS " to;\n"
-              "uniform int at;\n"
+              WORD "#define at int(k)\n"
               "void main() {\n"
               "  to.before = from.before + from.tail.length() * 1000 + to.tail.length();\n"
               "  to.one = from.two[at];\n" // all of a structure from an element that is known at run time
@@ -174,7 +156,7 @@ static void kernel_layout(int std430) {
     for (int k = 0; k < 3; k++) { // the integers of the structures
         int s = k ? l->two + (k - 1) * l->size : l->one;
         for (int i = 0; i < 3; i++) for (int j = 0; j < 2; j++) in[s + l->c + i * l->c_step + j] = (uint32_t)(-100 * k - 10 * i - j);
-        in[s + l->d] = k == 2 ? 5 : 0; // anything but zero is true
+        in[s + l->d] = k == 2 ? 1 : k ? 0 : 5; // anything but zero is true, but a copy can have it as it is
     }
     in[l->after] = 0x12345;
     uint32_t before[MOST];
@@ -194,14 +176,12 @@ static void kernel_layout(int std430) {
     for (int i = 0; i < 3; i++) to[l->m + 8 + i] = bits_of((float)(l->two + l->m + 4 + i) * 2);
     to[l->m + 1] = bits_of((float)(500 + l->two + l->size + l->m + 1) + .5f);
     to[l->c + 2 * l->c_step] = in[l->one + l->c + l->c_step + 1], to[l->c + 2 * l->c_step + 1] = in[l->one + l->c + l->c_step];
-    to[l->d] = 1;
+    to[l->d] = 0;
     want[l->after + 1] = 0x12345 ^ 0xff;
     for (int i = 0; i < TAIL; i += 2) want[l->tail + i * l->tail_step] = bits_of((float)(l->tail + i * l->tail_step + i));
     storage(0, words, in);
-    GLuint b = storage(1, words, before);
-    GLuint p = 0;
-    glGetIntegerv(GL_CURRENT_PROGRAM, (GLint *)&p);
-    glUniform1i(glGetUniformLocation(p, "at"), 1);
+    unsigned b = storage(1, words, before);
+    set_word(p, 1);
     dispatch(1, 1, 1);
     expect(b, words, want, "the block");
 }
@@ -226,7 +206,7 @@ static void kernel_neighbors(int size) {
         w[0] = (float)(other + (i % 2 ? 3 : 1) * g), w[1] = (float)(g + (i % 2 ? 4 : 2) * g);
         w[2] = (float)(other * g + n[i % 3]), w[3] = (float)(size * (size + 1) / 2);
     }
-    GLuint b = storage(0, (size_t)(GROUPS * size * 4), 0);
+    unsigned b = storage(0, (size_t)(GROUPS * size * 4), 0);
     dispatch(GROUPS, 1, 1);
     expect(b, (size_t)(GROUPS * size * 4), want, "what the threads of a workgroup exchange");
 }
@@ -243,7 +223,7 @@ static void kernel_sort(int arg) { // a barrier in each of 28 steps
     enum { GROUPS = 24, ALL = GROUPS * 128 };
     static uint32_t data[ALL];
     for (int i = 0; i < ALL; i++) data[i] = mixed((uint32_t)i);
-    GLuint b = storage(0, ALL, data);
+    unsigned b = storage(0, ALL, data);
     dispatch(GROUPS, 1, 1);
     for (int g = 0; g < GROUPS; g++) for (int i = 1; i < 128; i++) { // by insertion
         uint32_t *v = data + g * 128, x = v[i];
@@ -265,7 +245,7 @@ static void kernel_full_memory(int threads) { // all 32 KB
     static uint32_t want[GROUPS * 128];
     for (uint32_t g = 0; g < GROUPS; g++) for (uint32_t i = 0; i < 8192; i++)
         want[g * (uint32_t)threads + i % (uint32_t)threads] += mixed(8191 - i + g * 8192) ^ i;
-    GLuint b = storage(0, (size_t)(GROUPS * threads), 0);
+    unsigned b = storage(0, (size_t)(GROUPS * threads), 0);
     dispatch(GROUPS, 1, 1);
     expect(b, (size_t)(GROUPS * threads), want, "32 KB for each workgroup");
 }
@@ -317,13 +297,13 @@ static void kernel_atomic(int which) { // in a buffer, or in the memory of a wor
               kernel_atomics[which].code,
               shared ? "memoryBarrierShared(); barrier(); if (gl_LocalInvocationID.x == 0u) ends[gl_WorkGroupID.x] = s[0];" : "");
     uint32_t start[1 + PLACES] = {GUARD, 0x40000000, 0x3ffffff1, 0xc0000007};
-    GLuint b = storage(0, ALL + GROUPS, 0), words = storage(1, 1 + PLACES, start);
+    unsigned b = storage(0, ALL + GROUPS, 0), words = storage(1, 1 + PLACES, start);
     dispatch(GROUPS, 1, 1);
     static uint32_t found[ALL + GROUPS], ends[1 + PLACES];
     const uint32_t *got = look_into(b, 0, ALL + GROUPS);
-    if (got) memcpy(found, got, sizeof found), glUnmapBuffer(GL_COPY_READ_BUFFER);
+    if (got) memcpy(found, got, sizeof found), look_away();
     got = look_into(words, 0, 1 + PLACES);
-    if (got) memcpy(ends, got, sizeof ends), glUnmapBuffer(GL_COPY_READ_BUFFER);
+    if (got) memcpy(ends, got, sizeof ends), look_away();
     if (ends[0] != GUARD) fail("the word in front has changed to %#x", ends[0]);
     // All threads that have changed the same word have done so one after the other.
     for (int g = 0; g < (shared ? GROUPS : 1); g++) for (int k = 0; k < PLACES; k++) {
@@ -365,26 +345,12 @@ static void kernel_texture(int which) {
     };
     static unsigned char texel[4][16][16][4];
     for (size_t i = 0; i < sizeof texel; i++) ((unsigned char *)texel)[i] = (unsigned char)mixed((uint32_t)i);
-    GLenum target = which == KT_LAYERS ? GL_TEXTURE_2D_ARRAY : which == KT_VOLUME ? GL_TEXTURE_3D : which == KT_CUBE ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
-    int linear = which == KT_LINEAR || which == KT_GATHER;
-    GLuint tex;
-    glGenTextures(1, &tex);
-    glBindTexture(target, tex);
-    if (target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_3D) {
-        glTexImage3D(target, 0, GL_RGBA8, 16, 16, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
-    } else if (target == GL_TEXTURE_CUBE_MAP) {
-        for (int i = 0; i < 6; i++) glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + (GLenum)i, 0, GL_RGBA8, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel[i % 4]);
-    } else {
-        for (int i = 0; i < 5; i++) glTexImage2D(target, i, GL_RGBA8, 16 >> i, 16 >> i, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel[i % 4]);
-    }
-    glTexParameteri(target, GL_TEXTURE_MIN_FILTER, which == KT_LEVELS ? GL_NEAREST_MIPMAP_NEAREST : linear ? GL_LINEAR : GL_NEAREST);
-    glTexParameteri(target, GL_TEXTURE_MAG_FILTER, linear ? GL_LINEAR : GL_NEAREST);
-    glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    kernel_of("#version 310 es\nprecision highp float;\nlayout(local_size_x = 4, local_size_y = 4) in;\nuniform highp %s t;\n"
+    enum kind kind = which == KT_LAYERS ? LAYERED : which == KT_VOLUME ? VOLUME : which == KT_CUBE ? CUBE : FLAT;
+    kernel_image(kind, which == KT_LINEAR || which == KT_GATHER ? 1 : which == KT_LEVELS ? 2 : 0, texel);
+    kernel_of("#version 310 es\nprecision highp float;\nlayout(local_size_x = 4, local_size_y = 4) in;\n" TEXTURE "%s t;\n"
               "layout(std430, binding = 0) writeonly buffer Out { vec4 o[]; };\n"
               "void main() { uvec2 p = gl_GlobalInvocationID.xy; vec4 c; %s o[p.x + 16u * p.y] = c * 255.0; }\n", forms[which].sampler, forms[which].code);
-    GLuint b = storage(0, 16 * 16 * 4, 0);
+    unsigned b = storage(0, 16 * 16 * 4, 0);
     dispatch(4, 4, 1);
     const float *got = (const float *)look_into(b, 0, 16 * 16 * 4);
     for (int y = 0; got && y < 16; y++) for (int x = 0; x < 16; x++) for (int k = 0; k < 4; k++) {
@@ -402,94 +368,44 @@ static void kernel_texture(int which) {
         float found = got[4 * (y * 16 + x) + k];
         if (fabsf(found - want) > (which == KT_LINEAR ? 1.f : .01f)) fail("component %d of %d,%d is %g instead of %g", k, x, y, found, want);
     }
-    glUnmapBuffer(GL_COPY_READ_BUFFER);
+    if (got) look_away();
 }
 
-// Several textures in one shader, each with another color in each texel.
-static void kernel_many_textures(int count) {
-    char text[3000];
-    int n = snprintf(text, sizeof text, "#version 310 es\nlayout(local_size_x = 4, local_size_y = 4) in;\nuniform highp sampler2D t[%d];\n"
-                     "layout(std430, binding = 0) writeonly buffer Out { vec4 o[]; };\nvoid main() {\n  ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n", count);
-    for (int i = 0; i < count; i++) n += snprintf(text + n, sizeof text - (size_t)n, "  o[(%d + p.y) * 8 + p.x] = texelFetch(t[%d], p, 0) * 255.0;\n", 8 * i, i);
-    snprintf(text + n, sizeof text - (size_t)n, "}\n");
-    GLuint p = kernel(text);
-    static float want[16 * 64][4];
-    static unsigned char texel[64][4];
-    for (int i = 0; i < count; i++) {
-        GLuint t;
-        char name[16];
-        for (int k = 0; k < 256; k++) want[64 * i + k / 4][k % 4] = texel[k / 4][k % 4] = (unsigned char)mixed((uint32_t)(256 * i + k));
-        glActiveTexture(GL_TEXTURE0 + (GLenum)i);
-        glGenTextures(1, &t);
-        glBindTexture(GL_TEXTURE_2D, t);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        snprintf(name, sizeof name, "t[%d]", i);
-        glUniform1i(uniform_of(p, name), i);
-    }
-    size_t words = (size_t)count * 256;
-    GLuint b = storage(0, words, 0);
-    dispatch(2, 2, 1);
-    const float *got = (const float *)look_into(b, 0, words);
-    for (size_t i = 0; got && i < words; i++) if (fabsf(got[i] - want[i / 4][i % 4]) > .01f) fail("texture %zu: %g instead of %g", i / 256, got[i], want[i / 4][i % 4]);
-    glUnmapBuffer(GL_COPY_READ_BUFFER);
-}
-
-// Uniforms of all kinds, and blocks of them.
-static void kernel_uniforms(int arg) {
+// Blocks of uniforms.
+static void kernel_blocks(int arg) {
     (void)arg;
-    GLuint p = kernel("#version 310 es\nlayout(local_size_x = 8) in;\n"
-                      "uniform float f; uniform vec4 many[60]; uniform int i; uniform uint u; uniform bool b; uniform mat4 m; uniform vec2 pair[3];\n"
-                      "layout(std140) uniform Block { vec4 v[100]; ivec2 n[8]; mat3 r; } block;\n"
-                      "layout(std140) uniform Other { uvec4 last; };\n"
+    unsigned p = kernel("#version 310 es\nlayout(local_size_x = 8) in;\n" WORD
+                      "layout(std140, binding = 8) uniform Block { vec4 v[100]; ivec2 n[8]; mat3 r; bool b; layout(row_major) mat2x3 t; } block;\n"
+                      "layout(std140, binding = 9) uniform Other { uvec4 last; };\n"
                       "layout(std430, binding = 0) writeonly buffer Out { vec4 o[]; };\n"
-                      "void main() {\n  uint n = gl_GlobalInvocationID.x;\n"
-                      "  vec4 a = many[n % 60u] + f;\n  a += block.v[(n * 3u) % 100u];\n"
-                      "  a.xy += vec2(block.n[n & 7u]) + pair[n % 3u];\n  a.z += float(i) + float(u) + (b ? 0.5 : 0.25);\n"
-                      "  a = m * a;\n  a.xyz += block.r[n % 3u];\n  o[n] = a + vec4(last);\n}\n");
+                      "void main() {\n  uint n = gl_GlobalInvocationID.x;\n  vec4 a = block.v[(n * 3u + k) % 100u];\n"
+                      "  a.xy += vec2(block.n[n & 7u]);\n  a.z += block.b ? 0.5 : 0.25;\n"
+                      "  a.xyz += block.r[n % 3u] + block.t[n & 1u];\n  o[n] = a + vec4(last);\n}\n");
     enum { COUNT = 400 };
-    float many[60][4], pair[3][2], m[16] = {1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 3, 0, 0, 1};
-    struct { float v[100][4]; int32_t n[8][4]; float r[3][4]; } block;
+    struct { float v[100][4]; int32_t n[8][4]; float r[3][4]; int32_t b[4]; float t[3][4]; } block;
     static const uint32_t last[4] = {1000, 2000, 3000, 4000};
     memset(&block, 0, sizeof block);
-    for (int k = 0; k < 240; k++) many[k / 4][k % 4] = (float)k;
-    for (int k = 0; k < 6; k++) pair[k / 2][k % 2] = (float)(k * 8);
     for (int k = 0; k < 400; k++) block.v[k / 4][k % 4] = (float)(k * 2);
     for (int k = 0; k < 16; k++) block.n[k / 2][k % 2] = -k;
     for (int k = 0; k < 9; k++) block.r[k / 3][k % 3] = (float)(k * k);
-    glUniform1f(uniform_of(p, "f"), 1.5f);
-    glUniform4fv(uniform_of(p, "many"), 60, many[0]);
-    glUniform1i(uniform_of(p, "i"), -9);
-    glUniform1ui(uniform_of(p, "u"), 77);
-    glUniform1i(uniform_of(p, "b"), 1);
-    glUniformMatrix4fv(uniform_of(p, "m"), 1, 0, m);
-    for (int k = 0; k < 3; k++) {
-        char name[16];
-        snprintf(name, sizeof name, "pair[%d]", k);
-        glUniform2f(uniform_of(p, name), pair[k][0], pair[k][1]);
-    }
-    GLuint blocks[2];
-    glGenBuffers(2, blocks);
-    glBindBufferBase(GL_UNIFORM_BUFFER, 3, blocks[0]);
-    glBufferData(GL_UNIFORM_BUFFER, sizeof block, &block, GL_STATIC_DRAW);
-    glBindBufferBase(GL_UNIFORM_BUFFER, 5, blocks[1]);
-    glBufferData(GL_UNIFORM_BUFFER, sizeof last, last, GL_STATIC_DRAW);
-    glUniformBlockBinding(p, glGetUniformBlockIndex(p, "Block"), 3);
-    glUniformBlockBinding(p, glGetUniformBlockIndex(p, "Other"), 5);
+    for (int k = 0; k < 6; k++) block.t[k / 2][k % 2] = (float)(k * 32);
+    block.b[0] = 1;
+    uniform_buffer(8, sizeof block, &block), uniform_buffer(9, sizeof last, last);
     static float want[COUNT][4];
-    for (int round = 0; round < 2; round++) { // the second one with another uniform
-        for (int n = 0; n < COUNT; n++) {
-            float a[4], *w = want[n];
-            for (int k = 0; k < 4; k++) a[k] = many[n % 60][k] + 1.5f + (float)round + block.v[n * 3 % 100][k];
-            for (int k = 0; k < 2; k++) a[k] += (float)block.n[n & 7][k] + pair[n % 3][k];
-            a[2] += -9 + 77 + .5f;
-            w[0] = a[0] + 3 * a[3], w[1] = 2 * a[1], w[2] = a[2], w[3] = a[3];
-            for (int k = 0; k < 4; k++) w[k] += (k < 3 ? block.r[n % 3][k] : 0) + (float)last[k];
+    for (int round = 0; round < 3; round++) { // the last one with another block
+        block.v[50][1] = -7, block.b[0] = 0;
+        if (round == 2) uniform_buffer(8, sizeof block, &block);
+        for (int n = 0; n < COUNT; n++) for (int k = 0; k < 4; k++) {
+            int at = (n * 3 + round) % 100;
+            want[n][k] = (round == 2 || at != 50 || k != 1 ? block.v[at][k] : 402) + (float)last[k];
+            if (k < 2) want[n][k] += (float)block.n[n & 7][k];
+            if (k == 2) want[n][k] += round == 2 ? .25f : .5f;
+            if (k < 3) want[n][k] += block.r[n % 3][k] + block.t[k][n & 1];
         }
-        glUniform1f(uniform_of(p, "f"), 1.5f + (float)round);
-        GLuint b = storage(0, COUNT * 4, 0);
+        set_word(p, (uint32_t)round);
+        unsigned b = storage(0, COUNT * 4, 0);
         dispatch(COUNT / 8, 1, 1);
-        expect(b, COUNT * 4, want, round ? "with another uniform" : "with all uniforms");
+        expect(b, COUNT * 4, want, round ? round == 1 ? "with another word" : "with another block" : "with all uniforms");
     }
 }
 
@@ -499,162 +415,47 @@ static const char *const kernel_indirects[] = {"plain", "none", "written", "many
 static void kernel_indirect(int way) {
     uint32_t list[24][3];
     for (int i = 0; i < 24; i++) list[i][0] = (uint32_t)(i % 4 + 1), list[i][1] = (uint32_t)(i % 3 + 1), list[i][2] = way == KI_NONE && i % 2 ? 0 : (uint32_t)(i % 2 + 1);
-    GLuint counts = storage(1, 72, way == KI_WRITTEN ? 0 : list);
+    unsigned counts = storage(1, 72, way == KI_WRITTEN ? 0 : list);
     if (way == KI_WRITTEN) {
         kernel("#version 310 es\nlayout(local_size_x = 24) in;\nlayout(std430, binding = 1) writeonly buffer Out { uint n[]; };\n"
                "void main() { uint i = gl_LocalInvocationID.x; n[3u * i] = i % 4u + 1u; n[3u * i + 1u] = i % 3u + 1u; n[3u * i + 2u] = i % 2u + 1u; }\n");
         dispatch(1, 1, 1);
     }
-    GLuint p = kernel("#version 310 es\nlayout(local_size_x = 2) in;\nuniform uint first;\nlayout(std430, binding = 0) buffer Out { uvec4 o[]; };\n"
+    unsigned p = kernel("#version 310 es\nlayout(local_size_x = 2) in;\n" WORD "#define first k\nlayout(std430, binding = 0) buffer Out { uvec4 o[]; };\n"
                       "void main() { atomicAdd(o[first].x, 1u); atomicAdd(o[first].y, gl_NumWorkGroups.x * 100u + gl_NumWorkGroups.y * 10u + gl_NumWorkGroups.z);\n"
                       "  atomicMax(o[first].z, gl_WorkGroupID.x + gl_WorkGroupID.y * 10u + gl_WorkGroupID.z * 100u); }\n");
     uint32_t want[24][4];
     memset(want, 0, sizeof want);
-    GLuint b = storage(0, 96, want);
-    glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, counts);
+    unsigned b = storage(0, 96, want);
     int uses = way == KI_MANY ? 24 : 8;
     for (int i = 0; i < uses; i++) {
         uint32_t *g = list[i], threads = 2 * g[0] * g[1] * g[2];
-        glUniform1ui(uniform_of(p, "first"), (GLuint)i);
-        glDispatchComputeIndirect(12 * i);
-        glMemoryBarrier(GL_ALL_BARRIER_BITS);
+        set_word(p, (uint32_t)i);
+        dispatch_from(counts, 12 * (size_t)i);
         want[i][0] = threads, want[i][1] = threads * (g[0] * 100 + g[1] * 10 + g[2]);
         want[i][2] = threads ? g[0] - 1 + (g[1] - 1) * 10 + (g[2] - 1) * 100 : 0;
     }
-    no_error("glDispatchComputeIndirect");
     expect(b, 96, want, "the dispatches of the list");
-}
-
-// A picture from what a shader has written: squares in one of four colors.
-enum { KD_VERTICES, KD_ELEMENTS, KD_INDIRECT, KD_BLOCK, KD_ALL, KERNEL_DRAWS };
-static const char *const kernel_draws[] = {"vertices", "elements", "indirect", "block", "all"};
-static void kernel_drawn(int way) {
-    static struct target t;
-    int all = way == KD_ALL;
-    GLuint p = kernel("#version 310 es\nlayout(local_size_x = 4, local_size_y = 4) in;\nuniform uint step; uniform vec4 colors[4];\n"
-                      "struct Vertex { vec2 at; uint number; float pad; };\n"
-                      "layout(std430, binding = 0) writeonly buffer Vertices { Vertex vertex[]; };\n"
-                      "layout(std430, binding = 1) writeonly buffer Indices { uint corner[]; };\n"
-                      "layout(std430, binding = 2) buffer List { uint count, instances, first, base, zero; };\n"
-                      "layout(std430, binding = 3) writeonly buffer Tint { vec4 tint[4]; };\n"
-                      "void main() {\n  uvec2 g = gl_GlobalInvocationID.xy;\n  uint n = g.x + g.y * 8u;\n"
-                      "  for (uint k = 0u; k < 4u; k++) vertex[4u * n + k] = Vertex((vec2(g) + vec2(k & 1u, k >> 1)) / 4.0 - 1.0, (n + step + g.y) % 4u, 0.0);\n"
-                      "  uint order[6] = uint[6](0u, 1u, 2u, 2u, 1u, 3u);\n"
-                      "  for (uint k = 0u; k < 6u; k++) corner[6u * n + k] = 4u * n + order[k];\n"
-                      "  atomicAdd(count, 6u);\n"
-                      "  if (n < 4u) tint[n] = colors[n];\n}\n");
-    static const char vs[] = "#version 310 es\nlayout(location = 0) in vec2 at; layout(location = 1) in uint number;\n"
-                             "layout(std140, binding = 4) uniform Tint { vec4 tint[4]; };\nflat out vec4 c;\n"
-                             "void main() { gl_Position = vec4(at, 0.0, 1.0); c = tint[number]; }\n";
-    static const char fs[] = "#version 310 es\nprecision highp float;\nflat in vec4 c;\nout vec4 o;\nvoid main() { o = c; }\n";
-    GLuint show = program(vs, fs), vao, b[4];
-    static struct { float at[2]; uint32_t number; float pad; } vertex[256];
-    static uint32_t corner[384], list[5] = {0, 1, 0, 0, 0};
-    static const float zeros[16];
-    float tint[4][4];
-    for (int i = 0; i < 4; i++) memcpy(tint[i], palette[i], 16);
-    if (!make(&t, RGBA8, 0)) return;
-    clear(&t, D, -1);
-    glGenVertexArrays(1, &vao);
-    for (int step = 0; step < 3; step++) {
-        for (int n = 0; n < 64; n++) {
-            uint32_t number = (uint32_t)(n + step + n / 8) % 4;
-            for (int k = 0; k < 4; k++) {
-                vertex[4 * n + k].at[0] = (float)(n % 8 + k % 2) / 4 - 1, vertex[4 * n + k].at[1] = (float)(n / 8 + k / 2) / 4 - 1;
-                vertex[4 * n + k].number = number;
-            }
-            static const uint32_t order[] = {0, 1, 2, 2, 1, 3};
-            for (int k = 0; k < 6; k++) corner[6 * n + k] = 4 * (uint32_t)n + order[k];
-            int x = n % 8 * 8, y = n / 8 * 8;
-            put(&t, x, y, x + 8, y + 8, palette[number]);
-        }
-        list[0] = 384;
-        // Either the shader or the program puts something into a buffer.
-        uint32_t empty[5] = {0, 1, 0, 0, 0};
-        b[0] = storage(0, sizeof vertex / 4, all || way == KD_VERTICES ? 0 : (void *)vertex);
-        b[1] = storage(1, 384, all || way == KD_ELEMENTS ? 0 : corner);
-        b[2] = storage(2, 5, all || way == KD_INDIRECT ? empty : list);
-        b[3] = storage(3, 16, all || way == KD_BLOCK ? (void *)zeros : (void *)tint);
-        for (int i = 0; i < 4; i++) // what the program has put there stays
-            if (!all && i != way) storage((GLuint)i, i == 0 ? sizeof vertex / 4 : i == 1 ? 384 : 16, 0);
-        glUseProgram(p);
-        glUniform1ui(uniform_of(p, "step"), (GLuint)step);
-        glUniform4fv(uniform_of(p, "colors"), 4, tint[0]);
-        dispatch(2, 2, 1);
-        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
-        glUseProgram(show);
-        glBindVertexArray(vao);
-        glBindBuffer(GL_ARRAY_BUFFER, b[0]);
-        glVertexAttribPointer(0, 2, GL_FLOAT, 0, 16, 0), glVertexAttribIPointer(1, 1, GL_UNSIGNED_INT, 16, (void *)8);
-        glEnableVertexAttribArray(0), glEnableVertexAttribArray(1);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b[1]);
-        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, b[2]);
-        glBindBufferBase(GL_UNIFORM_BUFFER, 4, b[3]);
-        glDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT, 0);
-        no_error("drawing from what a shader has written");
-        if (step != 1) check(&t, step ? "after the third dispatch" : "after a dispatch");
-    }
-}
-
-// Draws before and after a dispatch that changes their vertices.
-static void kernel_between(int elements) {
-    static struct target t;
-    float at[4][4] = {{-1, -1}, {0, -1}, {-1, 0}, {0, 0}}; // a quarter
-    static const GLushort list[] = {0, 1, 2, 2, 1, 3};
-    GLuint move = kernel("#version 310 es\nlayout(local_size_x = 4) in;\nuniform vec2 by;\nlayout(std430, binding = 0) buffer B { vec4 at[]; };\n"
-                         "void main() { at[gl_LocalInvocationID.x].xy += by; }\n");
-    GLuint show = program("#version 300 es\nlayout(location = 0) in vec2 at;\nvoid main() { gl_Position = vec4(at, 0.0, 1.0); }\n", PLAIN_FS), vao, i;
-    if (!make(&t, RGBA8, 0)) return;
-    clear(&t, D, -1);
-    GLuint b = storage(0, 16, at);
-    glGenVertexArrays(1, &vao);
-    glBindVertexArray(vao);
-    glBindBuffer(GL_ARRAY_BUFFER, b);
-    glVertexAttribPointer(0, 2, GL_FLOAT, 0, 16, 0);
-    glEnableVertexAttribArray(0);
-    glGenBuffers(1, &i);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, i);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof list, list, GL_STATIC_DRAW);
-    static const int moves[][2] = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}};
-    int x = 0, y = 0;
-    for (int n = 0; n < 9; n++) { // all draws are in one pass
-        const float *c = palette[n % 3];
-        glUseProgram(show);
-        glUniform4fv(uniform_of(show, "color"), 1, c);
-        if (elements) glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
-        else glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        put(&t, x, y, x + 32, y + 32, c);
-        glUseProgram(move);
-        glUniform2f(uniform_of(move, "by"), (float)moves[n % 4][0], (float)moves[n % 4][1]);
-        dispatch(1, 1, 1);
-        x += 32 * moves[n % 4][0], y += 32 * moves[n % 4][1];
-    }
-    check(&t, "draws between dispatches");
-    float *last = at[0];
-    for (int k = 0; k < 4; k++) last[4 * k] += (float)x / 32, last[4 * k + 1] += (float)y / 32;
-    expect(b, 16, at, "the vertices at the end");
 }
 
 // Ranges, lengths, buffers that are too short, and none at all.
 enum { KR_LENGTH, KR_SHORT, KR_NONE, KR_LAST, KR_ALIAS, KERNEL_RANGES };
 static const char *const kernel_ranges[] = {"length", "short", "none", "last", "alias"};
 static void kernel_range(int way) {
-    GLint align = 0;
-    glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &align);
-    size_t a = (size_t)align / 4;
+    size_t align = offset_step(), a = align / 4;
     uint32_t in[2048], want[8];
     for (uint32_t i = 0; i < 2048; i++) in[i] = i;
     for (int i = 0; i < 8; i++) want[i] = GUARD;
     if (way == KR_LENGTH) {
         kernel("#version 310 es\nlayout(local_size_x = 1) in;\nlayout(std430, binding = 0) writeonly buffer Out { int n[]; };\n"
                "layout(std430, binding = 1) readonly buffer A { vec4 before; vec3 tail[]; } a;\n"
-               "layout(std430, binding = 2) readonly buffer B { uint tail[]; } b[2];\n"
+               "layout(std430, binding = 2) readonly buffer B { uint tail[]; } b;\nlayout(std430, binding = 3) readonly buffer D { uint tail[]; } d;\n"
                "layout(std140, binding = 4) readonly buffer C { float tail[]; } c;\n"
-               "void main() { n[0] = a.tail.length(); n[1] = b[0].tail.length(); n[2] = b[1].tail.length(); n[3] = c.tail.length(); n[4] = n.length(); }\n");
-        GLuint b = storage(0, 8, 0), from = storage(1, 2048, in);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, from);
-        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 3, from, align, 400);
-        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 4, from, 2 * align, 4 * 25);
+               "void main() { n[0] = a.tail.length(); n[1] = b.tail.length(); n[2] = d.tail.length(); n[3] = c.tail.length(); n[4] = n.length(); }\n");
+        unsigned b = storage(0, 8, 0), from = storage(1, 2048, in);
+        bind_part(2, from, 0, 4 * 2048);
+        bind_part(3, from, align, 400);
+        bind_part(4, from, 2 * align, 4 * 25);
         dispatch(1, 1, 1);
         want[0] = 2044 / 4, want[1] = 2048, want[2] = 100, want[3] = 25 / 4, want[4] = 8;
         expect(b, 8, want, "the lengths");
@@ -664,9 +465,9 @@ static void kernel_range(int way) {
         kernel("#version 310 es\nlayout(local_size_x = 64) in;\nlayout(std430, binding = 0) buffer Out { uint o[]; };\n"
                "layout(std430, binding = 1) readonly buffer A { uint a[]; };\nlayout(std430, binding = 2) readonly buffer B { uint b[]; };\n"
                "void main() { uint i = gl_LocalInvocationID.x; o[i] = a[i] * 3u + b[63u - i]; }\n");
-        static const int at[] = {256, 0, 128};
-        GLuint b = storage(0, 2048, in);
-        for (GLuint i = 0; i < 3; i++) glBindBufferRange(GL_SHADER_STORAGE_BUFFER, i, b, 4 * at[i], 256);
+        static const size_t at[] = {256, 0, 128};
+        unsigned b = storage(0, 2048, in);
+        for (unsigned i = 0; i < 3; i++) bind_part(i, b, 4 * at[i], 256);
         dispatch(1, 1, 1);
         for (uint32_t i = 0; i < 64; i++) in[256 + i] = i * 3 + 128 + 63 - i;
         expect(b, 2048, in, "parts of one buffer");
@@ -676,9 +477,9 @@ static void kernel_range(int way) {
         kernel("#version 310 es\nlayout(local_size_x = 1) in;\nlayout(std430, binding = 0) writeonly buffer Out { uint o[]; };\n"
                "layout(std430, binding = 1) readonly buffer A { uint a; };\nlayout(std430, binding = 2) buffer B { uint b[]; };\n"
                "void main() { o[0] = a; b[0] ^= a; o[1] = uint(b.length()); }\n");
-        GLuint b = storage(0, 8, 0), from = storage(1, 2048, in), to = storage(2, 2048, in);
-        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 1, from, 4 * (GLintptr)(2048 - a), 4);
-        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 2, to, 4 * (GLintptr)(2048 - a), (GLsizeiptr)(4 * a));
+        unsigned b = storage(0, 8, 0), from = storage(1, 2048, in), to = storage(2, 2048, in);
+        bind_part(1, from, 4 * (2048 - a), 4);
+        bind_part(2, to, 4 * (2048 - a), 4 * a);
         dispatch(1, 1, 1);
         want[0] = (uint32_t)(2048 - a), want[1] = (uint32_t)a;
         expect(b, 8, want, "the last word");
@@ -688,18 +489,18 @@ static void kernel_range(int way) {
     }
     // Only what is there counts, but nothing may crash or hang. Not all drivers
     // have to be that careful.
-    if (!strncmp((const char *)glGetString(GL_VENDOR), "Mesa", 4)) skip("accesses outside of a buffer");
+    if (careless()) skip("%s", careless());
     kernel("#version 310 es\nlayout(local_size_x = 8) in;\nlayout(std430, binding = 0) writeonly buffer Out { uint o[]; };\n"
            "layout(std430, binding = 1) readonly buffer A { uvec4 a[]; };\nlayout(std430, binding = 2) buffer B { uint b[]; };\n"
            "void main() { uint i = gl_LocalInvocationID.x; uvec4 v = a[i]; o[i] = v.x; b[i * 1000u] = v.w; }\n");
-    GLuint b = storage(0, 8, 0), from = storage(1, 2048, in), to = storage(2, 2048, 0);
+    unsigned b = storage(0, 8, 0), from = storage(1, 2048, in), to = storage(2, 2048, 0);
     if (way == KR_NONE) {
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, 0), glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, 0);
+        bind_none(1), bind_none(2);
         dispatch(1, 1, 1);
-        glFinish();
+        if (look_into(b, 0, 1)) look_away();
         return;
     }
-    glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 1, from, align, 64);
+    bind_part(1, from, align, 64);
     dispatch(1, 1, 1);
     for (uint32_t i = 0; i < 4; i++) want[i] = (uint32_t)a + 4 * i;
     expect(b, 4, want, "the elements that are there");
@@ -722,79 +523,52 @@ static void kernel_grid(int which) {
     want[0] = all;
     for (int i = 0; i < 3; i++) want[1 + i] = all / n[i] * (uint32_t)((uint64_t)n[i] * (n[i] - 1) / 2), want[4 + i] = n[i] - 1;
     for (uint32_t i = 0; i < all; i++) want[8 + (i >> 5 & 1023)] ^= 1u << (i & 31);
-    GLuint b = storage(0, 8 + 1024, zeros);
+    unsigned b = storage(0, 8 + 1024, zeros);
     dispatch(g[1], g[2], g[3]);
     expect(b, 8 + 1024, want, "a large grid");
 }
 
 // Other commands for a buffer that a shader has changed, or is going to read.
-enum { KB_PART, KB_COPY, KB_MAP, KB_NEW, KB_GONE, KB_CHAIN, KB_TURNS, KB_BOTH, KB_ODD, KB_DISCARD, KB_FLUSHED, KB_INPUT, KB_COUNTER, KERNEL_BUFFERS };
-static const char *const kernel_buffers[] = {"part", "copy", "map", "new", "gone", "chain", "turns", "both", "odd", "discard", "flushed", "input", "counter"};
+enum { STEP_WORDS = 3000 };
+#define STEP_KERNEL "#version 310 es\nlayout(local_size_x = 60) in;\n" WORD "layout(std430, binding = 0) buffer Data { uint v[]; };\n" \
+                    "void main() { uint i = gl_GlobalInvocationID.x; v[i] = v[i] * 3u + k; }\n"
+#define STEP(k) (set_word(p, k), dispatch(STEP_WORDS / 60, 1, 1))
+#define MODEL(k) for (uint32_t at = 0; at < STEP_WORDS; at++) want[at] = want[at] * 3 + (k)
+enum { KB_PART, KB_COPY, KB_CHAIN, KB_TURNS, KB_BOTH, KB_INPUT, KB_COUNTER, KERNEL_BUFFERS };
+static const char *const kernel_buffers[] = {"part", "copy", "chain", "turns", "both", "input", "counter"};
 static void kernel_buffer(int way) {
-    enum { N = 3000 };
+    enum { N = STEP_WORDS };
     static uint32_t want[N], other[N];
     for (uint32_t i = 0; i < N; i++) want[i] = i, other[i] = i * 5;
-    GLuint p = kernel("#version 310 es\nlayout(local_size_x = 60) in;\nuniform uint k;\nlayout(std430, binding = 0) buffer Data { uint v[]; };\n"
-                      "void main() { uint i = gl_GlobalInvocationID.x; v[i] = v[i] * 3u + k; }\n");
-    GLuint b = storage(0, N, want);
-#define STEP(k) (glUniform1ui(uniform_of(p, "k"), k), dispatch(N / 60, 1, 1))
-#define MODEL(k) for (uint32_t at = 0; at < N; at++) want[at] = want[at] * 3 + (k)
+    unsigned p = kernel(STEP_KERNEL), b = storage(0, N, want);
     STEP(1);
     MODEL(1);
     if (way == KB_PART) {
         for (uint32_t n = 0; n < 5; n++) {
             uint32_t from = 100 + 500 * n, count = 1 + 40 * n;
-            glBindBuffer(GL_ARRAY_BUFFER, b);
-            glBufferSubData(GL_ARRAY_BUFFER, 4 * from, 4 * count, other + n);
+            change(b, 4 * from, 4 * count, other + n);
             memcpy(want + from, other + n, 4 * count);
             STEP(n);
             MODEL(n);
         }
     } else if (way == KB_COPY) {
-        GLuint c = storage(1, N, other);
-        glBindBuffer(GL_COPY_READ_BUFFER, b), glBindBuffer(GL_COPY_WRITE_BUFFER, c);
-        glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 400, 800, 1200);
+        unsigned c = storage(1, N, other);
+        copy_part(b, 400, c, 800, 1200);
         memcpy(other + 200, want + 100, 1200);
-        glBindBuffer(GL_COPY_READ_BUFFER, c), glBindBuffer(GL_COPY_WRITE_BUFFER, b);
-        glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 4000, 2000);
+        copy_part(c, 0, b, 4000, 2000);
         memcpy(want + 1000, other, 2000);
         STEP(7);
         MODEL(7);
         expect(c, N, other, "the copy");
-    } else if (way == KB_MAP) {
-        glBindBuffer(GL_ARRAY_BUFFER, b);
-        for (uint32_t n = 0; n < 4; n++) {
-            uint32_t *at = glMapBufferRange(GL_ARRAY_BUFFER, 4 * 700 * n, 400, GL_MAP_READ_BIT | GL_MAP_WRITE_BIT);
-            if (!at) { fail("no mapping, GL error 0x%x", glGetError()); return; }
-            for (uint32_t i = 0; i < 100; i += 3) at[i] = want[700 * n + i] = at[i] ^ want[700 * n + i] ^ (i * 77 + n);
-            glUnmapBuffer(GL_ARRAY_BUFFER);
-            for (uint32_t i = 0; i < 100; i += 3) want[700 * n + i] = i * 77 + n;
-            STEP(n);
-            MODEL(n);
-        }
-    } else if (way == KB_NEW) {
-        for (uint32_t n = 0; n < 6; n++) {
-            glBindBuffer(GL_ARRAY_BUFFER, b);
-            glBufferData(GL_ARRAY_BUFFER, sizeof other, other, GL_STREAM_DRAW);
-            memcpy(want, other, sizeof want);
-            for (uint32_t i = 0; i <= n; i++) { STEP(i); MODEL(i); }
-        }
-    } else if (way == KB_GONE) { // the last user of a buffer is a dispatch
-        for (uint32_t n = 0; n < 20; n++) {
-            GLuint c = storage(0, N, other);
-            STEP(n);
-            glDeleteBuffers(1, &c);
-        }
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, b);
     } else if (way == KB_CHAIN) {
         for (uint32_t n = 0; n < 200; n++) { STEP(n); MODEL(n); }
     } else if (way == KB_TURNS) { // from one buffer to the other and back
-        GLuint q = kernel("#version 310 es\nlayout(local_size_x = 60) in;\nlayout(std430, binding = 0) readonly buffer A { uint a[]; };\n"
-                          "layout(std430, binding = 1) writeonly buffer B { uint b[]; };\n"
-                          "void main() { uint i = gl_GlobalInvocationID.x; b[i] = a[(i + 1u) % 3000u] + i; }\n"), c[2] = {b, storage(1, N, other)};
-        glUseProgram(q);
+        unsigned c[2] = {b, storage(1, N, other)};
+        kernel("#version 310 es\nlayout(local_size_x = 60) in;\nlayout(std430, binding = 0) readonly buffer A { uint a[]; };\n"
+               "layout(std430, binding = 1) writeonly buffer B { uint b[]; };\n"
+               "void main() { uint i = gl_GlobalInvocationID.x; b[i] = a[(i + 1u) % 3000u] + i; }\n");
         for (uint32_t n = 0; n < 40; n++) {
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, c[n & 1]), glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, c[~n & 1]);
+            bind_part(0, c[n & 1], 0, 4 * N), bind_part(1, c[~n & 1], 0, 4 * N);
             dispatch(N / 60, 1, 1);
             for (uint32_t i = 0; i < N; i++) other[i] = want[(i + 1) % N] + i;
             memcpy(want, other, sizeof want);
@@ -805,46 +579,81 @@ static void kernel_buffer(int way) {
             MODEL(n);
             expect_from(b, 50 * n, 3 + n, want + 50 * n, "a part");
         }
-    }
-    else if (way == KB_ODD) { // a part that is no whole words
-        for (uint32_t n = 0; n < 6; n++) {
-            glBindBuffer(GL_ARRAY_BUFFER, b);
-            glBufferSubData(GL_ARRAY_BUFFER, 401 + 1000 * n, 6 + n, other);
-            memcpy((char *)want + 401 + 1000 * n, other, 6 + n);
-            STEP(n);
-            MODEL(n);
-        }
-    } else if (way == KB_DISCARD || way == KB_FLUSHED) { // mapped only to be written
-        GLbitfield how = GL_MAP_WRITE_BIT | (way == KB_DISCARD ? GL_MAP_INVALIDATE_RANGE_BIT : GL_MAP_FLUSH_EXPLICIT_BIT);
-        glBindBuffer(GL_ARRAY_BUFFER, b);
-        for (uint32_t n = 0; n < 8; n++) {
-            uint32_t from = 300 * n + 8, count = 3 + 30 * n, *at = glMapBufferRange(GL_ARRAY_BUFFER, 4 * from, 4 * count, how);
-            if (!at) { fail("no mapping, GL error 0x%x", glGetError()); return; }
-            memcpy(at, other + n, 4 * count), memcpy(want + from, other + n, 4 * count);
-            if (way == KB_FLUSHED) glFlushMappedBufferRange(GL_ARRAY_BUFFER, 0, 4 * count);
-            glUnmapBuffer(GL_ARRAY_BUFFER);
-            STEP(n);
-            MODEL(n);
-        }
-    } else if (way == KB_INPUT || way == KB_COUNTER) { // another small buffer changes each time
-        GLuint q = kernel("#version 310 es\nlayout(local_size_x = 60) in;\nlayout(std430, binding = 0) buffer Data { uint v[]; };\n"
-                          "layout(std430, binding = 1) readonly buffer In { uint a[60]; };\nlayout(std430, binding = 2) buffer Count { uint count; };\n"
-                          "void main() { uint i = gl_GlobalInvocationID.x; v[i] = v[i] * 3u + a[i % 60u] + atomicAdd(count, 0u); atomicAdd(count, 0u); }\n");
-        GLuint in = storage(1, 60, other), count = storage(2, 1, 0);
-        glUseProgram(q);
+    } else { // another small buffer changes each time
+        kernel("#version 310 es\nlayout(local_size_x = 60) in;\nlayout(std430, binding = 0) buffer Data { uint v[]; };\n"
+               "layout(std430, binding = 1) readonly buffer In { uint a[60]; };\nlayout(std430, binding = 2) buffer Count { uint count; };\n"
+               "void main() { uint i = gl_GlobalInvocationID.x; v[i] = v[i] * 3u + a[i % 60u] + atomicAdd(count, 0u); atomicAdd(count, 0u); }\n");
+        unsigned in = storage(1, 60, other), count = storage(2, 1, 0);
         for (uint32_t n = 0; n < 60; n++) {
             uint32_t words[3] = {mixed(n), mixed(n + 100), mixed(n + 200)}, at = n * 7 % 57;
-            glBindBuffer(GL_ARRAY_BUFFER, in);
-            if (way == KB_INPUT) glBufferSubData(GL_ARRAY_BUFFER, 4 * at, 12, words), memcpy(other + at, words, 12);
-            glBindBuffer(GL_ARRAY_BUFFER, count);
-            glBufferSubData(GL_ARRAY_BUFFER, 0, 4, &n);
+            if (way == KB_INPUT) change(in, 4 * at, 12, words), memcpy(other + at, words, 12);
+            change(count, 0, 4, &n);
             dispatch(N / 60, 1, 1);
             for (uint32_t i = 0; i < N; i++) want[i] = want[i] * 3 + other[i % 60] + n;
         }
     }
-    no_error("the commands");
     expect(b, N, want, "the buffer at the end");
 }
+
+// For pictures from what a shader has written: squares in one of four colors.
+#define DRAWN_KERNEL \
+    "#version 310 es\nlayout(local_size_x = 4, local_size_y = 4) in;\n" WORD "#define step k\n" \
+    "struct Vertex { vec2 at; uint number; float pad; };\n" \
+    "layout(std430, binding = 0) writeonly buffer Vertices { Vertex vertex[]; };\n" \
+    "layout(std430, binding = 1) writeonly buffer Indices { uint corner[]; };\n" \
+    "layout(std430, binding = 2) buffer List { uint count, instances, first, base, zero; };\n" \
+    "layout(std430, binding = 3) writeonly buffer Tint { vec4 tint[4]; };\n" \
+    "layout(std430, binding = 4) readonly buffer Colors { vec4 colors[4]; };\n" \
+    "void main() {\n  uvec2 g = gl_GlobalInvocationID.xy;\n  uint n = g.x + g.y * 8u;\n" \
+    "  for (uint i = 0u; i < 4u; i++) vertex[4u * n + i] = Vertex((vec2(g) + vec2(i & 1u, i >> 1)) / 4.0 - 1.0, (n + step + g.y) % 4u, 0.0);\n" \
+    "  uint order[6] = uint[6](0u, 1u, 2u, 2u, 1u, 3u);\n" \
+    "  for (uint i = 0u; i < 6u; i++) corner[6u * n + i] = 4u * n + order[i];\n" \
+    "  atomicAdd(count, 6u);\n" \
+    "  if (n < 4u) tint[n] = colors[n];\n}\n"
+enum { KD_VERTICES, KD_ELEMENTS, KD_INDIRECT, KD_BLOCK, KD_ALL, KERNEL_DRAWS };
+static const char *const kernel_draws[] = {"vertices", "elements", "indirect", "block", "all"};
+static struct { // what the shader writes
+    struct { float at[2]; uint32_t number; float pad; } vertex[256];
+    uint32_t corner[384];
+    float tint[4][4];
+} written;
+// The number of a color for each square after so many steps.
+static void drawn_squares(int step, int number[64]) {
+    for (int n = 0; n < 64; n++) {
+        number[n] = (n + step + n / 8) % 4;
+        for (int k = 0; k < 4; k++) {
+            written.vertex[4 * n + k].at[0] = (float)(n % 8 + k % 2) / 4 - 1, written.vertex[4 * n + k].at[1] = (float)(n / 8 + k / 2) / 4 - 1;
+            written.vertex[4 * n + k].number = (uint32_t)number[n];
+        }
+        static const uint32_t order[] = {0, 1, 2, 2, 1, 3};
+        for (int k = 0; k < 6; k++) written.corner[6 * n + k] = 4 * (uint32_t)n + order[k];
+    }
+}
+// Put what the shader writes into buffers, or have it do so. The buffers that
+// the picture comes from go to b.
+static void drawn_buffers(unsigned kernel, int way, int step, unsigned b[4]) {
+    static const float zeros[16];
+    static const uint32_t empty[5] = {0, 1, 0, 0, 0}, list[5] = {384, 1, 0, 0, 0};
+    int all = way == KD_ALL;
+    b[0] = storage(0, sizeof written.vertex / 4, all || way == KD_VERTICES ? 0 : (void *)written.vertex);
+    b[1] = storage(1, 384, all || way == KD_ELEMENTS ? 0 : written.corner);
+    b[2] = storage(2, 5, all || way == KD_INDIRECT ? empty : list);
+    b[3] = storage(3, 16, all || way == KD_BLOCK ? (void *)zeros : (void *)written.tint);
+    for (int i = 0; i < 4; i++) // what the program has put there stays
+        if (!all && i != way) storage((unsigned)i, i == 0 ? sizeof written.vertex / 4 : i == 1 ? 384 : 16, 0);
+    storage(4, 16, written.tint);
+    use_kernel(kernel);
+    set_word(kernel, (uint32_t)step);
+    dispatch(2, 2, 1);
+}
+
+// Moves a square between draws.
+#define MOVE_KERNEL \
+    "#version 310 es\nlayout(local_size_x = 4) in;\n" WORD "layout(std430, binding = 0) buffer B { vec4 at[]; };\n" \
+    "void main() { at[gl_LocalInvocationID.x].xy += vec2(k & 3u, k >> 2) - 1.0; }\n"
+static const float moved_square[4][4] = {{-1, -1}, {0, -1}, {-1, 0}, {0, 0}}; // a quarter
+static const int moves[][2] = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}};
+static uint32_t move_word(int n) { return (uint32_t)(moves[n % 4][0] + 1) | (uint32_t)(moves[n % 4][1] + 1) << 2; }
 
 // Values that do not fit into the registers, also across a barrier.
 static void kernel_spill(int size) {
@@ -865,7 +674,7 @@ static void kernel_spill(int size) {
         for (uint32_t i = 0; i < VALUES; i++) r = r * 3 + mixed(me + 1000 * (i * 7 % VALUES));
         want[me] = r;
     }
-    GLuint b = storage(0, (size_t)(GROUPS * size), 0);
+    unsigned b = storage(0, (size_t)(GROUPS * size), 0);
     dispatch(GROUPS, 1, 1);
     expect(b, (size_t)(GROUPS * size), want, "many values at once");
 }
@@ -903,114 +712,13 @@ static void kernel_flow(int arg) {
     enum { ALL = 320 };
     static uint32_t v[ALL][13];
     for (uint32_t i = 0; i < ALL; i++) for (uint32_t k = 0; k < 13; k++) v[i][k] = mixed(i * 13 + k) % 50;
-    GLuint b = storage(0, ALL * 13, v);
+    unsigned b = storage(0, ALL * 13, v);
     dispatch(ALL / 16, 1, 1);
     for (uint32_t i = 0; i < ALL; i++) if (i != 77) v[i][12] = flow_model(i, v[i]);
     expect(b, ALL * 13, v, "loops with accesses");
 }
 
-// What a program says about its blocks.
-static void kernel_names(int arg) {
-    (void)arg;
-    GLuint p = kernel("#version 310 es\nlayout(local_size_x = 2, local_size_y = 3) in;\nstruct Part { vec3 a; mat2 m[3]; };\nuniform float scale; uniform highp sampler2D t;\n"
-                      "layout(std430, binding = 3) buffer First { uint count; layout(row_major) mat3x2 rows; Part parts[]; };\n"
-                      "layout(std140, binding = 5) readonly buffer Second { float list[4]; Part one; } named[2];\n"
-                      "void main() { count = uint(named[0].list[1] + named[1].one.a.x * scale + texelFetch(t, ivec2(0), 0).x); parts[1].m[2][1].y = rows[1].x; parts[0].a = vec3(1.0); }\n");
-    static const struct { const char *name; GLint binding, bytes; } blocks[] = {{"First", 3, 48 + 64}, {"Second[0]", 5, 64 + 112}, {"Second[1]", 6, 64 + 112}};
-    static const GLenum of_block[] = {GL_BUFFER_BINDING, GL_BUFFER_DATA_SIZE};
-    GLint n = 0, v[8];
-    glGetProgramInterfaceiv(p, GL_SHADER_STORAGE_BLOCK, GL_ACTIVE_RESOURCES, &n);
-    if (n != 3) fail("%d blocks instead of 3", n);
-    for (int i = 0; i < 3; i++) {
-        GLuint k = glGetProgramResourceIndex(p, GL_SHADER_STORAGE_BLOCK, blocks[i].name);
-        if (k == GL_INVALID_INDEX) { fail("no block %s", blocks[i].name); continue; }
-        char name[40] = "";
-        glGetProgramResourceName(p, GL_SHADER_STORAGE_BLOCK, k, sizeof name, 0, name);
-        glGetProgramResourceiv(p, GL_SHADER_STORAGE_BLOCK, k, 2, of_block, 2, 0, v);
-        if (strcmp(name, blocks[i].name)) fail("the name of %s is %s", blocks[i].name, name);
-        if (v[0] != blocks[i].binding || v[1] != blocks[i].bytes) fail("%s: binding %d and %d bytes instead of %d and %d", name, v[0], v[1], blocks[i].binding, blocks[i].bytes);
-    }
-    static const struct { const char *name; GLint type, size, offset, step, column, rows, top, top_step; } parts[] = {
-        {"count", GL_UNSIGNED_INT, 1, 0, 0, 0, 0, 1, 0},
-        {"rows", GL_FLOAT_MAT3x2, 1, 16, 0, 16, 1, 1, 0},
-        {"parts[0].a", GL_FLOAT_VEC3, 1, 48, 0, 0, 0, 0, 64},
-        {"parts[0].m[0]", GL_FLOAT_MAT2, 3, 64, 16, 8, 0, 0, 64},
-        {"Second.list[0]", GL_FLOAT, 4, 0, 16, 0, 0, 1, 0},
-        {"Second.one.a", GL_FLOAT_VEC3, 1, 64, 0, 0, 0, 1, 0},
-        {"Second.one.m[0]", GL_FLOAT_MAT2, 3, 80, 32, 16, 0, 1, 0},
-    };
-    static const GLenum of_part[] = {GL_TYPE, GL_ARRAY_SIZE, GL_OFFSET, GL_ARRAY_STRIDE, GL_MATRIX_STRIDE, GL_IS_ROW_MAJOR, GL_TOP_LEVEL_ARRAY_SIZE, GL_TOP_LEVEL_ARRAY_STRIDE};
-    static const char *const labels[] = {"type", "array size", "offset", "array stride", "matrix stride", "row major", "top level array size", "top level array stride"};
-    for (size_t i = 0; i < sizeof parts / sizeof *parts; i++) {
-        GLuint k = glGetProgramResourceIndex(p, GL_BUFFER_VARIABLE, parts[i].name);
-        if (k == GL_INVALID_INDEX) { fail("no buffer variable %s", parts[i].name); continue; }
-        glGetProgramResourceiv(p, GL_BUFFER_VARIABLE, k, 8, of_part, 8, 0, v);
-        for (int j = 0; j < 8; j++) if (v[j] != (&parts[i].type)[j]) fail("%s of %s is %d instead of %d", labels[j], parts[i].name, v[j], (&parts[i].type)[j]);
-    }
-    glGetProgramiv(p, GL_COMPUTE_WORK_GROUP_SIZE, v);
-    if (v[0] != 2 || v[1] != 3 || v[2] != 1) fail("the size of a workgroup is %d, %d, %d", v[0], v[1], v[2]);
-    glGetProgramiv(p, GL_ACTIVE_UNIFORMS, &n);
-    if (n != 2) fail("%d uniforms instead of 2", n);
-}
-
-// Limits at least as OpenGL ES 3.1 asks for them, and the errors of dispatches.
-static void kernel_limits(int arg) {
-    (void)arg;
-    static const struct { const char *name; GLenum what; GLint least; } limits[] = {
-#define LIMIT(what, least) {#what, GL_##what, least}
-        LIMIT(MAX_COMPUTE_WORK_GROUP_INVOCATIONS, 128), LIMIT(MAX_COMPUTE_UNIFORM_BLOCKS, 12), LIMIT(MAX_COMPUTE_TEXTURE_IMAGE_UNITS, 16),
-        LIMIT(MAX_COMPUTE_SHARED_MEMORY_SIZE, 16384), LIMIT(MAX_COMPUTE_UNIFORM_COMPONENTS, 1024), LIMIT(MAX_COMPUTE_SHADER_STORAGE_BLOCKS, 4),
-        LIMIT(MAX_COMBINED_SHADER_STORAGE_BLOCKS, 4), LIMIT(MAX_SHADER_STORAGE_BUFFER_BINDINGS, 4), LIMIT(MAX_SHADER_STORAGE_BLOCK_SIZE, 1 << 27),
-        LIMIT(MAX_COMBINED_COMPUTE_UNIFORM_COMPONENTS, 12 * 4096 + 1024),
-#undef LIMIT
-    };
-    GLint v;
-    for (size_t i = 0; i < sizeof limits / sizeof *limits; i++) {
-        glGetIntegerv(limits[i].what, &v);
-        no_error(limits[i].name);
-        if (v < limits[i].least) fail("%s is %d, at least %d is needed", limits[i].name, v, limits[i].least);
-    }
-    static const GLint sizes[3] = {128, 128, 64};
-    GLint counts[3];
-    for (GLuint i = 0; i < 3; i++) {
-        glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_SIZE, i, &v);
-        glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, i, &counts[i]);
-        if (v < sizes[i] || counts[i] < 65535) fail("workgroups on axis %u: up to %d with %d threads", i, counts[i], v);
-    }
-    glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &v);
-    if (v < 1 || v > 256) fail("offsets have to be multiples of %d", v);
-#define TRY(error, call) (call, calls[n].want = error, calls[n].got = glGetError(), calls[n++].what = #call)
-    struct { GLenum want, got; const char *what; } calls[30];
-    int n = 0;
-    glUseProgram(0);
-    TRY(GL_INVALID_OPERATION, glDispatchCompute(1, 1, 1));
-    GLuint draws = program(RECT_VS, PLAIN_FS);
-    glUseProgram(draws);
-    TRY(GL_INVALID_OPERATION, glDispatchCompute(1, 1, 1));
-    GLuint p = kernel("#version 310 es\nlayout(local_size_x = 1) in;\nlayout(std430, binding = 0) buffer B { uint n; };\nvoid main() { atomicAdd(n, 1u); }\n");
-    static const uint32_t zero[8];
-    GLuint b = storage(0, 8, zero);
-    TRY(GL_NO_ERROR, glDispatchCompute(2, 1, 1));
-    TRY(GL_NO_ERROR, glDispatchCompute(0, 1, 1));
-    TRY(GL_INVALID_VALUE, glDispatchCompute((GLuint)counts[0] + 1, 1, 1));
-    TRY(GL_INVALID_VALUE, glDispatchCompute(1, 1, (GLuint)counts[2] + 1));
-    glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, 0);
-    TRY(GL_INVALID_OPERATION, glDispatchComputeIndirect(0));
-    glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, b);
-    TRY(GL_INVALID_VALUE, glDispatchComputeIndirect(-4));
-    TRY(GL_INVALID_VALUE, glDispatchComputeIndirect(2));
-    TRY(GL_INVALID_OPERATION, glDispatchComputeIndirect(24));
-    glUseProgram(draws);
-    TRY(GL_INVALID_OPERATION, glGetProgramiv(draws, GL_COMPUTE_WORK_GROUP_SIZE, counts));
-    glUseProgram(p);
-    for (int i = 0; i < n; i++) if (calls[i].got != calls[i].want) fail("%s gives GL error 0x%x instead of 0x%x", calls[i].what, calls[i].got, calls[i].want);
-#undef TRY
-    uint32_t want = 2;
-    glMemoryBarrier(GL_ALL_BARRIER_BITS);
-    expect(b, 1, &want, "only the threads of the calls without an error");
-}
-
-static void add_compute(void) {
+static void add_kernels(void) {
     for (int i = 0; i < KERNEL_IDS; i++) {
         const int *l = kernel_sizes[i / 4], *g = kernel_groups[i % 4];
         add(kernel_ids, i, "compute-ids-%dx%dx%d-%dx%dx%d", l[0], l[1], l[2], g[0], g[1], g[2]);
@@ -1027,17 +735,10 @@ static void add_compute(void) {
     add(kernel_sort, 0, "compute-shared-sort");
     for (int i = 0; i < 2 * KERNEL_ATOMICS; i++) add(kernel_atomic, i, "compute-atomic-%s%s", kernel_atomics[i % KERNEL_ATOMICS].name, i < KERNEL_ATOMICS ? "" : "-shared");
     for (int i = 0; i < KERNEL_TEXTURES; i++) add(kernel_texture, i, "compute-texture-%s", kernel_textures[i]);
-    static const int textures[] = {2, 3, 9, 16};
-    for (int i = 0; i < 4; i++) add(kernel_many_textures, textures[i], "compute-textures-%d", textures[i]);
-    add(kernel_uniforms, 0, "compute-uniforms");
+    add(kernel_blocks, 0, "compute-blocks");
     for (int i = 0; i < KERNEL_INDIRECTS; i++) add(kernel_indirect, i, "compute-indirect-%s", kernel_indirects[i]);
-    for (int i = 0; i < KERNEL_DRAWS; i++) add(kernel_drawn, i, "compute-drawn-%s", kernel_draws[i]);
-    add(kernel_between, 0, "compute-between");
-    add(kernel_between, 1, "compute-between-elements");
     for (int i = 0; i < KERNEL_RANGES; i++) add(kernel_range, i, "compute-range-%s", kernel_ranges[i]);
     for (int i = 0; i < KERNEL_GRIDS; i++) add(kernel_grid, i, "compute-grid-%dx%dx%dx%d", kernel_grids[i][0], kernel_grids[i][1], kernel_grids[i][2], kernel_grids[i][3]);
     for (int i = 0; i < KERNEL_BUFFERS; i++) add(kernel_buffer, i, "compute-buffer-%s", kernel_buffers[i]);
     add(kernel_flow, 0, "compute-flow");
-    add(kernel_names, 0, "compute-names");
-    add(kernel_limits, 0, "compute-limits");
 }
