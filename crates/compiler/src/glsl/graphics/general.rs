@@ -25,6 +25,7 @@ mod members;
 mod memory;
 mod outputs;
 mod places;
+mod qualifiers;
 mod textures;
 pub(super) use acts::{Act, Deed, GENERAL_ACT_BASE};
 pub(super) use exports::Exports;
@@ -933,6 +934,7 @@ impl<'a> Reader<'a> {
     fn parse_general(mut self) -> Result<Shader<'a>> {
         let vertex = self.stage == Stage::Vertex;
         let fragment = self.stage == Stage::Fragment;
+        self.arrange_qualifiers()?;
         self.builtin_outputs()?;
 
         // `main` can call functions that follow it.

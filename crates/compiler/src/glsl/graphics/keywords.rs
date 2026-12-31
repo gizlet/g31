@@ -5,9 +5,18 @@ use super::{Language, Parser, Result, error};
 impl Language {
     pub(in crate::glsl) fn identifier<'a>(self, p: &mut Parser<'a>) -> Result<&'a str> {
         let line = p.current().line;
-        // Parser::name is also used by compute shaders and reserves uint.
-        // Earlier graphics languages still permit it as an identifier.
-        if matches!(self, Self::Desktop(110 | 120) | Self::Es(100)) && p.current().text == "uint" {
+        // `Parser::name` reserves all words of the newest languages.
+        let free = match p.current().text {
+            "uint" | "smooth" => matches!(self, Self::Desktop(..=120) | Self::Es(100)),
+            "layout" => matches!(self, Self::Desktop(..=130) | Self::Es(100)),
+            "coherent" | "restrict" | "readonly" | "writeonly" => {
+                matches!(self, Self::Desktop(..=410) | Self::Es(100))
+            }
+            "buffer" | "shared" => matches!(self, Self::Desktop(..=420) | Self::Es(..=300)),
+            "fma" => matches!(self, Self::Desktop(..=330) | Self::Es(..=310)),
+            _ => false,
+        };
+        if free {
             return Ok(p.take()?.text);
         }
         let name = p.reserved_name()?;

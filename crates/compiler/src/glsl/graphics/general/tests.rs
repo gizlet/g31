@@ -13,6 +13,7 @@ mod kernels;
 mod machine;
 mod pairs;
 mod programs;
+mod qualifiers;
 mod team;
 mod varyings;
 
