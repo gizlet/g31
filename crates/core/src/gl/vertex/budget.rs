@@ -248,20 +248,10 @@ impl Inputs {
     }
     #[inline]
     pub(super) fn push_general_packet(&mut self, packet: Packet, next: Usage) -> Result<()> {
-        let wide = packet.is_wide();
-        let written = packet.raster.written();
-        let logic_or_adv = matches!(
-            packet.blend0(),
-            g31_linux::BlendMode::Logic(_) | g31_linux::BlendMode::Advanced(_)
-        );
-        let occ = packet.occlusion.is_some();
+        let facts = self.facts.and(packet.facts());
         let outputs = next.outputs + packet.output_bytes();
         push(&mut self.pending, packet)?;
-        self.has_wide_general |= wide;
-        self.pending_written_slots |= written;
-        self.has_logic_or_advanced_blend |= logic_or_adv;
-        self.has_occlusion |= occ;
-        self.has_mesh = true;
+        self.facts = facts;
         self.budget = Usage { outputs, ..next };
         Ok(())
     }
@@ -278,40 +268,11 @@ impl Inputs {
             self.budget.expansion.with_packet(&packet, page)?,
         )?;
         next.outputs += packet.output_bytes();
-        let wide = packet.is_wide();
-        let written = packet.raster.written();
-        let logic_or_adv = matches!(
-            packet.blend0(),
-            g31_linux::BlendMode::Logic(_) | g31_linux::BlendMode::Advanced(_)
-        );
-        let occ = packet.occlusion.is_some();
-        let mesh = packet.mesh();
+        let facts = self.facts.and(packet.facts());
         push(&mut self.pending, packet)?;
-        self.has_wide_general |= wide;
-        self.pending_written_slots |= written;
-        self.has_logic_or_advanced_blend |= logic_or_adv;
-        self.has_occlusion |= occ;
-        self.has_mesh |= mesh;
+        self.facts = facts;
         self.budget = next;
         Ok(())
-    }
-
-    pub(super) fn recompute_pending_flags(&mut self) {
-        self.has_wide_general = false;
-        self.pending_written_slots = 0;
-        self.has_logic_or_advanced_blend = false;
-        self.has_occlusion = false;
-        self.has_mesh = false;
-        for p in &self.pending {
-            self.has_wide_general |= p.is_wide();
-            self.pending_written_slots |= p.raster.written();
-            self.has_logic_or_advanced_blend |= matches!(
-                p.blend0(),
-                g31_linux::BlendMode::Logic(_) | g31_linux::BlendMode::Advanced(_)
-            );
-            self.has_occlusion |= p.occlusion.is_some();
-            self.has_mesh |= p.mesh();
-        }
     }
 
     /// Work out again what the recorded draws and clears need.
@@ -362,8 +323,10 @@ impl Inputs {
     }
 
     pub(super) fn discard_packets(&mut self) {
+        // The next pass probably needs as much. Growing step by step takes
+        // longer than all else that happens here.
         fn discard<T>(queue: &mut Vec<T>) {
-            if allocation(queue) > 64 << 10 {
+            if allocation(queue) > 256 << 10 {
                 *queue = Vec::new();
             } else {
                 queue.clear();
@@ -372,11 +335,7 @@ impl Inputs {
         discard(&mut self.pending);
         discard(&mut self.clears);
         discard(&mut self.barriers);
-        self.has_wide_general = false;
-        self.pending_written_slots = 0;
-        self.has_logic_or_advanced_blend = false;
-        self.has_occlusion = false;
-        self.has_mesh = false;
+        self.facts = Facts::default();
         self.budget = Usage::default();
     }
 }

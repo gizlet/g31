@@ -148,7 +148,7 @@ fn cover<'a>(
     texture: Option<&'a SampledImage>,
     state: RasterState,
 ) -> ListDraw<'a> {
-    ListDraw::Arrays(packed::TriangleArrays {
+    ListDraw::arrays(packed::TriangleArrays {
         program,
         uniforms,
         texture,

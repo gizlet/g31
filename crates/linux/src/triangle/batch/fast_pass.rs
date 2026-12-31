@@ -29,7 +29,7 @@ pub(super) enum DrawKind<'a> {
         layout: Layout,
     },
     Mesh {
-        mesh: &'a std::sync::Arc<packed::GeneralMesh>,
+        mesh: &'a packed::GeneralMesh,
         layout: GeneralMeshLayout,
         inline: bool,
     },
@@ -222,7 +222,7 @@ fn parse_general_arrays<'a>(
 
 #[inline(never)]
 fn parse_mesh_draw<'a>(
-    mesh: &'a std::sync::Arc<packed::GeneralMesh>,
+    mesh: &'a packed::GeneralMesh,
     program: &'a Program,
     uniforms: &'a [f32],
     texture: Option<&'a super::super::raster::SampledImage>,
@@ -596,7 +596,7 @@ fn encode_mesh_draw(
         let in_va = mesh_va.ok_or_else(|| invalid("missing general mesh GPU buffer"))?;
         (in_va, arena_va)
     };
-    let idvs = if direct::in_halves(program, state, &layout) {
+    let idvs = if direct::in_halves(program, state, &direct::Shape::whole(&layout)) {
         let (pw, vw) = program.idvs_wide();
         program
             .idvs_entries()
@@ -2300,7 +2300,7 @@ mod tests {
         };
 
         // 1. Single-draw fullscreen quad (copy / multipass shape).
-        let d_single = [packed::ListDraw::Arrays(packed::TriangleArrays {
+        let d_single = [packed::ListDraw::arrays(packed::TriangleArrays {
             program: &p_tinted,
             uniforms: &uniforms,
             texture: Some(&tex_a),
@@ -2321,7 +2321,7 @@ mod tests {
 
         // A clear, which has no texture coordinates.
         let red = [1.0f32, 0.0, 0.0, 1.0];
-        let d_clear = [packed::ListDraw::Arrays(packed::TriangleArrays {
+        let d_clear = [packed::ListDraw::arrays(packed::TriangleArrays {
             program: packed::clear_quad_program().unwrap(),
             uniforms: &red,
             texture: None,
@@ -2341,7 +2341,7 @@ mod tests {
 
         // 2. 2-draw [color_preload, tinted_copy] with tile_bounds & scissor (atlas blit shape).
         let d_blit = [
-            packed::ListDraw::Arrays(packed::TriangleArrays {
+            packed::ListDraw::arrays(packed::TriangleArrays {
                 program: p_preload,
                 uniforms: &[],
                 texture: Some(&tex_a),
@@ -2353,7 +2353,7 @@ mod tests {
                 colors: None,
                 extra: None,
             }),
-            packed::ListDraw::Arrays(packed::TriangleArrays {
+            packed::ListDraw::arrays(packed::TriangleArrays {
                 program: &p_tinted,
                 uniforms: &uniforms,
                 texture: Some(&tex_b),
@@ -2409,7 +2409,7 @@ mod tests {
         let p_pair = g31_compiler::graphics::link(&vs, &fs_pair).unwrap();
         let mut tex_pair = tex_a.clone();
         tex_pair.second = Some(std::sync::Arc::new(tex_b.clone()));
-        let d_pair = [packed::ListDraw::Arrays(packed::TriangleArrays {
+        let d_pair = [packed::ListDraw::arrays(packed::TriangleArrays {
             program: &p_pair,
             uniforms: &[],
             texture: Some(&tex_pair),
@@ -2474,7 +2474,7 @@ mod tests {
                 [[0.0; 4]; 3],
             ],
         ];
-        let d_general = [packed::ListDraw::Arrays(packed::TriangleArrays {
+        let d_general = [packed::ListDraw::arrays(packed::TriangleArrays {
             program: &p_general,
             uniforms: &uniforms,
             texture: Some(&tex_pair),
@@ -2601,7 +2601,7 @@ mod tests {
             ],
         };
         let d_blend = [
-            packed::ListDraw::Arrays(packed::TriangleArrays {
+            packed::ListDraw::arrays(packed::TriangleArrays {
                 program: p_preload,
                 uniforms: &[],
                 texture: Some(&tex_a),
@@ -2613,7 +2613,7 @@ mod tests {
                 colors: None,
                 extra: None,
             }),
-            packed::ListDraw::Arrays(packed::TriangleArrays {
+            packed::ListDraw::arrays(packed::TriangleArrays {
                 program: &p_tinted,
                 uniforms: &uniforms,
                 texture: Some(&tex_b),
@@ -2743,7 +2743,7 @@ mod tests {
         // 7b. Three-draw pass with Arithmetic blend shader + color_mask=7
         //     (verifies 3-draw code canonicalization, blend linking, and bit-for-bit vs Plan).
         let d_three_blend = [
-            packed::ListDraw::Arrays(packed::TriangleArrays {
+            packed::ListDraw::arrays(packed::TriangleArrays {
                 program: p_preload,
                 uniforms: &[],
                 texture: Some(&tex_a),
@@ -2755,7 +2755,7 @@ mod tests {
                 colors: None,
                 extra: None,
             }),
-            packed::ListDraw::Arrays(packed::TriangleArrays {
+            packed::ListDraw::arrays(packed::TriangleArrays {
                 program: &p_tinted,
                 uniforms: &uniforms,
                 texture: Some(&tex_b),
@@ -2773,7 +2773,7 @@ mod tests {
                 colors: None,
                 extra: None,
             }),
-            packed::ListDraw::Arrays(packed::TriangleArrays {
+            packed::ListDraw::arrays(packed::TriangleArrays {
                 program: &p_pair,
                 uniforms: &[],
                 texture: Some(&tex_pair),
@@ -2805,7 +2805,7 @@ mod tests {
             256,
             [10, 20, 30, 255],
             &[
-                packed::ListDraw::Arrays(packed::TriangleArrays {
+                packed::ListDraw::arrays(packed::TriangleArrays {
                     program: p_preload,
                     uniforms: &[],
                     texture: Some(&tex_a),
@@ -2817,7 +2817,7 @@ mod tests {
                     colors: None,
                     extra: None,
                 }),
-                packed::ListDraw::Arrays(packed::TriangleArrays {
+                packed::ListDraw::arrays(packed::TriangleArrays {
                     program: &p_tinted,
                     uniforms: &uniforms,
                     texture: Some(&tex_b),
@@ -2834,7 +2834,7 @@ mod tests {
                     colors: None,
                     extra: None,
                 }),
-                packed::ListDraw::Arrays(packed::TriangleArrays {
+                packed::ListDraw::arrays(packed::TriangleArrays {
                     program: &p_pair,
                     uniforms: &[],
                     texture: Some(&tex_pair),
@@ -2978,7 +2978,7 @@ mod tests {
         );
         assert!(xyuv_mesh.xyuv_bounds().is_some());
         let d_xyuv = [
-            packed::ListDraw::Arrays(packed::TriangleArrays {
+            packed::ListDraw::arrays(packed::TriangleArrays {
                 program: p_preload,
                 uniforms: &[],
                 texture: Some(&tex_a),
@@ -3205,7 +3205,7 @@ mod tests {
             let list: Vec<_> = images
                 .iter()
                 .map(|image| {
-                    packed::ListDraw::Arrays(packed::TriangleArrays {
+                    packed::ListDraw::arrays(packed::TriangleArrays {
                         program: &program,
                         uniforms: &[],
                         texture: Some(image),

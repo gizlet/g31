@@ -109,7 +109,7 @@ unsafe fn capture_vertices(
             let arrays = &c.inputs.vaos;
             let mesh =
                 arrays.general_mesh_from_gather(attributes, state.all_locations, &mut order)?;
-            mesh.ok_or(OUT_OF_MEMORY)?
+            indexed::Mesh::Shared(mesh.ok_or(OUT_OF_MEMORY)?)
         },
     };
     let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;

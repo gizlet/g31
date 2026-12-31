@@ -4,6 +4,7 @@
 //! expansion, repacking and staging copies.
 use super::*;
 use crate::Primitive;
+use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use triangle::list::{
     AttrFormat, CompactAttrs, DirectInputs, GeneralMeshLayout, IndexType, MAX_ATTRIBUTES,
@@ -1478,6 +1479,37 @@ struct DirectMesh {
     index_off: u64,
     layout: GeneralMeshLayout,
     first_head: Option<Box<FirstHead>>,
+    /// The vertices in all of the buffers, counted from the first one here.
+    reach: OnceLock<Range<i64>>,
+}
+
+/// Some of the vertices in the buffers of a mesh.
+#[derive(Clone, Copy, Debug)]
+pub struct MeshPart {
+    pub primitive: Primitive,
+    /// Vertices from the first one of the mesh to the first one of the part.
+    pub by: i32,
+    pub vertices: usize,
+    pub indices: Option<PartIndices>,
+}
+
+/// Indices in the buffer where the mesh has its own.
+#[derive(Clone, Copy, Debug)]
+pub struct PartIndices {
+    pub offset: u64,
+    pub count: usize,
+    /// The number that the first vertex has in them.
+    pub first: u32,
+}
+
+/// Buffers and a layout that a mesh has for itself, or that it takes a part of.
+pub(in crate::triangle::batch) struct InBuffers<'a> {
+    pub of: &'a GeneralMesh,
+    pub layout: &'a GeneralMeshLayout,
+    /// The first vertex, counted from that of the layout.
+    pub first: i32,
+    pub index_address: u64,
+    pub index_bias: i32,
 }
 
 /// Other vertices in the buffers of a mesh that the GPU reads in place.
@@ -1515,6 +1547,32 @@ enum MeshStorage {
     /// Many draws can share one of those.
     Shifted(ShiftedMesh),
     Staged(Box<StagedMesh>),
+}
+
+impl DirectMesh {
+    fn find_reach(&self) -> Range<i64> {
+        let Some(inputs) = &self.layout.direct else {
+            return 0..0;
+        };
+        let mut reach = i64::MIN..i64::MAX;
+        for (i, &(_, stride, bytes)) in inputs.buffers.iter().enumerate() {
+            if i >= usize::from(inputs.count) || stride == 0 {
+                continue;
+            }
+            let Some(buffer) = &self.bos[usize::from(self.buf_bo_idx[i])] else {
+                return 0..0;
+            };
+            // The bytes that a vertex reads from its first one on, and those
+            // that are in the buffer from the first vertex on.
+            let last = (self.layout.vertices as u64 - 1) * u64::from(stride);
+            let one = u64::from(bytes) - last;
+            let rest = buffer.size() - self.buf_offs[i];
+            let before = (self.buf_offs[i] / u64::from(stride)) as i64;
+            let behind = ((rest - one) / u64::from(stride)) as i64 + 1;
+            reach = reach.start.max(-before)..reach.end.min(behind);
+        }
+        reach
+    }
 }
 
 /// Immutable interleaved general vertex buffer + optional `u16` index list,
@@ -2020,6 +2078,7 @@ impl GeneralMesh {
                 index_off,
                 layout,
                 first_head,
+                reach: OnceLock::new(),
             })),
         })
     }
@@ -2049,79 +2108,94 @@ impl GeneralMesh {
         Ok(self)
     }
 
-    /// A part of the buffers of `of`, a direct mesh: `vertices` from the one that
-    /// is `by` behind the first of that mesh. If it has indices, `indices` of them
-    /// at `index_off`, in which the first vertex has the number `first`.
-    pub fn shifted(
-        of: &Arc<Self>,
-        by: i32,
-        vertices: usize,
-        first: u32,
-        index_off: u64,
-        indices: usize,
-    ) -> Option<Self> {
+    /// A part of `of`, which has to be a direct mesh without instances. None if
+    /// the buffers do not have all of it.
+    pub fn shifted(of: &Arc<Self>, part: MeshPart) -> Option<Self> {
         let MeshStorage::Direct(dm) = &of.storage else {
             return None;
         };
-        let same = (of.indices_len == 0) == (indices == 0);
-        if of.instances != 1 || !same || dm.first_head.is_some() {
+        if of.instances != 1 || dm.first_head.is_some() {
             return None;
         }
-        let kind = dm.layout.index_type;
-        let layout = GeneralMeshLayout::new_instanced_typed(
-            of.primitive,
+        let MeshPart {
+            primitive,
+            by,
             vertices,
             indices,
-            kind,
-            1,
-            of.attrs,
-            0,
-            0,
-        )
-        .ok()?;
-        if indices == 0 {
-            if index_off != 0 || first != 0 {
-                return None;
+        } = part;
+        let mut shifted = ShiftedMesh {
+            of: of.clone(),
+            by,
+            index_bias: 0,
+            index_off: 0,
+        };
+        let (list, kind) = match indices {
+            Some(indices) => {
+                let kind = dm.layout.index_type;
+                let width = kind.byte_width() as u64;
+                let bytes = (indices.count as u64).checked_mul(width)?;
+                let end = indices.offset.checked_add(bytes)?;
+                if bytes == 0
+                    || indices.offset & (width - 1) != 0
+                    || end > dm.bos[0].as_ref()?.size()
+                {
+                    return None;
+                }
+                shifted.index_off = indices.offset;
+                shifted.index_bias = i32::try_from(indices.first).ok()?.checked_neg()?;
+                (indices.count, kind)
             }
-        } else {
-            let width = kind.byte_width() as u64;
-            let end = index_off.checked_add(indices as u64 * width)?;
-            if !index_off.is_multiple_of(width) || end > dm.bos[0].as_ref()?.size() {
-                return None;
-            }
-        }
-        let inputs = dm.layout.direct.as_ref()?;
-        for i in 0..usize::from(inputs.count) {
-            let (_, stride, bytes) = inputs.buffers[i];
-            let from = dm.buf_offs[i].checked_add_signed(i64::from(by) * i64::from(stride))?;
-            let bytes = of.bytes_of(vertices, stride, bytes);
-            let buffer = dm.bos[usize::from(dm.buf_bo_idx[i])].as_ref()?;
-            if bytes > u64::from(u32::MAX - 64) || from.checked_add(bytes)? > buffer.size() {
-                return None;
-            }
+            None => (vertices, IndexType::None),
+        };
+        let corners = primitive.vertices();
+        let primitives = primitive.count(list);
+        let (from, to) = (i64::from(by), i64::from(by) + vertices as i64);
+        let reach = dm.reach.get_or_init(|| dm.find_reach());
+        if from < reach.start
+            || to > reach.end
+            || !(corners..=kind.most_vertices()).contains(&vertices)
+            || primitives * corners != list
+            || primitives > MAX_MESH_PASS_TRIANGLES
+        {
+            return None;
         }
         Some(Self {
-            primitive: of.primitive,
+            primitive,
             vertices,
             instances: 1,
             attrs: of.attrs,
             inst_mask: 0,
-            indices_len: indices,
-            primitives: layout.primitives(),
+            indices_len: indices.map_or(0, |i| i.count),
+            primitives,
             input_bytes: 0,
-            storage: MeshStorage::Shifted(ShiftedMesh {
-                of: of.clone(),
-                by,
-                index_bias: i32::try_from(first).ok()?.checked_neg()?,
-                index_off,
-            }),
+            storage: MeshStorage::Shifted(shifted),
         })
     }
 
-    /// What `vertices` take in a buffer that has `bytes` for those of this mesh.
-    fn bytes_of(&self, vertices: usize, stride: u32, bytes: u32) -> u64 {
-        let last = u64::from(bytes) - (self.vertices as u64 - 1) * u64::from(stride);
-        (vertices as u64 - 1) * u64::from(stride) + last
+    /// Where the buffers and the layout are, if the GPU reads the vertices in
+    /// place. Many parts have both in common.
+    #[inline]
+    pub(in crate::triangle::batch) fn in_buffers(&self) -> Option<InBuffers<'_>> {
+        let (of, dm, first) = match &self.storage {
+            MeshStorage::Direct(dm) => (self, &**dm, 0),
+            MeshStorage::Shifted(shifted) => (&*shifted.of, shifted.of.direct()?, shifted.by),
+            MeshStorage::Staged(_) => return None,
+        };
+        let inputs = dm.layout.direct.as_ref().filter(|d| d.absolute_va)?;
+        let (index_address, index_bias) = match &self.storage {
+            MeshStorage::Shifted(shifted) => (
+                inputs.index_offset - dm.index_off + shifted.index_off,
+                shifted.index_bias,
+            ),
+            _ => (inputs.index_offset, inputs.index_bias),
+        };
+        Some(InBuffers {
+            of,
+            layout: &dm.layout,
+            first,
+            index_address,
+            index_bias,
+        })
     }
 
     /// The buffers that the GPU reads in place.
@@ -2410,18 +2484,18 @@ impl GeneralMesh {
                 Ok(layout)
             }
             MeshStorage::Shifted(shifted) => {
-                let (of, by) = (&shifted.of, i64::from(shifted.by));
-                let mut layout = of.layout(streams)?;
-                layout.vertices = self.vertices;
-                layout.padded = self.vertices;
+                let whole = shifted.of.layout(streams)?;
+                let part = whole.part(shifted.by, self.vertices);
+                let mut layout = part.ok_or_else(|| invalid("a part of no mesh"))?;
+                layout.primitive = self.primitive;
                 layout.indices = self.indices_len;
-                if let (Some(inputs), Some(dm)) = (&mut layout.direct, of.direct()) {
-                    let count = usize::from(inputs.count);
-                    for (va, stride, bytes) in &mut inputs.buffers[..count] {
-                        *va = va.wrapping_add_signed(by * i64::from(*stride));
-                        *bytes = of.bytes_of(self.vertices, *stride, *bytes) as u32;
-                    }
-                    inputs.index_offset = inputs.index_offset - dm.index_off + shifted.index_off;
+                layout.index_type = self.index_type();
+                if let (Some(inputs), Some(dm)) = (&mut layout.direct, shifted.of.direct()) {
+                    inputs.index_offset = if self.indices_len > 0 {
+                        inputs.index_offset - dm.index_off + shifted.index_off
+                    } else {
+                        0
+                    };
                     inputs.index_bias = shifted.index_bias;
                 }
                 Ok(layout)
@@ -2617,9 +2691,9 @@ impl GeneralMesh {
 
     pub fn index_type(&self) -> IndexType {
         match self.direct() {
+            _ if self.indices_len == 0 => IndexType::None,
             Some(dm) => dm.layout.index_type,
-            None if self.indices_len > 0 => IndexType::U16,
-            None => IndexType::None,
+            None => IndexType::U16,
         }
     }
 
@@ -2770,7 +2844,7 @@ impl GeneralMesh {
 
 #[derive(Clone, Copy)]
 pub(super) struct GeneralDraw<'s, 'a> {
-    pub(super) mesh: &'a Arc<GeneralMesh>,
+    pub(super) mesh: &'a GeneralMesh,
     pub(super) program: &'a Program,
     pub(super) uniforms: &'a [f32],
     pub(super) texture: Option<&'a crate::SampledImage>,

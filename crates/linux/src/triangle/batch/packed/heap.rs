@@ -27,7 +27,7 @@ fn area_bytes(size: [u32; 2], triangles: usize) -> u32 {
     steps.next_power_of_two() as u32 * HEAP_BYTES
 }
 
-impl super::Lists {
+impl super::Lists<'_> {
     pub(in crate::triangle::batch) fn has_indexed(&self) -> bool {
         self.blocks.iter().any(|block| block.native.is_some())
     }

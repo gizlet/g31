@@ -688,6 +688,17 @@ impl IndexType {
         self as u8
     }
 
+    /// Vertices that indices of this type can tell apart, as far as a mesh can
+    /// have them.
+    pub const fn most_vertices(self) -> usize {
+        match self {
+            Self::U8 => u8::MAX as usize + 1,
+            Self::U16 => u16::MAX as usize + 1,
+            Self::U32 => 6 * super::native::MAX_TRIANGLES,
+            Self::None => usize::MAX,
+        }
+    }
+
     pub const fn from_byte_width(width: usize) -> Option<Self> {
         match width {
             0 => Some(Self::None),
@@ -1092,6 +1103,24 @@ impl GeneralMeshLayout {
         Some(part)
     }
 
+    /// Other `vertices` in the same buffers, from the one that is `by` behind
+    /// the first of these. None if there are no buffers or not so many bytes.
+    pub fn part(mut self, by: i32, vertices: usize) -> Option<Self> {
+        let last = self.vertices as u64 - 1;
+        let inputs = self.direct.as_mut().filter(|_| self.instances == 1)?;
+        let count = usize::from(inputs.count);
+        for (at, stride, bytes) in &mut inputs.buffers[..count] {
+            // A vertex reads less than a stride.
+            let one = u64::from(*bytes) - last * u64::from(*stride);
+            let all = (vertices as u64 - 1) * u64::from(*stride) + one;
+            *at = at.wrapping_add_signed(i64::from(by) * i64::from(*stride));
+            *bytes = u32::try_from(all).ok()?;
+        }
+        self.vertices = vertices;
+        self.padded = vertices;
+        Some(self)
+    }
+
     /// The same vertices for a shader that reads some inputs as integers.
     pub fn reading(self, integers: Integers) -> Self {
         Self { integers, ..self }
@@ -1195,14 +1224,8 @@ impl GeneralMeshLayout {
         }
         let max_tris = super::native::MAX_TRIANGLES;
         let corners = primitive.vertices();
-        let max_v = match index_type {
-            IndexType::U8 => usize::from(u8::MAX) + 1,
-            IndexType::U16 => usize::from(u16::MAX) + 1,
-            IndexType::U32 => 6 * max_tris,
-            IndexType::None => usize::MAX,
-        };
         let list = if indices > 0 { indices } else { vertices };
-        if !(corners..=max_v).contains(&vertices)
+        if !(corners..=index_type.most_vertices()).contains(&vertices)
             || !list.is_multiple_of(corners)
             || list / corners > max_tris / instances
         {

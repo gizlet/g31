@@ -17,10 +17,10 @@ pub use fast_pass::PreparedFastSubmit;
 pub use packed::{
     Corners, DirectBuf, DrawState, GeneralMesh, IndexType, IndexedMesh, Integers, ListDraw,
     ListSubmitOpts, MAX_ATTRIBUTES, MAX_DIRECT_BUFFERS, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS,
-    MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, PreparedLists, RawAttrFmt, RawAttrSpec,
-    RawBuf, RawMesh, SharedBuf, TriangleArrays, clear_quad_program, color_preload_program,
-    decode_raw_attr_bits, depth_only_restore_program, depth_restore_program, f16_to_f32,
-    is_packable_draw, is_packable_draw_state, is_packable_program,
+    MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, MeshPart, PartIndices, PreparedLists,
+    RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf, TriangleArrays, clear_quad_program,
+    color_preload_program, decode_raw_attr_bits, depth_only_restore_program, depth_restore_program,
+    f16_to_f32, is_packable_draw, is_packable_draw_state, is_packable_program,
 };
 mod pool;
 pub use pool::{BatchPool, MeshFrame, PackedClearOp};
@@ -142,7 +142,7 @@ pub struct BatchDraw<'a> {
 struct Plan<'a> {
     tls: Option<tls::Layout>,
     forward: forward::Policy,
-    packed: Option<&'a packed::Lists>,
+    packed: Option<&'a packed::Lists<'a>>,
     fs_waits: &'a [&'a Fence],
     fs_wait_fn: Option<&'a (dyn Fn() -> io::Result<Vec<Fence>> + 'a)>,
     owned_writes: &'a [crate::ImageWrite],
@@ -1843,7 +1843,7 @@ impl<'a> Plan<'a> {
         addresses: Addresses,
         features: u64,
         mesh_slices: &[Option<(Buffer, u64)>],
-        lists: &packed::Lists,
+        lists: &packed::Lists<'_>,
         base_bytes: usize,
         has_aux: bool,
     ) -> io::Result<()> {
@@ -1869,7 +1869,7 @@ impl<'a> Plan<'a> {
         addresses: Addresses,
         features: u64,
         mesh_slices: &[Option<(Buffer, u64)>],
-        lists: &packed::Lists,
+        lists: &packed::Lists<'_>,
         base_bytes: usize,
         has_aux: bool,
         tls_desc: Option<(usize, [u8; 32])>,
@@ -2018,7 +2018,7 @@ impl<'a> Plan<'a> {
         addresses: Addresses,
         features: u64,
         mesh_slices: &[Option<(Buffer, u64)>],
-        lists: &packed::Lists,
+        lists: &packed::Lists<'_>,
         aux_offs: &[(Option<usize>, Option<usize>)],
         tls_desc: Option<(usize, [u8; 32])>,
         defer_chain: bool,
@@ -4117,7 +4117,7 @@ impl Device {
                 #[inline(never)]
                 fn resolve_many_meshes(
                     dev: &Device,
-                    entries: &[Option<std::sync::Arc<GeneralMesh>>],
+                    entries: &[Option<&GeneralMesh>],
                     mesh_slices: &mut Vec<Option<(Buffer, u64)>>,
                     extra_mesh_bos: &mut Vec<Buffer>,
                 ) -> io::Result<()> {
@@ -4126,7 +4126,7 @@ impl Device {
                         let resolved = match entry {
                             None => None,
                             Some(m) => {
-                                let ptr = std::sync::Arc::as_ptr(m) as usize;
+                                let ptr = std::ptr::from_ref(*m) as usize;
                                 let slot = (ptr.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) & 63;
                                 if seen_slots[slot].0 == ptr {
                                     mesh_slices[seen_slots[slot].1].clone()
@@ -6931,7 +6931,7 @@ mod tests {
         let uvs = [[[0.0f32, 0.0], [1.0, 0.0], [0.5, 1.0]]; 2];
         let extra = [[[[0.0f32, 0.0, 0.0, 1.0]; 3]; 3]; 2];
         let list_draws = [
-            ListDraw::Arrays(TriangleArrays {
+            ListDraw::arrays(TriangleArrays {
                 program: &p_gen,
                 uniforms: &u_gen0,
                 state: state.into(),
@@ -6943,7 +6943,7 @@ mod tests {
                 colors: None,
                 extra: Some(&extra),
             }),
-            ListDraw::Arrays(TriangleArrays {
+            ListDraw::arrays(TriangleArrays {
                 program: &p_gen,
                 uniforms: &u_gen1,
                 state: state.into(),
@@ -6955,7 +6955,7 @@ mod tests {
                 colors: None,
                 extra: Some(&extra),
             }),
-            ListDraw::Arrays(TriangleArrays {
+            ListDraw::arrays(TriangleArrays {
                 program: &p_ubuf,
                 uniforms: &u_ubuf0,
                 state: state.into(),
@@ -6967,7 +6967,7 @@ mod tests {
                 colors: None,
                 extra: Some(&extra),
             }),
-            ListDraw::Arrays(TriangleArrays {
+            ListDraw::arrays(TriangleArrays {
                 program: &p_ubuf,
                 uniforms: &u_ubuf1,
                 state: state.into(),
@@ -6979,7 +6979,7 @@ mod tests {
                 colors: None,
                 extra: Some(&extra),
             }),
-            ListDraw::Arrays(TriangleArrays {
+            ListDraw::arrays(TriangleArrays {
                 program: &p_fixed,
                 uniforms: &u_fix0,
                 state: state.into(),
@@ -6991,7 +6991,7 @@ mod tests {
                 colors: None,
                 extra: None,
             }),
-            ListDraw::Arrays(TriangleArrays {
+            ListDraw::arrays(TriangleArrays {
                 program: &p_fixed,
                 uniforms: &u_fix1,
                 state: state.into(),
@@ -7110,7 +7110,7 @@ mod tests {
             let draws: Vec<ListDraw<'_>> = states
                 .iter()
                 .map(|&state| {
-                    ListDraw::Arrays(TriangleArrays {
+                    ListDraw::arrays(TriangleArrays {
                         program,
                         uniforms: &[],
                         state: state.into(),

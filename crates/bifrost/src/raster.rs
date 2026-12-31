@@ -216,6 +216,14 @@ impl Primitive {
             Self::Triangles => 3,
         }
     }
+    /// How many of them a list of vertices has.
+    pub const fn count(self, vertices: usize) -> usize {
+        match self {
+            Self::Points => vertices,
+            Self::Lines => vertices / 2,
+            Self::Triangles => vertices / 3,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]

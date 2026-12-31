@@ -14,7 +14,7 @@ impl PreparedLists<'_> {
 }
 
 pub(in crate::triangle::batch) struct Markers<'a> {
-    lists: &'a Lists,
+    lists: &'a Lists<'a>,
     guard: TimestampGuard,
     pub start: Timestamp,
     frequency: u64,

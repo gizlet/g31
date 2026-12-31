@@ -2819,7 +2819,7 @@ impl Cache<'_> {
         &self,
         dst: &mut [u8],
         headers: &[u8],
-        lists: &packed::Lists,
+        lists: &packed::Lists<'_>,
         ranges: &packed::UploadRanges,
     ) {
         // Every hit proved exclusive ownership after both GPU stages.

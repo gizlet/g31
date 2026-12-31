@@ -10,6 +10,7 @@ mod capture;
 #[cfg(test)]
 #[path = "framebuffer/clear/tests.rs"]
 mod clears;
+mod facts;
 mod feedback;
 mod geometry;
 pub(super) mod handoff;
@@ -39,6 +40,7 @@ use super::{
     untouched,
 };
 use crate::preload::two_tris_cover_unit_square;
+use facts::{Fact, Facts};
 use g31_abi::Handle;
 use g31_linux::Primitive;
 use std::{
@@ -480,11 +482,7 @@ pub(super) struct Inputs {
     depth: f32,
     stencil: u8,
     pending: Vec<Packet>,
-    has_wide_general: bool,
-    pending_written_slots: u8,
-    has_logic_or_advanced_blend: bool,
-    has_occlusion: bool,
-    has_mesh: bool,
+    facts: Facts,
     pipeline_splits: u8,
     pipeline_split_fbo: u32,
     barriers: Vec<usize>,
@@ -516,11 +514,7 @@ struct Recording {
     depth: f32,
     stencil: u8,
     pending: Vec<Packet>,
-    has_wide_general: bool,
-    pending_written_slots: u8,
-    has_logic_or_advanced_blend: bool,
-    has_occlusion: bool,
-    has_mesh: bool,
+    facts: Facts,
     pipeline_splits: u8,
     pipeline_split_fbo: u32,
 }
@@ -538,17 +532,7 @@ impl Inputs {
         swap(&mut self.depth, &mut r.depth);
         swap(&mut self.stencil, &mut r.stencil);
         swap(&mut self.pending, &mut r.pending);
-        swap(&mut self.has_wide_general, &mut r.has_wide_general);
-        swap(
-            &mut self.pending_written_slots,
-            &mut r.pending_written_slots,
-        );
-        swap(
-            &mut self.has_logic_or_advanced_blend,
-            &mut r.has_logic_or_advanced_blend,
-        );
-        swap(&mut self.has_occlusion, &mut r.has_occlusion);
-        swap(&mut self.has_mesh, &mut r.has_mesh);
+        swap(&mut self.facts, &mut r.facts);
         swap(&mut self.pipeline_splits, &mut r.pipeline_splits);
         swap(&mut self.pipeline_split_fbo, &mut r.pipeline_split_fbo);
     }
@@ -1501,7 +1485,11 @@ pub(super) fn try_promote_fullscreen_clear(c: &mut Binding, colors: &super::fram
         let keeps = |area: f32| first.raster.keeps_ndc_tri(area);
         let covered = if prog.direct_clip_xy() {
             if let Some(gm) = &first.general_mesh {
-                let mesh_ptr = Arc::as_ptr(&gm.mesh);
+                // The CPU does not know the vertices of a part.
+                let indexed::Mesh::Shared(mesh) = &gm.mesh else {
+                    return;
+                };
+                let mesh_ptr = Arc::as_ptr(mesh);
                 if let Some(hit) = c.inputs.fullscreen_grid_cache.iter().find(|e| {
                     e.mesh.as_ptr() == mesh_ptr
                         && e.slot == 0
@@ -1518,7 +1506,7 @@ pub(super) fn try_promote_fullscreen_clear(c: &mut Binding, colors: &super::fram
                         c.inputs.fullscreen_grid_cache.remove(0);
                     }
                     c.inputs.fullscreen_grid_cache.push(FullscreenGridEntry {
-                        mesh: Arc::downgrade(&gm.mesh),
+                        mesh: Arc::downgrade(mesh),
                         slot: 0,
                         keeps_ccw,
                         keeps_cw,
@@ -1725,7 +1713,7 @@ pub(super) fn append_legacy(c: &mut Binding, class: u32, draws: Vec<LegacyDraw>)
     if result.is_err() {
         c.inputs.pending.truncate(previous);
         c.inputs.budget = usage;
-        c.inputs.recompute_pending_flags();
+        c.inputs.find_facts();
     }
     result
 }
@@ -1808,7 +1796,7 @@ fn split_mesh_prefix(
     let near_limit = queued.saturating_add(next) > g31_linux::MAX_MESH_PASS_TRIANGLES - 4;
     // A single ordinary-only program would expand all earlier meshes, and a
     // >4-attribute GeneralMesh cannot fall back to unpacked inline storage.
-    let incompatible = (queued > g31_linux::MAX_PACKED_PASS_TRIANGLES || i.has_wide_general)
+    let incompatible = (queued > g31_linux::MAX_PACKED_PASS_TRIANGLES || i.any(Fact::Wide))
         && !g31_linux::is_packable_program(program);
     if !near_limit && !incompatible && i.pending.len() < 124 {
         return Ok(());
@@ -1859,7 +1847,7 @@ fn split_mesh_prefix(
         || i.discard_zs
         || !i.clears.is_empty()
         || !i.server_waits.is_empty()
-        || !i.has_mesh
+        || !i.any(Fact::Mesh)
         || !handoff::eligible(c)
     {
         return Ok(());
@@ -2470,7 +2458,7 @@ impl Draw {
         };
         // SAFETY: the caller has made the same promise.
         let done = unsafe { self.record_like(c, mode, &mut last) };
-        if !matches!(done, Ok(false)) {
+        if matches!(done, Ok(true)) {
             c.repeat.keep(last);
         }
         done
@@ -2591,7 +2579,7 @@ impl Draw {
         if outcome.is_err() {
             c.inputs.pending.pop();
             c.inputs.budget = old;
-            c.inputs.recompute_pending_flags();
+            c.inputs.find_facts();
         } else if let Some(packet) = c.inputs.pending.last_mut() {
             packet.per_instance = per_instance;
             order.prepare_raster(packet)
@@ -2905,14 +2893,14 @@ impl Inputs {
         samples == 0
             && depth.is_some_and(|z| z.can_be_left_out(cleared))
             && !self.clears.iter().any(|cl| cl.2 & 0x500 != 0)
-            && self.pending.iter().all(|p| !p.raster.uses_zs())
+            && !self.any(Fact::DepthOrStencil)
     }
 
     /// Whether the recorded pass can leave stencil values other than zero.
     fn dirties_stencil(&self) -> bool {
         self.reset_zs && self.stencil != 0
             || self.clears.iter().any(|cl| cl.2 & 0x400 != 0)
-            || self.pending.iter().any(|p| p.raster.uses_stencil())
+            || self.any(Fact::Stencil)
     }
 
     pub(super) fn pending_draws(&self) -> usize {
@@ -3053,13 +3041,13 @@ impl Inputs {
 
     #[inline]
     fn observed(&self) -> bool {
-        self.has_occlusion
+        self.any(Fact::Counted)
     }
 
     /// The counters of all queries that draws of the pass belong to.
     fn queries_in_pass(&self) -> Result<Vec<&g31_linux::Occlusion>> {
         let mut all = Vec::new();
-        if self.has_occlusion {
+        if self.observed() {
             let mut last: Option<&query::Occlusion> = None;
             for query in self.pending.iter().filter_map(|p| p.occlusion.as_ref()) {
                 if !last.is_some_and(|last| last.ptr_eq(query)) {
@@ -3127,7 +3115,7 @@ pub(super) fn written_slots(c: &Binding) -> u8 {
     c.inputs
         .clears
         .iter()
-        .fold(c.inputs.pending_written_slots, |bits, (_, s, _, _)| {
+        .fold(c.inputs.facts.written, |bits, (_, s, _, _)| {
             bits | s.written()
         })
 }
@@ -3344,7 +3332,7 @@ enum Flush {
         fence: g31_linux::Fence,
         write: Vec<g31_linux::ImageWrite>,
         held: Vec<g31_linux::ImageWrite>,
-        _reads: Vec<Option<super::texture::Prepared>>,
+        _reads: handoff::PreparedReads,
     },
 }
 
@@ -4137,20 +4125,10 @@ fn try_submit_bound(
     // The indexed pass keeps an implicit destination alpha of one for X
     // formats even when no other draw buffer is selected. In release mode,
     // fixed-function blends never read destination alpha and scanout ignores X.
-    let opaque_needs_mrt = dst.opaque()
-        && (cfg!(any(test, debug_assertions))
-            || c.inputs.pending.iter().any(|p| {
-                matches!(
-                    p.blend0(),
-                    g31_linux::BlendMode::Logic(_) | g31_linux::BlendMode::Advanced(_)
-                )
-            }));
-    let multi = count > 1
-        || opaque_needs_mrt
-        || !c.inputs.barriers.is_empty()
-        || c.inputs.pending.iter().any(|p| {
-            p.generated.is_some() || p.raster.expands() || p.state.program.output_mask() & !1 != 0
-        });
+    let opaque_needs_mrt =
+        dst.opaque() && (cfg!(any(test, debug_assertions)) || c.inputs.any(Fact::Blended));
+    let multi =
+        count > 1 || opaque_needs_mrt || !c.inputs.barriers.is_empty() || c.inputs.any(Fact::Apart);
     let clear_rgba = |v: u32| -> [u8; 4] {
         let mut bytes = v.to_le_bytes();
         if dst.opaque() {
@@ -4193,10 +4171,6 @@ fn try_submit_bound(
     } else {
         depth.is_some()
     };
-    let mut images: Vec<Option<super::texture::Prepared>> = Vec::new();
-    if images.try_reserve_exact(i.pending.len()).is_err() {
-        return Ok(Flush::Rejected(g31_abi::NO_MEMORY));
-    }
     let local;
     let plane = if attached {
         let p = if let Some(p) = depth {
@@ -4260,7 +4234,6 @@ fn try_submit_bound(
         super::framebuffer::DepthPublish::Materialized
     };
     let dirties_stencil = i.dirties_stencil();
-    let mut last_host: Option<(&super::texture::Sample, usize)> = None;
     // Without a pass of this context in flight, what is in the way belongs to
     // another one.
     let alone = !deferred && i.detached.is_empty();
@@ -4300,72 +4273,31 @@ fn try_submit_bound(
             .collect();
         handoff::others::settle(Some(c.owner), &reads, &covered);
     }
-    for packet in &i.pending {
-        if let Some(generation) = packet.occlusion.as_ref()
-            && let Err(code) = generation.report(device)
-        {
-            if code == 0x507 {
-                i.lose();
-                return Ok(Flush::Rejected(-1));
-            }
-            return Err(code);
-        }
-        let owned_writes = chained.as_ref().map_or(&[][..], ChainedWrite::owned_writes);
-        if packet.state.second_texture.is_none()
-            && packet.state.extra_textures.is_empty()
-            && let Some(s) = packet.state.texture.as_ref()
-            && let Some((prev_s, prev_idx)) = last_host
-            && s.same_host_key(prev_s)
-            && let Some(cloned) = images[prev_idx]
-                .as_ref()
-                .and_then(super::texture::Prepared::clone_host)
-        {
-            images.push(Some(cloned));
-            continue;
-        }
-        match packet
-            .state
-            .texture
-            .as_ref()
-            .map(|s| {
-                s.prepare_draw_all(
-                    device,
-                    packet.state.second_texture.as_deref(),
-                    &packet.state.extra_textures,
-                    owned_writes,
-                    &covered,
-                    others,
-                )
-            })
-            .transpose()
-        {
-            Ok(t) => {
-                if packet.state.second_texture.is_none()
-                    && packet.state.extra_textures.is_empty()
-                    && let Some(s) = packet.state.texture.as_ref()
-                    && t.is_some()
-                    && s.host_snapshot()
-                {
-                    last_host = Some((s, images.len()));
+    if i.observed() {
+        for generation in i.pending.iter().filter_map(|p| p.occlusion.as_ref()) {
+            if let Err(code) = generation.report(device) {
+                if code == 0x507 {
+                    i.lose();
+                    return Ok(Flush::Rejected(-1));
                 }
-                images.push(t);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                // A sampled shared image may still have a writer. No
-                // command has escaped and the exact packet can retry.
-                return Ok(Flush::Rejected(g31_abi::BUSY));
-            }
-            Err(e) => {
-                return Ok(Flush::Rejected(
-                    if e.kind() == std::io::ErrorKind::OutOfMemory {
-                        g31_abi::NO_MEMORY
-                    } else {
-                        g31_abi::INVALID_LAYOUT
-                    },
-                ));
+                return Err(code);
             }
         }
     }
+    let owned_writes = chained.as_ref().map_or(&[][..], ChainedWrite::owned_writes);
+    let images = handoff::PreparedReads::new(device, &i.pending, owned_writes, &covered, others);
+    let images = match images {
+        Ok(images) => images,
+        // A sampled shared image may still have a writer. No command has
+        // escaped, so that the same draws can be tried again.
+        Err(e) => {
+            return Ok(Flush::Rejected(match e.kind() {
+                std::io::ErrorKind::WouldBlock => g31_abi::BUSY,
+                std::io::ErrorKind::OutOfMemory => g31_abi::NO_MEMORY,
+                _ => g31_abi::INVALID_LAYOUT,
+            }));
+        }
+    };
     let acquire = || {
         let buffers = colors
             .iter()
@@ -4451,7 +4383,7 @@ fn try_submit_bound(
         })
         && let Some(clear_color) = i.clear
         && i.pending.len() == 1
-        && images[0].is_none()
+        && images.is_empty()
         && i.pending[0].raster.passes() == 1
         && let Some(indexed) = &i.pending[0].indexed
     {
@@ -4587,7 +4519,7 @@ fn try_submit_bound(
     let commands = if deferred {
         None
     } else {
-        let list = stream::ImageList::Slice(&images);
+        let list = images.as_list();
         let ops = if whole && !one {
             let ops = layout.ops(dst, &i.pending, &i.clears, list, &rasters)?;
             ops.filter(|ops| device.accepts_ops(&targets, ops))
@@ -4973,12 +4905,6 @@ fn try_submit_bound(
         Ok(fence) => fence,
         Err(e) => return Ok(i.leave_out(device, &e, write, chained.take())),
     };
-    // Who asks for a query expects that no recorded draw has it anymore.
-    let free = !i.observed() && !i.pending.is_empty();
-    if !cfg!(any(test, debug_assertions)) && flip_y && !deferred && free {
-        let old = std::mem::take(&mut i.pending);
-        handoff::offload_drop(old);
-    }
     i.submitted(true);
     if !flip_y {
         c.inputs.record_fbo_output(dst.buffer.mapping().reservation);

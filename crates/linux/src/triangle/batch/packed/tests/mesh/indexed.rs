@@ -245,7 +245,7 @@ fn indexed_and_array_draws_share_one_checked_depth_pass() {
     let uv = vec![[[0., 0.]; 3]; 640];
     let z = vec![[0., 0.5, 0.75]; 640];
     let colors = vec![[[0.75, 0.5, 0., 1.]; 3]; 640];
-    let flat = ListDraw::Arrays(TriangleArrays {
+    let flat = ListDraw::arrays(TriangleArrays {
         program: &ground,
         uniforms: &[],
         texture: None,
@@ -258,7 +258,7 @@ fn indexed_and_array_draws_share_one_checked_depth_pass() {
         extra: None,
     });
     let overlay = |n| {
-        ListDraw::Arrays(TriangleArrays {
+        ListDraw::arrays(TriangleArrays {
             program: &q,
             uniforms: &args[..q.uniform_words()],
             texture: Some(&tex),

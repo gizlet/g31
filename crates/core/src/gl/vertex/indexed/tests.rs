@@ -281,16 +281,13 @@ fn inputs_incremental_flags_track_and_recompute_on_rollback() {
     assert_eq!(error(), 0);
     current(|c| {
         assert_eq!(c.inputs.pending.len(), 1);
-        assert_eq!(c.inputs.pending_written_slots, 1);
-        assert!(c.inputs.has_mesh);
-        assert!(!c.inputs.has_occlusion);
-        assert!(!c.inputs.has_logic_or_advanced_blend);
+        assert_eq!(c.inputs.facts.written, 1);
+        assert!(c.inputs.any(Fact::Mesh));
+        assert!(!c.inputs.any(Fact::Counted));
+        assert!(!c.inputs.any(Fact::Blended));
         c.inputs.pending.clear();
-        c.inputs.recompute_pending_flags();
-        assert_eq!(c.inputs.pending_written_slots, 0);
-        assert!(!c.inputs.has_mesh);
-        assert!(!c.inputs.has_occlusion);
-        assert!(!c.inputs.has_logic_or_advanced_blend);
+        c.inputs.find_facts();
+        assert_eq!(c.inputs.facts, Facts::default());
         Ok(())
     });
 }

@@ -297,7 +297,7 @@ pub(super) fn draw(
         if !discard {
             inputs.pending.pop();
             inputs.budget = previous;
-            inputs.recompute_pending_flags();
+            inputs.find_facts();
         }
         // Side effects from an accepted prefix cannot be replayed.
         if issued || error == 0x507 {

@@ -145,7 +145,14 @@ impl Reader<'_> {
         out
     }
 
-    fn inputs(&self, buffers: u64, attributes: u64, count: usize, vertices: u64) -> Vec<Input> {
+    /// `first` is the first of the `vertices` in the buffers.
+    fn inputs(
+        &self,
+        [buffers, attributes]: [u64; 2],
+        count: usize,
+        first: u64,
+        vertices: u64,
+    ) -> Vec<Input> {
         (0..count)
             .map(|i| {
                 let [word, offset] =
@@ -161,9 +168,12 @@ impl Reader<'_> {
                 } else {
                     [0; 2]
                 };
-                let first = start + u64::from(offset);
-                let mut bytes = start + u64::from(size) - first;
+                let mut at = start + u64::from(offset);
+                let end = start + u64::from(size);
+                let mut bytes = end - at;
                 if kind == 1 {
+                    at += first * u64::from(stride);
+                    bytes = end - at;
                     // Some leave room for more vertices than there are.
                     bytes = bytes.min(u64::from(stride) * (vertices - 1) + 16);
                 }
@@ -174,7 +184,7 @@ impl Reader<'_> {
                     stride,
                     numerator: next[0],
                     divisor: next[1],
-                    data: Contents::new(self.memory.bytes(first, bytes as usize)),
+                    data: Contents::new(self.memory.bytes(at, bytes as usize)),
                 }
             })
             .collect()
@@ -219,12 +229,10 @@ impl Reader<'_> {
         seen.fragment_push =
             self.push(m.address(fragment + 48), self.program.fragment_push_pairs());
         let counts = m.word(vs + 12);
-        seen.inputs = self.inputs(
-            m.address(vertex + 64),
-            m.address(vertex + 72),
-            (counts & 0xffff) as usize,
-            vertices,
-        );
+        let tables = [64, 72].map(|at| m.address(vertex + at));
+        let first = u64::from(m.word(vertex + 4));
+        let count = (counts & 0xffff) as usize;
+        seen.inputs = self.inputs(tables, count, first, vertices);
         let outputs = u64::from(counts >> 16);
         let [buffers, records] = [80, 88].map(|at| m.address(vertex + at));
         let place = |table: u64, records: u64, slot: u64| {
@@ -1044,10 +1052,10 @@ fn compare(
         target,
         ..ADDRESSES
     };
-    let mut meshes = vec![0; pass.items.len()];
+    let mut meshes = vec![0; pass.streams.len()];
     let mut external = Vec::new();
-    for (item, address) in pass.items.iter().zip(&mut meshes) {
-        if let Vertices::Mesh(mesh) = item.vertices
+    for (stream, address) in pass.streams.iter().zip(&mut meshes) {
+        if let Vertices::Mesh(mesh) = stream.vertices
             && !mesh.is_inline()
         {
             let (buffer, offset) = mesh.gpu_slice(device).unwrap();
@@ -1228,7 +1236,7 @@ fn compare_random_passes() {
         let count = 1 + random.next(if round < 300 { 3 } else { 14 });
         let mut draws = Vec::new();
         if random.next(4) == 0 {
-            draws.push(ListDraw::Arrays(packed::TriangleArrays {
+            draws.push(ListDraw::arrays(packed::TriangleArrays {
                 program: packed::color_preload_program().unwrap(),
                 uniforms: &[],
                 texture: Some(&textures[1]),
@@ -1243,7 +1251,7 @@ fn compare_random_passes() {
         }
         let has_depth = random.next(3) != 0;
         if random.next(6) == 0 {
-            draws.push(ListDraw::Arrays(packed::TriangleArrays {
+            draws.push(ListDraw::arrays(packed::TriangleArrays {
                 program: &programs[0],
                 uniforms: &uniforms[0][1],
                 texture: None,
@@ -1258,7 +1266,7 @@ fn compare_random_passes() {
         }
         for _ in 0..count {
             if random.next(9) == 0 {
-                draws.push(ListDraw::Arrays(packed::TriangleArrays {
+                draws.push(ListDraw::arrays(packed::TriangleArrays {
                     program: packed::clear_quad_program().unwrap(),
                     uniforms: &[0.25, 0.5, 0.75, 1.0],
                     texture: None,
@@ -1420,7 +1428,8 @@ fn halves_of_a_vertex_shader_run_where_that_saves_work() {
         ("triangles without indices", &lit, 3000, 0, [true, true]),
     ] {
         let layout = layout(vertices, indices);
-        let found = [&state, &culled].map(|state| in_halves(program, state, &layout));
+        let shape = Shape::whole(&layout);
+        let found = [&state, &culled].map(|state| in_halves(program, state, &shape));
         assert_eq!(found, halves, "{name}");
     }
 }
@@ -1545,6 +1554,16 @@ fn compare_meshes_of_all_primitives() {
     };
     let make = |primitive: Primitive| {
         let strip = direct(primitive, 7, Some((0, 4096, 30, IndexType::U16)), 1);
+        let part = packed::MeshPart {
+            primitive,
+            by: 3,
+            vertices: 6,
+            indices: Some(packed::PartIndices {
+                offset: 4100,
+                count: 12,
+                first: 40,
+            }),
+        };
         vec![
             staged(primitive, 6, 0, 1, true),
             staged(primitive, 5, 12, 1, false),
@@ -1553,7 +1572,7 @@ fn compare_meshes_of_all_primitives() {
             direct(primitive, 6, None, 5),
             direct(primitive, 9, Some((0, 4097, 12, IndexType::U8)), 1),
             direct(primitive, 9, Some((0, 4096, 30, IndexType::U32)), 3),
-            Arc::new(GeneralMesh::shifted(&strip, 3, 6, 40, 4100, 12).unwrap()),
+            Arc::new(GeneralMesh::shifted(&strip, part).unwrap()),
         ]
     };
     let state = RasterState {
@@ -1801,7 +1820,7 @@ fn compare_random_primitives() {
                 state.color_mask = 0;
                 state.blend = BlendMode::Replace;
             }
-            draws.push(ListDraw::Arrays(packed::TriangleArrays {
+            draws.push(ListDraw::arrays(packed::TriangleArrays {
                 program,
                 uniforms: &uniforms[p],
                 texture: (program.sampler_count() != 0).then(|| &textures[random.next(4)]),

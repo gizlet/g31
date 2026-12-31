@@ -464,19 +464,6 @@ pub(super) struct Prepared {
     /// What keeps the other images of the draw.
     _others: Vec<Prepared>,
 }
-impl Prepared {
-    pub(super) fn clone_host(&self) -> Option<Self> {
-        if self._read.is_some() || !self._others.is_empty() {
-            return None;
-        }
-        Some(Self {
-            image: self.image.clone(),
-            _read: None,
-            _charge: self._charge.clone(),
-            _others: Vec::new(),
-        })
-    }
-}
 /// Colors that host levels keep as RGBA8.
 fn tileable(internal: u32) -> bool {
     legacy_color(internal)
@@ -555,9 +542,6 @@ impl Sample {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 _ => false,
             }
-    }
-    pub(super) fn same_host_key(&self, other: &Self) -> bool {
-        self.same_single_key(other) && self.host_snapshot()
     }
     /// Width, height, and depth or layers.
     pub(super) fn size(&self) -> [u32; 3] {
@@ -3751,7 +3735,7 @@ fn generate_mips_gpu(
             stride: dst_mip.row_pitch,
             bgra: false,
         };
-        let draw = g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
+        let draw = g31_linux::ListDraw::arrays(g31_linux::TriangleArrays {
             program: shader,
             uniforms: &[],
             texture: Some(sampled),

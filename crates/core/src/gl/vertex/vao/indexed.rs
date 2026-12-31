@@ -771,7 +771,7 @@ impl Arrays {
         // SAFETY: the caller has made the same promise.
         let mut direct = uploads.map(|u| unsafe {
             let loc = &loc[..usize::from(attr_count)];
-            Direct::new(u, self, array, loc, primitive, !allow_direct_quad)
+            Direct::new(u, self, array, loc, primitive)
         });
         let hit = |found: Found| {
             if found.lasting {

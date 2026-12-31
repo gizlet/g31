@@ -2,9 +2,10 @@
 //! copy of just those bytes that the draw needs.
 use super::*;
 use g31_linux::{
-    Buffer, DirectBuf, GeneralMesh, IndexType, MAX_DIRECT_BUFFERS, Primitive, RawAttrFmt,
-    RawAttrSpec, Strip,
+    Buffer, Device, DirectBuf, GeneralMesh, IndexType, MAX_DIRECT_BUFFERS, MeshPart, PartIndices,
+    Primitive, RawAttrFmt, RawAttrSpec, Strip,
 };
+use std::ops::Range;
 
 /// Buffer objects that a mesh can refer to.
 const OBJECTS: usize = 8;
@@ -35,9 +36,9 @@ pub(super) struct Span {
     pub instances: usize,
 }
 
-/// The last mesh with indices of an array object, and what the next one can
-/// have in common with it. Programs fill their buffers once and then draw one
-/// part after the other, each with another texture.
+/// The last mesh of an array object, and what the next one can have in common
+/// with it. Programs fill their buffers once and then draw one part after the
+/// other, each with another texture.
 #[derive(Default)]
 pub(super) struct Last {
     found: Option<Box<Shared>>,
@@ -56,15 +57,24 @@ struct Shared {
     /// Where the mesh starts in the arrays.
     first: usize,
     /// All of the vertices in one piece with those of the mesh.
-    vertices: std::ops::Range<usize>,
-    /// The handle of the buffer that the indices are in.
-    indices: u32,
-    width: IndexType,
+    vertices: Range<usize>,
+    indices: Option<SharedIndices>,
     /// An array for each buffer with vertices, and the version of its bytes.
     stores: [(u8, u64); MAX_DIRECT_BUFFERS],
     buffers: usize,
     /// How many draws have read these buffers since then.
     uses: u32,
+}
+
+/// Indices in one piece with those of a mesh.
+#[derive(Clone)]
+struct SharedIndices {
+    /// The address and the version of the buffer object.
+    store: (usize, u64),
+    /// The bytes in it, and where the GPU has the first of them.
+    piece: Range<usize>,
+    at: u64,
+    kind: IndexType,
 }
 
 impl Last {
@@ -86,6 +96,8 @@ struct Indices {
     /// The index of the first vertex in the span.
     first: usize,
     lasting: bool,
+    /// All that the GPU has beside them, if they come from a buffer object.
+    beside: Option<SharedIndices>,
 }
 
 /// The vertices of two triangles, and whether the draw depends on knowing
@@ -175,8 +187,6 @@ pub(super) struct Direct<'a> {
     locations: &'a [u8],
     /// What becomes of the vertices.
     primitive: Primitive,
-    /// The CPU has to see where two triangles are that a mesh consists of.
-    looks: bool,
 }
 
 impl<'a> Direct<'a> {
@@ -189,7 +199,6 @@ impl<'a> Direct<'a> {
         array: &'a Array,
         locations: &'a [u8],
         primitive: Primitive,
-        looks: bool,
     ) -> Self {
         Self {
             uploads,
@@ -197,7 +206,6 @@ impl<'a> Direct<'a> {
             array,
             locations,
             primitive,
-            looks,
         }
     }
 
@@ -219,7 +227,9 @@ impl<'a> Direct<'a> {
             of: [0, 1, 2, 3, 4, 5],
             needed: false,
         });
-        self.mesh(span, None, corners)
+        let found = self.mesh(span, None, corners)?;
+        self.remember(span, found.as_ref(), None);
+        Ok(found)
     }
 
     /// A strip or a fan. All of them share the indices of their primitives.
@@ -240,6 +250,7 @@ impl<'a> Direct<'a> {
             width: IndexType::U16,
             first: 0,
             lasting: true,
+            beside: None,
         };
         let quad = span.count == 4 && self.quad(count, span.instances);
         let corners = quad.then_some(Corners {
@@ -276,6 +287,7 @@ impl<'a> Direct<'a> {
             width: IndexType::U16,
             first: 0,
             lasting: false,
+            beside: None,
         };
         self.mesh(span, Some(indices), None)
     }
@@ -339,6 +351,7 @@ impl<'a> Direct<'a> {
             width: kind,
             first: 0,
             lasting,
+            beside: None,
         };
         let quad = self.quad(indices.count, instances);
         let corners = first_indices(kind, &list).filter(|_| quad);
@@ -371,6 +384,7 @@ impl<'a> Direct<'a> {
             (range, quad.then(|| first_indices(kind, slice)).flatten())
         };
         let Uploads { device, ring, .. } = &mut self.uploads;
+        let mut beside = None;
         let (buffer, at, lasting, (range, corners)) = if let Some(store) = &self.array.element {
             let mut data = lock_raw(store);
             if data.mapping.is_some()
@@ -404,6 +418,15 @@ impl<'a> Direct<'a> {
             if known.is_none() {
                 data.index_ranges.put((offset, count, width), found.3.0);
             }
+            let piece = data.around(offset..offset + bytes);
+            beside = (found.1)
+                .checked_sub((offset - piece.start) as u64)
+                .map(|at| SharedIndices {
+                    store: (Arc::as_ptr(store) as usize, data.version),
+                    piece,
+                    at,
+                    kind,
+                });
             found
         } else if offset != 0 {
             // SAFETY: as the caller of `new` promised.
@@ -426,6 +449,7 @@ impl<'a> Direct<'a> {
             width: kind,
             first: 0,
             lasting,
+            beside,
         };
         self.indexed(indices, range, corners, instances, base_vertex)
     }
@@ -464,66 +488,22 @@ impl<'a> Direct<'a> {
             count: vertices,
             instances,
         };
-        let place = (indices.buffer.handle(), indices.width);
-        if instances == 1 && (corners.is_none() || !self.looks) {
-            let part = (first, indices.offset, indices.count);
-            if let Some(mesh) = self.part_of_last(span, place, part) {
-                return Ok(Some(Found {
-                    mesh: Arc::new(mesh),
-                    corners: None,
-                    lasting: false,
-                }));
-            }
-        }
         let corners = corners.map(|of| Corners {
             of: of.map(|v| v.wrapping_sub(first)),
             needed: false,
         });
+        let beside = indices.beside.clone();
         let found = self.mesh(span, Some(Indices { first, ..indices }), corners)?;
-        if let Some(found) = found.as_ref().filter(|f| !f.lasting && instances == 1) {
-            self.remember(span, place, &found.mesh);
-        }
+        self.remember(span, found.as_ref(), beside);
         Ok(found)
     }
 
-    /// The mesh for `span`, if the last one has read other vertices of the same
-    /// buffers. The other numbers are the index of its first vertex, and the
-    /// place and the count of the indices.
-    fn part_of_last(
-        &self,
-        span: Span,
-        (indices, width): (u32, IndexType),
-        (first, at, count): (usize, u64, usize),
-    ) -> Option<GeneralMesh> {
-        let mut last = self.array.last.borrow_mut();
-        let shared = last.found.as_mut()?;
-        let same = |&(location, version): &(u8, u64)| {
-            let store = self.array.attrs[usize::from(location)].buffer.as_ref();
-            store.is_some_and(|store| {
-                !store.dirty.load(Ordering::Acquire)
-                    && store.version.load(Ordering::Acquire) == version
-            })
-        };
-        let end = span.first + span.count;
-        if shared.mesh.primitive() != self.primitive
-            || shared.locations[..shared.inputs] != *self.locations
-            || shared.device != self.uploads.device.id()
-            || (shared.indices, shared.width) != (indices, width)
-            || span.first < shared.vertices.start
-            || end > shared.vertices.end
-            || !shared.stores[..shared.buffers].iter().all(same)
-        {
-            return None;
-        }
-        let by = i32::try_from(span.first as i64 - shared.first as i64).ok()?;
-        let mesh = GeneralMesh::shifted(&shared.mesh, by, span.count, first as u32, at, count)?;
-        shared.uses += 1;
-        last.changes = 0;
-        Some(mesh)
-    }
-
     /// Note what a mesh can have in common with the next one.
-    fn remember(&self, span: Span, (indices, width): (u32, IndexType), mesh: &Arc<GeneralMesh>) {
+    fn remember(&self, span: Span, found: Option<&Found>, indices: Option<SharedIndices>) {
+        // Others find a mesh that lasts by all that it is made of.
+        let Some(found) = found.filter(|f| !f.lasting && span.instances == 1) else {
+            return;
+        };
         let mut last = self.array.last.borrow_mut();
         if let Some(before) = last.found.take().filter(|b| b.uses != 0) {
             // Those draws have not counted yet.
@@ -579,14 +559,13 @@ impl<'a> Direct<'a> {
             }
         }
         last.found = Some(Box::new(Shared {
-            mesh: mesh.clone(),
+            mesh: found.mesh.clone(),
             device: self.uploads.device.id(),
             locations,
             inputs: self.locations.len(),
             first: span.first,
             vertices,
             indices,
-            width,
             stores,
             buffers,
             uses: 0,
@@ -877,6 +856,137 @@ impl<'a> Direct<'a> {
             corners: found,
             lasting,
         }))
+    }
+}
+
+impl Arrays {
+    /// The mesh of a list that goes on in the buffers which the last one has
+    /// read. None if it takes a closer look.
+    ///
+    /// The span has the first vertex, the number of vertices or indices, and what
+    /// the application adds to each index.
+    pub(in crate::gl::vertex) fn part(
+        &self,
+        device: &Device,
+        locations: &[u8],
+        primitive: Primitive,
+        index: Option<(usize, usize)>,
+        (first, count, base_vertex): (usize, usize, i32),
+        hint: Option<(u32, u32)>,
+    ) -> Option<GeneralMesh> {
+        if buffer::any_mapped() || device.is_lost() {
+            return None;
+        }
+        let array = self.active().ok()?;
+        let mut last = array.last.borrow_mut();
+        let shared = last.found.as_mut()?;
+        let same = |&(location, version): &(u8, u64)| {
+            let store = array.attrs[usize::from(location)].buffer.as_ref();
+            store.is_some_and(|store| {
+                !store.dirty.load(Ordering::Acquire)
+                    && store.version.load(Ordering::Acquire) == version
+            })
+        };
+        if shared.device != device.id()
+            || shared.locations[..shared.inputs] != *locations
+            || !shared.stores[..shared.buffers].iter().all(same)
+        {
+            return None;
+        }
+        let (start, vertices, indices) = match index {
+            None => (first, count, None),
+            Some((offset, width)) => {
+                let own = shared.indices.as_ref()?;
+                let store = array.element.as_ref()?;
+                let end = offset.checked_add(count.checked_mul(width)?)?;
+                if own.kind.byte_width() != width
+                    || offset & (width - 1) != 0
+                    || own.store.0 != Arc::as_ptr(store) as usize
+                    || offset < own.piece.start
+                    || end > own.piece.end
+                {
+                    return None;
+                }
+                let (low, high) = own.range(store, (offset, count, width), hint)?;
+                // A draw has at least the vertices of one primitive.
+                let least = primitive.vertices();
+                let low = low.min((high + 1).saturating_sub(least));
+                let vertices = (high - low + 1).max(least);
+                if GeneralMesh::is_sparse(vertices, count, 1) {
+                    return None;
+                }
+                let indices = PartIndices {
+                    offset: own.at + (offset - own.piece.start) as u64,
+                    count,
+                    first: low as u32,
+                };
+                let start = i64::from(base_vertex) + low as i64;
+                (usize::try_from(start).ok()?, vertices, Some(indices))
+            }
+        };
+        if start < shared.vertices.start || start.checked_add(vertices)? > shared.vertices.end {
+            return None;
+        }
+        let part = MeshPart {
+            primitive,
+            by: i32::try_from(start as i64 - shared.first as i64).ok()?,
+            vertices,
+            indices,
+        };
+        let mesh = GeneralMesh::shifted(&shared.mesh, part)?;
+        shared.uses += 1;
+        last.changes = 0;
+        Some(mesh)
+    }
+}
+
+impl SharedIndices {
+    /// The smallest and the largest of some indices in the piece.
+    fn range(
+        &self,
+        store: &Store,
+        of: (usize, usize, usize),
+        hint: Option<(u32, u32)>,
+    ) -> Option<(usize, usize)> {
+        let (offset, count, _) = of;
+        let mut data = lock_raw(store);
+        if data.version != self.store.1 || data.mapping.is_some() || !data.writes.is_empty() {
+            return None;
+        }
+        // The caller's range can be much too large.
+        let hint =
+            hint.filter(|&(low, high)| high >= low && ((high - low) as usize) < 2 * count.max(8));
+        let known = hint.or_else(|| data.index_ranges.get(of));
+        let range = match known {
+            Some(range) => range,
+            None => {
+                let range = offset..offset + count * self.kind.byte_width();
+                let ring = data.find_in_ring(range.start, range.end);
+                let slice = match ring {
+                    Some((_, _, bytes)) => bytes?,
+                    // The draw that has brought the piece to the GPU has
+                    // settled all of it.
+                    None => data.data.get(range)?,
+                };
+                let found = index_range(self.kind, slice);
+                data.index_ranges.put(of, found);
+                found
+            }
+        };
+        if data.has_overlays() {
+            data.record_hit();
+        }
+        Some((range.0 as usize, range.1 as usize))
+    }
+}
+
+/// What `mode` draws if its vertices are a list.
+pub(in crate::gl::vertex) const fn list_of(mode: u32) -> Option<Primitive> {
+    match mode {
+        0 => Some(Primitive::Points),
+        1 => Some(Primitive::Lines),
+        4 => Some(Primitive::Triangles),
+        _ => None,
     }
 }
 
