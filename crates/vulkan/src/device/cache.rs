@@ -13,7 +13,7 @@ const CAPACITY: usize = 128;
 mod implicit;
 mod vk_fast;
 pub(super) use implicit::Programs;
-pub(super) use vk_fast::{VkFastCache, VkFastKey};
+pub(super) use vk_fast::{Compiled, VkFastCache, VkFastKey};
 
 /// Hash application and engine metadata while the instance creation
 /// strings are still borrowed. The filesystem layer also separates processes

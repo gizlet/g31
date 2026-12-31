@@ -132,6 +132,8 @@ pub(super) struct Buffer {
     pub(super) device: vk::Device,
     pub(super) size: u64,
     usage: vk::BufferUsageFlags,
+    /// Where its memory can start.
+    alignment: u64,
     binding: OnceLock<Arc<Backing>>,
 }
 impl Buffer {
@@ -336,14 +338,9 @@ impl Buffer {
     }
 
     pub(super) fn requirements(&self) -> vk::MemoryRequirements {
-        let texels = vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER;
         vk::MemoryRequirements {
             size: self.size,
-            alignment: if self.usage.contains(texels) {
-                super::texels::ALIGNMENT
-            } else {
-                4
-            },
+            alignment: self.alignment,
             memory_type_bits: 1,
         }
     }
@@ -447,9 +444,19 @@ impl Buffer {
         {
             return Err(UNSUPPORTED);
         }
+        use vk::BufferUsageFlags as Usage;
+        let blocks = Usage::STORAGE_BUFFER | Usage::UNIFORM_BUFFER;
+        let alignment = if info.usage.contains(Usage::UNIFORM_TEXEL_BUFFER) {
+            super::texels::ALIGNMENT
+        } else if logical.kernels.is_some() && info.usage.intersects(blocks) {
+            g31_abi::vk::KERNEL_ALIGNMENT
+        } else {
+            4
+        };
         Ok(Self {
             device,
             usage: info.usage,
+            alignment,
             size: info.size,
             binding: OnceLock::new(),
         })

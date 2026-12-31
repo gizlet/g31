@@ -14,6 +14,7 @@ mod pool;
 #[cfg(test)]
 mod tests;
 mod update;
+pub(crate) use layout::GENERAL;
 pub(super) use layout::{Layout, validate_layouts};
 use layout::{Slot, parse_layout};
 use pool::{allocate, create_pool, free, reset};
@@ -125,7 +126,7 @@ impl Bound {
     ) -> Result<Self> {
         let set = unsafe { handle.get()? };
         let layout = pipeline.sets.get(index).ok_or(INVALID)?;
-        if !std::ptr::eq(set.layout.as_ref(), layout) && set.layout.as_ref() != layout {
+        if set.layout != *layout {
             return Err(INVALID);
         }
         let mut deltas = [0; layout::DYNAMIC + 1];
@@ -360,8 +361,14 @@ pub(super) struct LockedBound<'a> {
 }
 impl LockedBound<'_> {
     pub(super) fn uniform_buffer(&self, binding: u32) -> Result<View> {
+        self.buffer(binding, Slot::uniform)
+    }
+    pub(super) fn storage_buffer(&self, binding: u32) -> Result<View> {
+        self.buffer(binding, Slot::storage)
+    }
+    fn buffer(&self, binding: u32, is: fn(Slot) -> bool) -> Result<View> {
         let s = self.layout.slot(binding).ok_or(INVALID)?;
-        if !s.uniform() {
+        if !is(s) {
             return Err(INVALID);
         }
         match &self.data.values[usize::from(s.first)] {

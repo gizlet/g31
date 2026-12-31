@@ -13,7 +13,7 @@ use std::{
 pub(crate) mod address;
 mod arithmetic;
 mod ballot;
-mod binding;
+pub(crate) mod binding;
 pub(super) mod cache;
 mod command;
 pub(super) mod features;
@@ -26,7 +26,7 @@ mod pipeline;
 mod private;
 pub(crate) mod rendering;
 mod sampling;
-pub(crate) use pipeline::{Invocation, Recorded};
+pub(crate) use pipeline::{Invocation, Recorded, general};
 pub(super) mod subgroup;
 pub(crate) mod swapchain;
 mod sync;
@@ -234,6 +234,8 @@ struct Logical {
     sampled_update: bool,
     sampled: bool,
     pub(super) vk_fast: bool,
+    /// General compute shaders, if the core has them.
+    pub(super) kernels: Option<&'static g31_abi::GraphicsVkKernels>,
     pub(super) input_attachments: bool,
     etc2: bool,
     astc: bool,
@@ -362,6 +364,11 @@ impl Logical {
             robust: false,
             sampled,
             vk_fast,
+            kernels: backend
+                .render
+                .as_ref()
+                .filter(|_| vk_fast)
+                .and_then(|r| graphics::kernels(r)),
             input_attachments: vk_fast
                 && backend
                     .render
@@ -572,6 +579,7 @@ pub(super) unsafe extern "system" fn open(
                     physical.revision,
                     physical.application,
                     ops,
+                    logical.kernels,
                 );
             }
         }

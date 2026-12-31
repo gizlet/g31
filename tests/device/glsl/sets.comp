@@ -1,0 +1,28 @@
+#version 310 es
+// Several sets, dynamic offsets, 128 bytes of push constants, and values that come
+// with the pipeline.
+layout(local_size_x_id = 0, local_size_y_id = 1) in;
+layout(constant_id = 2) const uint SCALE = 3u;
+layout(constant_id = 3) const bool NEGATE = false;
+layout(constant_id = 4) const float SHIFT = 0.5;
+layout(constant_id = 5) const uint COUNT = 4u;
+layout(push_constant) uniform Push { mat4 m; vec3 v; uint n; ivec2 p[3]; float last[6]; } push;
+layout(std430, set = 0, binding = 3) writeonly buffer Out { vec4 o[]; };
+layout(std430, set = 2, binding = 0) readonly buffer In { uint a[]; };
+layout(std430, set = 2, binding = 9) readonly buffer More { uint b[]; };
+layout(std140, set = 3, binding = 1) uniform Block { vec4 c[COUNT]; };
+shared uint sum[COUNT];
+void main() {
+    uint n = gl_GlobalInvocationID.x + gl_NumWorkGroups.x * gl_WorkGroupSize.x * gl_GlobalInvocationID.y, k = n % COUNT;
+    if (gl_LocalInvocationIndex < COUNT) sum[gl_LocalInvocationIndex] = 0u;
+    memoryBarrierShared();
+    barrier();
+    atomicAdd(sum[k], a[n] * SCALE);
+    memoryBarrierShared();
+    barrier();
+    vec4 r = push.m * c[k] + vec4(push.v, push.last[n % 6u]);
+    r.x += float(sum[k]) + SHIFT;
+    r.y += float(push.p[n % 3u].y) - float(b[n]);
+    r.z += float(push.n + gl_WorkGroupSize.x * 100u + gl_WorkGroupSize.y);
+    o[n] = NEGATE ? -r : r;
+}

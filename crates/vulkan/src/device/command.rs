@@ -1,8 +1,9 @@
 use super::{
     binding::Bound,
-    pipeline::{Kernel, MAX_PUSH, MAX_SETS},
+    pipeline::{MAX_PUSH, MAX_SETS, Pipeline},
     *,
 };
+use g31_abi::vk::MAX_KERNEL_GROUPS as MAX_GROUPS;
 
 #[cfg(test)]
 mod binding_tests;
@@ -32,8 +33,8 @@ struct Bindings {
     scope: Option<rendering::Scope>,
     /// What a secondary command buffer records for a pass that it is in.
     continued: Option<rendering::Inside>,
-    pipeline: Option<Arc<Kernel>>,
-    address: Option<Arc<address::Kernel>>,
+    /// The pipeline for dispatches.
+    compute: Option<Pipeline>,
     sets: [Option<Bound>; MAX_SETS],
     bytes: [u8; MAX_PUSH],
     written: u64,
@@ -47,8 +48,7 @@ impl Default for Bindings {
             graphics: graphics::State::default(),
             scope: None,
             continued: None,
-            pipeline: None,
-            address: None,
+            compute: None,
             sets: std::array::from_fn(|_| None),
             bytes: [0; MAX_PUSH],
             written: 0,
@@ -361,27 +361,15 @@ unsafe extern "system" fn bind_pipeline(
     unsafe {
         record(cmd, |_, state| {
             let d = cmd.get()?.device;
-            match (point, pipeline.get()?) {
-                (vk::PipelineBindPoint::COMPUTE, pipeline::Pipeline::Compute(k))
-                    if k.layout.device == d =>
-                {
-                    state.address = None;
-                    state.pipeline = Some(k.clone())
+            let pipeline = pipeline.get()?;
+            match (point, pipeline) {
+                (vk::PipelineBindPoint::COMPUTE, _) if pipeline.for_dispatches() == Some(d) => {
+                    state.compute = Some(pipeline.clone());
                 }
-                (vk::PipelineBindPoint::COMPUTE, pipeline::Pipeline::Address(k))
-                    if k.layout.device == d =>
-                {
-                    state.pipeline = None;
-                    state.address = Some(k.clone());
-                }
-                (vk::PipelineBindPoint::GRAPHICS, pipeline::Pipeline::Graphics(p))
-                    if p.device == d =>
-                {
+                (vk::PipelineBindPoint::GRAPHICS, Pipeline::Graphics(p)) if p.device == d => {
                     state.graphics.bind(p)
                 }
-                (vk::PipelineBindPoint::GRAPHICS, pipeline::Pipeline::VkGraphics(p))
-                    if p.device == d =>
-                {
+                (vk::PipelineBindPoint::GRAPHICS, Pipeline::VkGraphics(p)) if p.device == d => {
                     state.graphics.bind_vk(p)
                 }
                 _ => return Err(INVALID),
@@ -493,37 +481,45 @@ impl Bindings {
     fn record_dispatch(
         &self,
         stream: &queue::Buffer,
-        groups: [u32; 2],
+        groups: [u32; 3],
         maintenance4: bool,
         indirect: Option<(std::sync::Weak<memory::Backing>, u64)>,
     ) -> Result {
         if self.in_pass() {
             return Err(INVALID);
         }
-        if let Some(k) = &self.address {
-            self.check_push(&k.layout, k.push_mask(), maintenance4)?;
-            if groups[1] != 1 {
-                return Err(UNSUPPORTED);
+        match self.compute.as_ref().ok_or(INVALID)? {
+            Pipeline::General(k) => stream
+                .vk_dispatch(k.record(&self.sets, &self.bytes, groups, indirect)?)
+                .map_err(error),
+            Pipeline::Address(k) => {
+                self.check_push(&k.layout, k.push_mask(), maintenance4)?;
+                if groups[1..] != [1, 1] {
+                    return Err(UNSUPPORTED);
+                }
+                let packet =
+                    k.record(groups[0], indirect, &self.bytes, self.written, maintenance4)?;
+                stream.address(packet).map_err(error)
             }
-            let packet = k.record(groups[0], indirect, &self.bytes, self.written, maintenance4)?;
-            stream.address(packet).map_err(error)
-        } else {
-            stream
+            _ => stream
                 .dispatch(self.capture_compute(groups, maintenance4, indirect)?)
-                .map_err(error)
+                .map_err(error),
         }
     }
     fn capture_compute(
         &self,
-        [groups_x, groups_y]: [u32; 2],
+        [groups_x, groups_y, groups_z]: [u32; 3],
         maintenance4: bool,
         indirect: Option<(std::sync::Weak<memory::Backing>, u64)>,
     ) -> Result<Recorded> {
         if self.in_pass() {
             return Err(INVALID);
         }
-        let kernel = self.pipeline.as_ref().ok_or(INVALID)?.clone();
-        if groups_x > 65535
+        let Some(Pipeline::Compute(kernel)) = self.compute.clone() else {
+            return Err(INVALID);
+        };
+        if groups_x > MAX_GROUPS
+            || groups_z != 1
             || groups_y > 1 && !kernel.vector()
             || !(1..=512).contains(&groups_y)
             || !kernel.indexed && groups_x > 1
@@ -558,17 +554,11 @@ unsafe extern "system" fn dispatch(cmd: vk::CommandBuffer, x: u32, y: u32, z: u3
             if state.in_pass() {
                 return Err(INVALID);
             }
-            if x > 65535
-                || y > 512
-                || y > 1 && !state.pipeline.as_ref().is_some_and(|k| k.vector())
-                || z > 1
-            {
-                return Err(UNSUPPORTED);
-            }
-            if [x, y, z].contains(&0) {
+            let groups = [x, y, z];
+            if groups.contains(&0) && groups.iter().all(|&n| n <= MAX_GROUPS) {
                 return Ok(());
             }
-            state.record_dispatch(stream, [x, y], cmd.get()?.device.get()?.maintenance4, None)
+            state.record_dispatch(stream, groups, cmd.get()?.device.get()?.maintenance4, None)
         })
     }
 }
@@ -598,7 +588,7 @@ unsafe extern "system" fn dispatch_indirect(
             let indirect = (Arc::downgrade(binding), start);
             state.record_dispatch(
                 stream,
-                [0, 1],
+                [0, 1, 1],
                 cmd.get()?.device.get()?.maintenance4,
                 Some(indirect),
             )

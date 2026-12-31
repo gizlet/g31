@@ -9,7 +9,7 @@ mod render;
 pub(crate) mod sealed;
 #[cfg(test)]
 mod tests;
-use crate::device::{address, event, graphics::vk_fast, query, transfer};
+use crate::device::{address, event, general, graphics::vk_fast, query, transfer};
 pub use render::Image;
 pub(crate) use render::Render;
 use render::{Clear, Work};
@@ -38,6 +38,7 @@ impl Budget {
             Op::Transfer(t) => t.retained_bytes(),
             Op::VkPass(p) => p.clear_count() * size_of::<g31_abi::vk::DepthClear>(),
             Op::Compute(c) => c.retained_bytes(),
+            Op::VkDispatch(d) => d.retained_bytes(),
             Op::Event(e) => e.retained_bytes(),
             _ => 0,
         };
@@ -74,6 +75,7 @@ enum Op {
     VkBlit(vk_fast::RecordedBlit),
     VkCopy(vk_fast::RecordedCopy),
     VkClear(vk_fast::RecordedClear),
+    VkDispatch(general::Recorded),
     Layout(layouts::Transition),
     Clear(Clear),
     Compute(crate::device::Recorded),
@@ -400,6 +402,15 @@ impl Batch {
                     self.work.push(Work::VkCopy(copy.resolve()?));
                 }
                 Op::VkClear(clear) => self.work.push(Work::VkClear(clear.resolve()?)),
+                Op::VkDispatch(dispatch) => {
+                    let resolved = dispatch.resolve()?;
+                    for (image, parts, layout) in resolved.sampled_parts() {
+                        for part in parts.iter() {
+                            self.layouts.apply_ref(image, part, Some(layout), None)?;
+                        }
+                    }
+                    self.work.push(Work::VkDispatch(resolved));
+                }
                 Op::Layout(layout) => self.layouts.apply(layout)?,
                 Op::Event(event) => {
                     let job = event.resolve()?;
@@ -542,6 +553,7 @@ impl Buffer {
                 Op::VkBlit(packet) => packet.resolve().is_err(),
                 Op::VkCopy(packet) => packet.resolve().is_err(),
                 Op::VkClear(clear) => clear.resolve().is_err(),
+                Op::VkDispatch(packet) => packet.resolve().is_err(),
                 Op::Clear(_) => false,
                 Op::Compute(packet) => !packet.live(),
                 Op::Address(packet) => !packet.live(),
@@ -707,6 +719,13 @@ impl Buffer {
 
     pub(crate) fn dispatch(&self, operation: crate::device::Recorded) -> Result<()> {
         self.data.lock().unwrap().push(Op::Compute(operation), &[])
+    }
+
+    pub(crate) fn vk_dispatch(&self, operation: general::Recorded) -> Result<()> {
+        self.data
+            .lock()
+            .unwrap()
+            .push(Op::VkDispatch(operation), &[])
     }
 
     pub(crate) fn vk_pass(&self, operation: vk_fast::RecordedPass) -> Result<()> {
@@ -903,6 +922,14 @@ pub(crate) fn find_vk_passes(buffer: &Arc<Buffer>) -> Result<Vec<vk_fast::Resolv
         _ => None,
     };
     Ok((inspect_work(buffer, Some)?.into_iter().filter_map(pass)).collect())
+}
+
+#[cfg(test)]
+pub(crate) fn inspect_vk_dispatches(buffer: &Arc<Buffer>) -> Result<Vec<general::Resolved>> {
+    inspect_work(buffer, |work| match work {
+        Work::VkDispatch(dispatch) => Some(dispatch),
+        _ => None,
+    })
 }
 
 #[cfg(test)]

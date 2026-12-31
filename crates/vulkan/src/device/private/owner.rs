@@ -125,6 +125,7 @@ child!(
     Pipeline,
     v,
     match v {
+        pipeline::Pipeline::General(k) => k.layout.device,
         pipeline::Pipeline::Compute(k) => k.layout.device,
         pipeline::Pipeline::Address(k) => k.layout.device,
         pipeline::Pipeline::Graphics(p) => p.device,

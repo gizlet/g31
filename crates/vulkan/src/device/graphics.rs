@@ -68,6 +68,15 @@ pub(crate) fn input_attachments(render: &Render) -> bool {
         )
 }
 
+/// General compute shaders.
+pub(crate) fn kernels(render: &Render) -> Option<&'static g31_abi::GraphicsVkKernels> {
+    if render.device.is_null() {
+        return None;
+    }
+    // SAFETY: as for `vk_table`.
+    unsafe { render.api.graphics_vk_kernels() }
+}
+
 pub(crate) fn vk_table(render: &Render) -> Option<&'static g31_abi::GraphicsVk> {
     if render.device.is_null() {
         return None;
