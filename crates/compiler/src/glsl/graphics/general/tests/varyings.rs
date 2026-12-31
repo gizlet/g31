@@ -8,6 +8,11 @@ use g31_bifrost::triangle::{
 /// The vectors of a program whose fragment shader has the inputs `inputs`,
 /// each one without `in`, and `body`.
 fn stored(inputs: &[&str], body: &str) -> Vec<(Numbers, u8, u16)> {
+    stored_beside(&[], inputs, body)
+}
+
+/// The same for a program that also captures some of them.
+fn stored_beside(captured: &[&str], inputs: &[&str], body: &str) -> Vec<(Numbers, u8, u16)> {
     let mut vertex = String::from("#version 300 es\nin vec4 place;\n");
     let mut fragment = String::from(
         "#version 300 es\nprecision mediump float; uniform sampler2D tex; out vec4 color;\n",
@@ -31,7 +36,11 @@ fn stored(inputs: &[&str], body: &str) -> Vec<(Numbers, u8, u16)> {
     fragment += &format!("void main() {{ {body} }}");
     let vertex = compile_general_shader(Stage::Vertex, &vertex).unwrap();
     let fragment = compile_general_shader(Stage::Fragment, &fragment).unwrap();
-    let program = link(&vertex, &fragment).unwrap();
+    let program = match captured {
+        [] => link(&vertex, &fragment),
+        names => link_with_feedback(&vertex, Some(&fragment), 0, &[], 1, names, true),
+    };
+    let program = program.unwrap();
     let found = (0..program.interpolator_count()).map(|i| program.stored_varying(i));
     let found: Vec<Varying> = found.collect();
     let end = found
@@ -64,6 +73,17 @@ fn the_medium_precision_takes_half_the_memory() {
         stored(&["int whole", "vec2 v"], "color = v.xyxy * float(whole);"),
         [(Words, 1, 0), (Halves, 2, 4)]
     );
+}
+
+#[test]
+fn captures_leave_a_draw_the_same_numbers() {
+    let inputs = ["vec4 tint", "vec3 normal"];
+    let body = "color = tint + normal.xyzx;";
+    assert_eq!(stored(&inputs, body), [(Halves, 4, 0), (Halves, 3, 8)]);
+    let whole = [(Floats, 4, 0), (Floats, 3, 16)];
+    for names in [&["tint"][..], &["normal"], &["gl_Position"]] {
+        assert_eq!(stored_beside(names, &inputs, body), whole, "{names:?}");
+    }
 }
 
 #[test]
