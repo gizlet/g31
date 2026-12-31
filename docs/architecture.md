@@ -223,6 +223,12 @@ shader once and makes a graph of scalar values of it.
   nothing speaks against it.
 - Structures, arrays and matrices are sets of scalars. An index that is known
   only at run time selects between them.
+- A lookup can have an offset, a bias, a level or gradients, and compare depths,
+  in every kind of texture that the language allows. With gradients the texture
+  unit first finds the level and then looks up with it. On a cube, the steps of
+  the direction become [steps on the side](../crates/compiler/src/glsl/graphics/general/textures.rs)
+  that it meets. The checks `images-*` of `glcheck` and `lookup-*` of `vkcheck`
+  look for that.
 - Up to 56 words of uniforms are constants of the draw. The shader loads the
   others from memory, as it does with uniform blocks.
 - A shader gets 28 registers, or 60 if those are not enough. If those are not
