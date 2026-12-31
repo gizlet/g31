@@ -55,6 +55,8 @@ pub struct SpirvTextureSize {
     pub img_binding: u32,
     pub dst_word: u32,
     pub components: u8,
+    /// The number of levels instead, for `OpImageQueryLevels`.
+    pub levels: bool,
 }
 
 /// Linked Vulkan graphics program + reflected descriptor bindings.
@@ -1126,6 +1128,58 @@ enum Val {
     },
 }
 
+/// Bits of the mask in front of the optional operands of an image instruction.
+const BIAS: u32 = 0x1;
+const LOD: u32 = 0x2;
+const GRAD: u32 = 0x4;
+const CONST_OFFSET: u32 = 0x8;
+const OFFSET: u32 = 0x10;
+/// How an integer of the image extends to that of the result. All have 32 bits.
+const EXTENDS: u32 = 0x3000;
+
+/// These operands, which come in the order of their bits.
+struct ImageOperands<'a> {
+    mask: u32,
+    rest: &'a [u32],
+}
+impl<'a> ImageOperands<'a> {
+    fn new(words: &'a [u32]) -> Self {
+        let (mask, rest) = words.split_first().unwrap_or((&0, &[]));
+        Self {
+            mask: mask & !EXTENDS,
+            rest,
+        }
+    }
+    /// The ids that belong to `bit`, if it is there.
+    fn many(&mut self, bit: u32) -> Result<Option<&'a [u32]>> {
+        if self.mask & bit == 0 {
+            return Ok(None);
+        }
+        self.mask &= !bit;
+        let count = if bit == GRAD { 2 } else { 1 };
+        let missing = || error(1, "missing SPIR-V image operand");
+        let (ids, rest) = self.rest.split_at_checked(count).ok_or_else(missing)?;
+        self.rest = rest;
+        Ok(Some(ids))
+    }
+    fn one(&mut self, bit: u32) -> Result<Option<u32>> {
+        Ok(self.many(bit)?.map(|ids| ids[0]))
+    }
+    /// Fail if `what` has more than what has been asked for.
+    fn end(self, what: &'static str) -> Result<()> {
+        match self.mask == 0 && self.rest.is_empty() {
+            true => Ok(()),
+            false => Err(error(
+                1,
+                match what {
+                    "OpImageFetch" => "unsupported operands of OpImageFetch",
+                    _ => "unsupported operands of a texture lookup",
+                },
+            )),
+        }
+    }
+}
+
 struct Emitter<'a> {
     m: &'a SpvModule,
     structs: StructDecls,
@@ -1133,6 +1187,8 @@ struct Emitter<'a> {
     samplers: Vec<SpirvSampler>,
     /// The images with the kinds of those whose size is read.
     tex_sizes: BTreeMap<(u32, u32), SamplerKind>,
+    /// The same for the number of their levels.
+    tex_levels: BTreeMap<(u32, u32), SamplerKind>,
     next_call_id: u32,
     next_tmp: u32,
     body: String,
@@ -1249,6 +1305,7 @@ impl<'a> Emitter<'a> {
             ubo_plans,
             samplers: Vec::new(),
             tex_sizes: BTreeMap::new(),
+            tex_levels: BTreeMap::new(),
             next_call_id: 0,
             next_tmp: 0,
             body: String::new(),
@@ -3102,139 +3159,45 @@ impl<'a> Emitter<'a> {
                     let _ = writeln!(self.body, "{indent}{dt} {t} = {expr};");
                     ctx.env.insert(res, Val::Expr(t, ty_id));
                 }
-                87..=89 | 91..=93 if w.len() >= 4 => {
-                    // OpImageSample{ImplicitLod,ExplicitLod,DrefImplicitLod} (87..=89)
-                    // and OpImageSampleProj{ImplicitLod,ExplicitLod,DrefImplicitLod} (91..=93).
-                    let (ty_id, res, si_id, coord_id) = (w[0], w[1], w[2], w[3]);
-                    let is_proj = matches!(ins.op, 91..=93);
-                    let is_dref = matches!(ins.op, 89 | 93);
-                    let is_implicit = matches!(ins.op, 87 | 91);
-                    let (sname, resolved_kind) = match self.resolve_val(si_id, &ctx.env)? {
+                87..=94 | 96 | 97 if w.len() >= 4 => self.emit_sample(ins, ctx, indent)?,
+                105 if w.len() == 4 => {
+                    // OpImageQueryLod
+                    let (ty_id, res) = (w[0], w[1]);
+                    let (sampler, kind) = self.sampler_of(w[2], false, ty_id, &ctx.env)?;
+                    // The layer is not there, and the vector can be larger.
+                    let need = match kind {
+                        SamplerKind::Cube | SamplerKind::Tex3D => 3,
+                        _ => 2,
+                    };
+                    let (position, ty) = self.val_expr(w[3], &ctx.env)?;
+                    if self.m.vec_len(ty) < need {
+                        return Err(error(1, "wrong number of texture coordinates"));
+                    }
+                    let place = format!("({position}).{}", &"xyz"[..need as usize]);
+                    let t = self.fresh_tmp("tx");
+                    let _ = writeln!(
+                        self.body,
+                        "{indent}vec2 {t} = textureQueryLod({sampler}, {place});"
+                    );
+                    ctx.env.insert(res, Val::Expr(t, ty_id));
+                }
+                106 if w.len() == 3 => {
+                    // OpImageQueryLevels
+                    let (ty_id, res, img_id) = (w[0], w[1], w[2]);
+                    let (set, binding, kind) = match self.resolve_val(img_id, &ctx.env)? {
+                        Val::Image { set, binding, kind } => (set, binding, kind),
                         Val::Sampled {
                             img_set,
                             img_binding,
-                            smp_set,
-                            smp_binding,
                             kind,
-                        } => {
-                            // Vulkan image types may have an unknown Depth operand.
-                            // The consuming Dref instruction selects comparison sampling.
-                            let kind = if is_dref {
-                                if kind != SamplerKind::Tex2D
-                                    || !(w.len() == 5 || (w.len() == 6 && w[5] == 0))
-                                {
-                                    return Err(error(1, "unsupported SPIR-V depth comparison"));
-                                }
-                                SamplerKind::Tex2DShadow
-                            } else {
-                                if kind == SamplerKind::Tex3D
-                                    && (!is_implicit
-                                        || w.len() > 5
-                                        || w.get(4).is_some_and(|&m| m != 0))
-                                {
-                                    return Err(error(1, "unsupported SPIR-V 3D image operands"));
-                                }
-                                kind
-                            };
-                            let sname = self.get_sampler(
-                                img_set,
-                                img_binding,
-                                SampleSource::Sampler(smp_set, smp_binding),
-                                kind,
-                                self.m.texels(ty_id),
-                            );
-                            (sname, kind)
-                        }
-                        _ => return Err(error(1, "expected OpSampledImage")),
+                            ..
+                        } => (img_set, img_binding, kind),
+                        _ => return Err(error(1, "expected image in OpImageQueryLevels")),
                     };
-                    let (coord, coord_ty) = self.val_expr(coord_id, &ctx.env)?;
-                    let (sample_coord, q_expr) = if is_proj {
-                        let clen = self.m.vec_len(coord_ty);
-                        let q_ch = match clen {
-                            3 => "z",
-                            4 => "w",
-                            _ => {
-                                return Err(error(
-                                    1,
-                                    "unsupported projective texture coordinate length",
-                                ));
-                            }
-                        };
-                        let q = format!("({coord}).{q_ch}");
-                        let spatial = match resolved_kind {
-                            SamplerKind::Tex2D | SamplerKind::Tex2DShadow => {
-                                format!("(({coord}).xy / {q})")
-                            }
-                            SamplerKind::Tex3D => {
-                                if clen != 4 {
-                                    return Err(error(
-                                        1,
-                                        "3D projective lookup expects vec4 coordinates",
-                                    ));
-                                }
-                                format!("(({coord}).xyz / {q})")
-                            }
-                            _ => {
-                                return Err(error(
-                                    1,
-                                    "unsupported sampler kind for projective lookup",
-                                ));
-                            }
-                        };
-                        (spatial, Some(q))
-                    } else {
-                        (coord.clone(), None)
-                    };
-                    let call = if is_dref {
-                        let (reference, _) = self.val_expr(w[4], &ctx.env)?;
-                        if let Some(q) = q_expr {
-                            format!("texture({sname}, vec3({sample_coord}, ({reference}) / {q}))")
-                        } else {
-                            format!("texture({sname}, vec3(({coord}).xy, {reference}))")
-                        }
-                    } else if is_implicit {
-                        let mask = *w.get(4).unwrap_or(&0);
-                        if mask & 0x1 != 0 {
-                            let bid = *w
-                                .get(5)
-                                .ok_or_else(|| error(1, "missing SPIR-V Bias operand"))?;
-                            let (be, _) = self.val_expr(bid, &ctx.env)?;
-                            format!("texture({sname}, {sample_coord}, {be})")
-                        } else {
-                            format!("texture({sname}, {sample_coord})")
-                        }
-                    } else {
-                        let mask = *w.get(4).unwrap_or(&0);
-                        let mut at = 5usize;
-                        let mut lod = None;
-                        let mut grad = None;
-                        if mask & 0x1 != 0 {
-                            at += 1; // bias
-                        }
-                        if mask & 0x2 != 0 {
-                            lod = w.get(at).copied();
-                            at += 1;
-                        }
-                        if mask & 0x4 != 0 {
-                            let dx = w.get(at).copied();
-                            let dy = w.get(at + 1).copied();
-                            grad = dx.zip(dy);
-                        }
-                        if let Some(lid) = lod {
-                            let (le, _) = self.val_expr(lid, &ctx.env)?;
-                            format!("textureLod({sname}, {sample_coord}, {le})")
-                        } else if let Some((dx, dy)) = grad {
-                            let (dxe, _) = self.val_expr(dx, &ctx.env)?;
-                            let (dye, _) = self.val_expr(dy, &ctx.env)?;
-                            format!("textureGrad({sname}, {sample_coord}, {dxe}, {dye})")
-                        } else {
-                            format!("texture({sname}, {sample_coord})")
-                        }
-                    };
-                    let t = self.fresh_tmp("tx");
-                    let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
-                    let _ = writeln!(self.body, "{indent}{dt} {t} = {call};");
-                    ctx.env.insert(res, Val::Expr(t, ty_id));
+                    self.tex_levels.insert((set, binding), kind);
+                    let ty = self.m.glsl_type(ty_id, &mut self.structs)?;
+                    let expr = format!("{ty}(_tl{set}_{binding})");
+                    ctx.env.insert(res, Val::Expr(expr, ty_id));
                 }
                 98 if w.len() == 4 || (w.len() == 5 && w[4] == 0) => {
                     // OpImageRead on a single-sample SubpassData image uses the
@@ -3284,20 +3247,12 @@ impl<'a> Emitter<'a> {
                         _ => return Err(error(1, "expected image in OpImageFetch")),
                     };
                     let (coord, _) = self.val_expr(coord_id, &ctx.env)?;
-                    let mask = *w.get(4).unwrap_or(&0);
-                    let mut operands = w.get(5..).unwrap_or(&[]).iter();
-                    let mut operand = |bit: u32| {
-                        let id = (mask & bit != 0).then(|| operands.next());
-                        id.map(|id| id.ok_or_else(|| error(1, "missing SPIR-V image operand")))
-                            .transpose()
-                    };
                     // A level, and texels that never change.
-                    let (lod, offset) = (operand(0x2)?, operand(0x8)?);
-                    if mask & !0xa != 0 {
-                        return Err(error(1, "unsupported operands of OpImageFetch"));
-                    }
+                    let mut operands = ImageOperands::new(&w[4..]);
+                    let (lod, offset) = (operands.one(LOD)?, operands.one(CONST_OFFSET)?);
+                    operands.end("OpImageFetch")?;
                     let lod = match lod {
-                        Some(&id) => self.val_expr(id, &ctx.env)?.0,
+                        Some(id) => self.val_expr(id, &ctx.env)?.0,
                         None => "0".into(),
                     };
                     let t = self.fresh_tmp("tx");
@@ -3306,7 +3261,7 @@ impl<'a> Emitter<'a> {
                         _ if kind == SamplerKind::Buffer => {
                             format!("texelFetch({sname}, {coord})")
                         }
-                        Some(&id) => {
+                        Some(id) => {
                             let (offset, _) = self.val_expr(id, &ctx.env)?;
                             format!("texelFetchOffset({sname}, {coord}, {lod}, {offset})")
                         }
@@ -3424,6 +3379,141 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The name and the kind of the sampler for an OpSampledImage, whose texels
+    /// have the type `ty`.
+    fn sampler_of(
+        &mut self,
+        image: u32,
+        compares: bool,
+        ty: u32,
+        env: &HashMap<u32, Val>,
+    ) -> Result<(String, SamplerKind)> {
+        let Val::Sampled {
+            img_set,
+            img_binding,
+            smp_set,
+            smp_binding,
+            kind,
+        } = self.resolve_val(image, env)?
+        else {
+            return Err(error(1, "expected OpSampledImage"));
+        };
+        // The type of an image may leave open whether it has depths. It is the
+        // instruction that compares.
+        let kind = match (compares, kind) {
+            (false, SamplerKind::Buffer | SamplerKind::Tex2DMS) => {
+                return Err(error(1, "an image that cannot be sampled"));
+            }
+            (false, kind) => kind,
+            (true, SamplerKind::Tex2D) => SamplerKind::Tex2DShadow,
+            (true, SamplerKind::Tex2DArray) => SamplerKind::Tex2DArrayShadow,
+            (true, SamplerKind::Cube) => SamplerKind::CubeShadow,
+            (true, _) => return Err(error(1, "a depth comparison with this image")),
+        };
+        let source = SampleSource::Sampler(smp_set, smp_binding);
+        let texels = self.m.texels(ty);
+        let sampler = self.get_sampler(img_set, img_binding, source, kind, texels);
+        Ok((sampler, kind))
+    }
+
+    /// OpImageSample{,Proj}{,Dref}{Implicit,Explicit}Lod (87..=94), OpImageGather
+    /// (96) and OpImageDrefGather (97) as calls of the functions with all of
+    /// their operands.
+    fn emit_sample(&mut self, ins: &Insn, ctx: &mut Ctx<'_>, indent: &str) -> Result<()> {
+        let (op, w) = (ins.op, &ins.words);
+        let (ty_id, res, image, position) = (w[0], w[1], w[2], w[3]);
+        let gathers = matches!(op, 96 | 97);
+        let projects = matches!(op, 91..=94);
+        let compares = matches!(op, 89 | 90 | 93 | 94 | 97);
+        let (sampler, kind) = self.sampler_of(image, compares, ty_id, &ctx.env)?;
+
+        // The vector can be larger than needed. What is behind the last
+        // coordinate divides them all.
+        let (position, position_ty) = self.val_expr(position, &ctx.env)?;
+        let (have, need) = (self.m.vec_len(position_ty), kind.coordinates() as u32);
+        let arrays = matches!(
+            kind,
+            SamplerKind::Tex2DArray | SamplerKind::Tex2DArrayShadow
+        );
+        let cubes = matches!(kind, SamplerKind::Cube | SamplerKind::CubeShadow);
+        if have < need + u32::from(projects) || projects && (arrays || cubes) {
+            return Err(error(1, "wrong number of texture coordinates"));
+        }
+        let mut place = match have == need {
+            true => position.clone(),
+            false => format!("({position}).{}", &"xyzw"[..need as usize]),
+        };
+        let mut operands = &w[4..];
+        let divide = |value: String| match projects {
+            true => format!("({value} / ({position}).{})", COMP_CHARS[need as usize]),
+            false => value,
+        };
+        place = divide(place);
+        let mut reference = None;
+        if compares {
+            let (&id, rest) = operands
+                .split_first()
+                .ok_or_else(|| error(1, "missing depth to compare with"))?;
+            operands = rest;
+            reference = Some(divide(format!("({})", self.val_expr(id, &ctx.env)?.0)));
+        }
+        let mut component = None;
+        if op == 96 {
+            let (&id, rest) = operands
+                .split_first()
+                .ok_or_else(|| error(1, "missing component of a gather"))?;
+            operands = rest;
+            component = Some(self.val_expr(id, &ctx.env)?.0);
+        }
+
+        let mut operands = ImageOperands::new(operands);
+        let values = |this: &mut Self, ids: Option<&[u32]>| -> Result<Vec<String>> {
+            let ids = ids.unwrap_or(&[]).iter();
+            ids.map(|&id| Ok(this.val_expr(id, &ctx.env)?.0)).collect()
+        };
+        let bias = values(self, operands.many(BIAS)?)?;
+        let level = values(self, operands.many(LOD)?)?;
+        let steps = values(self, operands.many(GRAD)?)?;
+        let moved = operands.many(CONST_OFFSET)?;
+        // Only a gather can have texels that are not constant, but the ones
+        // that are look the same.
+        let moved = match (moved, gathers) {
+            (None, true) => operands.many(OFFSET)?,
+            _ => moved,
+        };
+        let moved = values(self, moved)?;
+        operands.end("a lookup")?;
+
+        let mut name = String::from("texture");
+        let mut args = vec![sampler];
+        if gathers {
+            name.push_str("Gather");
+            args.push(place);
+            args.extend(reference);
+        } else {
+            args.push(match reference {
+                Some(reference) => format!("vec{}({place}, {reference})", need + 1),
+                None => place,
+            });
+        }
+        // A level that is not there stands for the first one.
+        if !steps.is_empty() {
+            name.push_str("Grad");
+        } else if !level.is_empty() {
+            name.push_str("Lod");
+        }
+        args.extend(level.into_iter().chain(steps));
+        if !moved.is_empty() {
+            name.push_str("Offset");
+        }
+        args.extend(moved.into_iter().chain(bias).chain(component));
+        let t = self.fresh_tmp("tx");
+        let ty = self.m.glsl_type(ty_id, &mut self.structs)?;
+        let _ = writeln!(self.body, "{indent}{ty} {t} = {name}({});", args.join(", "));
+        ctx.env.insert(res, Val::Expr(t, ty_id));
         Ok(())
     }
 
@@ -4120,9 +4210,12 @@ impl<'a> Emitter<'a> {
                     format!("{dt}({})", parts.join(", "))
                 }
             }
-            207 => format!("dFdx({})", self.val_expr(w[2], env)?.0),
-            208 => format!("dFdy({})", self.val_expr(w[2], env)?.0),
-            209 => format!("fwidth({})", self.val_expr(w[2], env)?.0),
+            // Four pixels at a time have their differences, each row and column
+            // its own. That is fine enough for OpDPdxFine (210) and the others,
+            // and the coarse ones (213..=215) leave it open.
+            207 | 210 | 213 => format!("dFdx({})", self.val_expr(w[2], env)?.0),
+            208 | 211 | 214 => format!("dFdy({})", self.val_expr(w[2], env)?.0),
+            209 | 212 | 215 => format!("fwidth({})", self.val_expr(w[2], env)?.0),
             other => return Err(error(other as usize, "unsupported SPIR-V opcode")),
         };
         Ok((ty_id, res, expr))
@@ -4247,6 +4340,9 @@ impl<'a> Emitter<'a> {
         for &(set, binding) in self.tex_sizes.keys() {
             let _ = writeln!(out, "uniform uvec3 _ts{set}_{binding};");
         }
+        for &(set, binding) in self.tex_levels.keys() {
+            let _ = writeln!(out, "uniform uint _tl{set}_{binding};");
+        }
         // Emit UBO declarations.
         for plan in self.ubo_plans.values() {
             if plan.use_push {
@@ -4333,7 +4429,9 @@ impl<'a> Emitter<'a> {
         }
         out.push_str("}\n");
         inputs.sort_by_key(|&(loc, _, _)| loc);
-        Ok((out, self.samplers, self.tex_sizes, inputs))
+        let mut sized = self.tex_sizes;
+        sized.extend(self.tex_levels);
+        Ok((out, self.samplers, sized, inputs))
     }
 }
 
@@ -4364,7 +4462,7 @@ fn is_pure_cond_block(b: &Block) -> bool {
     b.insns.iter().all(|ins| {
         !matches!(
             ins.op,
-            57 | 62 | 87 | 88 | 89 | 91 | 92 | 93 | 95 | 98 | 207 | 208 | 209 | 252 | 4416 | 5380
+            57 | 62 | 87..=98 | 105 | 207..=215 | 252 | 4416 | 5380
         )
     })
 }
@@ -4611,14 +4709,8 @@ pub fn link_spirv_general(
     let (fs_glsl, fs_samplers, fs_sized, _) = fragment.finish()?;
     declared.extend(fs_samplers);
     sized.extend(fs_sized);
-    // Only the last version has textures in buffers.
-    let buffers = |s: &SpirvSampler| s.kind == SamplerKind::Buffer;
-    let version = if declared.iter().any(buffers) {
-        320
-    } else {
-        300
-    };
-    let [vs_glsl, fs_glsl] = [vs_glsl, fs_glsl].map(|s| format!("#version {version} es\n{s}"));
+    // The last version has all functions that the translation uses.
+    let [vs_glsl, fs_glsl] = [vs_glsl, fs_glsl].map(|s| format!("#version 320 es\n{s}"));
 
     let mut vs = super::general::compile_translated(Stage::Vertex, &vs_glsl)?;
     let mut fs = super::general::compile_translated(Stage::Fragment, &fs_glsl)?;
@@ -4648,7 +4740,10 @@ pub fn link_spirv_general(
                     words: u32::from(u.components) * u32::from(u.array_len),
                 });
             }
-        } else if let Some(rest) = u.name.strip_prefix("_ts") {
+        } else if let Some((rest, levels)) = {
+            let levels = u.name.strip_prefix("_tl").map(|rest| (rest, true));
+            levels.or_else(|| u.name.strip_prefix("_ts").map(|rest| (rest, false)))
+        } {
             let mut it = rest.split('_');
             if let (Some(ss), Some(bs), None) = (it.next(), it.next(), it.next())
                 && let (Ok(img_set), Ok(img_binding)) = (ss.parse::<u32>(), bs.parse::<u32>())
@@ -4658,6 +4753,7 @@ pub fn link_spirv_general(
                     img_binding,
                     dst_word: u32::from(u.word),
                     components: u.components,
+                    levels,
                 });
             }
         }
