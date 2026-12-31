@@ -2331,10 +2331,16 @@ impl Binding {
     fn link_compute(&self, source: &Arc<str>) -> std::result::Result<Installed, String> {
         let shader = graphics::compile_general_shader(Stage::Compute, source);
         let general = shader.and_then(|shader| graphics::link_compute(&shader));
+        let general = general.map_err(|error| error.to_string());
+        let general = general.and_then(|program| match program.kernel() {
+            // A dispatch cannot tell these shaders where their images are yet.
+            Some(kernel) if !kernel.images.is_empty() => Err("images are not supported".into()),
+            _ => Ok(program),
+        });
         let program = match general {
             Ok(program) => program,
             Err(error) => {
-                let special = ComputeProgram::link(source).map_err(|_| error.to_string());
+                let special = ComputeProgram::link(source).map_err(|_| error);
                 return special.map(|bin| Installed::Special(Arc::new(bin)));
             }
         };

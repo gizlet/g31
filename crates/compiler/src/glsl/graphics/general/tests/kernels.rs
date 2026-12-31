@@ -21,6 +21,17 @@ struct Scene {
     /// The buffers of the blocks, if not each has the one with its number.
     blocks: Vec<usize>,
     uniforms: Vec<(&'static str, Vec<u32>)>,
+    /// Those that have their texels in one of the buffers.
+    images: Vec<Picture>,
+}
+
+/// An image of so many texels.
+#[derive(Clone, Default)]
+struct Picture {
+    buffer: usize,
+    size: [u32; 3],
+    /// Bytes between rows and between layers.
+    steps: [u32; 2],
 }
 
 impl Scene {
@@ -32,6 +43,17 @@ impl Scene {
             emit::DriverWord::Size(k) => size(k),
             emit::DriverWord::Last(k, bytes) => size(k) - u32::from(bytes),
             emit::DriverWord::Groups(axis) => self.groups[usize::from(axis)],
+            emit::DriverWord::Image(k, word) => {
+                let image = &self.images[usize::from(k)];
+                match word {
+                    ImageWord::Address => address(image.buffer),
+                    ImageWord::Width => image.size[0],
+                    ImageWord::Height => image.size[1],
+                    ImageWord::Layers => image.size[2],
+                    ImageWord::Row => image.steps[0],
+                    ImageWord::Layer => image.steps[1],
+                }
+            }
         }
     }
 
@@ -763,4 +785,304 @@ void main() {{
     }
     eprintln!("{} of {count} kernels refused: {refused:?}", refused.len());
     assert!(refused.is_empty());
+}
+
+/// Bytes of a texel as the shader sees them, written out by hand.
+fn texel_words(format: &str, texel: [f32; 4]) -> Vec<u32> {
+    let unsigned = |most: f32| texel.map(|v| (v.clamp(0.0, 1.0) * most).round() as u32);
+    let signed = |most: f32| texel.map(|v| (v.clamp(-1.0, 1.0) * most).round() as i32 as u32);
+    let bytes =
+        |v: [u32; 4]| vec![v[0] & 255 | (v[1] & 255) << 8 | (v[2] & 255) << 16 | v[3] << 24];
+    match format {
+        "rgba8" => bytes(unsigned(255.0)),
+        "rgba8_snorm" => bytes(signed(127.0)),
+        "r32f" => vec![texel[0].to_bits()],
+        _ => texel.map(f32::to_bits).to_vec(),
+    }
+}
+
+#[test]
+fn images_have_their_texels_in_rows_and_layers() {
+    for (format, words) in [
+        ("rgba8", 1),
+        ("rgba8_snorm", 1),
+        ("r32f", 1),
+        ("rgba32f", 4),
+    ] {
+        for (kind, layers) in [("2D", 1), ("2DArray", 3), ("3D", 3), ("Cube", 6)] {
+            let place = if layers == 1 { "p.xy" } else { "p" };
+            let source = format!(
+                "layout(local_size_x = 5, local_size_y = 4, local_size_z = 3) in;
+                layout({format}, binding = 3) readonly uniform highp image{kind} from;
+                layout(binding = 1, {format}) uniform writeonly highp image{kind} to;
+                void main() {{
+                    ivec3 p = ivec3(gl_GlobalInvocationID);
+                    imageStore(to, {place}, imageLoad(from, {place}) * 0.5 + vec4(0.25));
+                }}"
+            );
+            let size = [4, 3, layers];
+            let steps = [4 * words * 6, 4 * words * 6 * 5];
+            let count = (steps[1] * layers / 4) as usize;
+            let mut from = vec![0x5a5a_5a5a; count];
+            let mut to = vec![0x3c3c_3c3c; count];
+            let mut expected = to.clone();
+            for z in 0..layers {
+                for y in 0..3 {
+                    for x in 0..4 {
+                        let at = ((z * steps[1] + y * steps[0]) / 4 + x * words) as usize;
+                        let v = |k: u32| ((x * 7 + y * 31 + z * 13 + k * 50) % 101) as f32 / 100.0;
+                        let texel = [v(0), v(1), v(2), v(3)];
+                        let stored = texel_words(format, texel);
+                        // What comes back from memory.
+                        let texel = match format {
+                            "rgba8" => texel.map(|v| (v * 255.0).round() * (1.0 / 255.0)),
+                            "rgba8_snorm" => texel.map(|v| (v * 127.0).round() * (1.0 / 127.0)),
+                            _ => texel,
+                        };
+                        let result = texel_words(format, texel.map(|v| v * 0.5 + 0.25));
+                        let range = at..at + words as usize;
+                        from[range.clone()].copy_from_slice(&stored);
+                        expected[range].copy_from_slice(&result);
+                    }
+                }
+            }
+            let picture = |buffer| Picture {
+                buffer,
+                size,
+                steps,
+            };
+            // More threads than texels along each axis.
+            let scene = Scene {
+                groups: [1, 1, layers.div_ceil(3) + 1],
+                buffers: vec![std::mem::take(&mut from), std::mem::take(&mut to)],
+                images: vec![picture(0), picture(1)],
+                ..Default::default()
+            };
+            let found = dispatched(&source, &scene);
+            assert_eq!(found[1], expected, "{format} {kind}");
+        }
+    }
+}
+
+/// One row of texels in each of the buffers.
+fn rows(buffers: Vec<Vec<u32>>, words: u32) -> Scene {
+    let picture = |(buffer, texels): (usize, &Vec<u32>)| Picture {
+        buffer,
+        size: [texels.len() as u32 / words, 1, 1],
+        steps: [4 * texels.len() as u32; 2],
+    };
+    Scene {
+        groups: [1; 3],
+        images: buffers.iter().enumerate().map(picture).collect(),
+        buffers,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn images_can_hold_other_numbers() {
+    let halves = |a: u32, b: u32| a & 0xffff | b << 16;
+    let bytes = |v: [u32; 4]| v.iter().rev().fold(0, |word, v| word << 8 | v & 255);
+    let minus = |v: i32| v as u32;
+    for (format, vector, from, expected) in [
+        // Each number is doubled, and becomes the nearest one that fits.
+        (
+            "rgba8i",
+            "ivec4",
+            vec![bytes([1, minus(-3), 100, minus(-100)])],
+            vec![bytes([2, minus(-6), 127, minus(-128)])],
+        ),
+        (
+            "rgba8ui",
+            "uvec4",
+            vec![bytes([1, 127, 128, 255])],
+            vec![bytes([2, 254, 255, 255])],
+        ),
+        (
+            "rgba16i",
+            "ivec4",
+            vec![halves(5, minus(-7)), halves(20000, minus(-20000))],
+            vec![halves(10, minus(-14)), halves(32767, minus(-32768))],
+        ),
+        (
+            "rgba16ui",
+            "uvec4",
+            vec![halves(5, 32767), halves(32768, 65535)],
+            vec![halves(10, 65534), halves(65535, 65535)],
+        ),
+        (
+            "rgba32i",
+            "ivec4",
+            vec![1, minus(-2), 1 << 29, minus(i32::MIN / 2)],
+            vec![2, minus(-4), 1 << 30, minus(i32::MIN)],
+        ),
+        (
+            "rgba32ui",
+            "uvec4",
+            vec![1, 2, 1 << 30, 7],
+            vec![2, 4, 1 << 31, 14],
+        ),
+        (
+            "rgba16f",
+            "vec4",
+            vec![halves(0x3c00, 0xc000), halves(0x7bff, 0x0001)],
+            vec![halves(0x4000, 0xc400), halves(0x7c00, 0x0002)],
+        ),
+    ] {
+        let kind = match &vector[..1] {
+            "v" => "",
+            kind => kind,
+        };
+        let source = format!(
+            "layout(local_size_x = 1) in;
+            layout({format}, binding = 0) readonly uniform highp {kind}image2D from;
+            layout({format}, binding = 1) writeonly uniform highp {kind}image2D to;
+            void main() {{
+                {vector} v = imageLoad(from, ivec2(0));
+                imageStore(to, ivec2(0), v + v);
+            }}"
+        );
+        let words = from.len() as u32;
+        let scene = rows(vec![from, vec![0; words as usize]], words);
+        assert_eq!(dispatched(&source, &scene)[1], expected, "{format}");
+    }
+}
+
+#[test]
+fn an_image_has_nothing_beside_its_texels() {
+    let source = "#extension GL_OES_shader_image_atomic : require
+        layout(local_size_x = 8) in;
+        layout(r32i, binding = 0) uniform highp iimage2D a;
+        layout(r32f, binding = 1) uniform highp image2D b;
+        layout(std430, binding = 2) buffer Out { ivec4 found[9]; };
+        void main() {
+            ivec2 p = ivec2(int(gl_LocalInvocationID.x) - 2, 0);
+            int old = imageAtomicAdd(a, p, 100);
+            old += imageAtomicMin(a, p, -5);
+            float other = imageAtomicExchange(b, p, 9.0);
+            if (p.x == 2) imageStore(a, p, ivec4(77));
+            ivec4 all = imageLoad(a, ivec2(p.x, p.x - 1));
+            found[gl_LocalInvocationID.x] = ivec4(old, int(other), all.xw);
+            if (p.x == 0) found[8] = ivec4(imageSize(a), imageSize(b).x, 0);
+        }";
+    let mut scene = rows(
+        vec![vec![1, 2, 3, 4], floats([5.0, 6.0, 7.0]), vec![0; 36]],
+        1,
+    );
+    scene.blocks = vec![2];
+    let found = dispatched(source, &scene);
+    assert_eq!(found[0], [-5, -5, 77, -5].map(|v: i32| v as u32));
+    assert_eq!(found[1], floats([9.0; 3]));
+    let mut expected = vec![0i32; 36];
+    for x in 0..8 {
+        let p = x as i32 - 2;
+        let (old, other) = match p {
+            0..=2 => (2 * (p + 1) + 100, p + 5),
+            3 => (108, 0),
+            _ => (0, 0),
+        };
+        expected[4 * x..][..4].copy_from_slice(&[old, other, 0, 1]);
+    }
+    // Its row is the first one.
+    expected[4 * 3 + 2] = -5;
+    expected[32..].copy_from_slice(&[4, 1, 3, 0]);
+    let found: Vec<i32> = found[2].iter().map(|&v| v as i32).collect();
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn elements_of_an_array_are_images_of_their_own() {
+    let source = "#version 320 es
+        layout(local_size_x = 1) in;
+        layout(rgba8, binding = 2, location = 5) writeonly uniform highp image2D to[3];
+        layout(r32ui) coherent restrict uniform highp uimage2DArray one, two;
+        void main() {
+            const int k = 1;
+            imageStore(to[k + 1], ivec2(3), vec4(1.0));
+            imageAtomicOr(two, ivec3(0), imageLoad(one, ivec3(1, 2, 3)).x);
+            if (imageSize(to[0]).x == 0) imageStore(one, ivec3(0), uvec4(1u));
+        }";
+    let shader = compile_general_shader(Stage::Compute, source).unwrap();
+    let program = emit::link_compute(&shader).unwrap();
+    let images = &program.kernel().unwrap().images;
+    let found: Vec<_> = images
+        .iter()
+        .map(|i| (i.name.as_str(), i.binding, i.location, i.read, i.changed))
+        .collect();
+    let expected = [
+        ("to[0]", 2, Some(5), false, false),
+        ("to[1]", 3, Some(6), false, false),
+        ("to[2]", 4, Some(7), false, true),
+        ("one", 0, None, true, true),
+        ("two", 0, None, true, true),
+    ];
+    assert_eq!(found, expected);
+    assert_eq!(images[3].shape, ImageShape::Array);
+    assert_eq!(images[3].format, ImageFormat::parse("r32ui").unwrap());
+
+    for (wrong, code) in [
+        ("layout(rgba8) uniform highp image2D i;", ""),
+        ("uniform readonly highp image2D i;", ""),
+        ("layout(rgba8ui) readonly uniform highp image2D i;", ""),
+        ("layout(rgba9) readonly uniform highp image2D i;", ""),
+        (
+            "layout(rgba8) writeonly uniform highp image2D i;",
+            "imageLoad(i, ivec2(0));",
+        ),
+        (
+            "layout(rgba8) readonly uniform highp image2D i;",
+            "imageStore(i, ivec2(0), vec4(0.0));",
+        ),
+        (
+            "layout(rgba8) writeonly uniform highp image2D i;",
+            "imageStore(i, ivec2(0), ivec4(0));",
+        ),
+        (
+            "layout(rgba8) writeonly uniform highp image2D i;",
+            "imageStore(i, ivec3(0), vec4(0.0));",
+        ),
+        (
+            "layout(r32f) uniform highp image2D i;",
+            "imageAtomicAdd(i, ivec2(0), 1.0);",
+        ),
+        (
+            "layout(r32ui) uniform highp uimage2D i[2];",
+            "imageAtomicAdd(i[gl_LocalInvocationID.x], ivec2(0), 1u);",
+        ),
+        (
+            "layout(r32ui) uniform highp uimage2D i[2];",
+            "imageAtomicAdd(i[2], ivec2(0), 1u);",
+        ),
+    ] {
+        let source = format!(
+            "#version 320 es
+            layout(local_size_x = 2) in; {wrong} void main() {{ {code} }}"
+        );
+        assert!(
+            compile_general_shader(Stage::Compute, &source).is_err(),
+            "{wrong} {code}"
+        );
+    }
+}
+
+#[test]
+fn only_newer_shaders_change_texels_without_an_extension() {
+    let source = "layout(local_size_x = 2) in;
+        layout(r32ui) uniform highp uimage2D i;
+        void main() { imageAtomicAdd(i, ivec2(0), 1u); }";
+    let wants = "#extension GL_OES_shader_image_atomic";
+    for (head, compiles) in [
+        ("#version 310 es".to_owned(), false),
+        ("#version 320 es".to_owned(), true),
+        (format!("#version 310 es\n{wants} : enable"), true),
+        (format!("#version 310 es\n{wants} : require"), true),
+        (
+            format!("#version 310 es\n{wants} : enable\n{wants} : disable"),
+            false,
+        ),
+    ] {
+        let source = format!("{head}\n{source}");
+        let shader = compile_general_shader(Stage::Compute, &source);
+        assert_eq!(shader.is_ok(), compiles, "{source}");
+    }
 }

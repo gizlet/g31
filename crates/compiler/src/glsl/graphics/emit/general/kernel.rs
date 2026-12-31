@@ -1,9 +1,10 @@
 //! Programs of one compute shader.
 use super::*;
-use crate::glsl::graphics::general::{Deed, STORAGE, WORKGROUPS};
+use crate::glsl::graphics::general::{Deed, Image, ImageWord, STORAGE, WORKGROUPS};
 
 /// What the driver has to put into a word of the uniforms for each dispatch.
-/// Buffers have the numbers that they have in `Kernel::buffers`.
+/// Buffers have the numbers that they have in `Kernel::buffers`, and images those
+/// in `Kernel::images`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverWord {
     /// Where a buffer starts. The upper half of the address has to be zero.
@@ -14,11 +15,15 @@ pub enum DriverWord {
     Last(u8, u8),
     /// Number of workgroups along an axis.
     Groups(u8),
+    Image(u8, ImageWord),
 }
 
 impl DriverWord {
     /// Uniforms of the driver have such names.
     pub(in crate::glsl::graphics) fn parse(name: &str) -> Option<Self> {
+        if let Some((image, word)) = ImageWord::parse(name) {
+            return Some(Self::Image(image, word));
+        }
         let (buffer, what) = name.strip_prefix(STORAGE)?.split_once('.')?;
         let buffer = buffer.parse().ok()?;
         Some(match what {
@@ -47,6 +52,7 @@ pub struct Kernel {
     /// Words of the uniforms that belong to the driver.
     pub driver: Vec<(u16, DriverWord)>,
     pub buffers: Vec<blocks::Buffer>,
+    pub images: Vec<Image>,
 }
 
 /// Compile a shader that `compile_general_shader` has read.
@@ -69,7 +75,6 @@ pub fn link_compute(shader: &Shader<'_>) -> Result<Program> {
     let mut words = 0;
     let mut loaded = Vec::new();
     let plan = plan_stage_uniforms(shader, &live, &mut uniforms, &mut words, &mut loaded)?;
-    check_locations(&uniforms, &samplers.places)?;
     hide_last(&mut uniforms, &mut [&mut loaded]);
     let mut blocks = blocks::Interface::alone(&shader.blocks)?;
     let [slices] = place_blocks(&mut blocks, [(shader, &live)], &mut words)?;
@@ -82,6 +87,13 @@ pub fn link_compute(shader: &Shader<'_>) -> Result<Program> {
             driver.push((uniform.word, word));
         }
     }
+    let images = shader.images(driver.iter().filter_map(|&(_, what)| match what {
+        DriverWord::Image(k, word) => Some((k, word)),
+        _ => None,
+    }));
+    let places = samplers.places.iter().map(|sampler| sampler.location);
+    let own = images.iter().filter(|image| image.used);
+    check_locations(&uniforms, places.chain(own.map(|image| image.location)))?;
     let thread_words = plan.thread_words;
     let mut code = Vec::new();
     let built = build_general_stage(
@@ -123,6 +135,7 @@ pub fn link_compute(shader: &Shader<'_>) -> Result<Program> {
             thread_words,
             driver,
             buffers: shader.blocks.buffers(|k| shader.changes_buffer(k)),
+            images,
         })),
         id: next_program_id(),
         ..Program::default()

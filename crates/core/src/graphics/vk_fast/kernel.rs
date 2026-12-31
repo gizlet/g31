@@ -167,6 +167,7 @@ unsafe fn prepare<'a>(
             // No access goes over the end of the last whole word.
             DriverWord::Last(k, bytes) => (part(k).1 & !3).saturating_sub(bytes.into()),
             DriverWord::Groups(axis) => groups[usize::from(axis)],
+            DriverWord::Image(..) => return Err(refused!()),
         };
         uniforms[usize::from(word)] = f32::from_bits(number);
     }

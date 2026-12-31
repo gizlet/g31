@@ -772,8 +772,9 @@ pub struct Program {
 
 /// Whether only the driver knows a uniform with this name.
 fn is_hidden(name: &str) -> bool {
-    use super::general::{STORAGE, TEXTURE_SIZE, WORKGROUPS};
-    name.starts_with(TEXTURE_SIZE) || name.starts_with(STORAGE) || name == WORKGROUPS
+    use super::general::{IMAGE, STORAGE, TEXTURE_SIZE, WORKGROUPS};
+    let own = [TEXTURE_SIZE, STORAGE, IMAGE];
+    own.iter().any(|start| name.starts_with(start)) || name == WORKGROUPS
 }
 
 pub(super) fn next_program_id() -> u64 {

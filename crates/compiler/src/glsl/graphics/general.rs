@@ -17,6 +17,7 @@ mod acts;
 mod builtins;
 mod constructors;
 mod exports;
+mod images;
 mod integers;
 mod interface;
 mod loops;
@@ -27,6 +28,7 @@ mod places;
 mod textures;
 pub(super) use acts::{Act, Deed, GENERAL_ACT_BASE};
 pub(super) use exports::Exports;
+pub use images::{IMAGE, Image, ImageFormat, ImageShape, ImageWord, MAX_IMAGES};
 pub(super) use loops::Tried;
 pub(super) use memory::{Compute, GENERAL_THREAD_BASE};
 pub use memory::{MAX_LOCAL, MAX_SHARED, MAX_THREADS, STORAGE, WORKGROUPS};
@@ -353,7 +355,7 @@ fn compile_tokens<'a>(
     translated: bool,
 ) -> Result<Shader<'a>> {
     let max_names = if translated { 8192 } else { 1024 };
-    let (p, language, ext_blend_func_extended) = preamble_tokens(stage, tokens, true)?;
+    let (p, language, extensions) = preamble_tokens(stage, tokens, true)?;
     let default_precision = !matches!(language, Language::Es(_)) || stage != Stage::Fragment;
     let mut blocks = blocks::Declarations::new(stage, language, 72);
     if translated {
@@ -418,7 +420,7 @@ fn compile_tokens<'a>(
         real_loops: 0,
         tried_loops: Vec::new(),
         globals: (0, 0, 0),
-        ext_blend_func_extended,
+        extensions,
     }
     .parse_general()
 }
@@ -889,7 +891,8 @@ impl<'a> Reader<'a> {
         }
 
         if fragment && matches!(self.language, Language::Es(_)) {
-            self.outputs.validate_es(self.ext_blend_func_extended)?;
+            self.outputs
+                .validate_es(self.extensions.blend_func_extended)?;
         }
         self.globals = self.scope();
         self.find_changes();
@@ -1862,22 +1865,27 @@ impl<'a> Reader<'a> {
     }
 
     /// Numbers that `glGetIntegerv` returns as well.
-    fn limit_constant(&self, name: &str) -> Option<i32> {
+    fn limit_constant(&self, name: &str) -> Option<&'static [i32]> {
         let old = self.language == Language::Es(100);
-        Some(match name {
-            "gl_MaxVertexAttribs" => 16,
-            "gl_MaxVertexUniformVectors" | "gl_MaxFragmentUniformVectors" => 1024,
-            "gl_MaxVertexUniformComponents" | "gl_MaxFragmentUniformComponents" => 4096,
-            "gl_MaxVaryingVectors" => 15,
-            "gl_MaxVertexOutputVectors" if !old => 16,
-            "gl_MaxFragmentInputVectors" if !old => 15,
-            "gl_MaxVertexTextureImageUnits" | "gl_MaxTextureImageUnits" => 16,
-            "gl_MaxCombinedTextureImageUnits" => 32,
-            "gl_MinProgramTexelOffset" if !old => -8,
-            "gl_MaxProgramTexelOffset" if !old => 7,
-            "gl_MaxDrawBuffers" => 8,
+        if let Some(limit) = memory::limit(name) {
+            let known = matches!(self.language, Language::Es(310..));
+            return known.then_some(limit);
+        }
+        let single: &[i32; 1] = match name {
+            "gl_MaxVertexAttribs" => &[16],
+            "gl_MaxVertexUniformVectors" | "gl_MaxFragmentUniformVectors" => &[1024],
+            "gl_MaxVertexUniformComponents" | "gl_MaxFragmentUniformComponents" => &[4096],
+            "gl_MaxVaryingVectors" => &[15],
+            "gl_MaxVertexOutputVectors" if !old => &[16],
+            "gl_MaxFragmentInputVectors" if !old => &[15],
+            "gl_MaxVertexTextureImageUnits" | "gl_MaxTextureImageUnits" => &[16],
+            "gl_MaxCombinedTextureImageUnits" => &[32],
+            "gl_MinProgramTexelOffset" if !old => &[-8],
+            "gl_MaxProgramTexelOffset" if !old => &[7],
+            "gl_MaxDrawBuffers" => &[8],
             _ => return None,
-        })
+        };
+        Some(single)
     }
 
     /// Skip `.length()`.
@@ -1920,6 +1928,9 @@ impl<'a> Reader<'a> {
                 return Ok(value);
             }
             if let Some(value) = self.memory_call(depth)? {
+                return Ok(value);
+            }
+            if let Some(value) = self.image_call(depth)? {
                 return Ok(value);
             }
         }
@@ -2023,9 +2034,13 @@ impl<'a> Reader<'a> {
                 v
             }
             name if self.limit_constant(name).is_some() => {
-                let limit = self.limit_constant(name).unwrap();
-                // Only the lower 32 bits count, also of a negative one.
-                self.signed_number(limit as usize, t.line)?
+                let limit = self.limit_constant(name).unwrap_or_default();
+                let mut v = Value::of(Ty::plain(Class::Sint, limit.len(), 1));
+                for (lane, &number) in v.idx.iter_mut().zip(limit) {
+                    // Only the lower 32 bits count, also of a negative one.
+                    *lane = self.signed_number(number as usize, t.line)?.idx[0];
+                }
+                v
             }
             "gl_LastFragData" if self.stage == Stage::Fragment && !self.language.modern() => {
                 self.p.expect("[")?;

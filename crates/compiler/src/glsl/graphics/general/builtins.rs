@@ -551,7 +551,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Moving the exponent by a multiplication leaves the rest to shifts.
-    fn pack_half(&mut self, x: usize, line: usize) -> Result<usize> {
+    pub(super) fn pack_half(&mut self, x: usize, line: usize) -> Result<usize> {
         let size = self.p.push(Expr::FAbs(x), line)?;
         let scale = self.p.push(Expr::Literal(Type::F32, 0x0780_0000), line)?;
         let scaled = self.p.push(Expr::FMul(size, scale), line)?;
@@ -601,7 +601,7 @@ impl<'a> Reader<'a> {
         self.p.push(Expr::Bitwise(Bitwise::Or, half, sign), line)
     }
 
-    fn unpack_half(&mut self, word: usize, shift: u32, line: usize) -> Result<usize> {
+    pub(super) fn unpack_half(&mut self, word: usize, shift: u32, line: usize) -> Result<usize> {
         let shift = self.word(shift, line)?;
         let half = self
             .p
