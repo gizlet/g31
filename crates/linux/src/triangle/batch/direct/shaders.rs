@@ -25,6 +25,11 @@ pub(super) struct Shaders<'a> {
     pub code: u64,
     /// First the identities of the blend shaders, then their places.
     pub blends: [Option<u64>; 8],
+    /// Bytes that the vertex shader stores of each vertex: the position, all
+    /// varyings and the size of a point.
+    pub strides: [u16; 3],
+    /// Vectors between the stages.
+    pub varyings: u8,
 }
 
 /// Where the descriptors are.
@@ -64,6 +69,12 @@ impl<'a> Shaders<'a> {
             policy: ForwardPixels::Disabled,
             code: 0,
             blends: [None; 8],
+            strides: [
+                encode::VECTOR as u16,
+                program.varying_bytes() as u16,
+                2 * u16::from(program.writes_point_size()),
+            ],
+            varyings: program.interpolator_count() as u8,
         }
     }
 

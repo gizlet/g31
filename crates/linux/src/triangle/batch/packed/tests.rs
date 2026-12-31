@@ -203,7 +203,7 @@ fn item<'b, 'a>(op: &'b mut RenderOp<'a>) -> &'b mut RasterDraw<'a> {
 fn collect<'a>(
     ops: &[RenderOp<'a>],
     sizes: &[usize],
-) -> io::Result<Option<(Vec<RasterDraw<'a>>, Lists)>> {
+) -> io::Result<Option<(Vec<RasterDraw<'a>>, Lists<'a>)>> {
     capture(INPUT.size, INPUT.stride, [1, 2, 3, 4], ops, sizes, false)
 }
 
@@ -453,7 +453,7 @@ fn frozen_textured_arrays_match_row_jobs_in_both_layouts_and_reject_bad_tails() 
         };
         let prepare = |xy: &[[[f32; 2]; 3]], uv: &[[[f32; 2]; 3]], colors: &[[[f32; 4]; 3]]| {
             let arrays = [0, 1].map(|n| {
-                ListDraw::Arrays(TriangleArrays {
+                ListDraw::arrays(TriangleArrays {
                     program: &p,
                     uniforms: &banks[n][..p.uniform_words()],
                     texture: Some(&texture),
@@ -530,7 +530,7 @@ fn preload_programs_match_packed_quad_inputs() {
         [[1.0f32, -1.0], [1.0, 1.0], [-1.0, 1.0]],
     ];
     let fill = [0.25f32, 0.5, 0.75, 1.0];
-    let draw = ListDraw::Arrays(TriangleArrays {
+    let draw = ListDraw::arrays(TriangleArrays {
         program: clear,
         uniforms: &fill,
         texture: None,
@@ -676,7 +676,7 @@ fn non_general_fast_clone_preserves_compact_and_non_compact_attr_tables() {
         data: Vec::new(),
         shared: None,
         external_meshes: Vec::new(),
-        inline_meshes: meshes.iter().cloned().map(Some).collect(),
+        inline_meshes: meshes.iter().map(|m| Some(&**m)).collect(),
     };
     let commands: Vec<_> = draws.iter().map(|d| d.draw).collect();
     let mut plan = Plan::new(&commands).unwrap();
@@ -1058,7 +1058,7 @@ fn direct_client_meshes_keep_buffer_tables_in_cloned_records() {
         blocks,
         data: vec![],
         shared: None,
-        external_meshes: meshes.iter().cloned().map(Some).collect(),
+        external_meshes: meshes.iter().map(|m| Some(&**m)).collect(),
         inline_meshes: vec![],
     };
     let commands: Vec<_> = draws.iter().map(|d| d.draw).collect();
@@ -1196,7 +1196,7 @@ fn d16_vulkan_general_mesh_reuses_the_shader_with_independent_depth_state() {
         data: vec![],
         shared: None,
         external_meshes: vec![],
-        inline_meshes: vec![Some(mesh.clone()); states.len()],
+        inline_meshes: vec![Some(&*mesh); states.len()],
     };
     let commands: Vec<_> = draws.iter().map(|d| d.draw).collect();
     let mut plan = Plan::new(&commands).unwrap();
@@ -1459,7 +1459,7 @@ fn gl_instance_id_r62_and_mixed_terrain_pack_in_one_pass() {
         data: Vec::new(),
         shared: None,
         external_meshes: Vec::new(),
-        inline_meshes: vec![Some(terrain_mesh.clone()), Some(box_mesh.clone())],
+        inline_meshes: vec![Some(&*terrain_mesh), Some(&*box_mesh)],
     };
     let commands: Vec<_> = r_draws.iter().map(|d| d.draw).collect();
     let mut plan = Plan::new(&commands).unwrap();
@@ -1732,6 +1732,20 @@ fn a_part_of_a_mesh_reads_what_a_mesh_of_its_own_would() {
         .and_then(|mesh| mesh.starting_at(first))
         .map(std::sync::Arc::new)
     };
+    let shifted = |of: &std::sync::Arc<GeneralMesh>, by, vertices, first, offset, count| {
+        let indices = PartIndices {
+            offset,
+            count,
+            first,
+        };
+        let part = MeshPart {
+            primitive: Primitive::Triangles,
+            by,
+            vertices,
+            indices: (count != 0).then_some(indices),
+        };
+        GeneralMesh::shifted(of, part)
+    };
     let whole = mesh(100, 40, 100, 600, 60).unwrap();
     for (start, count, first, at, indices) in [
         (100, 40, 100, 600, 60),
@@ -1742,7 +1756,7 @@ fn a_part_of_a_mesh_reads_what_a_mesh_of_its_own_would() {
     ] {
         let own = mesh(start, count, first, at, indices).unwrap();
         let by = start as i32 - 100;
-        let part = GeneralMesh::shifted(&whole, by, count, first, at, indices).unwrap();
+        let part = shifted(&whole, by, count, first, at, indices).unwrap();
         for streams in [0, 2] {
             assert_eq!(part.layout(streams).unwrap(), own.layout(streams).unwrap());
         }
@@ -1759,11 +1773,10 @@ fn a_part_of_a_mesh_reads_what_a_mesh_of_its_own_would() {
         };
         assert_eq!(handles(&part), handles(&own));
         // A part is no whole for others.
-        assert!(GeneralMesh::shifted(&std::sync::Arc::new(part), 0, 3, 0, 0, 3).is_none());
+        assert!(shifted(&std::sync::Arc::new(part), 0, 3, 0, 0, 3).is_none());
     }
-    let part = |by, count, first, at, indices| {
-        GeneralMesh::shifted(&whole, by, count, first, at, indices).is_some()
-    };
+    let part =
+        |by, count, first, at, indices| shifted(&whole, by, count, first, at, indices).is_some();
     assert!(part(0, 3, 0, 0, 3));
     assert!(!part(-105, 3, 0, 0, 3), "in front of the buffer");
     assert!(part(VERTICES as i32 - 3, 3, 0, 0, 3));
@@ -1771,26 +1784,43 @@ fn a_part_of_a_mesh_reads_what_a_mesh_of_its_own_would() {
     assert!(!part(0, 700, 0, 0, 3), "more than the buffer has");
     assert!(part(0, 3, 0, 8186, 3) && !part(0, 3, 0, 8188, 3));
     assert!(!part(0, 3, 0, 1, 3), "half an index");
-    assert!(!part(0, 3, 0, 0, 4) && !part(0, 3, 0, 0, 0) && !part(0, 2, 0, 0, 3));
+    assert!(!part(0, 3, 0, 0, 4) && !part(0, 2, 0, 0, 3));
     // Vertices without indices.
     let bare = mesh(100, 30, 0, 0, 0).unwrap();
     assert_eq!((whole.first_index(), bare.first_index()), (100, 0));
     for (start, count) in [(100, 30), (0, 3), (130, 270), (397, 3)] {
         let own = mesh(start, count, 0, 0, 0).unwrap();
-        let part = GeneralMesh::shifted(&bare, start as i32 - 100, count, 0, 0, 0).unwrap();
-        for streams in [0, 2] {
-            assert_eq!(part.layout(streams).unwrap(), own.layout(streams).unwrap());
+        // The mesh that has the buffers can have indices or not.
+        for of in [&bare, &whole] {
+            let part = shifted(of, start as i32 - 100, count, 0, 0, 0).unwrap();
+            for streams in [0, 2] {
+                assert_eq!(part.layout(streams).unwrap(), own.layout(streams).unwrap());
+            }
+            assert!(part.is_direct() && part.index_type() == IndexType::None);
+            assert_eq!((part.vertices(), part.primitives()), (count, count / 3));
+            assert_eq!(part.first_index(), 0);
         }
-        assert!(part.is_direct() && part.index_type() == IndexType::None);
-        assert_eq!((part.vertices(), part.primitives()), (count, count / 3));
-        assert_eq!(part.first_index(), 0);
     }
-    let part = |by, count, first, at, indices| {
-        GeneralMesh::shifted(&bare, by, count, first, at, indices).is_some()
-    };
+    let part =
+        |by, count, first, at, indices| shifted(&bare, by, count, first, at, indices).is_some();
     assert!(part(0, 3, 0, 0, 0));
-    assert!(!part(0, 3, 0, 0, 3) && !part(0, 3, 1, 0, 0) && !part(0, 3, 0, 2, 0));
+    assert!(!part(0, 3, 0, 0, 3), "no buffer has indices");
     assert!(!part(-105, 3, 0, 0, 0) && !part(600, 3, 0, 0, 0));
+    // Other primitives from the same vertices.
+    let lines = MeshPart {
+        primitive: Primitive::Lines,
+        by: 20,
+        vertices: 8,
+        indices: None,
+    };
+    let part = GeneralMesh::shifted(&whole, lines).unwrap();
+    assert_eq!((part.primitive(), part.primitives()), (Primitive::Lines, 4));
+    assert_eq!(part.layout(0).unwrap().primitive, Primitive::Lines);
+    let odd = MeshPart {
+        vertices: 7,
+        ..lines
+    };
+    assert!(GeneralMesh::shifted(&whole, odd).is_none());
 }
 
 #[test]

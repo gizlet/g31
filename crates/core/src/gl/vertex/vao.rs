@@ -5,7 +5,7 @@ use super::*;
 pub(super) mod bindings;
 pub(super) mod conventional;
 mod direct;
-pub(super) use direct::{IndexRanges, Uploads};
+pub(super) use direct::{IndexRanges, Uploads, list_of};
 #[cfg(test)]
 mod gather;
 mod indexed;

@@ -49,7 +49,7 @@ fn run(mode: Mode, mixed: bool, fixed: bool, resize: bool) -> Vec<Vec<u8>> {
         let depths = vec![[0., 0.5, 0.75]; 300];
         let draws = [
             command(&mesh, &p, &uniforms),
-            ListDraw::Arrays(TriangleArrays {
+            ListDraw::arrays(TriangleArrays {
                 program: &ground,
                 uniforms: &[],
                 texture: None,

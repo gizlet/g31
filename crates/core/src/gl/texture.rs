@@ -3751,7 +3751,7 @@ fn generate_mips_gpu(
             stride: dst_mip.row_pitch,
             bgra: false,
         };
-        let draw = g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
+        let draw = g31_linux::ListDraw::arrays(g31_linux::TriangleArrays {
             program: shader,
             uniforms: &[],
             texture: Some(sampled),

@@ -17,7 +17,7 @@ use g31_bifrost::raster::{ColorState, Window};
 use g31_bifrost::triangle::list::{GeneralMeshLayout, MAX_ATTRIBUTES, MAX_INPUT_BUFFERS_BYTES};
 use packed::ListDraw;
 use shaders::Shaders;
-use vertices::Vertices;
+use vertices::{Stream, Vertices};
 
 mod capture;
 mod encode;
@@ -29,6 +29,7 @@ mod tests;
 #[cfg(test)]
 pub(super) use tests::LIKE_BEFORE;
 mod vertices;
+pub(in crate::triangle::batch) use vertices::Shape;
 
 pub use capture::Captured;
 pub use ops::{DrawTargets, PassOp};
@@ -81,16 +82,46 @@ struct Item<'a> {
     state: &'a RasterState,
     image: Option<&'a SampledImage>,
     route: Option<Route<'a>>,
-    indexed: bool,
-    vertices: Vertices<'a>,
-    layout: GeneralMeshLayout,
-    /// Where the pass has its vertices if they are nowhere else.
-    inputs: usize,
+    shape: Shape,
+    stream: u32,
     /// The piece of memory and the place in it for all that the vertex shader
     /// stores.
-    outputs: (usize, usize),
+    outputs: (u32, usize),
     shaders: u16,
     textures: Option<u16>,
+    indexed: bool,
+    /// The shaders get the constants of the draw before.
+    repeats: bool,
+}
+
+impl Item<'_> {
+    /// Whether another draw has the same shaders and state.
+    fn like(
+        &self,
+        common: &Common<'_>,
+        route: &Option<Route<'_>>,
+        indexed: bool,
+        inputs: u8,
+    ) -> bool {
+        std::ptr::eq(self.program, common.program)
+            && std::ptr::eq(self.state, common.state)
+            && self.indexed == indexed
+            && self.shape.inputs == inputs
+            && match (&self.route, route) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.masks == b.masks && std::ptr::eq(a.blend, b.blend),
+                _ => false,
+            }
+    }
+}
+
+/// Whether two draws have the same constants. Only a few take less time to
+/// compare than to write.
+fn same_constants(a: &[f32], b: &[f32]) -> bool {
+    const FEW: usize = 32;
+    a.len() == b.len()
+        && (std::ptr::eq(a, b)
+            || a.len() <= FEW && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits()))
 }
 
 /// A pass whose draws have all been checked.
@@ -103,6 +134,7 @@ pub(super) struct DirectPass<'a> {
     features: u64,
     texture_features: [u64; 4],
     items: Vec<Item<'a>>,
+    streams: Vec<Stream<'a>>,
     shaders: Vec<Shaders<'a>>,
     textures: Vec<&'a SampledImage>,
     programs: Vec<&'a Program>,
@@ -119,14 +151,11 @@ pub(super) struct DirectPass<'a> {
 }
 
 /// Bytes that all vertices of a draw store: positions, varyings and sizes.
-fn outputs(layout: &GeneralMeshLayout, program: &Program) -> [usize; 3] {
-    let vertices = layout.stored_vertices();
-    let sizes = 2 * vertices * usize::from(program.writes_point_size());
-    [
-        (vertices * encode::VECTOR).next_multiple_of(64),
-        (vertices * program.varying_bytes()).next_multiple_of(64),
-        sizes.next_multiple_of(64),
-    ]
+fn outputs(shape: &Shape, shaders: &Shaders<'_>) -> [usize; 3] {
+    let vertices = shape.stored as usize;
+    shaders
+        .strides
+        .map(|stride| (vertices * usize::from(stride)).next_multiple_of(64))
 }
 
 /// Programs whose shaders find all that they read where this encoder puts it.
@@ -150,40 +179,90 @@ pub(super) fn supports(p: &Program) -> bool {
 /// Whether this encoder can draw all of them. Else they need another path,
 /// such as the one that `PreparedLists` starts.
 fn accepts<'a, 'd: 'a>(draws: impl Iterator<Item = &'a ListDraw<'d>>) -> bool {
-    let mut last: Option<Common<'a>> = None;
+    let mut seen: Option<Seen<'a>> = None;
     let mut count = 0;
     let mut primitives = 0;
     for draw in draws {
         let (program, uniforms, texture, state) = parts(draw);
-        let common = Common {
-            program,
-            state,
-            texture,
-        };
-        // Most draws have the shaders and the state of the one before.
-        let before = last.replace(common);
         if uniforms.len() != program.uniform_words() {
             return false;
         }
-        if before.is_none_or(|before| !before.same(&common))
-            && !((before.is_some_and(|b| std::ptr::eq(b.program, program)) || supports(program))
-                && packed::is_fixed_mesh(state, program)
-                && state.color_mask <= 15
-                && state.position_w.is_none()
-                && state.flat_integer.is_none()
-                && state.texel_extent.is_none()
-                && (!state.programmable_point_size || program.writes_point_size())
-                && fits_textures(program, texture))
-        {
+        // Most draws have the shaders and the state of the one before.
+        let seen = match &mut seen {
+            Some(seen) if std::ptr::eq(seen.program, program) => seen,
+            _ if supports(program) => seen.insert(Seen::of(program)),
+            _ => return false,
+        };
+        if !(seen.takes_state(state) && seen.takes_texture(texture)) {
             return false;
         }
-        let Some(added) = Vertices::accepted(draw, program, state) else {
+        let Some(added) = seen.primitives(draw, state) else {
             return false;
         };
         count += 1;
         primitives += added;
     }
     count <= MAX_DRAWS && primitives <= packed::MAX_MESH_PASS_TRIANGLES
+}
+
+/// What the draws with a program have shown so far. None of it has to be
+/// looked at again for the next one.
+struct Seen<'a> {
+    program: &'a Program,
+    state: Option<&'a RasterState>,
+    /// The mesh with the buffers of the last draw.
+    buffers: Option<&'a packed::GeneralMesh>,
+    /// Addresses of images, zero for none of them.
+    textures: [Option<usize>; 4],
+}
+
+impl<'a> Seen<'a> {
+    fn of(program: &'a Program) -> Self {
+        Self {
+            program,
+            state: None,
+            buffers: None,
+            textures: [None; 4],
+        }
+    }
+    fn takes_state(&mut self, state: &'a RasterState) -> bool {
+        let last = self.state.replace(state);
+        last.is_some_and(|last| std::ptr::eq(last, state))
+            || packed::is_fixed_mesh(state, self.program)
+                && state.color_mask <= 15
+                && state.position_w.is_none()
+                && state.flat_integer.is_none()
+                && state.texel_extent.is_none()
+                && (!state.programmable_point_size || self.program.writes_point_size())
+    }
+    fn takes_texture(&mut self, texture: Option<&SampledImage>) -> bool {
+        let address = address(texture);
+        // They are beside each other, and have a few hundred bytes each.
+        let slot = address.wrapping_mul(0x9e37_79b9) >> 12 & 3;
+        self.textures[slot] == Some(address) || {
+            self.textures[slot] = Some(address);
+            fits_textures(self.program, texture)
+        }
+    }
+    /// The number of primitives if the shaders can read the vertices.
+    fn primitives(&mut self, draw: &'a ListDraw<'_>, state: &RasterState) -> Option<usize> {
+        let ListDraw::GeneralMesh { mesh, .. } = draw else {
+            return Vertices::accepted(draw, self.program, state);
+        };
+        let of = mesh.in_buffers().map(|place| place.of);
+        let known =
+            of.is_some() && of.map(std::ptr::from_ref) == self.buffers.map(std::ptr::from_ref);
+        self.buffers = of;
+        ((known || mesh.fits(self.program))
+            && state.primitive == mesh.primitive()
+            && mesh.primitives() != 0)
+            .then(|| mesh.primitives())
+    }
+}
+
+/// Tells images apart. Zero if there is none.
+fn address(texture: Option<&SampledImage>) -> usize {
+    texture.map_or(0, |t| std::ptr::from_ref(t) as usize)
 }
 
 /// Program, uniforms, textures and state.
@@ -205,16 +284,9 @@ struct Common<'a> {
 
 impl Common<'_> {
     fn hash(&self) -> usize {
-        let image = self.texture.map_or(0, |t| std::ptr::from_ref(t) as usize);
         std::ptr::from_ref(self.program) as usize >> 4
             ^ std::ptr::from_ref(self.state) as usize >> 5
-            ^ image >> 3
-    }
-    fn same(&self, other: &Self) -> bool {
-        let image = |c: &Self| c.texture.map(std::ptr::from_ref);
-        std::ptr::eq(self.program, other.program)
-            && std::ptr::eq(self.state, other.state)
-            && image(self) == image(other)
+            ^ address(self.texture) >> 3
     }
 }
 
@@ -247,13 +319,11 @@ fn parts<'a>(draw: &'a ListDraw<'_>) -> Parts<'a> {
 /// hardware with two varyings, whole frames take up to 4% longer where all
 /// vertices can be seen, as long where five of six can, and 12% less where half
 /// of them can. One varying saves half as much.
-pub(super) fn in_halves(
-    program: &Program,
-    state: &RasterState,
-    layout: &GeneralMeshLayout,
-) -> bool {
+pub(super) fn in_halves(program: &Program, state: &RasterState, shape: &Shape) -> bool {
+    // Instances have to start on another line of the cache each.
+    let aligned = shape.instances == 1 || shape.stored.is_multiple_of(4 * shape.instances);
     if state.primitive != Primitive::Triangles
-        || !layout.idvs_aligned()
+        || !aligned
         || program.writes_point_size()
         || program.fragment_config().tls_per_thread != 0
     {
@@ -264,7 +334,7 @@ pub(super) fn in_halves(
     };
     #[cfg(test)]
     if LIKE_BEFORE.get() {
-        return layout.indices > 0 && use_idvs(program, state.cull_front || state.cull_back);
+        return shape.indices > 0 && use_idvs(program, state.cull_front || state.cull_back);
     }
     // The one job takes longer to start. Culling leaves out half of a figure.
     let whole = program.fragment_entry();
@@ -273,13 +343,13 @@ pub(super) fn in_halves(
         0 | 1 => return false,
         varyings => (512, 192 * varyings),
     };
-    if layout.vertices * layout.instances < least {
+    if (shape.vertices * shape.instances) < least {
         return false;
     }
     // Both halves of a skinned figure move its bones.
     let halves = program.code().len() - first;
     debug_assert!((first..program.code().len()).contains(&second));
-    halves <= whole + twice || (1..layout.vertices / 2).contains(&layout.indices)
+    halves <= whole + twice || (1..shape.vertices / 2).contains(&shape.indices)
 }
 
 fn fits_textures(program: &Program, texture: Option<&SampledImage>) -> bool {
@@ -325,6 +395,7 @@ impl<'a> DirectPass<'a> {
             features: info.tiler_features,
             texture_features: info.texture_features,
             items: Vec::with_capacity(draws.len()),
+            streams: Vec::new(),
             shaders: Vec::new(),
             textures: Vec::new(),
             programs: Vec::new(),
@@ -347,16 +418,38 @@ impl<'a> DirectPass<'a> {
     }
 
     /// Room for what a draw stores.
-    fn room(&mut self, bytes: usize) -> (usize, usize) {
+    fn room(&mut self, bytes: usize) -> (u32, usize) {
         let recent = self.pieces.iter_mut().enumerate().rev().take(4);
         let mut fitting = recent.filter(|(_, used)| **used + bytes <= piece());
         if let Some((number, used)) = fitting.next() {
             let at = *used;
             *used += bytes;
-            return (number, at);
+            return (number as u32, at);
         }
         self.pieces.push(bytes);
-        (self.pieces.len() - 1, 0)
+        ((self.pieces.len() - 1) as u32, 0)
+    }
+
+    /// The vertices of a draw, and the number of the stream that they are in.
+    fn vertices(
+        &mut self,
+        draw: &'a ListDraw<'a>,
+        program: &Program,
+        state: &RasterState,
+        inputs: &mut usize,
+    ) -> io::Result<(Shape, u32)> {
+        if let Some(before) = self.items.last()
+            && std::ptr::eq(before.program, program)
+            && let Some(shape) = self.streams[before.stream as usize].add(draw)
+        {
+            return Ok((shape, before.stream));
+        }
+        let (mut stream, shape) = Stream::new(draw, program, state)?;
+        self.bytes += stream.bytes();
+        stream.inputs = *inputs;
+        *inputs += stream.input_bytes().next_multiple_of(64);
+        self.streams.push(stream);
+        Ok((shape, (self.streams.len() - 1) as u32))
     }
 
     /// Returns the number of its primitives.
@@ -368,68 +461,37 @@ impl<'a> DirectPass<'a> {
         inputs: &mut usize,
     ) -> io::Result<usize> {
         let (program, uniforms, image, state) = parts(draw);
-        let (vertices, layout) = Vertices::of(draw, program, state)?;
+        let (shape, stream) = self.vertices(draw, program, state, inputs)?;
         let common = Common {
             program,
             state,
             texture: image,
         };
-        let indexed = in_halves(program, state, &layout);
-        let number = self.items.len() as u16;
-        let found = std::mem::replace(&mut self.recent[common.hash() % 32], number);
-        let before = self.items.get(usize::from(found)).filter(|b| {
-            let last = Common {
-                program: b.program,
-                state: b.state,
-                texture: b.image,
+        let indexed = in_halves(program, state, &shape);
+        let like = |b: &&Item<'a>| b.like(&common, &route, indexed, shape.inputs);
+        let (shaders, textures, repeats) = if let Some(b) = self.items.last().filter(like) {
+            let repeats = same_constants(b.uniforms, uniforms);
+            let (shaders, textures) = (b.shaders, b.textures);
+            // Programs mostly change the texture from draw to draw.
+            let same = address(b.image) == address(image);
+            let textures = match image {
+                Some(image) if !same => Some(self.textures(device, image, program)?.0),
+                _ => textures,
             };
-            last.same(&common)
-                && b.layout.attrs == layout.attrs
-                && b.indexed == indexed
-                && match (&b.route, &route) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => a.masks == b.masks && std::ptr::eq(a.blend, b.blend),
-                    _ => false,
-                }
-        });
-        let (shaders, textures) = if let Some(b) = before {
-            (b.shaders, b.textures)
+            (shaders, textures, repeats)
         } else {
-            self.frame.check(program, state, route.is_some())?;
-            if state.counter != 0
-                && (!self.queries.counts_at(state.counter) || program.restores_depth())
-            {
-                return Err(invalid("a draw for an unknown query"));
-            }
-            let has_depth = self.frame.depth.is_some();
-            state
-                .validate_raster(self.frame.size, has_depth)
-                .map_err(io::Error::other)?;
-            let (textures, counts) = match image {
-                None => (None, 0),
-                Some(image) => {
-                    let (slot, counts) = self.textures(device, image, program)?;
-                    (Some(slot), counts)
-                }
-            };
-            let key = Shaders {
-                attributes: layout.attrs,
-                textures: counts,
-                indexed,
-                ..Shaders::new(program, state, route)
-            };
-            (self.shaders(key)?, textures)
+            let (shaders, textures) = self.state(device, &common, route, indexed, shape.inputs)?;
+            (shaders, textures, false)
         };
-        let at = *inputs;
-        if vertices.inline() {
-            *inputs += layout.input_bytes().next_multiple_of(64);
-        }
-        let outputs = self.room(outputs(&layout, program).iter().sum());
-        let constants =
-            2 * (program.vertex_push_pairs() + program.fragment_push_pairs()) as usize * 4;
-        self.bytes += encode::draw_bytes(&layout) + constants;
-        if program.uses_uniform_buffer() {
-            self.bytes += 4 * uniforms.len() + 16;
+        let bytes = outputs(&shape, &self.shaders[usize::from(shaders)]);
+        let outputs = self.room(bytes.iter().sum());
+        self.bytes += encode::DRAW_BYTES;
+        if !repeats {
+            let pairs = program.vertex_push_pairs() + program.fragment_push_pairs();
+            self.bytes += encode::STATE_BYTES + 8 * pairs as usize;
+            if program.uses_uniform_buffer() {
+                self.bytes += 4 * uniforms.len() + 16;
+            }
         }
         self.items.push(Item {
             program,
@@ -437,15 +499,69 @@ impl<'a> DirectPass<'a> {
             state,
             image,
             route,
-            indexed,
-            vertices,
-            layout,
-            inputs: at,
+            shape,
+            stream,
             outputs,
             shaders,
             textures,
+            indexed,
+            repeats,
         });
-        Ok(vertices.primitives())
+        let list = if shape.indices != 0 {
+            shape.indices
+        } else {
+            shape.vertices
+        };
+        Ok(state.primitive.count(list as usize) * shape.instances as usize)
+    }
+
+    /// The numbers of the shaders and of the textures for a draw that is not
+    /// like the one before.
+    fn state(
+        &mut self,
+        device: &Device,
+        common: &Common<'a>,
+        route: Option<Route<'a>>,
+        indexed: bool,
+        inputs: u8,
+    ) -> io::Result<(u16, Option<u16>)> {
+        let &Common {
+            program,
+            state,
+            texture: image,
+        } = common;
+        let number = self.items.len() as u16;
+        let found = std::mem::replace(&mut self.recent[common.hash() % 32], number);
+        let before = self.items.get(usize::from(found)).filter(|b| {
+            b.like(common, &route, indexed, inputs) && address(b.image) == address(image)
+        });
+        if let Some(b) = before {
+            return Ok((b.shaders, b.textures));
+        }
+        self.frame.check(program, state, route.is_some())?;
+        if state.counter != 0
+            && (!self.queries.counts_at(state.counter) || program.restores_depth())
+        {
+            return Err(invalid("a draw for an unknown query"));
+        }
+        let has_depth = self.frame.depth.is_some();
+        state
+            .validate_raster(self.frame.size, has_depth)
+            .map_err(io::Error::other)?;
+        let (textures, counts) = match image {
+            None => (None, 0),
+            Some(image) => {
+                let (slot, counts) = self.textures(device, image, program)?;
+                (Some(slot), counts)
+            }
+        };
+        let key = Shaders {
+            attributes: inputs,
+            textures: counts,
+            indexed,
+            ..Shaders::new(program, state, route)
+        };
+        Ok((self.shaders(key)?, textures))
     }
 
     fn program(&mut self, program: &'a Program) {
@@ -468,17 +584,20 @@ impl<'a> DirectPass<'a> {
         } else {
             (views as u32) << 16 | views as u32
         };
-        let same = |old: &SampledImage| {
-            std::ptr::eq(old, image)
-                || old.view_count() == views
-                    && old.views().zip(image.views()).all(|(a, b)| {
-                        a.info.mapping.gpu_va == b.info.mapping.gpu_va
-                            && a.info.mapping.generation == b.info.mapping.generation
-                            && a.info.sampler == b.info.sampler
-                            && a.info.params == b.info.params
-                    })
-        };
+        // Draws with the same images have the same reference most of the time.
         let recent = self.textures.iter().enumerate().rev().take(16);
+        if let Some((slot, _)) = recent.clone().find(|(_, old)| std::ptr::eq(**old, image)) {
+            return Ok((slot as u16, counts));
+        }
+        let same = |old: &SampledImage| {
+            old.view_count() == views
+                && old.views().zip(image.views()).all(|(a, b)| {
+                    a.info.mapping.gpu_va == b.info.mapping.gpu_va
+                        && a.info.mapping.generation == b.info.mapping.generation
+                        && a.info.sampler == b.info.sampler
+                        && a.info.params == b.info.params
+                })
+        };
         if let Some((slot, _)) = recent.into_iter().find(|(_, old)| same(old)) {
             return Ok((slot as u16, counts));
         }
@@ -550,9 +669,11 @@ impl<'a> DirectPass<'a> {
         let descriptors = self.bytes.next_multiple_of(64);
         self.bytes = descriptors + inputs;
         let together = matches!(self.pieces[..], [only] if self.bytes + only <= piece());
-        for item in &mut self.items {
-            item.inputs += descriptors;
-            if together {
+        for stream in &mut self.streams {
+            stream.inputs += descriptors;
+        }
+        if together {
+            for item in &mut self.items {
                 item.outputs.1 += self.bytes;
             }
         }
@@ -672,9 +793,9 @@ impl Device {
         let pieces = self.take_pieces(&pass.pieces)?;
         let outputs: Vec<u64> = pieces.iter().map(Buffer::gpu_va).collect();
         let mut others: Vec<Buffer> = Vec::new();
-        let mut meshes = vec![0u64; pass.items.len()];
-        for (item, address) in pass.items.iter().zip(&mut meshes) {
-            if let Vertices::Mesh(mesh) = item.vertices
+        let mut meshes = vec![0u64; pass.streams.len()];
+        for (stream, address) in pass.streams.iter().zip(&mut meshes) {
+            if let Vertices::Mesh(mesh) = stream.vertices
                 && !mesh.is_inline()
             {
                 let (buffer, offset) = mesh.gpu_slice(self)?;

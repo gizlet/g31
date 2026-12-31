@@ -514,9 +514,10 @@ mod arrays;
 use arrays::Group;
 pub use arrays::{DrawState, PreparedLists, TriangleArrays};
 mod general;
+pub(in crate::triangle::batch) use general::InBuffers;
 pub use general::{
-    Corners, DirectBuf, GeneralMesh, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf,
-    decode_raw_attr_bits, f16_to_f32,
+    Corners, DirectBuf, GeneralMesh, MeshPart, PartIndices, RawAttrFmt, RawAttrSpec, RawBuf,
+    RawMesh, SharedBuf, decode_raw_attr_bits, f16_to_f32,
 };
 pub use triangle::list::{IndexType, Integers, MAX_ATTRIBUTES, MAX_DIRECT_BUFFERS};
 mod heap;
@@ -872,14 +873,14 @@ impl Block {
     }
 }
 
-pub(super) struct Lists {
+pub(super) struct Lists<'a> {
     pub(super) trace: bool,
     pub(super) scissored: bool,
     pub(super) blocks: Vec<Block>,
     pub(super) data: Vec<u8>,
     pub(super) shared: Option<std::sync::Arc<[u8]>>,
-    pub(super) external_meshes: Vec<Option<std::sync::Arc<GeneralMesh>>>,
-    pub(super) inline_meshes: Vec<Option<std::sync::Arc<GeneralMesh>>>,
+    pub(super) external_meshes: Vec<Option<&'a GeneralMesh>>,
+    pub(super) inline_meshes: Vec<Option<&'a GeneralMesh>>,
 }
 
 #[allow(
@@ -998,7 +999,7 @@ impl UploadRanges {
     }
 }
 
-impl Lists {
+impl Lists<'_> {
     pub(super) fn single_indexed_layout(
         &self,
     ) -> Option<(&std::sync::Arc<[u8]>, triangle::native::Layout)> {
@@ -1295,7 +1296,7 @@ fn capture<'a>(
     mut ops: &[RenderOp<'a>],
     sizes: &[usize],
     depth: bool,
-) -> io::Result<Option<(Vec<RasterDraw<'a>>, Lists)>> {
+) -> io::Result<Option<(Vec<RasterDraw<'a>>, Lists<'a>)>> {
     if sizes.is_empty() || sizes.len() > max_packed_draws() || ops.len() > MAX_MESH_PASS_TRIANGLES {
         return Ok(None);
     }
@@ -1323,7 +1324,7 @@ fn pack<'a>(
     groups: &[Group<'_, 'a>],
     sizes: &[usize],
     depth: bool,
-) -> io::Result<Option<(Vec<RasterDraw<'a>>, Lists)>> {
+) -> io::Result<Option<(Vec<RasterDraw<'a>>, Lists<'a>)>> {
     let min_tris = if super::strict_audit() { 2 } else { 1 };
     if sizes.len() != groups.len()
         || sizes
@@ -1376,8 +1377,8 @@ fn pack<'a>(
     let mut budget = blends::CodeBudget::default();
     let mut reps = Vec::new();
     let mut blocks = Vec::new();
-    let mut external_meshes: Vec<Option<std::sync::Arc<GeneralMesh>>> = Vec::new();
-    let mut inline_meshes: Vec<Option<std::sync::Arc<GeneralMesh>>> = Vec::new();
+    let mut external_meshes: Vec<Option<&GeneralMesh>> = Vec::new();
+    let mut inline_meshes: Vec<Option<&GeneralMesh>> = Vec::new();
     let has_external_mesh = groups
         .iter()
         .any(|g| g.general_mesh().is_some_and(|m| !m.is_inline()));
@@ -1538,10 +1539,10 @@ fn pack<'a>(
             staged += block.staged_bytes()?;
             blocks.push(block);
             if has_external_mesh {
-                external_meshes.push(group.general_mesh().filter(|m| !m.is_inline()).cloned());
+                external_meshes.push(group.general_mesh().filter(|m| !m.is_inline()));
             }
             if has_inline_mesh {
-                inline_meshes.push(group.general_mesh().filter(|m| m.is_inline()).cloned());
+                inline_meshes.push(group.general_mesh().filter(|m| m.is_inline()));
             }
             // List headers start at offset zero. All source IDs were
             // checked above and cannot be observed by either shader.

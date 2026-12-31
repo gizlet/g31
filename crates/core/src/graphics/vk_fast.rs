@@ -2941,8 +2941,17 @@ fn mesh_like(
         at,
         indices,
     } = part;
-    let mesh = GeneralMesh::shifted(&base.mesh, by, vertices, first, at, indices);
-    Ok(mesh.map(Arc::new))
+    let part = g31_linux::MeshPart {
+        primitive: base.mesh.primitive(),
+        by,
+        vertices,
+        indices: (indices != 0).then_some(g31_linux::PartIndices {
+            offset: at,
+            count: indices,
+            first,
+        }),
+    };
+    Ok(GeneralMesh::shifted(&base.mesh, part).map(Arc::new))
 }
 
 fn validate_snapshot(
@@ -6341,7 +6350,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         } else {
             None
         };
-        let main_draw = ListDraw::Arrays(TriangleArrays {
+        let main_draw = ListDraw::arrays(TriangleArrays {
             program: prog,
             uniforms: &[],
             texture: Some(&view),
@@ -6356,7 +6365,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         let draws_pair: [ListDraw<'_>; 2];
         let draws: &[ListDraw<'_>] = if let Some(pv) = preload_view.as_ref() {
             let pprog = color_preload_program()?;
-            let preload_draw = ListDraw::Arrays(TriangleArrays {
+            let preload_draw = ListDraw::arrays(TriangleArrays {
                 program: pprog,
                 uniforms: &[],
                 texture: Some(pv),

@@ -191,7 +191,7 @@ impl Packet {
 }
 
 pub(super) struct GeneralCapture {
-    pub mesh: Arc<g31_linux::GeneralMesh>,
+    pub mesh: Mesh,
     xy_pair0: Option<Arc<[[[f32; 2]; 3]; 2]>>,
     fallback: OnceLock<Box<ExtraStreams>>,
 }
@@ -308,6 +308,25 @@ pub(super) unsafe fn cached_general(
     let direct_dev = (state.program.is_general() || attr_count != 2)
         .then_some(c.frames.device.as_ref())
         .flatten();
+    if let Some(device) = direct_dev
+        && instances == 1
+        && restart.is_none()
+        && !cfg!(any(test, debug_assertions))
+        && !strict_audit()
+        // The CPU has to look at some triangles.
+        && (allow_direct_quad || mode != TRIANGLES || count != 6)
+        && let Some(primitive) = vao::list_of(mode)
+    {
+        let locations = &state.all_locations[..usize::from(attr_count)];
+        let span = (first, count, base_vertex);
+        let arrays = &c.inputs.vaos;
+        let part = arrays.part(device, locations, primitive, index, span, range_hint);
+        if let Some(mesh) = part.filter(|mesh| mesh.primitives() == primitives) {
+            let mesh = Mesh::Part(mesh);
+            return Ok(GeneralCapture::checked_with_xy(c, state, mesh, None, None)
+                .map(|(capture, next)| (capture, false, next)));
+        }
+    }
     let uploads = direct_dev.map(|device| vao::Uploads {
         device,
         ring: &mut c.inputs.upload_ring,
@@ -342,6 +361,7 @@ pub(super) unsafe fn cached_general(
     if !fits {
         return Ok(None);
     }
+    let mesh = Mesh::Shared(mesh);
     Ok(
         GeneralCapture::checked_with_xy(c, state, mesh, xy_pair0, xyuv_ok)
             .map(|(capture, next)| (capture, static_hit, next)),
@@ -390,19 +410,39 @@ pub(super) fn capture_general(
     Ok(GeneralCapture::checked(c, state, mesh))
 }
 
+/// The vertices of a draw.
+pub(super) enum Mesh {
+    /// Other draws can have them as well.
+    Shared(Arc<g31_linux::GeneralMesh>),
+    /// They are part of a mesh, and for this draw alone. Programs draw many of
+    /// those in a row, and memory for each of them would take most of the time.
+    Part(g31_linux::GeneralMesh),
+}
+
+impl std::ops::Deref for Mesh {
+    type Target = g31_linux::GeneralMesh;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Shared(mesh) => mesh,
+            Self::Part(mesh) => mesh,
+        }
+    }
+}
+
 impl GeneralCapture {
     pub(super) fn checked(
         c: &Binding,
         state: &Recorded,
         mesh: Arc<g31_linux::GeneralMesh>,
     ) -> Option<(Self, budget::Usage)> {
-        Self::checked_with_xy(c, state, mesh, None, None)
+        Self::checked_with_xy(c, state, Mesh::Shared(mesh), None, None)
     }
 
     fn checked_with_xy(
         c: &Binding,
         state: &Recorded,
-        mesh: Arc<g31_linux::GeneralMesh>,
+        mesh: Mesh,
         xy_pair0: Option<Arc<[[[f32; 2]; 3]; 2]>>,
         cached_xyuv_ok: Option<bool>,
     ) -> Option<(Self, budget::Usage)> {
@@ -426,7 +466,7 @@ impl GeneralCapture {
     #[cfg(test)]
     pub(super) fn new(mesh: Arc<g31_linux::GeneralMesh>) -> Self {
         Self {
-            mesh,
+            mesh: Mesh::Shared(mesh),
             xy_pair0: None,
             fallback: OnceLock::new(),
         }

@@ -3,7 +3,7 @@
 //! Every part has an address of its own. Draws that use the same shaders and
 //! state point to the same renderer states, and only the rest is written for
 //! each of them.
-use crate::{JobType, double, word};
+use crate::JobType;
 
 /// Bytes of a vertex job and the tiler job behind it.
 pub const JOB_PAIR_BYTES: usize = VERTEX_JOB_BYTES + 256;
@@ -13,7 +13,6 @@ pub const VERTEX_JOB_BYTES: usize = 192;
 pub const STATE_BYTES: usize = 64;
 /// Where a job has the address of the next one.
 pub const NEXT: usize = 24;
-const DRAW_BYTES: usize = 128;
 /// Four vectors per vertex, and a descriptor with addresses of 64 bits.
 const DRAW_FLAGS: u32 = 3;
 const TILER_SPLIT: u32 = 6 << 26;
@@ -21,11 +20,27 @@ const TILER_SPLIT: u32 = 6 << 26;
 const DEPTH_CULL: u32 = 3 << 16;
 const SECONDARY_SHADER: u32 = 1 << 18;
 
+/// Two words, the first one at the lower address.
+const fn join(low: u32, high: u32) -> u64 {
+    low as u64 | (high as u64) << 32
+}
+
+/// Fill a line of the cache. Jobs go straight to memory that the CPU does not
+/// cache, so that each byte is written once and in order.
+pub fn line(out: &mut [u8; 64], words: [u64; 8]) {
+    for (out, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+        *out = word.to_le_bytes();
+    }
+}
+
 /// The part of a draw that one of its two stages reads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stage {
     /// Winding, culling and the encoded number of vertices of an instance.
     pub flags: u32,
+    /// The hardware adds it to the number of a vertex to find its inputs, but
+    /// not to find its outputs.
+    pub first: u32,
     pub position: u64,
     pub textures: u64,
     pub samplers: u64,
@@ -41,24 +56,33 @@ pub struct Stage {
 }
 
 impl Stage {
-    fn encode(&self, out: &mut [u8]) {
-        word(out, 0, DRAW_FLAGS | self.flags);
-        for (at, address) in [
-            (16, self.position),
-            (32, self.textures),
-            (40, self.samplers),
-            (48, self.push),
-            (56, self.renderer),
-            (64, self.attribute_buffers),
-            (72, self.attributes),
-            (80, self.varying_buffers),
-            (88, self.varyings),
-            (96, self.viewport),
-            (104, self.occlusion),
-            (112, self.storage),
-        ] {
-            double(out, at, address);
-        }
+    fn encode(&self, [first, second]: &mut [[u8; 64]; 2]) {
+        line(
+            first,
+            [
+                join(DRAW_FLAGS | self.flags, self.first),
+                0,
+                self.position,
+                0,
+                self.textures,
+                self.samplers,
+                self.push,
+                self.renderer,
+            ],
+        );
+        line(
+            second,
+            [
+                self.attribute_buffers,
+                self.attributes,
+                self.varying_buffers,
+                self.varyings,
+                self.viewport,
+                self.occlusion,
+                self.storage,
+                0,
+            ],
+        );
     }
 }
 
@@ -77,6 +101,9 @@ impl Invocation {
             (vertices - 1) | ((instances - 1) << shift),
             (2 << 28) | (shift << 22),
         ])
+    }
+    const fn word(self) -> u64 {
+        join(self.0[0], self.0[1])
     }
 }
 
@@ -110,9 +137,8 @@ impl Chain {
     }
 }
 
-fn header(out: &mut [u8], kind: JobType, index: u32, dependencies: u32) {
-    word(out, 16, (index << 16) | ((kind as u32) << 1) | 1);
-    word(out, 20, dependencies);
+const fn header(kind: JobType, index: u32, dependencies: u32) -> u64 {
+    join((index << 16) | ((kind as u32) << 1) | 1, dependencies)
 }
 
 /// A vertex shader whose results do not go to the tiler.
@@ -134,30 +160,44 @@ pub fn vertex_state(state: VertexState) -> [u8; STATE_BYTES] {
     /// The hardware loads the numbers of the vertex and the instance.
     const NUMBERS: u32 = 3 << 13;
     let mut out = [0; STATE_BYTES];
-    double(&mut out, 0, state.code);
-    word(&mut out, 8, state.textures);
     let counts = u32::from(state.outputs) << 16 | u32::from(state.attributes);
-    word(&mut out, 12, counts);
-    word(&mut out, 16, if state.wide_registers { 0 } else { 2 << 12 });
-    word(&mut out, 48, NUMBERS | state.push_pairs << 15);
+    line(
+        &mut out,
+        [
+            state.code,
+            join(state.textures, counts),
+            if state.wide_registers { 0 } else { 2 << 12 },
+            0,
+            0,
+            0,
+            u64::from(NUMBERS | state.push_pairs << 15),
+            0,
+        ],
+    );
     out
 }
 
-/// A vertex job for all vertices. The address of the next one stays zero.
+/// A vertex job for all vertices. `next` is the address of the one behind it.
 pub fn vertex_job(
     out: &mut [u8; VERTEX_JOB_BYTES],
     index: u32,
+    next: u64,
     invocation: Invocation,
     vertices: u32,
     stage: &Stage,
 ) {
-    out.fill(0);
-    header(out, JobType::Vertex, index, 0);
-    word(out, 32, invocation.0[0]);
-    word(out, 36, invocation.0[1]);
+    let ([head, draw @ ..], []) = out.as_chunks_mut::<64>() else {
+        return;
+    };
     let split = if vertices >= 64 { 6 } else { 5 };
-    word(out, 40, split << 26);
-    stage.encode(&mut out[64..64 + DRAW_BYTES]);
+    let header = header(JobType::Vertex, index, 0);
+    line(
+        head,
+        [0, 0, header, next, invocation.word(), split << 26, 0, 0],
+    );
+    if let Some(draw) = draw.first_chunk_mut() {
+        stage.encode(draw);
+    }
 }
 
 /// Both stages of a draw. `next` stays zero, for the end of the chain.
@@ -180,13 +220,23 @@ pub struct Draw {
 }
 
 impl Draw {
-    fn primitive(&self, out: &mut [u8], extra: u32) {
-        word(out, 0, self.primitive | DEPTH_CULL | TILER_SPLIT | extra);
-        word(out, 4, self.index_bias as u32);
-        word(out, 12, self.count - 1);
-        double(out, 16, self.indices);
-        double(out, 24, self.size);
-        double(out, 32, self.tiler);
+    /// The front of a job with primitives.
+    fn head(&self, out: &mut [[u8; 64]; 2], header: u64, extra: u32) {
+        let flags = self.primitive | DEPTH_CULL | TILER_SPLIT | extra;
+        line(
+            &mut out[0],
+            [
+                0,
+                0,
+                header,
+                0,
+                self.invocation.word(),
+                join(flags, self.index_bias as u32),
+                join(0, self.count - 1),
+                self.indices,
+            ],
+        );
+        line(&mut out[1], [self.size, self.tiler, 0, 0, 0, 0, 0, 0]);
     }
 
     /// A vertex job for all vertices, then the tiler job. `gpu` is where the
@@ -196,25 +246,24 @@ impl Draw {
         let Some((first, second)) = out.split_first_chunk_mut::<VERTEX_JOB_BYTES>() else {
             return;
         };
-        vertex_job(first, vertex, self.invocation, self.vertices, &self.vertex);
-        double(first, NEXT, gpu + VERTEX_JOB_BYTES as u64);
-        second.fill(0);
-        header(second, JobType::Tiler, tiler, (before << 16) | vertex);
-        word(second, 32, self.invocation.0[0]);
-        word(second, 36, self.invocation.0[1]);
-        self.primitive(&mut second[40..80], 0);
-        self.fragment.encode(&mut second[128..128 + DRAW_BYTES]);
+        let next = gpu + VERTEX_JOB_BYTES as u64;
+        let (count, stage) = (self.vertices, &self.vertex);
+        vertex_job(first, vertex, next, self.invocation, count, stage);
+        let header = header(JobType::Tiler, tiler, (before << 16) | vertex);
+        if let [head, draw] = second.as_chunks_mut::<64>().0.as_chunks_mut::<2>().0 {
+            self.head(head, header, 0);
+            self.fragment.encode(draw);
+        }
     }
 
     /// One job that computes the varyings of visible vertices only.
     pub fn indexed(&self, out: &mut [u8; INDEXED_JOB_BYTES], chain: &mut Chain) {
-        out.fill(0);
         let [index, before] = chain.single();
-        header(out, JobType::IndexedVertex, index, before);
-        word(out, 32, self.invocation.0[0]);
-        word(out, 36, self.invocation.0[1]);
-        self.primitive(&mut out[40..80], SECONDARY_SHADER);
-        self.fragment.encode(&mut out[128..128 + DRAW_BYTES]);
-        self.vertex.encode(&mut out[256..256 + DRAW_BYTES]);
+        let header = header(JobType::IndexedVertex, index, before);
+        if let [head, fragment, vertex] = out.as_chunks_mut::<64>().0.as_chunks_mut::<2>().0 {
+            self.head(head, header, SECONDARY_SHADER);
+            self.fragment.encode(fragment);
+            self.vertex.encode(vertex);
+        }
     }
 }

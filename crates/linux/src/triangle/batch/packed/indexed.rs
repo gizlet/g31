@@ -122,7 +122,8 @@ impl IndexedMesh {
 /// One draw in application order. The indexed path accepts no hidden
 /// attributes, mutable user pointers or per-draw shader side effects.
 pub enum ListDraw<'a> {
-    Arrays(TriangleArrays<'a>),
+    /// Rare, and larger than the others.
+    Arrays(Box<TriangleArrays<'a>>),
     Indexed {
         mesh: &'a IndexedMesh,
         program: &'a Program,
@@ -130,12 +131,18 @@ pub enum ListDraw<'a> {
         state: DrawState<'a>,
     },
     GeneralMesh {
-        mesh: &'a Arc<GeneralMesh>,
+        mesh: &'a GeneralMesh,
         program: &'a Program,
         uniforms: &'a [f32],
         texture: Option<&'a crate::SampledImage>,
         state: DrawState<'a>,
     },
+}
+
+impl<'a> ListDraw<'a> {
+    pub fn arrays(draw: TriangleArrays<'a>) -> Self {
+        Self::Arrays(Box::new(draw))
+    }
 }
 
 #[derive(Clone, Copy)]

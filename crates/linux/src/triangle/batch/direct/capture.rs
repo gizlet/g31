@@ -216,7 +216,7 @@ impl Device {
                 let invocation = Invocation::new(layout.vertices as u32, layout.instances as u32);
                 let mut job = [0u8; VERTEX_JOB_BYTES];
                 let count = layout.vertices as u32;
-                draw::vertex_job(&mut job, i as u32 + 1, invocation, count, &vertex);
+                draw::vertex_job(&mut job, i as u32 + 1, 0, invocation, count, &vertex);
                 let (at, address) = to.place(&job, 64);
                 match link.replace(at) {
                     Some(before) => to.link(before + draw::NEXT, address),

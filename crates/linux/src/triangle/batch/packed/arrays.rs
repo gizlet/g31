@@ -124,7 +124,7 @@ impl<'a> Group<'_, 'a> {
             _ => None,
         }
     }
-    pub(super) fn general_mesh(self) -> Option<&'a std::sync::Arc<GeneralMesh>> {
+    pub(super) fn general_mesh(self) -> Option<&'a GeneralMesh> {
         match self {
             Self::GeneralMesh(d) => Some(d.mesh),
             _ => None,
@@ -321,7 +321,7 @@ impl<'a> Group<'_, 'a> {
 /// A fully checked, immutable pass. No ioctl has been issued yet.
 pub struct PreparedLists<'a> {
     pub(super) draws: Vec<RasterDraw<'a>>,
-    pub(super) lists: Lists,
+    pub(super) lists: Lists<'a>,
     pub(super) size: [u32; 2],
     pub(super) stride: u32,
     pub(super) depth: bool,
@@ -329,7 +329,7 @@ pub struct PreparedLists<'a> {
 
 impl<'a> PreparedLists<'a> {
     #[cfg(test)]
-    pub(in crate::triangle::batch) fn into_parts(self) -> (Vec<RasterDraw<'a>>, Lists) {
+    pub(in crate::triangle::batch) fn into_parts(self) -> (Vec<RasterDraw<'a>>, Lists<'a>) {
         (self.draws, self.lists)
     }
 

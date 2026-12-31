@@ -61,7 +61,7 @@ pub(super) fn cover<'a>(
 ) -> ListDraw<'a> {
     const POINTS: [[[f32; 2]; 3]; 1] = [[[-1., -1.], [3., -1.], [-1., 3.]]];
     const COORDINATES: [[[f32; 2]; 3]; 1] = [[[0., 0.], [2., 0.], [0., 2.]]];
-    ListDraw::Arrays(TriangleArrays {
+    ListDraw::arrays(TriangleArrays {
         program,
         uniforms,
         texture: view,

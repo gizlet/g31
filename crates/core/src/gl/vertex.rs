@@ -1501,7 +1501,11 @@ pub(super) fn try_promote_fullscreen_clear(c: &mut Binding, colors: &super::fram
         let keeps = |area: f32| first.raster.keeps_ndc_tri(area);
         let covered = if prog.direct_clip_xy() {
             if let Some(gm) = &first.general_mesh {
-                let mesh_ptr = Arc::as_ptr(&gm.mesh);
+                // The CPU does not know the vertices of a part.
+                let indexed::Mesh::Shared(mesh) = &gm.mesh else {
+                    return;
+                };
+                let mesh_ptr = Arc::as_ptr(mesh);
                 if let Some(hit) = c.inputs.fullscreen_grid_cache.iter().find(|e| {
                     e.mesh.as_ptr() == mesh_ptr
                         && e.slot == 0
@@ -1518,7 +1522,7 @@ pub(super) fn try_promote_fullscreen_clear(c: &mut Binding, colors: &super::fram
                         c.inputs.fullscreen_grid_cache.remove(0);
                     }
                     c.inputs.fullscreen_grid_cache.push(FullscreenGridEntry {
-                        mesh: Arc::downgrade(&gm.mesh),
+                        mesh: Arc::downgrade(mesh),
                         slot: 0,
                         keeps_ccw,
                         keeps_cw,

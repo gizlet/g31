@@ -121,8 +121,11 @@ impl Device {
     ) -> (u64, u64) {
         let mut total = 0u64;
         let mut longest = 0u64;
+        let mut last: Option<(&Program, u64)> = None;
         for (p, count, scissor) in draws {
-            let n = fragment_cost(p) as u64;
+            // Most draws have the program of the one before.
+            let known = last.filter(|(old, _)| std::ptr::eq(*old, p));
+            let (_, n) = *last.insert(known.unwrap_or_else(|| (p, fragment_cost(p) as u64)));
             longest = longest.max(n);
             let tiles = scissor_tiles(size, flip_y, scissor);
             let layers = count.min(MESH_LAYERS) as u64;

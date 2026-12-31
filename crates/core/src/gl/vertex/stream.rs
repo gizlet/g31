@@ -706,7 +706,7 @@ impl Layout {
                 state: state.into(),
             }));
         }
-        Ok(Some(g31_linux::ListDraw::Arrays(
+        Ok(Some(g31_linux::ListDraw::arrays(
             g31_linux::TriangleArrays {
                 program,
                 uniforms,
@@ -791,7 +791,7 @@ impl Layout {
                 draw.uv = Some(&geometry.uv);
                 draw.per_instance = geometry.points.len();
             }
-            draws.push(g31_linux::ListDraw::Arrays(draw));
+            draws.push(g31_linux::ListDraw::arrays(draw));
         }
         if let Some(depth_view) = preload.depth_only {
             let depth_scissor = if preload.depth_full {
@@ -819,7 +819,7 @@ impl Layout {
                     ..state
                 };
                 let draw = cover(program, &[], Some(depth_view), state);
-                draws.push(g31_linux::ListDraw::Arrays(draw));
+                draws.push(g31_linux::ListDraw::arrays(draw));
             }
         }
         let mut clears = clear_ops.iter().peekable();
@@ -827,7 +827,7 @@ impl Layout {
             while let Some(c) = clears.next_if(|c| c.index == idx) {
                 let program = g31_linux::clear_quad_program().map_err(|_| INVALID_OPERATION)?;
                 let draw = cover(program, &c.rgba, None, c.state);
-                draws.push(g31_linux::ListDraw::Arrays(draw));
+                draws.push(g31_linux::ListDraw::arrays(draw));
             }
             let Some(packet) = packets.get(idx) else {
                 break;
