@@ -102,12 +102,27 @@ up to three draws and Vulkan passes of up to two take a shorter path. What the
 encoder does not take, such as a D16 attachment, goes the older ways that the
 other sections describe.
 
-Three things keep the work for each draw small. A draw that differs from the
-one before only in vertices, uniforms and textures
-[takes everything else over](../crates/core/src/gl/objects/repeat.rs). Other
-draws [share their state](../crates/core/src/gl/vertex/recent.rs) with an
-earlier draw of the pass. The encoder then knows from the address alone that a
-state is there already.
+A handheld draws hundreds of small meshes in a frame, and what the driver does
+for each of them adds up. Most of the time is not the number of instructions but
+memory that is not in the cache. So the less a draw reads and writes, the
+better:
+
+- A draw that differs from the one before only in vertices, uniforms and textures
+  [takes everything else over](../crates/core/src/gl/objects/repeat.rs). It also
+  knows the textures of a few draws before, since programs go back and forth
+  between them. Other draws
+  [share their state](../crates/core/src/gl/vertex/recent.rs) with an earlier
+  draw of the pass. Later steps then know from the address alone that they have
+  seen a state, a program or an image.
+- What only few draws do, such as a logic operation or a sample query, is
+  [noted for the whole pass](../crates/core/src/gl/vertex/facts.rs) when they are
+  recorded. The steps that care about it do not go through all draws to find
+  none.
+- Draws that read parts of the same buffers share one table of inputs, see
+  [below](#vertices-that-change-with-every-draw).
+- The [jobs](../crates/bifrost/src/draw.rs) go line by line straight into memory
+  that the CPU does not cache. Nothing builds them somewhere else first, and no
+  byte is written twice.
 
 Most of the time that a vertex takes goes into the memory for its outputs. So
 they are [as small](../crates/compiler/src/glsl/graphics/emit/general/varyings.rs)
@@ -176,10 +191,14 @@ of `glcheck` look for that.
 
 Programs that draw many images, such as those with raylib, fill their buffers
 once and then draw one part after the other, each with another texture. The
-[mesh of the last part](../crates/core/src/gl/vertex/vao/direct.rs) knows where
-the GPU finds the buffers. As long as nobody writes to them or changes the
-array object, the next one only counts how many vertices it starts further on.
-The checks `part-*` of `glcheck` look for that.
+[last mesh](../crates/core/src/gl/vertex/vao/direct.rs) of the array object knows
+where the GPU finds the buffers. As long as nobody writes to them or changes the
+array object, the next draw is a part of it. It only says how many vertices
+further on it starts, what they are a list of, and where its indices are. The
+[encoder](../crates/linux/src/triangle/batch/direct/vertices.rs) makes one table
+of inputs for all parts of a mesh, and the hardware adds the number of the first
+vertex of each draw. The checks `part-*` of `glcheck` look for that. Some of them
+mix all shapes, textures and changes of the buffers at random.
 
 In OpenGL ES 3.1 an attribute can name a
 [binding](../crates/core/src/gl/vertex/vao/bindings.rs), which has the buffer,
