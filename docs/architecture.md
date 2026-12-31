@@ -2010,6 +2010,17 @@ decode and evaluate emitted clauses independently on the host. Neither the
 host model nor a successful llvmpipe run qualifies the GPU. Real tile data,
 rounding and coverage need device checks.
 
+## Clear colors
+
+A clear color keeps the 32 bits of each channel until the format of the target
+is known. [`Color::of`](../crates/bifrost/src/frame.rs) then chooses the nearest
+color that the target can hold, because the framebuffer descriptor takes the
+bits of the tile and nothing converts them: an sRGB target needs encoded bytes,
+RGB565 and RGB10_A2 their own numbers of bits, and half floats have no limits.
+Clears between the draws of a pass are draws and get the same numbers as the
+constants of their shader. The checks `clearcolor-*` of `glcheck` and
+`exactclear-*` of `vkcheck` compare every way to clear with the exact color.
+
 ## Advanced ES blending
 
 The ES 3.2 diagnostic path implements the eleven separable and four HSL
