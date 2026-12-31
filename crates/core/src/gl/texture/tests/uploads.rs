@@ -492,6 +492,33 @@ fn updates_of_another_type_are_refused() {
 }
 
 #[test]
+fn unknown_texels_are_told_from_those_that_do_not_fit() {
+    let _ctx = Session::open();
+    const BGR: u32 = 0x80e0;
+    const U16: u32 = 0x1403;
+    for (format, ty, error) in [
+        (0x1234, U8, INVALID_ENUM),
+        (RGBA, 0x1234, INVALID_ENUM),
+        (BGR, U8, INVALID_ENUM),
+        (0x8d99, U8, INVALID_OPERATION),
+        (RG, U8, INVALID_OPERATION),
+        (RGBA, U16, INVALID_OPERATION),
+        (DEPTH_COMPONENT, U8, INVALID_OPERATION),
+    ] {
+        bind(TARGET, named_texture());
+        // SAFETY: no unpack buffer. A null pointer asks for texels of any value.
+        unsafe { image(TARGET, 0, RGBA8 as i32, 4, 4, 0, format, ty, null()) };
+        assert_eq!(gl_error(), error, "{format:#x}, {ty:#x}");
+        upload(0, 4, 4, RGBA8, &[7; 64]);
+        let data = [0x5au8; 4 * 4 * 8];
+        // SAFETY: 4x4 texels of at most eight bytes, no unpack buffer.
+        unsafe { sub(TARGET, 0, 0, 0, 4, 4, format, ty, data.as_ptr().cast()) };
+        assert_eq!(gl_error(), error, "{format:#x}, {ty:#x}");
+        assert_eq!(host_texels(&host_level(0)), [7; 64]);
+    }
+}
+
+#[test]
 fn floats_become_half_and_packed_floats() {
     let _ctx = Session::open();
     pixel_store(0x0cf5, 1);

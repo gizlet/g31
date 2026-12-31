@@ -2250,7 +2250,11 @@ extern "C" fn renderbuffer_ms(target: u32, requested: i32, format: u32, w: i32, 
         return;
     }
     current(|c| {
-        let format = texture::kept_as(c.client, format);
+        // Blue comes first only for the texels that a program gives.
+        let format = match texture::kept_as(c.client, format) {
+            kept if kept != format => RGBA8,
+            _ => format,
+        };
         if target != RBO
             || !(is_color_renderbuffer(format)
                 || matches!(format, D24S8 | DEPTH24 | DEPTH16 | STENCIL8))
@@ -2368,6 +2372,9 @@ extern "C" fn attach_buffer(target: u32, attachment: u32, kind: u32, id: u32) {
 }
 extern "C" fn attach_texture(target: u32, attachment: u32, kind: u32, id: u32, level: i32) {
     attach_image(target, attachment, id, |tex| {
+        if !texture::is_flat_image(kind) {
+            return Err(INVALID_ENUM);
+        }
         if kind == texture::MULTISAMPLED {
             let Multisampled(image) = texture::multisampled(&tex, level)?;
             return Ok(Attachment::Buffer(image));
@@ -2481,6 +2488,9 @@ unsafe fn invalidate_inner(
                     DEPTH_STENCIL => {
                         discard_depth = true;
                         discard_stencil = true;
+                    }
+                    _ if (COLOR7 + 1..=COLOR0 + 31).contains(&att) => {
+                        return Err(INVALID_OPERATION);
                     }
                     _ => return Err(INVALID_ENUM),
                 }

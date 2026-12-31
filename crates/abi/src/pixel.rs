@@ -79,6 +79,8 @@ fn color_channels(format: u32, es: bool) -> Result<&'static [usize]> {
         0x1904 if !es => Ok(&[1]),
         0x1905 if !es => Ok(&[2]),
         0x1901..=0x1903 | 0x1907 | 0x8227 | 0x8228 | 0x84f9 | 0x8d94 | 0x8d98 | 0x8d99 => Err(OP),
+        // Alpha and luminance, which only textures can have.
+        0x1906 | 0x1909 | 0x190a if es => Err(OP),
         _ => Err(ENUM),
     }
 }

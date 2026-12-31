@@ -866,11 +866,11 @@ unsafe extern "C" fn active<const UNIFORM: bool>(
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
+        let table = lock(&c.objects);
+        let link = table.program(p)?;
         if capacity < 0 || size.is_null() || ty.is_null() {
             return Err(INVALID_VALUE);
         }
-        let table = lock(&c.objects);
-        let link = table.program(p)?;
         let var = if UNIFORM {
             Some(interface::uniform_at(link, index)?)
         } else {
@@ -991,6 +991,7 @@ extern "C" fn uniform1i(location: i32, unit: i32) {
 }
 unsafe extern "C" fn matrix4(location: i32, count: i32, transpose: u8, data: *const f32) {
     within(|ctx| {
+        ctx.takes_uniforms()?;
         if count < 0 {
             return Err(INVALID_VALUE);
         }

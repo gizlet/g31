@@ -1198,6 +1198,40 @@ pub(super) struct Texture {
     waited: Option<std::time::Instant>,
     cached_sample: Option<(sampler::Sampling, [u8; 4], usize, usize, bool, Sample)>,
 }
+/// Whether an attachment call can name an image with this target.
+pub(super) fn is_flat_image(target: u32) -> bool {
+    matches!(target, TARGET | samples::TARGET) || is_face(target)
+}
+/// Whether the layout and the type of texels are some that a program can give. This says
+/// nothing about whether they go together.
+fn known_texels(client: Client, format: u32, ty: u32) -> bool {
+    const BGR: u32 = 0x80e0;
+    let layout = matches!(
+        format,
+        RED | RG
+            | RGB
+            | RGBA
+            | BGRA
+            | ALPHA
+            | LUMINANCE
+            | LUMINANCE_ALPHA
+            | DEPTH_COMPONENT
+            | DEPTH_STENCIL
+            | 0x8d94
+            | 0x8228
+            | 0x8d98
+            | 0x8d99 // integers
+    ) || client == Client::Desktop && matches!(format, BGR | 0x1904 | 0x1905);
+    layout
+        && matches!(
+            ty,
+            0x1400..=0x1406 // bytes to floats
+                | HALF_FLOAT | 0x8d61
+                | 0x8032..=0x8036 | 0x8362..=0x8368 // words with several channels
+                | 0x8c3b | 0x8c3e
+                | UNSIGNED_INT_24_8 | FLOAT_32_UNSIGNED_INT_24_8_REV
+        )
+}
 fn is_face(target: u32) -> bool {
     (TEXTURE_CUBE_MAP_POSITIVE_X..=TEXTURE_CUBE_MAP_NEGATIVE_Z).contains(&target)
 }
@@ -2132,7 +2166,7 @@ impl Unpack {
     /// Rows of a depth/depth-stencil client image with the full unpack
     /// state (alignment, row length, skips). Texels are not converted.
     fn depth_rows(self, size: [u32; 2], format: u32, ty: u32) -> Result<Rows> {
-        let bpp = depth_src_bpp(ty).ok_or(INVALID_ENUM)?;
+        let bpp = depth_src_bpp(ty).ok_or(INVALID_OPERATION)?;
         let (span, start, pitch, row_bytes) = self.layout(size, bpp)?;
         Ok(Rows {
             span,
@@ -2199,6 +2233,7 @@ impl Unpack {
         })
     }
 
+    /// Fails if no color has such texels, both of which are `known_texels`.
     fn rows(self, size: [u32; 2], format: u32, ty: u32) -> Result<Rows> {
         let half_float = matches!(ty, HALF_FLOAT | FLOAT);
         let packed = match (format, ty) {
@@ -2208,7 +2243,7 @@ impl Unpack {
             _ => None,
         };
         if ty != U8 && !half_float && packed.is_none() {
-            return Err(INVALID_ENUM);
+            return Err(INVALID_OPERATION);
         }
         let bpp = if let Some(bytes) = packed {
             bytes
@@ -2218,7 +2253,7 @@ impl Unpack {
                 RG => 2,
                 RGB => 3,
                 RGBA => 4,
-                _ => return Err(INVALID_ENUM),
+                _ => return Err(INVALID_OPERATION),
             };
             if ty == FLOAT { 4 * floats } else { 2 * floats }
         } else {
@@ -2227,7 +2262,7 @@ impl Unpack {
                 RGB => 3,
                 ALPHA | LUMINANCE | RED => 1,
                 LUMINANCE_ALPHA | RG => 2,
-                _ => return Err(INVALID_ENUM),
+                _ => return Err(INVALID_OPERATION),
             }
         };
         let (span, start, pitch, row_bytes) = self.layout(size, bpp)?;
@@ -4466,7 +4501,7 @@ mod tests {
                 one.as_ptr().cast(),
             )
         };
-        assert_eq!(gl_error(), INVALID_ENUM);
+        assert_eq!(gl_error(), INVALID_OPERATION);
         unsafe {
             sub(
                 TARGET,
@@ -4768,9 +4803,9 @@ mod tests {
                 0,
                 1,
                 1,
-                BGRA,
+                RGB,
                 U8,
-                [33u8, 22, 11, 255].as_ptr().cast(),
+                [11u8, 22, 33].as_ptr().cast(),
             )
         }
         let next = checked_capture();
