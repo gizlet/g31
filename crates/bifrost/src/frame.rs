@@ -198,6 +198,8 @@ pub enum Color {
     Rg8([u8; 2]),
     /// Packed 16-bit RGB565 writeback (v7 `Internal::R5G6B5A0`=5, `Color::R5G6B5`=21).
     Rgb565([u8; 4]),
+    /// Red in the lowest ten bits, alpha in the two highest.
+    Rgb10A2(u32),
     /// Four-channel IEEE-754 binary16 writeback (v7 `RAW64` = 35/5).
     Rgba16Float([u16; 4]),
     Raw32(u32),
@@ -265,6 +267,7 @@ impl Color {
                 let w = (r5 << 5) | (g6 << 14) | (b5 << 25);
                 (5, 21, BGRA, [w; 4])
             }
+            Self::Rgb10A2(x) => (2, 24, RGBA, [x; 4]),
             Self::Rgba16Float([r, g, b, a]) => {
                 let lo = u32::from(r) | (u32::from(g) << 16);
                 let hi = u32::from(b) | (u32::from(a) << 16);

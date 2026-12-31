@@ -1,4 +1,4 @@
-//! V7 blend shader ABI for normalized RGBA8 tilebuffer storage.
+//! V7 blend shader ABI. The tile holds normalized colors.
 //! r0..3 = source, r4..7 = secondary source, r8..11 = previous color.
 //! r12..15 are scratch. The outer fragment owns r48 (link), r60 (coverage)
 //! and r61 (sample ID). Never write these or consume fragment uniforms.
@@ -8,10 +8,9 @@ use super::{ADD_NOP, FMA_NOP, PREFETCH_PADDING, clause, extended, ports};
 use crate::{
     Error, MAX_COLORS,
     blend::{Arithmetic, Channel, Equation, Factor, LogicOp},
-    raster::{BlendMode, ColorState},
+    raster::{BlendMode, ColorState, TargetFormat},
 };
 
-const RGBA8_F32: u32 = 0x010e_d000;
 const NEXT: u128 = (3 << 11) | (1 << 16);
 const TILE: u128 = 10;
 const BLEND: u128 = 9;
@@ -29,7 +28,7 @@ const XOR: u32 = 0x325000;
 /// multiple returned programs directly at 16-byte aligned addresses.
 pub const MAX_BYTES: usize = 2048;
 
-/// A single v7 tile message with four f32 lanes and RGBA8_TB conversion.
+/// A single v7 tile message with four f32 lanes.
 /// r12/r13 carry the packed pixel and coverage inputs. The surrounding
 /// program must have waited for color access and follow with a non-message
 /// clause. A regular FS BLEND has already done the color wait on entry.
@@ -42,7 +41,7 @@ pub enum TileOp {
 }
 
 impl TileOp {
-    pub fn encode(self) -> [u8; 32] {
+    pub fn encode(self, format: TargetFormat) -> [u8; 32] {
         let (op, staging) = match self {
             Self::Load => (0xcb000, 8 << 18),
             Self::Store => (0xcb800, 1 << 17), // r0 and a staging barrier
@@ -52,13 +51,14 @@ impl TileOp {
             FMA_NOP,
             op | (3 << 9) | (1 << 3) | (4 << 6),
             NEXT | WAIT | staging | (TILE << 35),
-            u64::from(RGBA8_F32),
+            u64::from(format.tile_conversion()),
         )
     }
 }
 
 #[derive(Default)]
 struct Shader {
+    format: TargetFormat,
     bytes: Vec<u8>,
     previous: Option<usize>,
 }
@@ -140,14 +140,15 @@ impl Shader {
             self.literal(12, pixel)?;
         }
         self.field(13, 60, 0)?;
-        self.push(&TileOp::Load.encode())
+        self.push(&TileOp::Load.encode(self.format))
     }
 
     fn finish(mut self, rt: u8) -> Result<Vec<u8>, Error> {
         // V7 normalized tile stores use an immediate opaque BLEND.
         // Loading the outer FAU descriptor would call this shader again.
         // Its unused link goes to r15, leaving the caller's r48 intact.
-        let descriptor = (u64::from(RGBA8_F32) << 32) | (u64::from(rt) << 16) | 0x19;
+        let conversion = u64::from(self.format.tile_conversion());
+        let descriptor = conversion << 32 | u64::from(rt) << 16 | 0x19;
         self.emit(
             (15 << 8) | (15 << 14) | (28 << 20) | (53 << 25),
             FMA_NOP,
@@ -161,17 +162,23 @@ impl Shader {
         Ok(self.bytes)
     }
 
-    fn quantize(&mut self, dst: u8, src: u8) -> Result<(), Error> {
-        self.fma(dst, &[src], MUL | (4 << 3), Some(255.0_f32.to_bits()))?;
+    fn quantize(&mut self, dst: u8, src: u8, most: f32) -> Result<(), Error> {
+        self.fma(dst, &[src], MUL | (4 << 3), Some(most.to_bits()))?;
         self.add(dst, &[dst], 0x3c988) // F32_TO_U32, nearest even
     }
 
     fn logic(&mut self, lane: u8, op: LogicOp) -> Result<(), Error> {
         use LogicOp::*;
-        self.quantize(12, lane)?;
-        self.quantize(13, 8 + lane)?;
+        // The largest number that the channel can have in the tile.
+        let most: u16 = match self.format {
+            TargetFormat::Rgb10A2 if lane == 3 => 3,
+            TargetFormat::Rgb10A2 => 1023,
+            _ => 255,
+        };
+        self.quantize(12, lane, most.into())?;
+        self.quantize(13, 8 + lane, most.into())?;
         // Shift by zero. The hardware inversion flags have different
-        // polarities for AND, OR and XOR. U8_TO_F32 drops all high bits.
+        // polarities for AND, OR and XOR.
         let (a, b, operation) = match op {
             Clear => (12, 12, XOR),
             And => (12, 13, AND),
@@ -191,13 +198,16 @@ impl Shader {
             Set => (12, 12, XOR ^ (1 << 13)),
         };
         self.fma(12, &[a, b], operation | (3 << 6), None)?;
-        self.add(12, &[12], 0x3cb88)?;
-        self.fma(
-            lane,
-            &[12],
-            MUL | (4 << 3),
-            Some((1.0_f32 / 255.).to_bits()),
-        )
+        // Inversions leave ones above the bits of the channel.
+        if most == 255 {
+            self.add(12, &[12], 0x3cb88)?; // U8_TO_F32
+        } else {
+            let bits = Some(most.into());
+            self.fma(12, &[12], AND | (4 << 3) | (3 << 6), bits)?;
+            self.add(12, &[12], 0x3cbc8)?; // U32_TO_F32
+        }
+        let one = 1. / f32::from(most);
+        self.fma(lane, &[12], MUL | (4 << 3), Some(one.to_bits()))
     }
 
     fn term(
@@ -364,6 +374,7 @@ fn used_source_mask(state: ColorState) -> u8 {
 pub fn compile(
     target: u8,
     state: ColorState,
+    format: TargetFormat,
     alpha_to_one: bool,
     multisample: bool,
 ) -> Result<Vec<u8>, Error> {
@@ -380,7 +391,14 @@ pub fn compile(
     if matches!(state.blend, BlendMode::Advanced(_)) && target != 0 {
         return Err(Error::InvalidTarget);
     }
-    let mut shader = Shader::default();
+    let mut shader = Shader {
+        // Logic operations work with the bits in the tile.
+        format: match (state.blend, format) {
+            (BlendMode::Logic(_), TargetFormat::Srgb8Alpha8) => TargetFormat::Rgba8,
+            _ => format,
+        },
+        ..Shader::default()
+    };
     shader
         .bytes
         .try_reserve_exact(MAX_BYTES)

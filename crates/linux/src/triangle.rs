@@ -381,6 +381,7 @@ fn batch_graph(
             crate::TargetFormat::R8 => (1, 16, 0),
             crate::TargetFormat::Rg8 => (1, 17, 0),
             crate::TargetFormat::Rgb565 => (5, 21, 0),
+            crate::TargetFormat::Rgb10A2 => (2, 24, 0),
             crate::TargetFormat::Srgb8Alpha8 => (1, 19, 1 << 14),
             crate::TargetFormat::Rg16Float => (34, 3, 0),
             crate::TargetFormat::Rgba16Float => (35, 5, 0),

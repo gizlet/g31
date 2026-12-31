@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use g31_bifrost::{
     blend::Advanced,
     isa::{PREFETCH_PADDING, blend},
-    raster::{BlendMode, ColorState},
+    raster::{BlendMode, ColorState, TargetFormat},
 };
 use g31_execution::Buffers;
 use serde_json::{Value, json};
@@ -183,17 +183,19 @@ fn compile_case() -> Result<Value> {
 // allocation and the API shader front end are outside each timed sample.
 fn advanced_blends(iterations: usize) -> Result<Vec<Value>> {
     let mut cases = Vec::with_capacity(Advanced::ALL.len() * 2);
+    let format = TargetFormat::default();
     for equation in Advanced::ALL {
         let color = ColorState {
             blend: BlendMode::Advanced(equation),
             mask: 15,
         };
         for samples in [1, 4] {
-            let reference = blend::compile(0, color, false, samples == 4)?;
+            let reference = blend::compile(0, color, format, false, samples == 4)?;
             let mut times = Vec::with_capacity(iterations);
             for _ in 0..iterations {
                 let start = Instant::now();
-                let bytes = blend::compile(0, black_box(color), false, black_box(samples == 4))?;
+                let bytes =
+                    blend::compile(0, black_box(color), format, false, black_box(samples == 4))?;
                 times.push(start.elapsed().as_nanos() as f64);
                 ensure!(bytes == reference, "unstable {equation:?} blend program");
             }

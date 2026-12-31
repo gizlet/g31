@@ -7182,6 +7182,7 @@ mod tests {
                 TargetFormat::Rg16Float,
                 TargetFormat::Rgba16Float,
                 TargetFormat::Rgb565,
+                TargetFormat::Rgb10A2,
             ] {
                 let (clones, reused) = encode(program, &[replace, alpha], format);
                 assert_eq!(clones, 1, "{format:?}: the second draw reuses the first");

@@ -75,6 +75,7 @@ fn single_slot_links_real_logic_commands_and_checks_every_executable_byte() {
                 blend: state.blend,
                 mask: 10,
             },
+            crate::TargetFormat::Rgba8,
             multisample,
             multisample,
         )
@@ -255,6 +256,7 @@ fn each_advanced_equation_links_in_one_executable_bo_and_requires_its_qualifier(
                     blend: plan.states[i].blend,
                     mask: 15,
                 },
+                crate::TargetFormat::Rgba8,
                 false,
                 mode != SampleMode::Single,
             )
@@ -325,6 +327,7 @@ fn inactive_high_exports_do_not_require_a_second_advanced_target() {
             blend: BlendMode::Advanced(Advanced::Screen),
             mask: 7,
         },
+        crate::TargetFormat::Rgba8,
         false,
         true,
     )

@@ -6,10 +6,16 @@ use g31_bifrost::{
     Error,
     blend::{Arithmetic, Channel, Equation, Factor, LogicOp},
     isa::blend::{TileOp, compile},
-    raster::{BlendMode, ColorState},
+    raster::{BlendMode, ColorState, TargetFormat},
 };
 
+/// v7.xml has the numbers of the formats. Bits 12 to 19 of a conversion take
+/// one of them, bit 20 stands for sRGB, and 1 in bits 24 to 26 for f32.
+const RGBA8: u32 = 237 << 12 | 1 << 24;
+
 const DATA: Inputs = Inputs {
+    conversion: RGBA8,
+    ten: None,
     src: [0.125, 0.28125, 0.6875, 0.625],
     secondary: [0.25, 0.5625, 0.875, 0.375],
     dst: [216, 33, 153, 121],
@@ -30,7 +36,7 @@ fn reject_reserved_compare_in_an_advanced_blend_instruction() {
         blend: BlendMode::Advanced(Advanced::SoftLight),
         mask: 15,
     };
-    let mut code = compile(0, state, false, true).unwrap();
+    let mut code = compile(0, state, TargetFormat::Rgba8, false, true).unwrap();
     let mut start = 0;
     while start < code.len() - 112 {
         let tuple = quad(&code[start..]);
@@ -50,8 +56,8 @@ fn reject_reserved_compare_in_an_advanced_blend_instruction() {
 fn v7_tile_access_and_return_words() {
     // ISA.xml: LD_TILE.v4/ST_TILE.v4 read ports 0,1 and EC0.lo.
     // The second quad carries the v7 RGBA8_TB f32 conversion word.
-    let load = TileOp::Load.encode();
-    let store = TileOp::Store.encode();
+    let load = TileOp::Load.encode(TargetFormat::Rgba8);
+    let store = TileOp::Store.encode(TargetFormat::Rgba8);
     assert_eq!(quad(&load), 0x0280_0908_c002_dc23_80cb_1c1a_c000_400e);
     assert_eq!(quad(&store), 0x0280_0818_c002_fc23_80cb_1c1a_c000_400e);
     for bytes in [load, store] {
@@ -61,7 +67,7 @@ fn v7_tile_access_and_return_words() {
         blend: BlendMode::Logic(LogicOp::Xor),
         mask: 15,
     };
-    let shader = compile(7, state, false, true).unwrap();
+    let shader = compile(7, state, TargetFormat::Rgba8, false, true).unwrap();
     assert_eq!(shader[96..128], load);
     // Last three quads: OPAQUE BLEND with a scratch link destination,
     // EC0 = [RGBA8 f32 conversion : slot seven, four lanes, opaque],
@@ -87,7 +93,7 @@ fn all_logic_tables_preserve_masks_and_address_the_current_sample() {
                 };
                 let aa = rt % 2 == 1;
                 let alpha_one = mask % 3 == 0;
-                let bytes = compile(rt, state, alpha_one, aa).unwrap();
+                let bytes = compile(rt, state, TargetFormat::Rgba8, alpha_one, aa).unwrap();
                 let data = Inputs {
                     src: [-0.1, 1.5, 0.5, 0.375],
                     rt,
@@ -121,12 +127,74 @@ fn all_logic_tables_preserve_masks_and_address_the_current_sample() {
 }
 
 #[test]
+fn logic_operations_work_with_all_bits_of_a_tile_with_ten() {
+    let most = [1023u16, 1023, 1023, 3];
+    let old = [0x2a5u16, 0x133, 0, 2];
+    let src = [0x0f3u16, 1023, 0x15a, 1];
+    for op in LogicOp::ALL {
+        let state = ColorState {
+            blend: BlendMode::Logic(op),
+            mask: 15,
+        };
+        let data = Inputs {
+            src: std::array::from_fn(|i| f32::from(src[i]) / f32::from(most[i])),
+            sample: None,
+            conversion: 238 << 12 | 1 << 24,
+            ten: Some(old),
+            ..DATA
+        };
+        let got = data.run(&compile(0, state, TargetFormat::Rgb10A2, false, false).unwrap());
+        for i in 0..4 {
+            // The truth table from 11 in bit 0 to 00 in bit 3.
+            let bit = |at| 3 - 2 * ((src[i] >> at) & 1) - ((old[i] >> at) & 1);
+            let all = |sum: u16, at: u16| sum | ((op as u16 >> bit(at)) & 1) << at;
+            let expected = (0..10).fold(0, all) & most[i];
+            let got = (got[i] * f32::from(most[i])).round_ties_even() as u16;
+            assert_eq!(got, expected, "{op:?} lane {i}");
+        }
+    }
+}
+
+#[test]
+fn a_blend_shader_reads_and_writes_what_is_in_the_tile() {
+    let largest = Channel {
+        equation: Equation::Max,
+        ..Channel::default()
+    };
+    let arithmetic = BlendMode::Arithmetic(Arithmetic {
+        rgb: largest,
+        alpha: largest,
+        constant: [0; 4],
+    });
+    let logic = BlendMode::Logic(LogicOp::Xor);
+    use TargetFormat::*;
+    for (format, blend, conversion) in [
+        (Rgba8, arithmetic, RGBA8),
+        (R8, arithmetic, RGBA8),
+        (Rg8, arithmetic, RGBA8),
+        (Rgb565, arithmetic, 227 << 12 | 1 << 24),
+        (Rgb10A2, arithmetic, 238 << 12 | 1 << 24),
+        // Equations have linear colors, while logic operations have the bits.
+        (Srgb8Alpha8, arithmetic, RGBA8 | 1 << 20),
+        (Srgb8Alpha8, logic, RGBA8),
+    ] {
+        let state = ColorState { blend, mask: 15 };
+        let data = Inputs {
+            conversion,
+            sample: None,
+            ..DATA
+        };
+        data.run(&compile(0, state, format, false, false).unwrap());
+    }
+}
+
+#[test]
 fn quantization_round_trips_every_unorm_byte() {
     let state = ColorState {
         blend: BlendMode::Logic(LogicOp::Copy),
         mask: 15,
     };
-    let bytes = compile(0, state, false, false).unwrap();
+    let bytes = compile(0, state, TargetFormat::Rgba8, false, false).unwrap();
     for i in (0..=252).step_by(4) {
         let expected = [i, i + 1, i + 2, i + 3];
         let data = Inputs {
@@ -253,7 +321,8 @@ fn indexed_rgb_and_alpha_equations_with_secondary_sources_and_constants() {
                     },
                     ..DATA
                 };
-                let actual = data.run(&compile(data.rt, state, false, true).unwrap());
+                let actual =
+                    data.run(&compile(data.rt, state, TargetFormat::Rgba8, false, true).unwrap());
                 assert_eq!(actual, expected(a, data, false, 15), "{a:?}");
             }
         }
@@ -283,7 +352,7 @@ fn indexed_rgb_and_alpha_equations_with_secondary_sources_and_constants() {
                 mask,
             };
             assert_eq!(
-                data.run(&compile(0, state, alpha, true).unwrap()),
+                data.run(&compile(0, state, TargetFormat::Rgba8, alpha, true).unwrap()),
                 expected(a, data, alpha, mask)
             );
         }
@@ -321,6 +390,7 @@ fn immediate_blend_constants_preserve_f32_rounding_and_normalized_alpha() {
                     blend: BlendMode::Arithmetic(a),
                     mask: 15,
                 },
+                TargetFormat::Rgba8,
                 false,
                 false,
             )
@@ -346,7 +416,10 @@ fn invalid_shader_requests_fail_before_code_is_published() {
         (0, ColorState { mask: 0, ..state }),
         (0, ColorState { mask: 16, ..state }),
     ] {
-        assert_eq!(compile(target, c, false, false), Err(Error::InvalidTarget));
+        assert_eq!(
+            compile(target, c, TargetFormat::Rgba8, false, false),
+            Err(Error::InvalidTarget)
+        );
     }
     let mut a = Arithmetic::default();
     a.rgb.src = Factor::Src1Alpha;
@@ -355,13 +428,13 @@ fn invalid_shader_requests_fail_before_code_is_published() {
         mask: 15,
     };
     assert_eq!(
-        compile(1, indexed(a), false, false),
+        compile(1, indexed(a), TargetFormat::Rgba8, false, false),
         Err(Error::InvalidTarget)
     );
     for value in [f32::NAN, f32::NEG_INFINITY, -0.01, 1.01, f32::INFINITY] {
         a.constant[2] = value.to_bits();
         assert_eq!(
-            compile(0, indexed(a), false, true),
+            compile(0, indexed(a), TargetFormat::Rgba8, false, true),
             Err(Error::InvalidUniform)
         );
     }
