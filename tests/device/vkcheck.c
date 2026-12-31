@@ -2179,6 +2179,100 @@ static void thin_way(int arg) {
     }
 }
 
+// Many draws in one pass that differ only in the vertices they read, as games
+// draw their maps. Every cell of 8 by 8 pixels has a draw, after another one
+// with a wrong color.
+enum { E_LIST, E_STRIP, E_FAN, E_SHAPES };
+enum { E_BARE, E_INDEX16, E_INDEX32, E_KINDS };
+enum { E_SAME, E_INSTANCES, E_CLEARS, E_CHANGES, E_COUNTED, E_WAYS };
+static const char *const repeat_shapes[] = {"list", "strip", "fan"}, *const repeat_kinds[] = {"", "-index16", "-index32"};
+static const char *const repeat_ways[] = {"", "-instances", "-clears", "-changes", "-counted"};
+static void repeated(int arg) {
+    enum { SIDE = 8, N = SIDE * SIDE, SIZE = W / SIDE, QUADS = 2 * N + 1 };
+    int shape = arg % E_SHAPES, kind = arg / E_SHAPES % E_KINDS, way = arg / E_SHAPES / E_KINDS;
+    if (way == E_COUNTED && !has.occlusionQueryPrecise) skip("no exact counts");
+    struct image *t = target(&formats[RGBA8]);
+    struct pass pass = make_pass(t, 0, 0, 0);
+    struct pipe p = PIPE(RECT_VS, COLOR_FS), add = p;
+    vertex_input(&p), vertex_input(&add);
+    p.topology = add.topology = shape == E_LIST ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : shape == E_STRIP ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+    add.blend = (VkPipelineColorBlendAttachmentState){1, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, 15};
+    VkPipeline plain = build(&p, &pass), adding = build(&add, &pass);
+    // Four vertices for each quad, or six for lists without indices. The half
+    // of a quad lies far away from all others.
+    static const int around[3][6] = {{0, 1, 2, 2, 1, 5}, {0, 1, 2, 5}, {0, 1, 5, 2}};
+    int per = shape == E_LIST && !kind ? 6 : 4, count = shape == E_LIST ? 6 : 4;
+    enum { FAR_AWAY = 40000 };
+    struct buffer vb = buffer((FAR_AWAY + 6) * sizeof(struct vertex), VERTICES, 0), ib = buffer(QUADS * 6 * 4 + 64, INDICES, 0);
+    struct vertex *v = vb.map;
+    VkQueryPool q = way == E_COUNTED ? counters(4) : 0;
+    for (int round = 0; round < 3; round++) {
+        color want[2 * N];
+        for (int n = 0; n < 2 * N; n++) {
+            int at = n % N, x = at % SIDE * SIZE, y = at / SIDE * SIZE;
+            color c = {(at * 5 + round) % 32 / 31.f, (at * 11 + 7) % 32 / 31.f, n < N ? 0.f : (at * 3 + round * 4) % 32 / 31.f, 1};
+            memcpy(want[n], c, sizeof c);
+            struct vertex all[6];
+            quad_at(all, x, y, x + SIZE, y + SIZE, 0.5f, c);
+            for (int k = 0; k < per; k++) v[n * per + k] = all[kind ? around[E_STRIP][k] : around[shape][k]];
+            if (n == 2 * N - 1) // its second half has vertices of its own
+                for (int k = 0; k < 6; k++) v[FAR_AWAY + k] = all[k];
+        }
+        // The indices of a quad start at another number each time.
+        int shift[2 * N], start[2 * N];
+        for (int n = 0; n < 2 * N; n++) {
+            shift[n] = (n * 7 + round) % 5 * 3, start[n] = (2 * N - 1 - n) * 6;
+            for (int k = 0; k < count; k++) {
+                int corner = around[shape][k], index = shift[n] + (corner == 5 ? 3 : corner);
+                if (n == 2 * N - 1 && shape == E_LIST && k > 2) index = FAR_AWAY - n * 4 + shift[n] + corner;
+                if (kind == E_INDEX16) ((uint16_t *)ib.map)[start[n] + k] = index;
+                else ((uint32_t *)ib.map)[start[n] + k] = index;
+            }
+        }
+        begin();
+        if (q) vkCmdResetQueryPool(cmd, q, 0, 4);
+        enter(&pass);
+        use(plain);
+        bind(0, &vb, 0);
+        if (kind) vkCmdBindIndexBuffer(cmd, ib.b, 0, kind == E_INDEX16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+        for (int k = 0; k < 2 * N; k++) {
+            int n = k < N ? k : N + (k - N) * 27 % N; // the second half in another order
+            int instances = way == E_INSTANCES && k % 5 == 3 ? 3 : 1, first = way == E_INSTANCES ? k % 7 : 0;
+            if (way == E_COUNTED && k % 32 == 0) count_from(q, k / 32);
+            if (way == E_CLEARS && k % 16 == 9) { // of the cells before and behind this one
+                VkClearAttachment c = {VK_IMAGE_ASPECT_COLOR_BIT, 0, {{{1, 1, 0, 1}}}};
+                int row = k % N / SIDE * SIZE;
+                VkClearRect r = {{{0, row}, {W, SIZE}}, 0, 1};
+                vkCmdClearAttachments(cmd, 1, &c, 1, &r);
+                fill(t, 0, row, W, row + SIZE, (color){1, 1, 0, 1});
+            }
+            int adds = way == E_CHANGES && k >= N && k / 4 % 3 == 1;
+            if (way == E_CHANGES && k % 4 == 0) {
+                use(adds ? adding : plain);
+                if (k / 4 % 2) bind(0, &vb, 0); // the same again
+            }
+            if (kind) vkCmdDrawIndexed(cmd, count, instances, start[n], n * 4 - shift[n], first);
+            else vkCmdDraw(cmd, count, instances, n * per, first);
+            if (k % 13 == 5) { // nothing
+                if (kind) vkCmdDrawIndexed(cmd, k % 3, 1, 0, 0, 0);
+                else vkCmdDraw(cmd, k % 3, 1, 0, 0);
+            }
+            int x = n % N % SIDE * SIZE, y = n % N / SIDE * SIZE;
+            color c;
+            for (int i = 0; i < 4; i++) c[i] = fminf(1, want[n][i] + (adds && i < 3 ? t->want[y][x][i] : 0));
+            fill(t, x, y, x + SIZE, y + SIZE, c);
+            if (way == E_COUNTED && k % 32 == 31) vkCmdEndQuery(cmd, q, k / 32);
+        }
+        leave();
+        run();
+        compare(t, "picture");
+        uint32_t got[4] = {0};
+        if (q) must(vkGetQueryPoolResults(dev, q, 0, 4, sizeof got, got, 4, 0), "vkGetQueryPoolResults");
+        for (int i = 0; i < 4 && q; i++)
+            if (got[i] != 32 * SIZE * SIZE) fail("round %d: %u samples in quarter %d", round, got[i], i);
+    }
+}
+
 // A texture written by a copy, then sampled.
 static void sampled(int arg) {
     const struct format *f = &formats[arg];
@@ -2765,6 +2859,8 @@ int main(int argc, char **argv) {
     add(thin, 1, "thin-lines");
     add(thin, 2, "thin-linestrip");
     for (int i = 0; i < 3 * THIN_WAYS; i++) add(thin_way, i, "thin-%s-%s", thin_kinds[i / THIN_WAYS], thin_ways[i % THIN_WAYS]);
+    for (int i = 0; i < E_SHAPES * E_KINDS * E_WAYS; i++)
+        add(repeated, i, "repeat-%s%s%s", repeat_shapes[i % E_SHAPES], repeat_kinds[i / E_SHAPES % E_KINDS], repeat_ways[i / E_SHAPES / E_KINDS]);
     for (int i = 0; i < FORMATS; i++) add(sampled, i, "sample-%s", formats[i].name);
     for (int i = 0; i < 6; i++) add(flat, i, "flat-%s%s", (const char *[]){"list", "strip", "fan"}[i % 3], i < 3 ? "" : "-indexed");
     add(odd_inputs, 0, "inputs-ints");
