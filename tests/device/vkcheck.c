@@ -2315,6 +2315,90 @@ static void sampled(int arg) {
     compare(t, "picture");
 }
 
+// What a shader can do besides a plain lookup, in a texture with seven levels.
+#define WAY(NAME) LOOKUP_##NAME##_FS, sizeof LOOKUP_##NAME##_FS
+enum { U_OFFSET, U_BIAS, U_LEVEL, U_STEPS, U_STEPS_OFFSET, U_DIVIDED, U_GATHER, U_GATHER_OFFSET, U_LEVELS, U_FITTING, U_WAYS };
+static const struct { const char *name; const uint32_t *fs; size_t size; int level, gathers, moved; } lookup_ways[] = {
+    {"offset", WAY(OFFSET), 0, 0, 1}, {"bias", WAY(BIAS), 2, 0, 0}, {"level-offset", WAY(LEVEL), 1, 0, 1},
+    {"steps", WAY(STEPS), 2, 0, 0}, {"steps-offset", WAY(STEPS_OFFSET), 2, 0, 1}, {"divided", WAY(DIVIDED), 0, 0, 0},
+    {"gather", WAY(GATHER), 0, 2, 0}, {"gather-offset", WAY(GATHER_OFFSET), 0, 3, 1}, {"levels", WAY(LEVELS), 0, 0, 0},
+    {"fitting", WAY(FITTING), 0, 0, 0},
+};
+static void level_texel(int level, int x, int y, uint8_t c[4]) {
+    int size = W >> level;
+    x = x < 0 ? 0 : x < size ? x : size - 1, y = y < 0 ? 0 : y < size ? y : size - 1;
+    uint32_t v = (level * 104729u + y * 1299709u + x * 15485863u + 12345u) * 2654435761u;
+    for (int i = 0; i < 4; i++) c[i] = v >> (8 * i);
+}
+static void looked_up(int way) {
+    enum { LEVELS = 7 };
+    const struct format *f = &formats[RGBA8];
+    struct image *t = target(f);
+    struct pass pass = make_pass(t, 0, 0, 0);
+    VkImageCreateInfo c = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f->f, .extent = {W, H, 1}, .mipLevels = LEVELS,
+        .arrayLayers = 1, .samples = 1, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+    VkImage i;
+    must(vkCreateImage(dev, &c, 0, &i), "vkCreateImage");
+    VkMemoryRequirements q;
+    vkGetImageMemoryRequirements(dev, i, &q);
+    VkDeviceSize at;
+    VkDeviceMemory m = back(&q, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &at);
+    must(vkBindImageMemory(dev, i, m, at), "vkBindImageMemory");
+    const VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, LEVELS, 0, 1};
+    VkImageViewCreateInfo v = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = i, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = f->f, .subresourceRange = all};
+    VkSamplerCreateInfo s = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = LEVELS};
+    VkDescriptorImageInfo ii = {.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    must(vkCreateImageView(dev, &v, 0, &ii.imageView), "vkCreateImageView");
+    must(vkCreateSampler(dev, &s, 0, &ii.sampler), "vkCreateSampler");
+    VkDescriptorType type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    VkDescriptorSetLayout l = set_layout(1, type, VK_SHADER_STAGE_FRAGMENT_BIT);
+    VkDescriptorSet set = descriptors(l, 1, type);
+    VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .descriptorCount = 1, .descriptorType = type, .pImageInfo = &ii};
+    vkUpdateDescriptorSets(dev, 1, &w, 0, 0);
+    struct pipe p = PIPE(PLACE_VS, TEXTURE_FS);
+    p.fs = lookup_ways[way].fs, p.fs_size = lookup_ways[way].size;
+    p.b[p.bindings++] = (VkVertexInputBindingDescription){0, 8, VK_VERTEX_INPUT_RATE_VERTEX};
+    p.a[p.attrs++] = (VkVertexInputAttributeDescription){0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
+    p.layout = layout(l);
+    VkPipeline pipeline = build(&p, &pass);
+    struct buffer from = buffer(2 * W * H * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0), vb = buffer(sizeof corners, VERTICES, corners);
+    VkBufferImageCopy copies[LEVELS];
+    uint8_t *to = from.map;
+    for (int k = 0; k < LEVELS; k++) {
+        int size = W >> k;
+        copies[k] = (VkBufferImageCopy){.bufferOffset = to - (uint8_t *)from.map, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, k, 0, 1}, .imageExtent = {size, size, 1}};
+        for (int n = 0; n < size * size; n++, to += 4) level_texel(k, n % size, n / size, to);
+    }
+    begin();
+    VkImageMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = i, .subresourceRange = all};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, 0, 0, 0, 1, &b);
+    vkCmdCopyBufferToImage(cmd, from.b, i, b.newLayout, LEVELS, copies);
+    b.oldLayout = b.newLayout, b.newLayout = ii.imageLayout, b.srcAccessMask = b.dstAccessMask, b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, 0, 0, 0, 1, &b);
+    enter(&pass);
+    use(pipeline);
+    bind(0, &vb, 0);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 0, 1, &set, 0, 0);
+    vkCmdDraw(cmd, 6, 1, 0, 0);
+    leave();
+    run();
+    int level = lookup_ways[way].level, component = lookup_ways[way].gathers - 1, dx = lookup_ways[way].moved * 3, dy = lookup_ways[way].moved * -2;
+    for (int n = 0; n < W * H; n++) {
+        static const int order[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
+        uint8_t got[4], one[4];
+        int x = (n % W >> level) + dx, y = (n / W >> level) + dy;
+        level_texel(level, x, y, got);
+        for (int k = 0; k < 4 && component >= 0; k++) level_texel(0, x + order[k][0], y + order[k][1], one), got[k] = one[component];
+        if (way == U_LEVELS) memcpy(got, (uint8_t[]){LEVELS, 0, 0, 255}, 4);
+        // Sixteenths: level 2 fits, and then level 9, of which there is none.
+        if (way == U_FITTING) memcpy(got, (uint8_t[]){32, 32, 96, 143}, 4);
+        decode(f, got, t->want[n / W][n % W]);
+    }
+    compare(t, "picture");
+}
+
 // A texture that only the vertex shader reads, or one for each stage.
 static void stage_textures(int count) {
     const struct format *f = &formats[RGBA8];
@@ -3117,6 +3201,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < E_SHAPES * E_KINDS * E_WAYS; i++)
         add(repeated, i, "repeat-%s%s%s", repeat_shapes[i % E_SHAPES], repeat_kinds[i / E_SHAPES % E_KINDS], repeat_ways[i / E_SHAPES / E_KINDS]);
     for (int i = 0; i < FORMATS; i++) add(sampled, i, "sample-%s", formats[i].name);
+    for (int i = 0; i < U_WAYS; i++) add(looked_up, i, "lookup-%s", lookup_ways[i].name);
     for (int i = 0; i < 6; i++) add(flat, i, "flat-%s%s", (const char *[]){"list", "strip", "fan"}[i % 3], i < 3 ? "" : "-indexed");
     add(odd_inputs, 0, "inputs-ints");
     add(odd_inputs, 1, "inputs-ints-mrt");

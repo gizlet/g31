@@ -146,6 +146,16 @@ class Shader:
                 self.defs += self.words(43, [t, self.memo[key], bits(value) if ty == "float" else value & 0xffffffff])
         return self.memo[key]
 
+    def constants(self, kind, *values):
+        """A constant vector."""
+        ty = (kind, len(values))
+        key = ("constants", ty, values)
+        if key not in self.memo:
+            t, parts = self.type(ty), [self.const(kind, v) for v in values]
+            self.memo[key] = self.new()
+            self.defs += self.words(44, [t, self.memo[key], *parts])
+        return E(self, self.memo[key], ty)
+
     def spec(self, ty, value, spec_id):
         """A specialization constant."""
         t, r = self.type(ty), self.new()
@@ -258,6 +268,20 @@ class Shader:
 
     def sample_level(self, var, uv, lod):
         return self.op(88, ("float", 4), var.load(), uv, 2, self.wrap(lod, "float"))
+
+    def lookup(self, code, var, uv, *operands):
+        """Any instruction that samples, with all of its operands."""
+        return self.op(code, ("float", 4), var.load(), uv, *operands)
+
+    def fitting(self, var, uv):
+        """The level that a lookup takes, and the one that would fit."""
+        self.capabilities.add(50)
+        return self.op(105, ("float", 2), var.load(), uv)
+
+    def levels(self, var):
+        """How many there are."""
+        self.capabilities.add(50)
+        return self.op(106, "int", self.op(100, "image2d", var.load()))
 
     def fetch(self, var, xy, lod=0):
         image = self.op(100, "image2d", var.load())

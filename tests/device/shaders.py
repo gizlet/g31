@@ -237,6 +237,35 @@ def SIDES_FS(s):
     s.output(("float", 4), 0).store(s.sample_level(s.texture(0, 0, "samplercube"), where, (row // 2 * 2).to("float")))
 
 
+def lookups():
+    """One shader for each way to look up, in a texture of 64 by 64 texels."""
+    BIAS, LOD, GRAD, OFFSET = 1, 2, 4, 8
+    moved = lambda s: s.constants("int", 3, -2)
+    number = lambda s, v: s.wrap(v, "float")
+    steps = lambda s: (s.constants("float", 4 / 64, 0.0), s.constants("float", 0.0, 1 / 64))
+    corner = lambda s, uv: uv + s.constants("float", 1 / 128, 1 / 128)
+    ways = {
+        "OFFSET": lambda s, t, uv: s.lookup(87, t, uv, OFFSET, moved(s)),
+        "BIAS": lambda s, t, uv: s.lookup(87, t, uv, BIAS, number(s, 2.0)),
+        "LEVEL": lambda s, t, uv: s.lookup(88, t, uv, LOD | OFFSET, number(s, 1.0), moved(s)),
+        "STEPS": lambda s, t, uv: s.lookup(88, t, uv, GRAD, *steps(s)),
+        "STEPS_OFFSET": lambda s, t, uv: s.lookup(88, t, uv, GRAD | OFFSET, *steps(s), moved(s)),
+        "DIVIDED": lambda s, t, uv: s.lookup(91, t, s.vec(uv * 2.0, 2.0)),
+        "GATHER": lambda s, t, uv: s.lookup(96, t, corner(s, uv), E(s, s.const("int", 1), "int")),
+        "GATHER_OFFSET": lambda s, t, uv: s.lookup(96, t, corner(s, uv), E(s, s.const("int", 2), "int"), OFFSET, moved(s)),
+        "LEVELS": lambda s, t, uv: s.vec(s.levels(t).to("float") / 255.0, 0.0, 0.0, 1.0),
+        "FITTING": lambda s, t, uv: s.vec(s.fitting(t, uv * 4.0) / 16.0, s.fitting(t, uv * 512.0) / 16.0),
+    }
+    for name, way in ways.items():
+        s = Shader("fragment")
+        t = s.texture(0, 0)
+        s.output(("float", 4), 0).store(way(s, t, s.input(("float", 2), 0)))
+        all_shaders[f"LOOKUP_{name}_FS"] = s
+
+
+lookups()
+
+
 def first_texel(s):
     return s.member(s.block("Row", ["int"], [0], PUSH), 0, "int").load()
 
