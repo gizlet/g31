@@ -352,6 +352,25 @@ fn color_readback_uses_only_the_selected_image_even_on_sparse_targets() {
 }
 
 #[test]
+fn programs_for_es_can_choose_names() {
+    for client in [ES, CORE] {
+        let gl = Gl::open(client, None);
+        let error = if client == ES { 0 } else { INVALID_OPERATION };
+        bind(FBO, 3);
+        assert_eq!((gl.error)(), error);
+        bind_renderbuffer(RBO, 2);
+        assert_eq!((gl.error)(), error);
+        // Those that the driver gives are others, and follow each other.
+        let frames = names::<true, 3>();
+        let buffers = names::<false, 3>();
+        let first = if client == ES { [4, 3] } else { [1, 1] };
+        for (list, first) in [frames, buffers].iter().zip(first) {
+            assert_eq!(*list, [first, first + 1, first + 2]);
+        }
+    }
+}
+
+#[test]
 fn errors_preserve_outputs_and_do_not_invent_default_surface_state() {
     let gl = Gl::open(ES, None);
     assert_eq!(gl.fb(FBO, 0x0405, OBJECT_TYPE), Err(INVALID_OPERATION));
