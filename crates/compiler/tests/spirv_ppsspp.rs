@@ -1338,18 +1338,22 @@ fn spirv_opswitch_multi_literal_fallthrough_and_phi() {
     s.op(56, &[]);
 
     let sp = link_spirv_general(&passthrough_vs(), "main", &s.finish(), "main").unwrap();
-    // Multi-literal group (-1, 1, 2) must be combined with ||.
-    assert_source!(
-        sp.fragment_glsl.contains("== (-1)) || (") && sp.fragment_glsl.contains("== 2)"),
-        "expected grouped multi-literal condition, got:\n{}",
-        sp.fragment_glsl
-    );
-    // Empty case 5 targeting merge must still have its own `else if (... == 5)` arm before `else`!
-    assert_source!(
-        sp.fragment_glsl.contains("== 5)"),
-        "expected case 5 arm before default, got:\n{}",
-        sp.fragment_glsl
-    );
+    // One section goes on with the next, so this is a `switch` in the text as
+    // well. The empty section must not become a part of the default one.
+    for label in [
+        "case (-1):",
+        "case 1:",
+        "case 2:",
+        "case 3:",
+        "case 4:",
+        "case 5:",
+    ] {
+        assert_source!(
+            sp.fragment_glsl.matches(label).count() == 1,
+            "expected one {label}, got:\n{}",
+            sp.fragment_glsl
+        );
+    }
 }
 
 // ============================================================================

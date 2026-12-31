@@ -9,6 +9,8 @@ use super::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+mod flow;
+mod live;
 mod variants;
 
 /// Location of the input that wants the number of the vertex, as a float. No
@@ -1196,6 +1198,8 @@ struct Emitter<'a> {
     next_call_id: u32,
     next_tmp: u32,
     next_id: u32,
+    /// How many blocks the text has.
+    blocks: usize,
     body: String,
     local_decls: String,
 }
@@ -1314,6 +1318,7 @@ impl<'a> Emitter<'a> {
             next_call_id: 0,
             next_tmp: 0,
             next_id: m.next_id,
+            blocks: 0,
             body: String::new(),
             local_decls: String::new(),
         })
@@ -1725,7 +1730,6 @@ impl<'a> Emitter<'a> {
         caller_env: &HashMap<u32, Val>,
         ret_slot: Option<String>,
         indent: &str,
-        in_loop: bool,
     ) -> Result<()> {
         let f = self
             .m
@@ -1746,12 +1750,7 @@ impl<'a> Emitter<'a> {
             let name = format!("_l{call_id}_{lid}");
             let decl = self.m.glsl_var_decl(pointee, &name, &mut self.structs)?;
             let is_arr = matches!(self.m.types.get(&pointee), Some(Ty::Array { .. }));
-            if in_loop {
-                let _ = writeln!(self.local_decls, "    {decl};");
-                if let Some(init_id) = init {
-                    self.emit_init_assign(&name, pointee, init_id, indent)?;
-                }
-            } else if is_arr {
+            if is_arr {
                 let _ = writeln!(self.body, "{indent}{decl};");
                 if let Some(init_id) = init {
                     self.emit_init_assign(&name, pointee, init_id, indent)?;
@@ -1765,17 +1764,18 @@ impl<'a> Emitter<'a> {
             env.insert(lid, Val::Addr(Addr::Expr(name, pointee)));
         }
         let mut phi_edges: PhiEdgeMap = HashMap::new();
+        let mut phis: HashMap<Option<u32>, Vec<String>> = HashMap::new();
+        let loops = f.loops();
         for b in &f.blocks {
+            // The innermost of the loops around it.
+            let around = loops.iter().filter(|l| l.inside.contains(&b.label));
+            let around = around.min_by_key(|l| l.inside.len()).map(|l| l.header);
             for ins in &b.insns {
                 if ins.op == 245 && ins.words.len() >= 4 && ins.words.len().is_multiple_of(2) {
                     let (ty_id, res_id) = (ins.words[0], ins.words[1]);
                     let name = format!("_phi{call_id}_{res_id}");
                     let decl = self.m.glsl_var_decl(ty_id, &name, &mut self.structs)?;
-                    if in_loop {
-                        let _ = writeln!(self.local_decls, "    {decl};");
-                    } else {
-                        let _ = writeln!(self.body, "{indent}{decl};");
-                    }
+                    phis.entry(around).or_default().push(decl);
                     env.insert(res_id, Val::Expr(name.clone(), ty_id));
                     for &[val_id, pred_lbl] in ins.words[2..].as_chunks::<2>().0 {
                         let list = phi_edges.entry((pred_lbl, b.label)).or_default();
@@ -1786,8 +1786,11 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
+        for decl in phis.remove(&None).into_iter().flatten() {
+            let _ = writeln!(self.body, "{indent}{decl};");
+        }
         let is_entry = func_id == self.m.entry_id;
-        let ret_flag = if !is_entry && f.ret_count > 1 {
+        let ret_flag = if !is_entry && f.ret_count > 0 && !f.returns_at_end() {
             let rf = format!("_rf{call_id}");
             let _ = writeln!(self.body, "{indent}bool {rf} = false;");
             Some(rf)
@@ -1801,13 +1804,15 @@ impl<'a> Emitter<'a> {
             phi_edges,
             ret_slot,
             ret_flag,
-            loop_stack: Vec::new(),
+            frames: Vec::new(),
+            live: (!loops.is_empty()).then(|| live::Live::new(self.m, f)),
+            loops,
+            phis,
             frag_coord_ids: HashSet::new(),
             frag_coord_z_ptrs: HashSet::new(),
             frag_coord_z_ids: HashSet::new(),
         };
-        self.emit_region(&mut ctx, f.entry_label, None, indent)?;
-        Ok(())
+        self.emit_region(&mut ctx, f.entry_label, None, true, indent)
     }
 
     fn emit_phi_edge(&mut self, ctx: &Ctx<'a>, pred: u32, succ: u32, indent: &str) -> Result<()> {
@@ -1857,769 +1862,7 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    fn emit_continue_block(
-        &mut self,
-        ctx: &mut Ctx<'a>,
-        l_cont: u32,
-        header_lbl: u32,
-        l_merge: u32,
-        is_tail: bool,
-        indent: &str,
-    ) -> Result<()> {
-        if l_cont == header_lbl {
-            if !is_tail {
-                let _ = writeln!(self.body, "{indent}continue;");
-            }
-            return Ok(());
-        }
-        if let Some(&cidx) = ctx.f.block_idx.get(&l_cont) {
-            let cblk = &ctx.f.blocks[cidx];
-            self.emit_block_insns(ctx, cblk, indent)?;
-            match cblk.term {
-                Term::Branch(next) => {
-                    self.emit_phi_edge(ctx, l_cont, next, indent)?;
-                    if !is_tail {
-                        let _ = writeln!(self.body, "{indent}continue;");
-                    }
-                }
-                Term::BranchCond(cid, t_lbl, f_lbl)
-                    if (t_lbl == header_lbl && f_lbl == l_merge)
-                        || (f_lbl == header_lbl && t_lbl == l_merge) =>
-                {
-                    let (cond_e, _) = self.val_expr(cid, &ctx.env)?;
-                    let inner = format!("{indent}    ");
-                    if t_lbl == header_lbl {
-                        let _ = writeln!(self.body, "{indent}if ({cond_e}) {{");
-                        self.emit_phi_edge(ctx, l_cont, header_lbl, &inner)?;
-                        if !is_tail {
-                            let _ = writeln!(self.body, "{inner}continue;");
-                        }
-                        let _ = writeln!(self.body, "{indent}}} else {{");
-                        self.emit_phi_edge(ctx, l_cont, l_merge, &inner)?;
-                        let _ = writeln!(self.body, "{inner}break;");
-                        let _ = writeln!(self.body, "{indent}}}");
-                    } else {
-                        let _ = writeln!(self.body, "{indent}if ({cond_e}) {{");
-                        self.emit_phi_edge(ctx, l_cont, l_merge, &inner)?;
-                        let _ = writeln!(self.body, "{inner}break;");
-                        let _ = writeln!(self.body, "{indent}}} else {{");
-                        self.emit_phi_edge(ctx, l_cont, header_lbl, &inner)?;
-                        if !is_tail {
-                            let _ = writeln!(self.body, "{inner}continue;");
-                        }
-                        let _ = writeln!(self.body, "{indent}}}");
-                    }
-                }
-                _ => {
-                    self.emit_phi_edge(ctx, l_cont, header_lbl, indent)?;
-                    if !is_tail {
-                        let _ = writeln!(self.body, "{indent}continue;");
-                    }
-                }
-            }
-        } else if !is_tail {
-            let _ = writeln!(self.body, "{indent}continue;");
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_switch(
-        &mut self,
-        ctx: &mut Ctx<'a>,
-        blk: &Block,
-        selector: u32,
-        default: u32,
-        targets: &[(u32, u32)],
-        stop: Option<u32>,
-        in_loop_body: bool,
-        indent: &str,
-    ) -> Result<Option<u32>> {
-        let (sel_e, sel_ty) = self.val_expr(selector, &ctx.env)?;
-        let unsigned = self.m.is_int_or_ivec(sel_ty) == Some(false);
-        let l_merge = blk.merge_sel;
-        let branch_stop = l_merge.or(stop);
-
-        // Group case literals pointing to the same target label, letting targets
-        // identical to `default` fall through to the `else` branch.
-        let mut groups: Vec<(u32, Vec<u32>)> = Vec::new();
-        for &(lit, tgt) in targets {
-            if tgt == default {
-                continue;
-            }
-            if let Some(g) = groups.iter_mut().find(|(t, _)| *t == tgt) {
-                if !g.1.contains(&lit) {
-                    g.1.push(lit);
-                }
-            } else {
-                groups.push((tgt, vec![lit]));
-            }
-        }
-
-        let inner = format!("{indent}    ");
-        if groups.is_empty() {
-            self.emit_phi_edge(ctx, blk.label, default, indent)?;
-            if Some(default) != branch_stop {
-                self.emit_region(ctx, default, branch_stop, indent)?;
-            }
-        } else {
-            for (gi, (tgt, lits)) in groups.iter().enumerate() {
-                let cond = lits
-                    .iter()
-                    .map(|&lit| {
-                        let ls = if unsigned {
-                            format!("{lit}u")
-                        } else {
-                            fmt_i32(lit as i32)
-                        };
-                        format!("({sel_e} == {ls})")
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" || ");
-                if gi == 0 {
-                    let _ = writeln!(self.body, "{indent}if ({cond}) {{");
-                } else {
-                    let _ = writeln!(self.body, "{indent}}} else if ({cond}) {{");
-                }
-                self.emit_phi_edge(ctx, blk.label, *tgt, &inner)?;
-                if Some(*tgt) != branch_stop {
-                    self.emit_region(ctx, *tgt, branch_stop, &inner)?;
-                }
-            }
-            let emit_default = Some(default) != branch_stop || ctx.has_phi_edge(blk.label, default);
-            if emit_default {
-                let _ = writeln!(self.body, "{indent}}} else {{");
-                self.emit_phi_edge(ctx, blk.label, default, &inner)?;
-                if Some(default) != branch_stop {
-                    self.emit_region(ctx, default, branch_stop, &inner)?;
-                }
-            }
-            let _ = writeln!(self.body, "{indent}}}");
-        }
-
-        if let Some(m_lbl) = l_merge {
-            if !in_loop_body
-                && let Some(rf) = ctx.ret_flag.clone()
-                && Some(m_lbl) != stop
-            {
-                let _ = writeln!(self.body, "{indent}if (!{rf}) {{");
-                let guard_in = format!("{indent}    ");
-                self.emit_region(ctx, m_lbl, stop, &guard_in)?;
-                let _ = writeln!(self.body, "{indent}}}");
-                return Ok(None);
-            }
-            Ok(Some(m_lbl))
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn emit_region(
-        &mut self,
-        ctx: &mut Ctx<'a>,
-        mut label: u32,
-        stop: Option<u32>,
-        indent: &str,
-    ) -> Result<()> {
-        let mut steps = 0usize;
-        while Some(label) != stop {
-            steps += 1;
-            if steps > 4096 {
-                return Err(error(1, "SPIR-V CFG region limit exceeded"));
-            }
-            if let Some(&(l_head, l_merge, l_cont)) = ctx.loop_stack.last() {
-                if label == l_merge {
-                    let _ = writeln!(self.body, "{indent}break;");
-                    return Ok(());
-                }
-                if label == l_cont {
-                    self.emit_continue_block(ctx, l_cont, l_head, l_merge, false, indent)?;
-                    return Ok(());
-                }
-            }
-            let &bidx = ctx
-                .f
-                .block_idx
-                .get(&label)
-                .ok_or_else(|| error(1, "missing SPIR-V block label"))?;
-            let blk = &ctx.f.blocks[bidx];
-
-            // Structured loop header.
-            if let Some((l_merge, l_cont)) = blk.merge_loop {
-                let has_non_phi = blk.insns.iter().any(|ins| ins.op != 245);
-                let mut while_cond: Option<String> = None;
-                let mut start_body: u32;
-                let mut emit_header_in_loop = false;
-                let mut cond_check_block: Option<u32> = None;
-
-                match blk.term {
-                    Term::Branch(body_lbl) => {
-                        start_body = body_lbl;
-                        if !has_non_phi && !ctx.has_phi_edge(blk.label, body_lbl) {
-                            if let Some(&bi) = ctx.f.block_idx.get(&body_lbl) {
-                                let bblk = &ctx.f.blocks[bi];
-                                let pure = is_pure_cond_block(bblk);
-                                if pure
-                                    && let Some(after) = bblk.merge_sel
-                                    && let Term::BranchCond(cid, t_lbl, f_lbl) = bblk.term
-                                {
-                                    if f_lbl == after
-                                        && !ctx.has_phi_edge(body_lbl, t_lbl)
-                                        && !ctx.has_phi_edge(body_lbl, after)
-                                        && cond_block_results_only_local(ctx.f, bblk)
-                                        && self.is_empty_jump_to(ctx, t_lbl, l_merge)
-                                        && let Some(cond_str) =
-                                            self.try_emit_pure_cond(ctx, bblk, cid, true)?
-                                    {
-                                        while_cond = Some(cond_str);
-                                        start_body = after;
-                                        cond_check_block = Some(body_lbl);
-                                    } else if t_lbl == after
-                                        && !ctx.has_phi_edge(body_lbl, f_lbl)
-                                        && !ctx.has_phi_edge(body_lbl, after)
-                                        && cond_block_results_only_local(ctx.f, bblk)
-                                        && self.is_empty_jump_to(ctx, f_lbl, l_merge)
-                                        && let Some(cond_str) =
-                                            self.try_emit_pure_cond(ctx, bblk, cid, false)?
-                                    {
-                                        while_cond = Some(cond_str);
-                                        start_body = after;
-                                        cond_check_block = Some(body_lbl);
-                                    }
-                                } else if pure
-                                    && bblk.merge_sel.is_none()
-                                    && let Term::BranchCond(cid, t_lbl, f_lbl) = bblk.term
-                                    && (t_lbl == l_merge || f_lbl == l_merge)
-                                    && !ctx.has_phi_edge(body_lbl, t_lbl)
-                                    && !ctx.has_phi_edge(body_lbl, f_lbl)
-                                    && cond_block_results_only_local(ctx.f, bblk)
-                                {
-                                    let negate = t_lbl == l_merge;
-                                    if let Some(cond_str) =
-                                        self.try_emit_pure_cond(ctx, bblk, cid, negate)?
-                                    {
-                                        while_cond = Some(cond_str);
-                                        start_body = if negate { f_lbl } else { t_lbl };
-                                        cond_check_block = Some(body_lbl);
-                                    }
-                                }
-                            }
-                        } else {
-                            emit_header_in_loop = true;
-                        }
-                    }
-                    Term::BranchCond(cid, t_lbl, f_lbl) if t_lbl == l_merge || f_lbl == l_merge => {
-                        let negate = t_lbl == l_merge;
-                        start_body = if negate { f_lbl } else { t_lbl };
-                        if is_pure_cond_block(blk)
-                            && !ctx.has_phi_edge(blk.label, l_merge)
-                            && !ctx.has_phi_edge(blk.label, start_body)
-                            && cond_block_results_only_local(ctx.f, blk)
-                            && let Some(cond_str) =
-                                self.try_emit_pure_cond(ctx, blk, cid, negate)?
-                        {
-                            while_cond = Some(cond_str);
-                        } else {
-                            emit_header_in_loop = true;
-                        }
-                    }
-                    _ => return Err(error(1, "unsupported terminator after OpLoopMerge")),
-                }
-
-                let cond_text = while_cond.unwrap_or_else(|| "true".to_string());
-                let _ = writeln!(self.body, "{indent}while ({cond_text}) {{");
-                let inner = format!("{indent}    ");
-                // Sink SPIR-V entry-block locals that are only accessed inside this
-                // single loop and defined at top level before any read.
-                let mut loop_blocks: HashSet<u32> = HashSet::new();
-                let mut work = vec![start_body];
-                while let Some(bl) = work.pop() {
-                    if bl == l_merge || bl == blk.label || !loop_blocks.insert(bl) {
-                        continue;
-                    }
-                    if let Some(&idx) = ctx.f.block_idx.get(&bl) {
-                        let b = &ctx.f.blocks[idx];
-                        match &b.term {
-                            Term::Branch(t) => work.push(*t),
-                            Term::BranchCond(_, t, f) => {
-                                work.push(*t);
-                                work.push(*f);
-                            }
-                            Term::Switch {
-                                default, targets, ..
-                            } => {
-                                work.push(*default);
-                                for &(_, t) in targets {
-                                    work.push(t);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                let mut sunk: Vec<(u32, Val)> = Vec::new();
-                if ctx.loop_stack.is_empty() && !emit_header_in_loop {
-                    for &(pointee, lid, _) in &ctx.f.locals {
-                        if matches!(self.m.types.get(&pointee), Some(Ty::Array { .. })) {
-                            continue;
-                        }
-                        let used_outside = ctx.f.blocks.iter().any(|b| {
-                            !loop_blocks.contains(&b.label)
-                                && b.insns.iter().any(|ins| ins.words.contains(&lid))
-                        });
-                        if used_outside {
-                            continue;
-                        }
-                        let used_in_cond = blk.insns.iter().any(|ins| ins.words.contains(&lid))
-                            || cond_check_block.is_some_and(|cb| {
-                                ctx.f.block_idx.get(&cb).is_some_and(|&bi| {
-                                    ctx.f.blocks[bi]
-                                        .insns
-                                        .iter()
-                                        .any(|ins| ins.words.contains(&lid))
-                                })
-                            });
-                        if used_in_cond {
-                            continue;
-                        }
-                        // Require an unconditional whole-variable `OpStore` in the loop entry
-                        // spine before any other reference so loop-carried state is never sunk.
-                        let mut stored_first = false;
-                        let mut cur_s = start_body;
-                        'spine: for _ in 0..32 {
-                            let Some(&bi) = ctx.f.block_idx.get(&cur_s) else {
-                                break;
-                            };
-                            let b = &ctx.f.blocks[bi];
-                            for ins in &b.insns {
-                                if ins.op == 62 && ins.words.first() == Some(&lid) {
-                                    stored_first = true;
-                                    break 'spine;
-                                }
-                                if ins.words.contains(&lid) {
-                                    break 'spine;
-                                }
-                            }
-                            if b.merge_sel.is_some() || b.merge_loop.is_some() {
-                                break;
-                            }
-                            match b.term {
-                                Term::Branch(nxt) if nxt != l_merge && nxt != l_cont => cur_s = nxt,
-                                _ => break,
-                            }
-                        }
-                        if stored_first && let Some(prev) = ctx.env.get(&lid).cloned() {
-                            let sname = format!("_sl{}_{}", ctx.call_id, lid);
-                            let decl = self.m.glsl_var_decl(pointee, &sname, &mut self.structs)?;
-                            let _ = writeln!(self.body, "{inner}{decl};");
-                            ctx.env.insert(lid, Val::Addr(Addr::Expr(sname, pointee)));
-                            sunk.push((lid, prev));
-                        }
-                    }
-                }
-                ctx.loop_stack.push((blk.label, l_merge, l_cont));
-                if emit_header_in_loop {
-                    self.emit_block_insns(ctx, blk, &inner)?;
-                    match blk.term {
-                        Term::Branch(body_lbl) => {
-                            self.emit_phi_edge(ctx, blk.label, body_lbl, &inner)?;
-                        }
-                        Term::BranchCond(cid, t_lbl, _f_lbl) => {
-                            let (cond_e, _) = self.val_expr(cid, &ctx.env)?;
-                            let br_in = format!("{inner}    ");
-                            if t_lbl == l_merge {
-                                let _ = writeln!(self.body, "{inner}if ({cond_e}) {{");
-                            } else {
-                                let _ = writeln!(self.body, "{inner}if (!({cond_e})) {{");
-                            }
-                            self.emit_phi_edge(ctx, blk.label, l_merge, &br_in)?;
-                            let _ = writeln!(self.body, "{br_in}break;");
-                            let _ = writeln!(self.body, "{inner}}}");
-                            self.emit_phi_edge(ctx, blk.label, start_body, &inner)?;
-                        }
-                        _ => unreachable!(),
-                    }
-                }
-                self.emit_loop_body(ctx, start_body, l_cont, &inner)?;
-                ctx.loop_stack.pop();
-                // Emit continue block at loop tail.
-                self.emit_continue_block(ctx, l_cont, blk.label, l_merge, true, &inner)?;
-                for (lid, prev) in sunk {
-                    ctx.env.insert(lid, prev);
-                }
-                let _ = writeln!(self.body, "{indent}}}");
-                label = l_merge;
-                continue;
-            }
-
-            // Emit normal block instructions.
-            self.emit_block_insns(ctx, blk, indent)?;
-
-            // Structured selection merge (BranchCond).
-            if let Some(l_merge) = blk.merge_sel
-                && let Term::BranchCond(cid, t_lbl, f_lbl) = blk.term
-            {
-                let (cond_e, _) = self.val_expr(cid, &ctx.env)?;
-                let inner = format!("{indent}    ");
-                let has_f_phi = ctx.has_phi_edge(blk.label, f_lbl);
-                let _ = writeln!(self.body, "{indent}if ({cond_e}) {{");
-                self.emit_phi_edge(ctx, blk.label, t_lbl, &inner)?;
-                if t_lbl != l_merge {
-                    self.emit_region(ctx, t_lbl, Some(l_merge), &inner)?;
-                }
-                if f_lbl != l_merge || has_f_phi {
-                    let _ = writeln!(self.body, "{indent}}} else {{");
-                    self.emit_phi_edge(ctx, blk.label, f_lbl, &inner)?;
-                    if f_lbl != l_merge {
-                        self.emit_region(ctx, f_lbl, Some(l_merge), &inner)?;
-                    }
-                }
-                let _ = writeln!(self.body, "{indent}}}");
-                if let Some(rf) = ctx.ret_flag.clone()
-                    && Some(l_merge) != stop
-                {
-                    let _ = writeln!(self.body, "{indent}if (!{rf}) {{");
-                    let guard_in = format!("{indent}    ");
-                    self.emit_region(ctx, l_merge, stop, &guard_in)?;
-                    let _ = writeln!(self.body, "{indent}}}");
-                    return Ok(());
-                }
-                label = l_merge;
-                continue;
-            }
-
-            match &blk.term {
-                Term::Branch(next) => {
-                    let next = *next;
-                    self.emit_phi_edge(ctx, blk.label, next, indent)?;
-                    label = next;
-                }
-                Term::BranchCond(cid, t_lbl, f_lbl) => {
-                    let (cid, t_lbl, f_lbl) = (*cid, *t_lbl, *f_lbl);
-                    let (cond_e, _) = self.val_expr(cid, &ctx.env)?;
-                    let inner = format!("{indent}    ");
-                    let _ = writeln!(self.body, "{indent}if ({cond_e}) {{");
-                    self.emit_phi_edge(ctx, blk.label, t_lbl, &inner)?;
-                    if Some(t_lbl) != stop {
-                        self.emit_region(ctx, t_lbl, stop, &inner)?;
-                    }
-                    let _ = writeln!(self.body, "{indent}}} else {{");
-                    self.emit_phi_edge(ctx, blk.label, f_lbl, &inner)?;
-                    if Some(f_lbl) != stop {
-                        self.emit_region(ctx, f_lbl, stop, &inner)?;
-                    }
-                    let _ = writeln!(self.body, "{indent}}}");
-                    return Ok(());
-                }
-                Term::Switch {
-                    selector,
-                    default,
-                    targets,
-                } => {
-                    if let Some(next_lbl) = self
-                        .emit_switch(ctx, blk, *selector, *default, targets, stop, false, indent)?
-                    {
-                        label = next_lbl;
-                        continue;
-                    }
-                    return Ok(());
-                }
-                Term::Kill => {
-                    let _ = writeln!(self.body, "{indent}discard;");
-                    return Ok(());
-                }
-                Term::Return => {
-                    if let Some(rf) = &ctx.ret_flag {
-                        let _ = writeln!(self.body, "{indent}{rf} = true;");
-                    }
-                    return Ok(());
-                }
-                Term::ReturnVal(vid) => {
-                    let (ve, _) = self.val_expr(*vid, &ctx.env)?;
-                    if let Some(slot) = &ctx.ret_slot {
-                        let _ = writeln!(self.body, "{indent}{slot} = {ve};");
-                    }
-                    if let Some(rf) = &ctx.ret_flag {
-                        let _ = writeln!(self.body, "{indent}{rf} = true;");
-                    }
-                    return Ok(());
-                }
-                Term::Unreachable => return Ok(()),
-            }
-        }
-        Ok(())
-    }
-
-    fn emit_loop_body(
-        &mut self,
-        ctx: &mut Ctx<'a>,
-        start: u32,
-        l_cont: u32,
-        indent: &str,
-    ) -> Result<()> {
-        // Same as `emit_region`, stopping cleanly when control reaches `l_cont` at top level.
-        let mut label = start;
-        let mut steps = 0usize;
-        while label != l_cont {
-            steps += 1;
-            if steps > 4096 {
-                return Err(error(1, "SPIR-V loop body limit exceeded"));
-            }
-            let l_merge_cur = ctx.loop_stack.last().map(|&(_, m, _)| m);
-            if Some(label) == l_merge_cur {
-                let _ = writeln!(self.body, "{indent}break;");
-                return Ok(());
-            }
-            let &bidx = ctx
-                .f
-                .block_idx
-                .get(&label)
-                .ok_or_else(|| error(1, "missing SPIR-V block label in loop"))?;
-            let blk = &ctx.f.blocks[bidx];
-            if blk.merge_loop.is_some() {
-                self.emit_region(ctx, label, Some(l_cont), indent)?;
-                return Ok(());
-            }
-            self.emit_block_insns(ctx, blk, indent)?;
-            if let Some(l_merge) = blk.merge_sel
-                && let Term::BranchCond(cid, t_lbl, f_lbl) = blk.term
-            {
-                let (cond_e, _) = self.val_expr(cid, &ctx.env)?;
-                let inner = format!("{indent}    ");
-                let has_f_phi = ctx.has_phi_edge(blk.label, f_lbl);
-                let _ = writeln!(self.body, "{indent}if ({cond_e}) {{");
-                self.emit_phi_edge(ctx, blk.label, t_lbl, &inner)?;
-                if t_lbl != l_merge {
-                    self.emit_region(ctx, t_lbl, Some(l_merge), &inner)?;
-                }
-                if f_lbl != l_merge || has_f_phi {
-                    let _ = writeln!(self.body, "{indent}}} else {{");
-                    self.emit_phi_edge(ctx, blk.label, f_lbl, &inner)?;
-                    if f_lbl != l_merge {
-                        self.emit_region(ctx, f_lbl, Some(l_merge), &inner)?;
-                    }
-                }
-                let _ = writeln!(self.body, "{indent}}}");
-                label = l_merge;
-                continue;
-            }
-            match &blk.term {
-                Term::Branch(next) => {
-                    let next = *next;
-                    self.emit_phi_edge(ctx, blk.label, next, indent)?;
-                    label = next;
-                }
-                Term::BranchCond(cid, t_lbl, f_lbl) => {
-                    let (cid, t_lbl, f_lbl) = (*cid, *t_lbl, *f_lbl);
-                    let (cond_e, _) = self.val_expr(cid, &ctx.env)?;
-                    let inner = format!("{indent}    ");
-                    if Some(t_lbl) == l_merge_cur {
-                        let _ = writeln!(self.body, "{indent}if ({cond_e}) {{");
-                        self.emit_phi_edge(ctx, blk.label, t_lbl, &inner)?;
-                        let _ = writeln!(self.body, "{inner}break;");
-                        let _ = writeln!(self.body, "{indent}}}");
-                        self.emit_phi_edge(ctx, blk.label, f_lbl, indent)?;
-                        label = f_lbl;
-                    } else if Some(f_lbl) == l_merge_cur {
-                        let _ = writeln!(self.body, "{indent}if (!({cond_e})) {{");
-                        self.emit_phi_edge(ctx, blk.label, f_lbl, &inner)?;
-                        let _ = writeln!(self.body, "{inner}break;");
-                        let _ = writeln!(self.body, "{indent}}}");
-                        self.emit_phi_edge(ctx, blk.label, t_lbl, indent)?;
-                        label = t_lbl;
-                    } else {
-                        let _ = writeln!(self.body, "{indent}if ({cond_e}) {{");
-                        self.emit_phi_edge(ctx, blk.label, t_lbl, &inner)?;
-                        if t_lbl != l_cont {
-                            self.emit_region(ctx, t_lbl, Some(l_cont), &inner)?;
-                        }
-                        let _ = writeln!(self.body, "{indent}}} else {{");
-                        self.emit_phi_edge(ctx, blk.label, f_lbl, &inner)?;
-                        if f_lbl != l_cont {
-                            self.emit_region(ctx, f_lbl, Some(l_cont), &inner)?;
-                        }
-                        let _ = writeln!(self.body, "{indent}}}");
-                        return Ok(());
-                    }
-                }
-                Term::Switch {
-                    selector,
-                    default,
-                    targets,
-                } => {
-                    if let Some(next_lbl) = self.emit_switch(
-                        ctx,
-                        blk,
-                        *selector,
-                        *default,
-                        targets,
-                        Some(l_cont),
-                        true,
-                        indent,
-                    )? {
-                        label = next_lbl;
-                        continue;
-                    }
-                    return Ok(());
-                }
-                Term::Kill => {
-                    let _ = writeln!(self.body, "{indent}discard;");
-                    return Ok(());
-                }
-                Term::Return => {
-                    if let Some(rf) = &ctx.ret_flag {
-                        let _ = writeln!(self.body, "{indent}{rf} = true;");
-                    }
-                    let _ = writeln!(self.body, "{indent}break;");
-                    return Ok(());
-                }
-                Term::ReturnVal(vid) => {
-                    let (ve, _) = self.val_expr(*vid, &ctx.env)?;
-                    if let Some(slot) = &ctx.ret_slot {
-                        let _ = writeln!(self.body, "{indent}{slot} = {ve};");
-                    }
-                    if let Some(rf) = &ctx.ret_flag {
-                        let _ = writeln!(self.body, "{indent}{rf} = true;");
-                    }
-                    let _ = writeln!(self.body, "{indent}break;");
-                    return Ok(());
-                }
-                Term::Unreachable => return Ok(()),
-            }
-        }
-        Ok(())
-    }
-
-    fn is_empty_jump_to(&self, ctx: &Ctx<'a>, mut label: u32, target: u32) -> bool {
-        for _ in 0..8 {
-            if label == target {
-                return true;
-            }
-            let Some(&bi) = ctx.f.block_idx.get(&label) else {
-                return false;
-            };
-            let b = &ctx.f.blocks[bi];
-            if !b.insns.is_empty() || b.merge_sel.is_some() || b.merge_loop.is_some() {
-                return false;
-            }
-            match b.term {
-                Term::Branch(next) => {
-                    if ctx.has_phi_edge(label, next) {
-                        return false;
-                    }
-                    label = next;
-                }
-                _ => return false,
-            }
-        }
-        false
-    }
-
-    fn try_emit_pure_cond(
-        &mut self,
-        ctx: &Ctx<'a>,
-        blk: &Block,
-        cid: u32,
-        negate: bool,
-    ) -> Result<Option<String>> {
-        let mut local: HashMap<u32, (String, u32)> = HashMap::new();
-        let mut load_var = |id: u32, local: &HashMap<u32, (String, u32)>| -> Option<String> {
-            if let Some((s, _)) = local.get(&id) {
-                return Some(s.clone());
-            }
-            if let Some(Val::Expr(e, _)) = ctx.env.get(&id) {
-                return Some(e.clone());
-            }
-            if self.m.consts.contains_key(&id) {
-                return self.m.const_expr(id, &mut self.structs).ok();
-            }
-            None
-        };
-        let mut last_cmp: Option<(u32, u16, String, String)> = None;
-        let mut last_not: Option<(u32, u32)> = None;
-        for ins in &blk.insns {
-            match ins.op {
-                245 => {} // OpPhi in loop header
-                61 if ins.words.len() >= 3 => {
-                    let Some(Val::Addr(Addr::Expr(name, _))) = ctx.env.get(&ins.words[2]) else {
-                        return Ok(None);
-                    };
-                    local.insert(ins.words[1], (name.clone(), ins.words[0]));
-                }
-                168 if ins.words.len() == 3 => {
-                    let Some(x) = load_var(ins.words[2], &local) else {
-                        return Ok(None);
-                    };
-                    last_not = Some((ins.words[1], ins.words[2]));
-                    local.insert(ins.words[1], (format!("(!({x}))"), ins.words[0]));
-                }
-                170..=191 if ins.words.len() == 4 => {
-                    if (172..=179).contains(&ins.op) {
-                        let want_signed = matches!(ins.op, 173 | 175 | 177 | 179);
-                        let lhs_ty = local
-                            .get(&ins.words[2])
-                            .map(|(_, t)| *t)
-                            .or_else(|| {
-                                ctx.env.get(&ins.words[2]).and_then(|v| match v {
-                                    Val::Expr(_, t) => Some(*t),
-                                    _ => None,
-                                })
-                            })
-                            .or_else(|| self.m.consts.get(&ins.words[2]).map(|(t, _)| *t));
-                        let rhs_ty = local
-                            .get(&ins.words[3])
-                            .map(|(_, t)| *t)
-                            .or_else(|| {
-                                ctx.env.get(&ins.words[3]).and_then(|v| match v {
-                                    Val::Expr(_, t) => Some(*t),
-                                    _ => None,
-                                })
-                            })
-                            .or_else(|| self.m.consts.get(&ins.words[3]).map(|(t, _)| *t));
-                        if lhs_ty.and_then(|t| self.m.is_int_or_ivec(t)) != Some(want_signed)
-                            || rhs_ty.and_then(|t| self.m.is_int_or_ivec(t)) != Some(want_signed)
-                        {
-                            return Ok(None);
-                        }
-                    }
-                    let (Some(a), Some(b)) = (
-                        load_var(ins.words[2], &local),
-                        load_var(ins.words[3], &local),
-                    ) else {
-                        return Ok(None);
-                    };
-                    if let Some(sym) = cmp_sym(ins.op) {
-                        local.insert(ins.words[1], (format!("({a} {sym} {b})"), ins.words[0]));
-                        last_cmp = Some((ins.words[1], ins.op, a, b));
-                    } else {
-                        return Ok(None);
-                    }
-                }
-                _ => return Ok(None),
-            }
-        }
-        if !negate {
-            return Ok(load_var(cid, &local));
-        }
-        // `exit_cond = !(keep_cond)` -> return `keep_cond` directly!
-        if let Some((nid, inner)) = last_not
-            && nid == cid
-            && let Some(keep) = load_var(inner, &local)
-        {
-            return Ok(Some(keep));
-        }
-        // `exit_cond = (a >= b)` -> return `(a < b)` directly!
-        if let Some((cmp_id, op, a, b)) = last_cmp
-            && cmp_id == cid
-            && let Some(inv) = inv_cmp_sym(op)
-        {
-            return Ok(Some(format!("({a} {inv} {b})")));
-        }
-        Ok(load_var(cid, &local).map(|s| format!("(!({s}))")))
-    }
-
     fn emit_block_insns(&mut self, ctx: &mut Ctx<'a>, blk: &Block, indent: &str) -> Result<()> {
-        let in_loop = !ctx.loop_stack.is_empty();
         for ins in &blk.insns {
             let w = &ins.words;
             match ins.op {
@@ -3044,15 +2287,11 @@ impl<'a> Emitter<'a> {
                         } else {
                             let slot = self.fresh_tmp("r");
                             let decl = self.m.glsl_var_decl(ret_ty, &slot, &mut self.structs)?;
-                            if in_loop {
-                                let _ = writeln!(self.local_decls, "    {decl};");
-                            } else {
-                                let _ = writeln!(self.body, "{indent}{decl};");
-                            }
+                            let _ = writeln!(self.body, "{indent}{decl};");
                             ctx.env.insert(res, Val::Expr(slot.clone(), ret_ty));
                             Some(slot)
                         };
-                    self.emit_call(callee, args, &ctx.env, ret_slot, indent, in_loop)?;
+                    self.emit_call(callee, args, &ctx.env, ret_slot, indent)?;
                 }
                 86 if w.len() == 4 => {
                     // OpSampledImage
@@ -4435,7 +3674,8 @@ impl<'a> Emitter<'a> {
             }
         }
         let empty = HashMap::new();
-        self.emit_call(self.m.entry_id, &[], &empty, None, "    ", false)?;
+        self.emit_call(self.m.entry_id, &[], &empty, None, "    ")?;
+        flow::widen_scopes(&mut self.body, &mut self.local_decls);
 
         let mut out = String::new();
         if self.m.stage == Stage::Fragment
@@ -4545,11 +3785,7 @@ impl<'a> Emitter<'a> {
         out.push_str(&self.local_decls);
         out.push_str(&self.body);
         if self.m.stage == Stage::Vertex {
-            // Map Vulkan clip-space Z [0, w] -> GLES [-w, w] so the shared viewport
-            // depth transform `0.5 * z_ndc + 0.5` yields exact Vulkan [0, 1] depth.
-            out.push_str(
-                "    gl_Position = vec4(_pos.x, _pos.y, _pos.z * 2.0 - _pos.w, _pos.w);\n",
-            );
+            let _ = writeln!(out, "    {POSITION}");
         }
         out.push_str("}\n");
         inputs.sort_by_key(|&(loc, _, _)| loc);
@@ -4558,6 +3794,10 @@ impl<'a> Emitter<'a> {
         Ok((out, self.samplers, sized, inputs))
     }
 }
+
+/// The end of a vertex shader. Its depth goes from 0 to w in Vulkan and from -w
+/// to w in OpenGL, whose viewport the core has for both.
+const POSITION: &str = "gl_Position = vec4(_pos.x, _pos.y, _pos.z * 2.0 - _pos.w, _pos.w);";
 
 type PhiEdgeMap = HashMap<(u32, u32), Vec<(String, u32, u32)>>;
 
@@ -4568,7 +3808,14 @@ struct Ctx<'a> {
     phi_edges: PhiEdgeMap,
     ret_slot: Option<String>,
     ret_flag: Option<String>,
-    loop_stack: Vec<(u32, u32, u32)>, // (header, merge, continue)
+    /// The loops and `switch` statements around the present place.
+    frames: Vec<flow::Frame>,
+    loops: Vec<flow::Loop>,
+    /// The variables for the values that blocks get from where they are
+    /// reached from, by the loop around the block.
+    phis: HashMap<Option<u32>, Vec<String>>,
+    /// Only for a function with loops.
+    live: Option<live::Live>,
     frag_coord_ids: HashSet<u32>,
     frag_coord_z_ptrs: HashSet<u32>,
     frag_coord_z_ids: HashSet<u32>,
@@ -4582,47 +3829,9 @@ impl Ctx<'_> {
     }
 }
 
-fn is_pure_cond_block(b: &Block) -> bool {
-    b.insns.iter().all(|ins| {
-        !matches!(
-            ins.op,
-            57 | 62 | 63 | 87..=98 | 105 | 149..=152 | 207..=215 | 252 | 4416 | 5380
-        ) && !has_two_results(ins)
-    })
-}
-
 /// Modf, ModfStruct, Frexp and FrexpStruct, if this is one of GLSL.std.450.
 fn has_two_results(ins: &Insn) -> bool {
     ins.op == 12 && matches!(ins.words.get(3), Some(35 | 36 | 51 | 52))
-}
-
-fn cond_block_results_only_local(f: &Function, cond_blk: &Block) -> bool {
-    let defs: HashSet<u32> = cond_blk
-        .insns
-        .iter()
-        .filter(|i| i.op != 245 && i.words.len() >= 2)
-        .map(|i| i.words[1])
-        .collect();
-    if defs.is_empty() {
-        return true;
-    }
-    for b in &f.blocks {
-        if b.label == cond_blk.label {
-            continue;
-        }
-        for ins in &b.insns {
-            if ins.words.iter().any(|w| defs.contains(w)) {
-                return false;
-            }
-        }
-        match &b.term {
-            Term::BranchCond(c, _, _) if defs.contains(c) => return false,
-            Term::Switch { selector, .. } if defs.contains(selector) => return false,
-            Term::ReturnVal(v) if defs.contains(v) => return false,
-            _ => {}
-        }
-    }
-    true
 }
 
 fn expr_mentions_ident(expr: &str, ident: &str) -> bool {
@@ -4693,18 +3902,6 @@ fn cmp_sym(op: u16) -> Option<&'static str> {
         174 | 175 | 190 | 191 => ">=",
         176 | 177 | 184 | 185 => "<",
         178 | 179 | 188 | 189 => "<=",
-        _ => return None,
-    })
-}
-
-fn inv_cmp_sym(op: u16) -> Option<&'static str> {
-    Some(match op {
-        170 | 180 => "!=",
-        171 | 182 => "==",
-        172 | 173 | 186 => "<=",
-        174 | 175 | 190 => "<",
-        176 | 177 | 184 => ">=",
-        178 | 179 | 188 => ">",
         _ => return None,
     })
 }

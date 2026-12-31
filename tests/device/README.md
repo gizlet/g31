@@ -51,3 +51,8 @@ The results say nothing about conformance and do not count as evidence for
 `shaders.h` holds the SPIR-V modules and is generated. Edit `shaders.py`, which
 uses the small builder in `spv.py`, then run `python3 shaders.py shaders.h`.
 Building the checks does not need Python.
+
+`modules.h` holds what [glslang](https://github.com/KhronosGroup/glslang) makes of
+the shaders in `glsl/`, as they are and after its optimizer. The tests of the
+compiler read this file, too. After a change run
+`python3 glsl.py /path/to/glslang modules.h`.
