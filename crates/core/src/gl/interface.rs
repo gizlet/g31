@@ -244,7 +244,8 @@ pub(super) fn images(p: &Program) -> &[Image] {
 /// Name of an array, and the number of the element.
 pub(super) fn element(name: &str) -> Option<(&str, usize)> {
     let (array, number) = name.strip_suffix(']')?.rsplit_once('[')?;
-    Some((array, number.parse().ok()?))
+    let plain = number == "0" || !number.starts_with(['0', '+']);
+    Some((array, number.parse().ok().filter(|_| plain)?))
 }
 
 /// All uniforms outside of blocks, as a program sees them. An array is one of
