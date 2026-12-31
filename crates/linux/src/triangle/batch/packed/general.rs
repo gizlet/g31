@@ -1575,6 +1575,19 @@ impl DirectMesh {
     }
 }
 
+impl GeneralMesh {
+    /// Whether the GPU is going to read vertices or indices from this memory.
+    pub fn reads_from(&self, buffer: &Buffer) -> bool {
+        let direct = match &self.storage {
+            MeshStorage::Direct(direct) => direct,
+            MeshStorage::Shifted(shifted) => return shifted.of.reads_from(buffer),
+            MeshStorage::Staged(_) => return false,
+        };
+        let mut buffers = direct.bos.iter().flatten();
+        buffers.any(|b| b.handle() == buffer.handle() && b.file_id() == buffer.file_id())
+    }
+}
+
 /// Immutable interleaved general vertex buffer + optional `u16` index list,
 /// lazily backed by a persistent GPU buffer per render device.
 #[derive(Debug)]

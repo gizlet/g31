@@ -26,15 +26,48 @@ fn put(out: &mut [u8], at: usize, value: u32) {
     out[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 
+/// Tables with the textures and with the samplers of an image and those behind
+/// it.
+pub(super) fn put_tables(
+    to: &mut Memory<'_>,
+    device: &Device,
+    image: Option<&SampledImage>,
+) -> io::Result<[u64; 2]> {
+    let Some(image) = image else {
+        return Ok([0; 2]);
+    };
+    image.validate(device)?;
+    let views: Vec<_> = image.views().map(|v| v.info).collect();
+    let tables = pair::multi_descriptors(&views, device.info().texture_features)?;
+    Ok([0, TEXTURE].map(|part| {
+        let table = tables.iter().flat_map(|d| d[part..][..TEXTURE].iter());
+        to.put(&table.copied().collect::<Vec<u8>>(), 32)
+    }))
+}
+
+/// All memory that lookups in these images read.
+pub(super) fn image_buffers<'a>(images: impl Iterator<Item = &'a SampledImage>) -> Vec<Buffer> {
+    let mut buffers: Vec<Buffer> = Vec::new();
+    for view in images.flat_map(SampledImage::views) {
+        buffers.push(view.buffer.clone());
+        buffers.extend(view.source.clone());
+    }
+    unique(buffers)
+}
+
 impl Device {
+    pub(super) fn code_buffer(&self, bytes: &[u8]) -> io::Result<Buffer> {
+        let code = self.allocate(bytes.len() as u32, MemoryKind::Code)?;
+        code.write(0, bytes)?;
+        code.seal();
+        Ok(code)
+    }
+
     /// The code of the form of `program` that writes to buffers.
     pub fn capture_code(&self, program: &Program) -> io::Result<Buffer> {
         let form = program.feedback().filter(|f| f.stage().is_some());
         let form = form.ok_or_else(|| invalid("a program without transform feedback"))?;
-        let code = self.allocate(form.code().len() as u32, MemoryKind::Code)?;
-        code.write(0, form.code())?;
-        code.seal();
-        Ok(code)
+        self.code_buffer(form.code())
     }
 
     /// Write what the program captures of each vertex to the start of
@@ -119,21 +152,7 @@ impl Device {
                 None => put(&mut storage, 4, 31),
             }
             let storage = to.put(&storage, 64);
-            let [textures, samplers] = match image {
-                None => [0; 2],
-                Some(image) => {
-                    image.validate(self)?;
-                    let views: Vec<_> = image.views().map(|v| v.info).collect();
-                    let tables = pair::multi_descriptors(&views, self.info().texture_features)?;
-                    [0, TEXTURE].map(|part| {
-                        let table: Vec<u8> = tables
-                            .iter()
-                            .flat_map(|d| d[part..][..TEXTURE].iter().copied())
-                            .collect();
-                        to.put(&table, 32)
-                    })
-                }
-            };
+            let [textures, samplers] = put_tables(&mut to, self, image)?;
             let buffer = match words {
                 0 => 0,
                 // SAFETY: floats are words of the same size.
@@ -236,12 +255,7 @@ impl Device {
         let mut kept = vec![&memory, code];
         kept.extend(vertices.iter().map(|(buffer, _)| buffer));
         kept.extend(mesh.extra_gpu_bos().iter().flatten());
-        let mut images: Vec<Buffer> = Vec::new();
-        for view in image.iter().flat_map(|image| image.views()) {
-            images.push(view.buffer.clone());
-            images.extend(view.source.clone());
-        }
-        let images = unique(images);
+        let images = image_buffers(image.into_iter());
         let images: Vec<&Buffer> = images.iter().collect();
         let finish = self.submit_compute_batch_fast(first, &kept, targets, &images, &[], waits)?;
         if let Some(pool) = pool {
