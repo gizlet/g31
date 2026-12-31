@@ -5603,6 +5603,81 @@ static void flat_words(int kind) {
     }
 }
 
+// Varyings of the medium precision beside others. All numbers fit in 16 bits,
+// but for the position in a texture that is too wide for that.
+enum { HALF_ONE, HALF_TWO, HALF_THREE, HALF_FOUR, HALF_MOST, HALF_SHARED, HALF_SCALARS, HALF_PLACE, HALF_KINDS };
+static const char *const coarse_kinds[] = {"one", "two", "three", "four", "most", "shared", "scalars", "place"};
+static void coarse(int which) {
+    static struct target t;
+    static unsigned char got[H * W][4];
+    int kind = which / 3, how = which % 3;
+    static const struct { const char *names, *write, *read; } k[HALF_KINDS] = {
+        {"mediump float a; highp vec4 b;", "a = one(0); b = four(1);", "off(a, one(0)) + off(b, four(1))"},
+        {"mediump vec2 a; highp vec3 b;", "a = four(0).xy; b = four(2).xyz;", "off(a, four(0).xy) + off(b, four(2).xyz)"},
+        {"mediump vec3 a; highp vec4 b;", "a = four(0).xyz; b = four(3);", "off(a, four(0).xyz) + off(b, four(3))"},
+        {"mediump vec4 a; highp vec2 b;", "a = four(0); b = four(4).xy;", "off(a, four(0)) + off(b, four(4).xy)"},
+        {"mediump vec3 a[8]; highp vec4 b[8];", "for (int i = 0; i < 8; i++) { a[i] = four(i).xyz; b[i] = four(i + 8); }",
+         "sum(8, off(a[i], four(i).xyz) + off(b[i], four(i + 8)))"},
+        {"mediump float a[16]; highp vec3 b[16];", "for (int i = 0; i < 16; i++) { a[i] = one(i); b[i] = four(i + 16).xyz; }",
+         "sum(16, off(a[i], one(i)) + off(b[i], four(i + 16).xyz))"},
+        {"mediump float a[16], b[16]; highp float c[16], d[16];", "for (int i = 0; i < 16; i++) { vec4 v = four(i); a[i] = v.x; b[i] = v.y; c[i] = v.z; d[i] = v.w; }",
+         "sum(16, off(vec4(a[i], b[i], c[i], d[i]), four(i)))"},
+        {"mediump vec2 a;", "a = (vec2(n & 2047, n >> 11) + 0.5) / vec2(2048.0, 2.0);",
+         "off(texture(wide, a).xy, vec2(n & 255, n >> 8) / 255.0)"},
+    };
+    char vs[1500], fs[1500], names[2][200];
+    for (int stage = 0; stage < 2; stage++) { // a qualifier in front of each one
+        char *to = names[stage];
+        const char *between = stage ? "in " : "out ", *second = strstr(k[kind].names, " highp");
+        size_t first = second ? (size_t)(second - k[kind].names) : strlen(k[kind].names);
+        snprintf(to, sizeof *names, "%s%.*s%s%s\n", between, (int)first, k[kind].names, second ? between : "", second ? second : "");
+    }
+#define NUMBERS "#define one(i) (float((n * ((i) + 3)) & 1023) * 0.25)\n#define four(i) vec4(one(i), one((i) + 5), one((i) + 9), one((i) + 20))\n"
+    snprintf(vs, sizeof vs, "#version 300 es\n%s" NUMBERS "void main() { int n = gl_VertexID + gl_InstanceID * 64; %s\n"
+             "  gl_PointSize = 1.0; gl_Position = vec4((vec2(n & 63, n >> 6) + 0.5) / 32.0 - 1.0, 0.0, 1.0); }\n", names[0], k[kind].write);
+    snprintf(fs, sizeof fs, "#version 300 es\nprecision highp float;\nprecision highp int;\nuniform sampler2D wide;\nout vec4 o;\n%s" NUMBERS
+             "#define off(a, b) distance(a, b)\n#define sum(count, value) 0.0; for (int i = 0; i < count; i++) wrong += value\n"
+             "void main() { int n = int(gl_FragCoord.x) + int(gl_FragCoord.y) * 64; float wrong = %s;\n"
+             "  o = vec4(wrong > 0.003, wrong <= 0.003, 0.0, 1.0); }\n", names[1], k[kind].read);
+#undef NUMBERS
+    GLuint p = program(vs, fs), wide = 0;
+    if (!make(&t, RGBA8, 0)) return;
+    if (kind == HALF_PLACE) {
+        static unsigned char texels[2][2048][4];
+        for (int i = 0; i < 4096; i++) memcpy(texels[i >> 11][i & 2047], (unsigned char[]){(unsigned char)i, (unsigned char)(i >> 8), 0, 255}, 4);
+        glGenTextures(1, &wide);
+        glBindTexture(GL_TEXTURE_2D, wide);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2048, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    }
+    clear(&t, D, -1);
+    glUseProgram(p);
+    glDisableVertexAttribArray(0);
+    if (how == 1) {
+        glDrawArraysInstanced(GL_POINTS, 0, 64, W * H / 64);
+    } else if (how == 2) {
+        static uint16_t indices[W * H];
+        for (int i = 0; i < W * H; i++) indices[i] = (uint16_t)(W * H - 1 - i);
+        GLuint buffer;
+        glGenBuffers(1, &buffer);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffer);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof indices, indices, GL_STATIC_DRAW);
+        glDrawElements(GL_POINTS, W * H, GL_UNSIGNED_SHORT, 0);
+        glDeleteBuffers(1, &buffer);
+    } else {
+        glDrawArrays(GL_POINTS, 0, W * H);
+    }
+    glEnableVertexAttribArray(0);
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    if (wide) glDeleteTextures(1, &wide);
+    no_error("drawing the points");
+    int wrong = 0;
+    for (int n = 0; n < W * H; n++)
+        if (memcmp(got[n], (unsigned char[]){0, 255, 0, 255}, 4) && !wrong++)
+            fail("the varyings of vertex %d arrived as %d %d %d %d", n, got[n][0], got[n][1], got[n][2], got[n][3]);
+}
+
 static void facing(int how) { // which side of a triangle is seen, and where in a point a pixel is
     static struct target t;
     int dot = how == 2;
@@ -6510,6 +6585,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 4; i++) add(sparse, i, "sparse%s%s", i & 1 ? "-instances" : "", i & 2 ? "-changed" : "");
     for (int i = 0; i < KINDS; i++) add(uniforms, i, "uniforms-%s", kinds[i]);
     for (int i = 0; i < W_KINDS; i++) add(flat_words, i, "words-%s", word_kinds[i]);
+    for (int i = 0; i < 3 * HALF_KINDS; i++) add(coarse, i, "coarse-%s%s", coarse_kinds[i / 3], (const char *[]){"", "-instances", "-indexed"}[i % 3]);
     add(facing, 0, "sides");
     add(facing, 1, "sides-clockwise");
     add(facing, 2, "sides-point");
