@@ -67,6 +67,7 @@ impl Declarations {
                 let token = p.take()?;
                 match token.text {
                     "shared" => q.packing = Some(Packing::Shared),
+                    "packed" => q.packing = Some(Packing::Packed),
                     "std140" => q.packing = Some(Packing::Std140),
                     "std430" => q.packing = Some(Packing::Std430),
                     "row_major" => q.row_major = Some(true),

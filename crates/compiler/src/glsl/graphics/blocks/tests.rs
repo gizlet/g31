@@ -343,6 +343,23 @@ fn desktop_and_es_language_gates_and_shared_precision_preprocessor() {
 }
 
 #[test]
+fn packed_blocks_have_the_places_of_shared_ones() {
+    let body = "uniform B { float a; mat3 b; vec3 c[2]; } b;";
+    for global in [false, true] {
+        let of = |layout: &str| {
+            let source = match global {
+                true => format!("layout({layout}) uniform; {body}"),
+                false => format!("layout({layout}) {body}"),
+            };
+            let source = format!("#version 300 es\n{source}");
+            let mut declarations = Declarations::parse(Stage::Vertex, &source).unwrap();
+            ["b.a", "b.b", "b.c[1]"].map(|name| offsets(&mut declarations, name))
+        };
+        assert_eq!(of("packed"), of("shared"));
+    }
+}
+
+#[test]
 fn invalid_declarations_are_bounded_and_report_source_lines() {
     for bad in [
         "uniform A {};",
@@ -366,7 +383,6 @@ fn invalid_declarations_are_bounded_and_report_source_lines() {
         "layout(binding=4294967295) uniform A {int x;};",
         "layout(binding=0) uniform;",
         "layout(std430) uniform A {float x;};",
-        "layout(packed) uniform A {float x;};",
         "uniform A {layout(offset=16) float x;};",
         "uniform A {layout(binding=1) int x;};",
     ] {

@@ -60,6 +60,31 @@ fn sampler_and_default_uniform_indices_do_not_alias_block_entries() {
 }
 
 #[test]
+fn a_packed_block_has_its_members_where_a_shared_one_has_them() {
+    let stage = |stage, layout: &str| {
+        let block = format!("layout({layout}) uniform Numbers {{ float a; vec3 b; mat2 c; }};");
+        let main = match stage {
+            Stage::Vertex => "in vec4 at; void main() { gl_Position = at + vec4(b, a); }",
+            _ => "out vec4 color; void main() { color = vec4(b, c[1].x); }",
+        };
+        format!("#version 300 es\nprecision highp float;\n{block}\n{main}")
+    };
+    let program = |vertex, fragment| {
+        let sources = [(Stage::Vertex, vertex), (Stage::Fragment, fragment)];
+        let [vertex, fragment] = sources.map(|(kind, layout)| stage(kind, layout));
+        let vertex = compile_shader(Stage::Vertex, &vertex).unwrap();
+        link(
+            &vertex,
+            &compile_shader(Stage::Fragment, &fragment).unwrap(),
+        )
+    };
+    let packed = offsets(&program("packed", "packed").unwrap());
+    assert_eq!(packed, offsets(&program("shared", "shared").unwrap()));
+    assert_eq!(packed, [16, 20, 24, 0, 48]);
+    program("packed", "shared").map(drop).unwrap_err();
+}
+
+#[test]
 fn malformed_inputs_matrices_and_non_float_reads_fail_before_codegen() {
     for (fields, expr) in [
         ("mat2 m;", "b.m"),
