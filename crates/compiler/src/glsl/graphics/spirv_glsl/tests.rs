@@ -362,6 +362,7 @@ fn logical_vector_guards_lower_per_component() {
         stage: Stage::Fragment,
         glsl450: None,
         entry_id: 0,
+        local_size: None,
         depth_unchanged_entries: HashSet::new(),
         types: HashMap::from([(1, Ty::Scalar(ScalarTy::Bool)), (2, Ty::Vec(1, 2))]),
         next_id: 0,

@@ -99,11 +99,12 @@ impl Device {
     }
 
     /// Run dispatches one after the other. Their shaders may change all of
-    /// `buffers`.
+    /// `buffers`. The caller can hold images that they sample for writing.
     pub fn dispatch(
         &self,
         dispatches: &[Dispatch<'_>],
         buffers: &[&Buffer],
+        owned: &[crate::ImageWrite],
         waits: &[&Fence],
     ) -> io::Result<Fence> {
         if dispatches.is_empty()
@@ -200,7 +201,7 @@ impl Device {
         }
         let images = image_buffers(dispatches.iter().filter_map(|d| d.image));
         let images: Vec<&Buffer> = images.iter().collect();
-        let finish = self.submit_compute_batch_fast(first, &kept, &[], &images, &[], waits)?;
+        let finish = self.submit_compute_batch_fast(first, &kept, &[], &images, owned, waits)?;
         if let Some(pool) = pool {
             pool.retire_data_buffer(memory, &finish);
         }

@@ -13,6 +13,7 @@ mod ballot_tests;
 pub(super) mod creation;
 #[cfg(test)]
 mod dot_tests;
+pub(crate) mod general;
 #[cfg(test)]
 mod indexed;
 mod interface;
@@ -43,7 +44,7 @@ impl Object for vk::ShaderModule {
 pub(super) struct PipelineLayout {
     pub robust: bool,
     pub device: vk::Device,
-    pub sets: Vec<Layout>,
+    pub sets: Vec<Arc<Layout>>,
     /// The end of the range for compute shaders, and its words.
     pub push: usize,
     pub push_words: u64,
@@ -78,7 +79,9 @@ pub(super) struct Kernel {
     program: Arc<cache::Executable>,
     ops: &'static g31_abi::Compute,
 }
+#[derive(Clone)]
 pub(super) enum Pipeline {
+    General(Arc<general::Kernel>),
     Compute(Arc<Kernel>),
     Address(Arc<address::Kernel>),
     Graphics(Arc<super::graphics::Pipeline>),
@@ -86,6 +89,17 @@ pub(super) enum Pipeline {
 }
 impl Object for vk::Pipeline {
     type Data = Pipeline;
+}
+impl Pipeline {
+    /// The device of a compute pipeline.
+    pub(super) fn for_dispatches(&self) -> Option<vk::Device> {
+        Some(match self {
+            Self::General(k) => k.layout.device,
+            Self::Compute(k) => k.layout.device,
+            Self::Address(k) => k.layout.device,
+            Self::Graphics(_) | Self::VkGraphics(_) => return None,
+        })
+    }
 }
 
 pub(crate) struct Recorded {
@@ -561,9 +575,9 @@ unsafe extern "system" fn layout(
             if layout.device != device {
                 return Err(INVALID);
             }
-            sets.push(**layout);
+            sets.push(layout.clone());
         }
-        binding::validate_layouts(&sets)?;
+        binding::validate_layouts(device.get()?, sets.iter().map(Arc::as_ref))?;
         let (mut push, mut push_words, mut graphics_push) = (0, 0, 0);
         for range in items(info.p_push_constant_ranges, info.push_constant_range_count)? {
             let words = push_words_of(range.offset, range.size).ok_or(UNSUPPORTED)?;
@@ -658,6 +672,23 @@ unsafe fn compile(
         return Err(INVALID);
     }
     let specs = unsafe { specializations::collect(&shader.words, stage.p_specialization_info)? };
+    if let Some(ops) = request.logical.kernels
+        && stage.flags.is_empty()
+    {
+        let entry = unsafe { CStr::from_ptr(stage.p_name) };
+        let key = cache::VkFastKey::new(&[(&shader.words, entry, &specs)])?;
+        let cache = &request.logical.vk_fast_cache;
+        let kernel = cache.get_or_compile(key, |k| k.compile(None, Some(ops)));
+        let kernel = kernel.and_then(|(program, _)| match program {
+            cache::Compiled::Compute(program) => general::Kernel::new(program, layout.clone()),
+            cache::Compiled::Graphics(_) => Err(INVALID),
+        });
+        // One of the compilers for special forms may know the others.
+        match kernel {
+            Err(UNSUPPORTED) => {}
+            kernel => return kernel.map(|k| Pipeline::General(Arc::new(k))),
+        }
+    }
     let key = cache::Key::compute(
         &shader.words,
         unsafe { CStr::from_ptr(stage.p_name) },

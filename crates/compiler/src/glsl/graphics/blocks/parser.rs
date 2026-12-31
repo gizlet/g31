@@ -1,6 +1,6 @@
 use super::{
     Arc, BLOCK_BYTES, DEPTH, Declarations, Definition, Language, Node, Packing, Parser, Precision,
-    Qualifiers, Result, Rule, STAGE_BLOCKS, STAGE_BUFFERS, Scalar, Shape, Storage, Variants, error,
+    Qualifiers, Result, Rule, STAGE_BLOCKS, Scalar, Shape, Storage, Variants, error,
 };
 
 /// What a list of members belongs to.
@@ -290,7 +290,7 @@ impl Declarations {
         };
         let count = dimensions.iter().fold(1u32, |n, d| n.saturating_mul(*d));
         let first = self.storage.last().map_or(0, |s| s.block.end());
-        if count > STAGE_BUFFERS.saturating_sub(first as u32) {
+        if count > self.most_storage.saturating_sub(first as u32) {
             return Err(error(line, "too many storage blocks"));
         }
         let [reads, writes] = access;

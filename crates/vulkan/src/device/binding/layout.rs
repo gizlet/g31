@@ -2,10 +2,69 @@
 //! no space. Inline data is counted in bytes at the API, in words internally.
 use super::*;
 use vk::ShaderStageFlags as Stage;
-const STATIC: usize = 12;
-pub(super) const DYNAMIC: usize = 8;
-const INLINE: usize = 4;
-const MAX_BINDINGS: usize = 1 + STATIC + DYNAMIC + INLINE + 16;
+
+/// Descriptors of a kind that a stage can have, and all stages of a pipeline
+/// layout together.
+#[derive(Clone, Copy)]
+pub(crate) struct Limit {
+    pub stage: u32,
+    pub all: u32,
+}
+impl Limit {
+    /// So many for each of the stages that there are: for vertices, fragments
+    /// and compute shaders.
+    const fn each(stage: u32) -> Self {
+        Self {
+            stage,
+            all: 3 * stage,
+        }
+    }
+    const fn total(all: u32) -> Self {
+        Self { stage: all, all }
+    }
+}
+const NONE: Limit = Limit::total(u32::MAX);
+
+pub(crate) struct Limits {
+    /// All uniform buffers, and those with a dynamic offset or without.
+    pub uniform: Limit,
+    pub uniform_dynamic: Limit,
+    uniform_fixed: Limit,
+    pub storage: Limit,
+    pub storage_dynamic: Limit,
+    pub samplers: Limit,
+    pub sampled: Limit,
+    pub storage_images: Limit,
+    pub inputs: Limit,
+    inline: Limit,
+}
+/// What the general compiler makes of the shaders.
+pub(crate) const GENERAL: Limits = Limits {
+    uniform: Limit::each(12),
+    uniform_dynamic: Limit::total(8),
+    uniform_fixed: NONE,
+    storage: Limit::each(g31_abi::vk::MAX_STAGE_BUFFERS),
+    storage_dynamic: Limit::total(4),
+    samplers: Limit::each(g31_abi::vk::MAX_SAMPLERS as u32),
+    sampled: Limit::each(g31_abi::vk::MAX_SAMPLERS as u32),
+    storage_images: Limit::total(4),
+    inputs: Limit::total(g31_abi::vk::MAX_INPUT_ATTACHMENTS),
+    inline: Limit::total(4),
+};
+/// The same without general compute shaders.
+const PLAIN: Limits = Limits {
+    uniform: Limit { stage: 12, all: 20 },
+    uniform_fixed: Limit::total(12),
+    storage: NONE,
+    storage_dynamic: NONE,
+    samplers: NONE,
+    sampled: NONE,
+    ..GENERAL
+};
+/// The dynamic offsets of a set.
+pub(super) const DYNAMIC: usize =
+    (GENERAL.uniform_dynamic.all + GENERAL.storage_dynamic.all) as usize;
+const MAX_BINDINGS: usize = 1024;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Slot {
@@ -14,10 +73,16 @@ pub(super) struct Slot {
     stages: Stage,
     pub count: u16,
     pub late: bool,
-    pub first: u8,
+    pub first: u16,
     pub dynamic_index: u8,
 }
 impl Slot {
+    pub fn storage(self) -> bool {
+        matches!(self.ty, Ty::STORAGE_BUFFER | Ty::STORAGE_BUFFER_DYNAMIC)
+    }
+    fn combined(self) -> bool {
+        self.ty == Ty::COMBINED_IMAGE_SAMPLER
+    }
     pub fn dynamic(self) -> bool {
         matches!(
             self.ty,
@@ -43,7 +108,7 @@ impl Slot {
     }
 }
 
-#[derive(Clone, Copy, Eq)]
+#[derive(Default, PartialEq, Eq)]
 pub(in crate::device) struct Layout {
     pub device: vk::Device,
     // Existing compute and sampling pipelines reflect a single output
@@ -54,45 +119,10 @@ pub(in crate::device) struct Layout {
     pub(super) update_pool: bool,
     sampler: vk::Sampler,
     pub(super) immutable: Option<sampling::Settings>,
-    slots: [Slot; MAX_BINDINGS],
-    len: u8,
+    slots: Vec<Slot>,
     pub(super) charge: pool::Counts,
-    pub(super) values: u8,
+    pub(super) values: u16,
     pub(super) words: u16,
-}
-impl PartialEq for Layout {
-    fn eq(&self, other: &Self) -> bool {
-        self.device == other.device
-            && self.binding == other.binding
-            && self.late == other.late
-            && self.sampled == other.sampled
-            && self.update_pool == other.update_pool
-            && self.sampler == other.sampler
-            && self.immutable == other.immutable
-            && self.len == other.len
-            && self.charge == other.charge
-            && self.values == other.values
-            && self.words == other.words
-            && self.slots() == other.slots()
-    }
-}
-impl Default for Layout {
-    fn default() -> Self {
-        Self {
-            device: Default::default(),
-            binding: None,
-            late: false,
-            sampled: false,
-            update_pool: false,
-            sampler: Default::default(),
-            immutable: None,
-            slots: [Slot::default(); MAX_BINDINGS],
-            len: 0,
-            charge: Default::default(),
-            values: 0,
-            words: 0,
-        }
-    }
 }
 impl Object for vk::DescriptorSetLayout {
     type Data = Arc<Layout>;
@@ -102,7 +132,7 @@ impl Layout {
         self.immutable.is_some()
     }
     pub(super) fn slots(&self) -> &[Slot] {
-        &self.slots[..usize::from(self.len)]
+        &self.slots
     }
 
     pub(super) fn slot(&self, name: u32) -> Option<Slot> {
@@ -191,50 +221,42 @@ impl Layout {
     }
 }
 
-pub(in crate::device) fn validate_layouts(sets: &[Layout]) -> Result {
-    let vk_fast = sets
-        .first()
-        .and_then(|l| unsafe { l.device.get().ok() })
-        .is_some_and(|d| d.vk_fast);
-    let max_storage_images = if vk_fast { 4 } else { 1 };
-    let (mut fixed, mut dynamic, mut inline) = (0, 0, 0);
-    let mut per_stage = [0usize; 32];
-    let mut inputs = 0;
-    let mut storage_images = 0;
-    for &s in sets.iter().flat_map(Layout::slots) {
-        if s.count == 0 {
-            continue;
+/// Whether a pipeline can have all these sets.
+pub(in crate::device) fn validate_layouts<'a>(
+    device: &Logical,
+    sets: impl Iterator<Item = &'a Layout> + Clone,
+) -> Result {
+    let most = match device.kernels {
+        Some(_) => GENERAL,
+        None => PLAIN,
+    };
+    let images = match device.vk_fast {
+        true => most.storage_images,
+        false => Limit::total(1),
+    };
+    let texture = |s: Slot| matches!(s.ty, Ty::SAMPLED_IMAGE | Ty::UNIFORM_TEXEL_BUFFER);
+    let kinds: [(&dyn Fn(Slot) -> bool, Limit); 10] = [
+        (&Slot::uniform, most.uniform),
+        (&|s| s.uniform() && s.dynamic(), most.uniform_dynamic),
+        (&|s| s.uniform() && !s.dynamic(), most.uniform_fixed),
+        (&Slot::storage, most.storage),
+        (&|s| s.storage() && s.dynamic(), most.storage_dynamic),
+        (&|s| s.combined() || s.ty == Ty::SAMPLER, most.samplers),
+        (&|s| s.combined() || texture(s), most.sampled),
+        (&|s| s.ty == Ty::STORAGE_IMAGE, images),
+        (&|s| s.ty == Ty::INPUT_ATTACHMENT, most.inputs),
+        (&Slot::inline, most.inline),
+    ];
+    let slots = sets.flat_map(Layout::slots).copied();
+    for (is, limit) in kinds {
+        let (mut all, mut stages) = (0, [0; 32]);
+        for s in slots.clone().filter(|&s| s.count != 0 && is(s)) {
+            let count = if s.inline() { 1 } else { u32::from(s.count) };
+            all += count;
+            let used = (0..32).filter(|i| s.stages.as_raw() >> i & 1 != 0);
+            used.for_each(|i| stages[i] += count);
         }
-        if s.ty == Ty::INPUT_ATTACHMENT {
-            inputs += u32::from(s.count);
-            if inputs > g31_abi::vk::MAX_INPUT_ATTACHMENTS {
-                return Err(UNSUPPORTED);
-            }
-        } else if s.ty == Ty::STORAGE_IMAGE {
-            storage_images += usize::from(s.count);
-            if storage_images > max_storage_images {
-                return Err(UNSUPPORTED);
-            }
-        } else if s.inline() {
-            inline += 1;
-        } else if s.uniform() {
-            let n = usize::from(s.count);
-            if s.dynamic() {
-                dynamic += n;
-            } else {
-                fixed += n;
-            }
-            let mut bits = s.stages.as_raw();
-            while bits != 0 {
-                let stage = &mut per_stage[bits.trailing_zeros() as usize];
-                *stage += n;
-                if *stage > STATIC {
-                    return Err(UNSUPPORTED);
-                }
-                bits &= bits - 1;
-            }
-        }
-        if fixed > STATIC || dynamic > DYNAMIC || inline > INLINE {
+        if all > limit.all || stages.iter().any(|&n| n > limit.stage) {
             return Err(UNSUPPORTED);
         }
     }
@@ -259,9 +281,14 @@ pub(super) unsafe fn parse_layout(
         let mut layout = Layout {
             device,
             update_pool: info.flags.contains(pool),
-            len: info.binding_count as u8,
             ..Default::default()
         };
+        let bindings = items(info.p_bindings, info.binding_count)?;
+        layout
+            .slots
+            .try_reserve_exact(bindings.len())
+            .map_err(|_| OOM)?;
+        layout.slots.resize(bindings.len(), Slot::default());
         let mut seen = false;
         chain(info.p_next, |kind, ptr| {
             if kind == vk::StructureType::DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO {
@@ -286,13 +313,8 @@ pub(super) unsafe fn parse_layout(
             Ok(())
         })?;
         let d = device.get()?;
-        let mut combined_samplers = 0usize;
-        let mut storage_buffers = 0usize;
-        for (s, b) in layout
-            .slots
-            .iter_mut()
-            .zip(items(info.p_bindings, info.binding_count)?)
-        {
+        let general = d.kernels.is_some();
+        for (s, b) in layout.slots.iter_mut().zip(bindings) {
             s.name = b.binding;
             s.ty = b.descriptor_type;
             s.stages = b.stage_flags;
@@ -328,57 +350,46 @@ pub(super) unsafe fn parse_layout(
                 if s.ty == Ty::SAMPLER && !b.p_immutable_samplers.is_null() {
                     return Err(UNSUPPORTED);
                 }
-            } else if s.ty == Ty::COMBINED_IMAGE_SAMPLER {
+            } else if s.combined() {
                 let draws = Stage::VERTEX | Stage::FRAGMENT;
-                if s.count != 1 || !s.stages.intersects(draws) || storage_buffers != 0 {
+                if s.count != 1 || !general && !s.stages.intersects(draws) {
                     return Err(UNSUPPORTED);
                 }
-                combined_samplers += 1;
-                if combined_samplers == 1 {
-                    if layout.binding.replace(b.binding).is_some() {
-                        return Err(UNSUPPORTED);
-                    }
-                    layout.late = s.late;
-                    layout.sampled = true;
-                    if !b.p_immutable_samplers.is_null() {
-                        layout.sampler = items(b.p_immutable_samplers, 1)?[0];
-                        layout.immutable =
-                            Some(sampling::Sampler::immutable(device, layout.sampler)?);
-                    }
-                } else {
-                    if !d.vk_fast
-                        || combined_samplers > 16
-                        || s.late
-                        || layout.late
-                        || !layout.sampled
-                        || layout.immutable.is_some()
-                        || !b.p_immutable_samplers.is_null()
-                    {
-                        return Err(UNSUPPORTED);
-                    }
-                    layout.binding = None;
-                }
-            } else if !s.uniform() {
-                if s.count != 1 || combined_samplers != 0 || !s.stages.contains(Stage::COMPUTE) {
-                    return Err(UNSUPPORTED);
-                }
-                storage_buffers += 1;
-                if storage_buffers == 1 {
-                    if layout.binding.replace(b.binding).is_some() {
-                        return Err(UNSUPPORTED);
-                    }
-                    layout.late = s.late;
-                    layout.sampled = false;
-                } else {
-                    if !d.vk_fast || storage_buffers > 4 || s.late || layout.late || layout.sampled
-                    {
-                        return Err(UNSUPPORTED);
-                    }
-                    layout.binding = None;
-                }
+            } else if s.storage()
+                && (s.count != 1 || !general && !s.stages.contains(Stage::COMPUTE))
+            {
+                return Err(UNSUPPORTED);
             }
         }
-        let slots = &mut layout.slots[..usize::from(layout.len)];
+        // The first compilers know a single buffer or texture and only that.
+        let used = || {
+            layout
+                .slots
+                .iter()
+                .zip(bindings)
+                .filter(|(s, _)| s.count != 0)
+        };
+        let textures = used().filter(|(s, _)| s.combined()).count();
+        let buffers = used().filter(|(s, _)| s.storage()).count();
+        let mut primary = used().filter(|(s, _)| s.combined() || s.storage());
+        layout.sampled = textures != 0;
+        if textures + buffers > 1 {
+            let known = general
+                || d.vk_fast && textures <= 16 && buffers <= 4 && (textures == 0 || buffers == 0);
+            if !known
+                || primary.any(|(s, b)| s.late || s.combined() && !b.p_immutable_samplers.is_null())
+            {
+                return Err(UNSUPPORTED);
+            }
+        } else if let Some((s, b)) = primary.next() {
+            layout.binding = Some(s.name);
+            layout.late = s.late;
+            if s.combined() && !b.p_immutable_samplers.is_null() {
+                layout.sampler = items(b.p_immutable_samplers, 1)?[0];
+                layout.immutable = Some(sampling::Sampler::immutable(device, layout.sampler)?);
+            }
+        }
+        let slots = &mut layout.slots;
         slots.sort_unstable_by_key(|s| s.name);
         if slots.windows(2).any(|pair| pair[0].name == pair[1].name) {
             return Err(INVALID);
@@ -386,19 +397,18 @@ pub(super) unsafe fn parse_layout(
         if slots.iter().any(|s| s.late) && slots.iter().any(|s| s.dynamic()) {
             return Err(UNSUPPORTED);
         }
-        validate_layouts(std::slice::from_ref(&layout))?;
+        validate_layouts(d, std::iter::once(&layout))?;
         let mut next_delta = 0;
-        for s in &mut layout.slots[..usize::from(layout.len)] {
+        for s in &mut layout.slots {
             if s.count == 0 {
                 continue;
             }
             if s.inline() {
-                // At most four 64-word blocks. The last start is <=255.
-                s.first = layout.words as u8;
+                s.first = layout.words;
                 layout.words += s.count / 4;
             } else {
                 s.first = layout.values;
-                layout.values += s.count as u8;
+                layout.values += s.count;
                 if s.dynamic() {
                     s.dynamic_index = next_delta;
                     next_delta += s.count as u8;

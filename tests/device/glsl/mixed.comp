@@ -1,0 +1,19 @@
+#version 310 es
+// Textures without a sampler of their own, texels in a buffer, and a comparison.
+#extension GL_EXT_texture_buffer : require
+#extension GL_EXT_samplerless_texture_functions : require
+precision highp float;
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform highp texture2D picture;
+layout(binding = 1) uniform highp sampler nearest;
+layout(binding = 2) uniform highp sampler linear;
+layout(binding = 3) uniform highp samplerBuffer row;
+layout(binding = 4) uniform highp usamplerBuffer words;
+layout(std430, binding = 5) writeonly buffer Out { vec4 o[]; };
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    vec2 at = (vec2(p) + 0.5) / vec2(textureSize(picture, 0));
+    int n = p.x + 64 * p.y;
+    o[2 * n] = textureLod(sampler2D(picture, nearest), at, 0.0) + texelFetch(row, n % textureSize(row));
+    o[2 * n + 1] = textureLod(sampler2D(picture, linear), at + 0.5 / 64.0, 0.0) + vec4(texelFetch(words, n & 15)) + texelFetch(picture, p.yx, 0);
+}

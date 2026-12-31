@@ -159,12 +159,15 @@ encoded inside `vkQueueSubmit` if nothing is ahead of it, which saves waking a
 thread. A present belongs to the second part. It waits for the picture and
 does not hold back later submissions.
 
-Only passes, blits, clears and image copies of the general graphics path stay
-in flight, at most 32 of them. The [session](../crates/core/src/graphics/vk_fast.rs)
-in the core keeps the last fence of every image and has the GPU wait where
-commands depend on each other, no matter which submission they come from.
-Everything else waits for the whole session first: compute jobs, timestamps,
-events, and the buffer copies, updates and fills that the CPU carries out.
+Only passes, blits, clears and image copies of the general graphics path and
+[dispatches of the general compiler](#compute-shaders) stay in flight, at most 32
+of them. The [session](../crates/core/src/graphics/vk_fast.rs) in the core keeps
+the last fence of every image and has the GPU wait where commands depend on each
+other, no matter which submission they come from. For buffers the kernel does
+that: it runs jobs that name the same buffer one after the other.
+Everything else waits for the whole session first: compute shaders of a special
+form, timestamps, events, and the buffer copies, updates and fills that the CPU
+carries out.
 [Queries that count samples](#queries-that-count-samples) wait only when a
 command copies their results.
 
@@ -181,6 +184,7 @@ overtaking the GPU:
 | --- | --- |
 | Upload to an image | The GPU copies from 4 KiB on, and any amount that is a multiple of 4 bytes while passes in flight use the image. Otherwise the CPU copies, after the last command on that image. |
 | First use of an uploaded texture | The driver makes its tiled copy from the staging buffer, which the program must leave alone until the submission ends. Later it reads the image, after the last command on it. |
+| Buffer that a dispatch uses | The session keeps the last dispatches of each buffer. It waits for them before the CPU reads vertices, uniforms or the numbers of an indirect command there. |
 | Block-compressed texture | The GPU samples it in place. Passes record the image as read, so an update waits for them. |
 | Copy from an image to a buffer | Waits for the whole session, because vertex fetches in place leave no record of the buffer. |
 
@@ -207,9 +211,10 @@ from memory. Each draw keeps the bytes that its pipeline reads, so a later
 
 The numbers of an indirect draw are [read by the CPU](../crates/vulkan/src/device/graphics/vk_fast/arguments.rs)
 when its pass is about to go to the core, since the tiler of this GPU takes no
-numbers from memory. The dispatches, buffer copies and image copies before the
-pass have ended by then, those of the same submission too. A command can have
-65,535 draws. The forms with a count read that at the same time.
+numbers from memory. The buffer copies and image copies before the pass have
+ended by then, those of the same submission too, and it waits for the passes and
+dispatches that use the same memory. A command can have 65,535 draws. The forms
+with a count read that at the same time.
 
 The images that a pass draws into can lie in one allocation, with the depth and
 with whatever else the application keeps there. Only their bytes must not
@@ -276,10 +281,43 @@ An index into a uniform block or into push constants can be known at run time on
 for elements of any size, columns, rows and single components.
 `vkcheck lanes` tests that.
 
+## Compute shaders
+
+The same translator and compiler take compute shaders. A shader can have storage
+and uniform buffers, textures, texel buffers, push constants, specialization
+constants, also for the size of a workgroup, shared memory, atomic operations,
+barriers and any control flow. The [compilers for special forms](#current-scope)
+only get what this one refuses: storage images, subgroups, device addresses and
+integers of 8, 16 and 64 bits.
+
+- [Buffers](../crates/compiler/src/glsl/graphics/spirv_glsl/memory.rs) are arrays
+  of words in the translated text, and an access has the sum of the offsets that
+  the module declares. Accesses outside of a buffer never leave it, whether the
+  application has asked for `robustBufferAccess` or not. The shader reads uniform
+  buffers from memory, too.
+- [Pipelines](../crates/vulkan/src/device/pipeline/general.rs) keep the compiled
+  shader and the sets that it reads. The cache of graphics pipelines has them as
+  well, on disk too.
+- `GRAPHICS_VK_KERNELS` (bit 60) adds the calls to the
+  [core](../crates/core/src/graphics/vk_fast/kernel.rs). Dispatches that follow
+  each other in a submission go there together, and to the GPU as one chain of up
+  to 256 jobs. Each job waits for the one before it, so barriers between them cost
+  nothing more.
+- The CPU reads the numbers of an indirect dispatch.
+
+A stage can have 16 storage buffers, 12 uniform buffers, 16 textures and 16
+samplers, in any mixture of sets. Buffers start at multiples of 16 bytes.
+Workgroups can have 128 threads and share 32 KB, and there can be 65,535 of them
+along each axis. Arrays of descriptors are not supported yet, and draws have no
+storage buffers.
+
+`vkcheck compute-` tests this on a board, most of it with the shaders that
+`glcheck compute-` has.
+
 ## Texel buffers
 
 A [view](../crates/vulkan/src/device/texels.rs) of a buffer is a texture with a
-single row of up to 65,536 texels. `texelFetch` in both stages reads them where
+single row of up to 65,536 texels. `texelFetch` in all stages reads them where
 they are, so whatever the application has written to the memory before the
 submission counts. Views start at multiples of 64 bytes, and buffers for them
 have the same alignment. There are 43 formats: all that Vulkan asks for, and

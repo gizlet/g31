@@ -154,7 +154,7 @@ pub(super) struct Clear {
     pub rgba: u32,
 }
 
-use crate::device::graphics::vk_fast;
+use crate::device::{general, graphics::vk_fast};
 
 pub(super) enum Work {
     Graphics(crate::device::graphics::Invocation),
@@ -162,6 +162,7 @@ pub(super) enum Work {
     VkBlit(vk_fast::ResolvedBlit),
     VkCopy(vk_fast::ResolvedCopy),
     VkClear(vk_fast::ResolvedClear),
+    VkDispatch(general::Resolved),
     Gather(crate::device::graphics::Gather),
     Clear(Clear),
     Compute(crate::device::Invocation),
@@ -176,19 +177,26 @@ impl Work {
     fn is_vk_fast(&self) -> bool {
         matches!(
             self,
-            Self::VkPass(_) | Self::VkBlit(_) | Self::VkCopy(_) | Self::VkClear(_)
+            Self::VkPass(_)
+                | Self::VkBlit(_)
+                | Self::VkCopy(_)
+                | Self::VkClear(_)
+                | Self::VkDispatch(_)
         )
     }
 
     /// Whether these take the CPU so little time that waking the encoding
-    /// thread is not worth it.
+    /// thread is not worth it. It must not wait for a dispatch either.
     pub(super) fn light(work: &[Self]) -> bool {
         const DRAWS: usize = 32;
+        let dispatched = work.iter().any(|job| matches!(job, Self::VkDispatch(_)));
         work.len() <= DRAWS
             && work
                 .iter()
                 .try_fold(0, |sum, job| match job {
+                    Self::VkPass(pass) if dispatched && pass.is_indirect() => None,
                     Self::VkPass(pass) => Some(sum + pass.draw_count()),
+                    Self::VkDispatch(dispatch) if !dispatch.is_indirect() => Some(sum + 1),
                     Self::VkBlit(_) | Self::VkCopy(_) | Self::VkClear(_) => Some(sum),
                     Self::Samples(step) if !step.waits() => Some(sum),
                     _ => None,
@@ -204,6 +212,7 @@ impl Work {
             Self::VkBlit(blit) => blit.belongs_to(render),
             Self::VkCopy(copy) => copy.belongs_to(render),
             Self::VkClear(clear) => clear.belongs_to(render),
+            Self::VkDispatch(dispatch) => dispatch.belongs_to(render),
             Self::Clear(clear) => Arc::ptr_eq(render, &clear.image.render),
             Self::Compute(invocation) => invocation.belongs_to(render),
             Self::Address(invocation) => invocation.belongs_to(render),
@@ -275,6 +284,19 @@ impl Active {
                 *flight = Flight::Own;
                 return Ok(None);
             }
+            Work::VkDispatch(first) => {
+                let s = vk_session.ok_or(Error::DeviceLost)?;
+                let next = rest.as_slice().iter().map_while(|job| match job {
+                    Work::VkDispatch(dispatch) => Some(dispatch),
+                    _ => None,
+                });
+                let all: Vec<_> = std::iter::once(first).chain(next).collect();
+                let more = all.len() - 1;
+                general::Resolved::execute(&all, s)?;
+                rest.by_ref().take(more).for_each(drop);
+                *flight = Flight::Own;
+                return Ok(None);
+            }
             // The passes before it do not have to be done.
             Work::Samples(step) if !step.waits() => {
                 step.run()?;
@@ -290,7 +312,11 @@ impl Active {
             }
         }
         let (api, fence) = match &mut work {
-            Work::VkPass(_) | Work::VkBlit(_) | Work::VkCopy(_) | Work::VkClear(_) => {
+            Work::VkPass(_)
+            | Work::VkBlit(_)
+            | Work::VkCopy(_)
+            | Work::VkClear(_)
+            | Work::VkDispatch(_) => {
                 unreachable!()
             }
             Work::Gather(job) => job.start()?,

@@ -334,6 +334,9 @@ impl<'a> Reader<'a> {
             }
         }
         reference.place.block += element;
+        if self.words_at(&mut reference, depth)? {
+            return Ok(Some(reference));
+        }
         loop {
             if let Some(vector) = &mut reference.vector {
                 let (count, stride) = match (vector.columns, vector.rows) {
@@ -387,6 +390,68 @@ impl<'a> Reader<'a> {
             }
         }
         Ok(Some(reference))
+    }
+
+    /// Read `.f3[a][16]` behind an array of words in translated text: three
+    /// floats at the sum of these bytes. Returns false without having read
+    /// anything if this is not next.
+    fn words_at(&mut self, reference: &mut Reference, depth: usize) -> Result<bool> {
+        let next = self.p.tokens.get(self.p.at + 1);
+        let next = next.filter(|_| self.translated && self.p.current().text == ".");
+        let Some(&[kind, count @ b'1'..=b'4']) = next.map(|t| t.text.as_bytes()) else {
+            return Ok(false);
+        };
+        let scalar = match kind {
+            b'f' => blocks::Scalar::Float,
+            b'i' => blocks::Scalar::Int,
+            b'u' => blocks::Scalar::Uint,
+            _ => return Ok(false),
+        };
+        let rows = u32::from(count - b'0');
+        let line = self.p.take()?.line;
+        self.p.take()?;
+        let (mut offset, mut moving) = (0u32, None);
+        while self.p.eat("[") {
+            match self.subscript(1 << 31, depth)? {
+                Subscript::Constant(bytes) => {
+                    offset = offset
+                        .checked_add(bytes as u32)
+                        .filter(|&offset| offset < 1 << 31)
+                        .ok_or(error(line, "subscript out of range"))?;
+                }
+                Subscript::Node(node) => {
+                    let node = self.as_unsigned(node, line)?;
+                    moving = Some(match moving {
+                        Some(before) => self.p.push(Expr::IAdd(before, node), line)?,
+                        None => node,
+                    });
+                }
+            }
+        }
+        // What lies behind the memory of a workgroup belongs to another one.
+        if let (Memory::Workgroup, Part::Array(words, _)) =
+            (reference.memory, reference.place.part())
+        {
+            let last = (4 * words).saturating_sub(4 * rows);
+            if let Some(node) = moving {
+                let start = self.word(offset, line)?;
+                let input = self.p.push(Expr::IAdd(node, start), line)?;
+                let limit = last + 1;
+                moving = Some(self.p.push(Expr::ClampIndex { input, limit }, line)?);
+                offset = 0;
+            }
+            offset = offset.min(last);
+        }
+        reference.place.offset += offset;
+        reference.moving = moving;
+        reference.vector = Some(Vector {
+            scalar,
+            columns: 1,
+            rows,
+            to_column: 0,
+            to_row: 4,
+        });
+        Ok(true)
     }
 
     /// Read a swizzle that takes neighbors in their order, such as `.y` or `.zw`.

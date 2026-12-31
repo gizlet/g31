@@ -121,9 +121,7 @@ impl Host {
             let value = match p.get().unwrap() {
                 Pipeline::Compute(k) => Some(k.local_x),
                 Pipeline::Address(_) => None,
-                Pipeline::Graphics(_) | Pipeline::VkGraphics(_) => {
-                    panic!("unexpected graphics pipeline")
-                }
+                _ => panic!("unexpected pipeline"),
             };
             self.d.destroy_pipeline(p, None);
             Ok(value)

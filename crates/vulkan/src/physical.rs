@@ -68,6 +68,10 @@ impl Physical {
     pub(super) fn vk_fast(&self) -> bool {
         crate::device::graphics::vk_table(&self.render).is_some()
     }
+    /// General compute shaders.
+    fn kernels(&self) -> bool {
+        crate::device::graphics::kernels(&self.render).is_some()
+    }
     pub(super) fn dual_src_blend(&self) -> bool {
         self.graphics() && self.transfers() && self.vk_fast()
     }
@@ -235,14 +239,16 @@ unsafe fn clear<T: Default>(out: *mut T) {
 fn base_features(physical: Option<&Physical>) -> vk::PhysicalDeviceFeatures {
     let sampled = physical.is_some_and(|p| p.graphics() && p.transfers());
     let indirect = physical.is_some_and(Physical::indirect_draw);
+    // Only some shaders of a special form can have such integers.
+    let other_integers = physical.is_some_and(|p| !p.kernels());
     vk::PhysicalDeviceFeatures::default()
         .robust_buffer_access(physical.is_some())
         .dual_src_blend(physical.is_some_and(Physical::dual_src_blend))
         .occlusion_query_precise(physical.is_some_and(Physical::counts_samples))
         .multi_draw_indirect(indirect)
         .draw_indirect_first_instance(indirect)
-        .shader_int16(physical.is_some())
-        .shader_int64(physical.is_some())
+        .shader_int16(other_integers)
+        .shader_int64(other_integers)
         .texture_compression_etc2(sampled)
         .texture_compression_astc_ldr(sampled)
 }
@@ -431,8 +437,43 @@ unsafe extern "system" fn properties(
     }
     l.max_push_constants_size = 248;
     l.min_storage_buffer_offset_alignment = 4;
+    if device.kernels() {
+        general_limits(l);
+    }
     l.min_memory_map_alignment = 4096;
     l.non_coherent_atom_size = 1;
+}
+
+/// What compute shaders of the general compiler can have, and the sets that
+/// come with them.
+fn general_limits(l: &mut vk::PhysicalDeviceLimits) {
+    use g31_abi::vk as abi;
+    let most = crate::device::binding::GENERAL;
+    l.max_compute_shared_memory_size = abi::MAX_KERNEL_SHARED;
+    l.max_compute_work_group_count = [abi::MAX_KERNEL_GROUPS; 3];
+    l.max_compute_work_group_invocations = abi::MAX_KERNEL_THREADS;
+    l.max_compute_work_group_size = abi::MAX_KERNEL_LOCAL;
+    l.max_per_stage_descriptor_uniform_buffers = most.uniform.stage;
+    l.max_descriptor_set_uniform_buffers = most.uniform.all;
+    l.max_descriptor_set_uniform_buffers_dynamic = most.uniform_dynamic.all;
+    l.max_per_stage_descriptor_storage_buffers = most.storage.stage;
+    l.max_descriptor_set_storage_buffers = most.storage.all;
+    l.max_descriptor_set_storage_buffers_dynamic = most.storage_dynamic.all;
+    l.max_per_stage_descriptor_samplers = most.samplers.stage;
+    l.max_descriptor_set_samplers = most.samplers.all;
+    l.max_per_stage_descriptor_sampled_images = most.sampled.stage;
+    l.max_descriptor_set_sampled_images = most.sampled.all;
+    l.max_per_stage_resources = l.max_color_attachments
+        + l.max_per_stage_descriptor_uniform_buffers
+        + l.max_per_stage_descriptor_storage_buffers
+        + l.max_per_stage_descriptor_sampled_images
+        + l.max_per_stage_descriptor_storage_images
+        + l.max_per_stage_descriptor_input_attachments;
+    l.max_fragment_combined_output_resources = l.max_fragment_output_attachments
+        + l.max_per_stage_descriptor_storage_buffers
+        + l.max_per_stage_descriptor_storage_images;
+    l.min_uniform_buffer_offset_alignment = abi::KERNEL_ALIGNMENT;
+    l.min_storage_buffer_offset_alignment = abi::KERNEL_ALIGNMENT;
 }
 
 /// Limits that follow from the hardware. Applications align to some of them

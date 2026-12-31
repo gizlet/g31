@@ -1,7 +1,8 @@
 //! The numbers of a draw. A direct draw brings them along, and those that follow
 //! it without any change of the state share its place. For an indirect draw they
-//! are read when its pass is about to go to the core. Dispatches, buffer copies
-//! and copies out of images that come before it have ended by then.
+//! are read when its pass is about to go to the core. Buffer copies and copies
+//! out of images that come before it have ended by then, and the session waits
+//! for passes and dispatches that use the same memory.
 use super::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

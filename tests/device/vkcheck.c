@@ -32,7 +32,7 @@ typedef float color[4];
     X(vkCmdEndRenderPass) X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) \
     X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdDrawIndirect) \
     X(vkCmdDrawIndexedIndirect) X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyBuffer) \
-    X(vkCmdUpdateBuffer) X(vkCmdFillBuffer) X(vkCmdDispatch) X(vkCmdClearColorImage) X(vkCmdBlitImage) \
+    X(vkCmdUpdateBuffer) X(vkCmdFillBuffer) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdClearColorImage) X(vkCmdBlitImage) \
     X(vkCmdClearAttachments) X(vkCmdSetDepthBias) X(vkCmdSetDepthBounds) X(vkCmdSetLineWidth) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdCopyImage) X(vkDeviceWaitIdle) \
     X(vkGetFenceStatus) X(vkCreateSemaphore) X(vkDestroyImage) X(vkDestroyImageView)
 #define DECLARE(name) static PFN_##name name;
@@ -3479,6 +3479,8 @@ static void lanes(int small) {
     same_pixels(t, lane_pixel);
 }
 
+#include "compute_vk.h"
+
 // The limits that Vulkan 1.0 asks of every device. Optional features that the
 // device does not have need no limit.
 struct limit { const char *name; double got, need; int most; };
@@ -3584,6 +3586,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 4; i++) add(flow, i, "flow%s%s", i & 1 ? "-small" : "", i & 2 ? "-smallvertex" : "");
     add(lanes, 0, "lanes");
     add(lanes, 1, "lanes-small");
+    add_compute();
     add(many_indirect, 65, "indirect-65");
     add(many_indirect, 1500, "indirect-1500");
     add(many_indirect, 12000, "indirect-12000");

@@ -3,17 +3,22 @@
 //! chaining all execute inside `g31-core` / `g31-linux`.
 use super::*;
 use crate::device::query::samples::{Active, Begun, Samples, Step, Uses};
-use g31_abi::{GraphicsVk, GraphicsVkCount, GraphicsVkMark, Handle as Token, vk as abi};
+use g31_abi::{
+    GraphicsVk, GraphicsVkCount, GraphicsVkKernels, GraphicsVkMark, Handle as Token, vk as abi,
+};
 use g31_execution::Waker;
 use std::{borrow::Cow, mem::MaybeUninit, sync::Weak};
 use vk::StructureType as Ty;
 
 mod arguments;
+mod resources;
 pub(super) use arguments::{Arguments, Numbers, Place};
+pub(in crate::device) use resources::{Sets, Texture, used_sets};
 
 pub(crate) struct Session {
     render: Arc<Render>,
     ops: &'static GraphicsVk,
+    kernels: Option<&'static GraphicsVkKernels>,
     raw: Token,
 }
 
@@ -32,7 +37,12 @@ impl Session {
         if raw.is_null() {
             return None;
         }
-        Some(Arc::new(Self { render, ops, raw }))
+        Some(Arc::new(Self {
+            kernels: kernels(&render),
+            render,
+            ops,
+            raw,
+        }))
     }
 
     pub(crate) fn wait(&self) -> std::result::Result<(), Error> {
@@ -80,6 +90,41 @@ impl Session {
             ops,
             raw,
         })
+    }
+
+    /// Run dispatches one after the other, behind everything so far.
+    pub(crate) fn dispatch(
+        &self,
+        dispatches: &[abi::DispatchDesc],
+    ) -> std::result::Result<(), Error> {
+        let ops = self.kernels.ok_or(Error::DeviceLost)?;
+        // SAFETY: the core borrows the descriptions, and what they name, for
+        // this call only.
+        match unsafe { (ops.dispatch_vk)(self.raw, dispatches.as_ptr(), dispatches.len() as u32) } {
+            0 => Ok(()),
+            _ => Err(Error::DeviceLost),
+        }
+    }
+
+    /// Copy out what some memory holds after everything so far.
+    fn read(
+        &self,
+        memory: &memory::Allocation,
+        offset: u64,
+        out: &mut [u8],
+    ) -> std::result::Result<(), Error> {
+        let Some(ops) = self.kernels else {
+            return memory.read(offset, out);
+        };
+        // SAFETY: the session and the memory are live, and the core checks the
+        // range.
+        let status = unsafe {
+            (ops.read_vk_buffer)(self.raw, memory.bo, offset, out.as_mut_ptr(), out.len())
+        };
+        match status {
+            0 => Ok(()),
+            _ => Err(Error::DeviceLost),
+        }
     }
 
     /// The colors that the attachments of the next pass start with.
@@ -373,6 +418,8 @@ pub(in crate::device) struct VkPipeline {
     has_depth: bool,
     samples: vk::SampleCountFlags,
     coverage: abi::Coverage4,
+    /// The sets that the shaders read, one bit for each.
+    sets: u32,
 }
 
 unsafe impl Send for VkPipeline {}
@@ -680,34 +727,17 @@ pub(super) unsafe fn try_compile(
         let [Some((vw, vn, vertex)), Some((fw, fn_, fragment))] = stages else {
             return Err(INVALID);
         };
-        // The key holds the modules with the values of the application, so
-        // other values make another program.
-        let mut key = cache::VkFastKey::new(vw, CStr::from_ptr(vn), fw, CStr::from_ptr(fn_))?;
-        pipeline::specializations::apply(&mut key.vs_words, &vertex)?;
-        pipeline::specializations::apply(&mut key.fs_words, &fragment)?;
-        let (program, _) = request.logical.vk_fast_cache.get_or_compile(key, |k| {
-            let raw = (ops.compile_vk)(
-                k.vs_words.as_ptr(),
-                k.vs_words.len(),
-                k.vs_entry.as_ptr(),
-                k.fs_words.as_ptr(),
-                k.fs_words.len(),
-                k.fs_entry.as_ptr(),
-            );
-            if raw.is_null() {
-                return Err(UNSUPPORTED);
-            }
-            let mut pinfo = abi::ProgramInfo::default();
-            if !(ops.program_vk_info)(raw, &mut pinfo) {
-                (ops.destroy_vk_program)(raw);
-                return Err(UNSUPPORTED);
-            }
-            Ok(Arc::new(Program {
-                ops,
-                raw,
-                info: pinfo,
-            }))
-        })?;
+        let key = cache::VkFastKey::new(&[
+            (vw, CStr::from_ptr(vn), &vertex),
+            (fw, CStr::from_ptr(fn_), &fragment),
+        ])?;
+        let (program, _) = request
+            .logical
+            .vk_fast_cache
+            .get_or_compile(key, |k| k.compile(Some(ops), None))?;
+        let cache::Compiled::Graphics(program) = program else {
+            return Err(INVALID);
+        };
         let pinfo = &program.info;
         for binding in pinfo
             .samplers
@@ -740,8 +770,12 @@ pub(super) unsafe fn try_compile(
                 }
             }
         }
+        let ubos = &pinfo.ubos[..pinfo.ubo_count as usize];
+        let ubos = ubos.iter().map(|u| u.set).filter(|&s| s != abi::PUSH_SET);
+        let samplers = &pinfo.samplers[..pinfo.sampler_count as usize];
         Ok(pipeline::Pipeline::VkGraphics(Arc::new(VkPipeline {
             device,
+            sets: used_sets(ubos, samplers)?,
             program,
             slot,
             layout: layout.clone(),
@@ -1235,22 +1269,8 @@ pub(super) fn record_draw(
         // The attachment load and resolve still run for an empty pass.
         return Ok(());
     }
-    let mut set_mask = 0u32;
-    for u in ubos {
-        if (u.set as usize) < state.sets.len() {
-            set_mask |= 1u32 << u.set;
-        }
-    }
-    for s in &pinfo.samplers[..pinfo.sampler_count as usize] {
-        if (s.img_set as usize) < state.sets.len() {
-            set_mask |= 1u32 << s.img_set;
-        }
-        if s.has_sampler != 0 && (s.smp_set as usize) < state.sets.len() {
-            set_mask |= 1u32 << s.smp_set;
-        }
-    }
     let sets = std::array::from_fn(|si| {
-        let used = set_mask & (1u32 << si) != 0;
+        let used = p.sets & 1 << si != 0;
         state.sets[si].as_ref().filter(|_| used)
     });
     let depth_bias = match p.depth_bias {
@@ -1326,25 +1346,6 @@ struct ResolvedUbo {
     memory: Arc<memory::Allocation>,
     offset: u64,
     range: u64,
-}
-
-enum ResolvedTex {
-    Image {
-        image: Arc<image::Binding>,
-        view: Arc<rendering::View>,
-        layout: vk::ImageLayout,
-        sampler: Option<sampling::Settings>,
-    },
-    Buffer(texels::Resolved),
-}
-
-impl ResolvedTex {
-    fn memory(&self) -> &Arc<memory::Allocation> {
-        match self {
-            Self::Image { image, .. } => &image.backing.memory,
-            Self::Buffer(texels) => &texels.memory,
-        }
-    }
 }
 
 /// Inline-first small list storing up to `N` non-`Copy` values without heap
@@ -1481,7 +1482,7 @@ struct ResolvedDraw {
     pipeline: Arc<VkPipeline>,
     push: Option<Arc<[u8]>>,
     ubos: SmallList<ResolvedUbo, 2>,
-    textures: SmallList<ResolvedTex, 2>,
+    textures: SmallList<Texture, 2>,
     vbs: SmallList<(BindingInfo, Arc<memory::Allocation>, u64, u64), 2>,
     index: Option<(Arc<memory::Allocation>, u64, u64, u32)>,
     viewport: ([f32; 4], [f32; 2]),
@@ -1608,50 +1609,13 @@ impl RecordedPass {
                 return Err(Error::InvalidRange);
             }
             let pinfo = &p.program.info;
-            let mut set_mask = 0u32;
-            for u in &pinfo.ubos[..pinfo.ubo_count as usize] {
-                if u.set == abi::PUSH_SET {
-                    continue;
-                }
-                if (u.set as usize) >= d.sets.len() || (u.set as usize) >= 32 {
-                    return Err(Error::StaleObject);
-                }
-                set_mask |= 1u32 << u.set;
-            }
-            for s in &pinfo.samplers[..pinfo.sampler_count as usize] {
-                if (s.img_set as usize) >= d.sets.len() || (s.img_set as usize) >= 32 {
-                    return Err(Error::StaleObject);
-                }
-                set_mask |= 1u32 << s.img_set;
-                if s.has_sampler != 0 {
-                    if (s.smp_set as usize) >= d.sets.len() || (s.smp_set as usize) >= 32 {
-                        return Err(Error::StaleObject);
-                    }
-                    set_mask |= 1u32 << s.smp_set;
-                }
-            }
-            let mut locked: [Option<binding::LockedBound<'_>>; crate::device::pipeline::MAX_SETS] =
-                std::array::from_fn(|_| None);
-            for (si, slot) in locked.iter_mut().enumerate() {
-                if set_mask & (1u32 << si) != 0 {
-                    let bound = d.sets[si].as_ref().ok_or(Error::StaleObject)?;
-                    *slot = Some(
-                        bound
-                            .lock_for(&p.layout, si)
-                            .map_err(|_| Error::StaleObject)?,
-                    );
-                }
-            }
+            let mut sets = Sets::lock(p.sets, &p.layout, |i| d.sets[i].as_ref())?;
             let mut ubos = SmallList::with_capacity(pinfo.ubo_count as usize);
             for u in &pinfo.ubos[..pinfo.ubo_count as usize] {
                 if u.set == abi::PUSH_SET {
                     continue;
                 }
-                let view = locked[u.set as usize]
-                    .as_ref()
-                    .unwrap()
-                    .uniform_buffer(u.binding)
-                    .map_err(|_| Error::StaleObject)?;
+                let view = sets.buffer(u.set, u.binding, true)?;
                 ubos.push(ResolvedUbo {
                     set: u.set,
                     binding: u.binding,
@@ -1661,19 +1625,8 @@ impl RecordedPass {
                 });
             }
             let mut textures = SmallList::with_capacity(pinfo.sampler_count as usize);
-            let mut last_smp: Option<(u32, u32, super::super::sampling::Settings)> = None;
             for s in &pinfo.samplers[..pinfo.sampler_count as usize] {
-                let set = locked[s.img_set as usize].as_ref().unwrap();
-                if s.kind == abi::KIND_TEXEL_BUFFER {
-                    let texels = set.texels(s.img_binding, p.device);
-                    let texels = texels.map_err(|_| Error::StaleObject)?;
-                    textures.push(ResolvedTex::Buffer(texels));
-                    continue;
-                }
-                let (view, layout) = set
-                    .image_view(s.img_binding)
-                    .map_err(|_| Error::StaleObject)?;
-                let image = if s.kind == abi::KIND_INPUT_ATTACHMENT {
+                textures.push(sets.texture(s, |view, layout| {
                     let (target, active) = inputs
                         .get(s.smp_binding as usize)
                         .and_then(Option::as_ref)
@@ -1687,52 +1640,10 @@ impl RecordedPass {
                     if d.arguments.may_draw() {
                         read_mask |= 1 << s.smp_binding;
                     }
-                    image
-                } else {
-                    view.sample_vk(p.device).map_err(|_| Error::StaleObject)?
-                };
-                let sampler = if s.has_sampler != 0 {
-                    if let Some((ps, pb, settings)) = last_smp
-                        && ps == s.smp_set
-                        && pb == s.smp_binding
-                    {
-                        Some(settings)
-                    } else {
-                        let settings = locked[s.smp_set as usize]
-                            .as_ref()
-                            .unwrap()
-                            .sampler_settings(s.smp_binding, p.device)
-                            .map_err(|_| Error::StaleObject)?;
-                        last_smp = Some((s.smp_set, s.smp_binding, settings));
-                        Some(settings)
-                    }
-                } else {
-                    None
-                };
-                let (expected, compares) = match s.kind {
-                    0 | abi::KIND_INPUT_ATTACHMENT => (vk::ImageViewType::TYPE_2D, false),
-                    1 => (vk::ImageViewType::TYPE_2D_ARRAY, false),
-                    2 => (vk::ImageViewType::CUBE, false),
-                    3 => (vk::ImageViewType::TYPE_3D, false),
-                    4 => (vk::ImageViewType::TYPE_2D, true),
-                    6 => (vk::ImageViewType::TYPE_2D_ARRAY, true),
-                    7 => (vk::ImageViewType::CUBE, true),
-                    _ => return Err(Error::InvalidRange),
-                };
-                if view.view_type != expected
-                    || (compares && !view.is_depth)
-                    || compares != sampler.is_some_and(|s| s.compare.is_some())
-                {
-                    return Err(Error::InvalidRange);
-                }
-                textures.push(ResolvedTex::Image {
-                    image,
-                    view,
-                    layout,
-                    sampler,
-                });
+                    Ok(image)
+                })?);
             }
-            drop(locked);
+            drop(sets);
             let mut vbs = SmallList::with_capacity(p.bindings.len());
             for &bi in &p.bindings {
                 let rv = d
@@ -1809,8 +1720,26 @@ impl ResolvedPass {
             .sum()
     }
 
+    /// Where the numbers of indirect draws are.
+    fn arguments(&self) -> impl Iterator<Item = &Arc<memory::Allocation>> {
+        self.draws
+            .iter()
+            .filter_map(|item| match item {
+                ResolvedItem::Draw(d) => Some(d.arguments.memories()),
+                ResolvedItem::Clear(_) => None,
+            })
+            .flatten()
+    }
+
+    pub(crate) fn is_indirect(&self) -> bool {
+        self.arguments().next().is_some()
+    }
+
     /// The draws of the pass, each with the place of its item.
-    fn plan(&self) -> std::result::Result<InlineVec<(u32, Numbers), 4>, Error> {
+    fn plan(
+        &self,
+        read: impl Fn(&memory::Allocation, u64, &mut [u8]) -> std::result::Result<(), Error>,
+    ) -> std::result::Result<InlineVec<(u32, Numbers), 4>, Error> {
         let mut plan = InlineVec::with_cap(self.draw_count());
         for (i, item) in self.draws.iter().enumerate() {
             let i = i as u32;
@@ -1818,7 +1747,7 @@ impl ResolvedPass {
                 ResolvedItem::Clear(_) => plan.push((i, Numbers::default())),
                 ResolvedItem::Draw(d) => d
                     .arguments
-                    .numbers(memory::Allocation::read, |numbers| plan.push((i, numbers)))?,
+                    .numbers(&read, |numbers| plan.push((i, numbers)))?,
             }
         }
         Ok(plan)
@@ -1872,7 +1801,7 @@ impl ResolvedPass {
 
     #[cfg(test)]
     pub(in crate::device) fn draws_of_items(&self) -> Vec<usize> {
-        let plan = self.plan().unwrap();
+        let plan = self.plan(memory::Allocation::read).unwrap();
         let draws = |item| plan.as_slice().iter().filter(|(i, _)| *i == item).count();
         (0..self.draws.len() as u32).map(draws).collect()
     }
@@ -1896,21 +1825,9 @@ impl ResolvedPass {
                 ResolvedItem::Draw(d) => Some(&d.textures),
                 ResolvedItem::Clear(_) => None,
             };
-            slice.into_iter().flat_map(|textures| {
-                textures.iter().filter_map(|t| match t {
-                    ResolvedTex::Image {
-                        image,
-                        view,
-                        layout,
-                        ..
-                    } => {
-                        let layers = view.base_layer..view.base_layer + view.layer_count;
-                        let parts = image.parts_of(view.first..view.first + view.count, layers);
-                        Some((image, parts, *layout))
-                    }
-                    ResolvedTex::Buffer(_) => None,
-                })
-            })
+            slice
+                .into_iter()
+                .flat_map(|textures| textures.iter().filter_map(Texture::parts))
         })
     }
 
@@ -1986,7 +1903,7 @@ impl ResolvedPass {
         if self.waits.0 {
             session.wait()?;
         }
-        let plan = self.plan()?;
+        let plan = self.plan(|memory, offset, out| session.read(memory, offset, out))?;
         let clears = self.place_clears(plan.as_slice());
         let counters = self.counters(plan.as_slice());
         let resolved = self.with_plan(plan.as_slice(), submit_id, |desc, coverage| {
@@ -2023,7 +1940,8 @@ impl ResolvedPass {
         submit_id: u64,
         submit: impl FnOnce(&abi::PassDesc, Option<&[abi::Coverage4]>) -> std::result::Result<T, Error>,
     ) -> std::result::Result<T, Error> {
-        self.with_plan(self.plan()?.as_slice(), submit_id, submit)
+        let plan = self.plan(memory::Allocation::read)?;
+        self.with_plan(plan.as_slice(), submit_id, submit)
     }
 
     /// All referenced arrays live until the synchronous ABI callback returns.
@@ -2124,85 +2042,7 @@ impl ResolvedPass {
             let u1 = all_ubos.len();
             let t0 = all_texs.len();
             for t in d.textures.iter() {
-                let (image, view, sampler) = match t {
-                    ResolvedTex::Image {
-                        image,
-                        view,
-                        sampler,
-                        ..
-                    } => (image, view, sampler),
-                    ResolvedTex::Buffer(texels) => {
-                        all_texs.push(texels.describe());
-                        continue;
-                    }
-                };
-                let mut mip_offsets = [0u64; abi::MAX_MIPS];
-                let mut mip_pitches = [0u32; abi::MAX_MIPS];
-                let cnt = (view.count as usize).min(abi::MAX_MIPS);
-                let base_lvl = image.level(view.first).map_err(|_| Error::InvalidRange)?;
-                let base_size = base_lvl.size;
-                // A single layer is a plain image that starts further on. The
-                // GPU can read it where it is.
-                let (base_layer, skip) = match view.layer_count {
-                    1 => (0, u64::from(view.base_layer) * image.layer_stride),
-                    _ => (view.base_layer, 0),
-                };
-                let start = image.backing.offset + skip;
-                if cnt > 0 {
-                    mip_offsets[0] = start + base_lvl.offset;
-                    mip_pitches[0] = base_lvl.stride as u32;
-                }
-                for i in 1..cnt {
-                    let lvl = image
-                        .level(view.first + i as u32)
-                        .map_err(|_| Error::InvalidRange)?;
-                    mip_offsets[i] = start + lvl.offset;
-                    mip_pitches[i] = lvl.stride as u32;
-                }
-                let (has_sampler, sampler) = match sampler {
-                    Some(s) => (
-                        1u32,
-                        abi::SamplerDesc {
-                            min_filter: s.min.as_raw() as u32,
-                            mag_filter: s.mag.as_raw() as u32,
-                            mipmap_mode: s.mip.as_raw() as u32,
-                            address_u: u32::from(s.wrap[0]),
-                            address_v: s.wrap[1],
-                            address_w: if image.volume_depth.is_some() {
-                                s.wrap[2]
-                            } else {
-                                0
-                            },
-                            compare_enable: u8::from(s.compare.is_some()),
-                            compare_op: s.compare.unwrap_or(0),
-                            border_color: s.border.as_raw() as u32,
-                            min_lod: f32::from_bits(s.min_lod),
-                            max_lod: f32::from_bits(s.max_lod),
-                            mip_lod_bias: f32::from_bits(s.bias),
-                        },
-                    ),
-                    None => (0u32, abi::SamplerDesc::default()),
-                };
-                all_texs.push(abi::BoundTexture {
-                    bo: image.backing.memory.bo,
-                    base_offset: mip_offsets[0],
-                    image_uid: image.uid,
-                    image_gen: image.writes(),
-                    width: base_size[0],
-                    height: base_size[1],
-                    mip_count: cnt as u32,
-                    base_layer,
-                    layer_count: image.volume_depth.unwrap_or(view.layer_count),
-                    format: image.format.as_raw() as u32,
-                    view_type: view.view_type.as_raw() as u32,
-                    is_render_target: u32::from(image.sample_in_place()),
-                    swizzle: view.swizzle,
-                    has_sampler,
-                    layer_stride: image.layer_stride,
-                    mip_offsets,
-                    mip_pitches,
-                    sampler,
-                });
+                all_texs.push(t.describe()?);
             }
             let t1 = all_texs.len();
             ranges.push((u0, u1 - u0, t0, t1 - t0));

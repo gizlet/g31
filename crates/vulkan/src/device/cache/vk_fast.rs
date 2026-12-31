@@ -1,5 +1,5 @@
 //! In-memory deduplication + optional persistent SPIR-V manifest warmup cache
-//! for Vulkan `vk_fast` graphics shaders.
+//! for Vulkan `vk_fast` graphics shaders and general compute shaders.
 //!
 //! Matches `cache::implicit`: only validated SPIR-V + entry-point names are
 //! written to disk (never untrusted executable bytes). Writes reuse `Disk`
@@ -8,7 +8,7 @@
 //! unless they explicitly call `with_disk_at`.
 
 use super::*;
-use crate::device::graphics::vk_fast::Program as VkFastProgram;
+use crate::device::{graphics::vk_fast::Program as VkFastProgram, pipeline::general};
 use g31_cache::Disk;
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,7 +19,7 @@ use std::{
 };
 
 const VK_FAST_MAGIC: &[u8; 8] = b"G31VKFST";
-const VK_FAST_VERSION: u32 = 1;
+const VK_FAST_VERSION: u32 = 2;
 const VK_FAST_DRIVER: &CStr = c"g31-vk-fast";
 const VK_FAST_SALT: &[u8] = b"g31-vk-fast-v1\0";
 const VK_FAST_CAP: usize = 128;
@@ -27,48 +27,85 @@ const VK_FAST_BYTE_LIMIT: usize = 8 << 20;
 const DIGEST_LEN: usize = 32;
 const PREFIX_LEN: usize = 8 + 4 + 16 + 4;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::device) struct VkFastKey {
-    pub vs_words: Vec<u32>,
-    pub vs_entry: CString,
-    pub fs_words: Vec<u32>,
-    pub fs_entry: CString,
+#[derive(Clone)]
+pub(in crate::device) enum Compiled {
+    Graphics(Arc<VkFastProgram>),
+    Compute(Arc<general::Program>),
 }
 
+/// A shader module with the values of its specialization constants, and the name
+/// of its entry point.
+type Source = (Vec<u32>, CString);
+
+/// A module, the name of its entry point, and values for some of its
+/// specialization constants. Other values make another program.
+type Stage<'a> = (&'a [u32], &'a CStr, &'a [[u32; 2]]);
+
+/// A vertex and a fragment shader, or a compute shader alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::device) struct VkFastKey(Vec<Source>);
+
 impl VkFastKey {
-    pub(in crate::device) fn new(
-        vs_words: &[u32],
-        vs_entry: &CStr,
-        fs_words: &[u32],
-        fs_entry: &CStr,
-    ) -> Result<Self> {
-        let mut vw = Vec::new();
-        vw.try_reserve_exact(vs_words.len()).map_err(|_| OOM)?;
-        vw.extend_from_slice(vs_words);
-        let mut fw = Vec::new();
-        fw.try_reserve_exact(fs_words.len()).map_err(|_| OOM)?;
-        fw.extend_from_slice(fs_words);
-        Ok(Self {
-            vs_words: vw,
-            vs_entry: vs_entry.to_owned(),
-            fs_words: fw,
-            fs_entry: fs_entry.to_owned(),
-        })
+    pub(in crate::device) fn new(stages: &[Stage<'_>]) -> Result<Self> {
+        let source = |&(words, entry, values): &Stage<'_>| {
+            let mut module = Vec::new();
+            module.try_reserve_exact(words.len()).map_err(|_| OOM)?;
+            module.extend_from_slice(words);
+            pipeline::specializations::apply(&mut module, values)?;
+            Ok((module, entry.to_owned()))
+        };
+        stages.iter().map(source).collect::<Result<_>>().map(Self)
+    }
+
+    pub(in crate::device) fn compile(
+        &self,
+        graphics: Option<&'static g31_abi::GraphicsVk>,
+        compute: Option<&'static g31_abi::GraphicsVkKernels>,
+    ) -> Result<Compiled> {
+        match &self.0[..] {
+            [(vertex, ventry), (fragment, fentry)] => {
+                let ops = graphics.ok_or(UNSUPPORTED)?;
+                // SAFETY: the core borrows the modules and names for the call.
+                let raw = unsafe {
+                    (ops.compile_vk)(
+                        vertex.as_ptr(),
+                        vertex.len(),
+                        ventry.as_ptr(),
+                        fragment.as_ptr(),
+                        fragment.len(),
+                        fentry.as_ptr(),
+                    )
+                };
+                if raw.is_null() {
+                    return Err(UNSUPPORTED);
+                }
+                let mut program = VkFastProgram {
+                    ops,
+                    raw,
+                    info: Default::default(),
+                };
+                // SAFETY: the program is live, and there is room for this.
+                let known = unsafe { (ops.program_vk_info)(raw, &mut program.info) };
+                known
+                    .then(|| Compiled::Graphics(Arc::new(program)))
+                    .ok_or(UNSUPPORTED)
+            }
+            [(words, entry)] => {
+                let ops = compute.ok_or(UNSUPPORTED)?;
+                general::Program::compile(ops, words, entry).map(Compiled::Compute)
+            }
+            _ => Err(INVALID),
+        }
     }
 
     fn bytes(&self) -> usize {
-        self.vs_words.len() * 4
-            + self.fs_words.len() * 4
-            + self.vs_entry.as_bytes().len()
-            + self.fs_entry.as_bytes().len()
-            + 16
+        let bytes = |(words, name): &Source| 4 * words.len() + name.as_bytes().len() + 8;
+        4 + self.0.iter().map(bytes).sum::<usize>()
     }
 
     fn write(&self, out: &mut Vec<u8>) {
-        for (words, entry) in [
-            (&self.vs_words, &self.vs_entry),
-            (&self.fs_words, &self.fs_entry),
-        ] {
+        out.extend_from_slice(&(self.0.len() as u32).to_le_bytes());
+        for (words, entry) in &self.0 {
             out.extend_from_slice(&(words.len() as u32).to_le_bytes());
             for &w in words {
                 out.extend_from_slice(&w.to_le_bytes());
@@ -148,14 +185,9 @@ fn decode_manifest(uuid: [u8; 16], input: &[u8]) -> Option<Vec<VkFastKey>> {
     let mut keys = Vec::new();
     keys.try_reserve_exact(count).ok()?;
     for _ in 0..count {
-        let (vs_words, vs_entry) = read_stage(&mut pos)?;
-        let (fs_words, fs_entry) = read_stage(&mut pos)?;
-        let key = VkFastKey {
-            vs_words,
-            vs_entry,
-            fs_words,
-            fs_entry,
-        };
+        let stages = read_u32(&mut pos).filter(|n| (1..=2).contains(n))?;
+        let sources = (0..stages).map(|_| read_stage(&mut pos));
+        let key = VkFastKey(sources.collect::<Option<_>>()?);
         if keys.contains(&key) {
             return None;
         }
@@ -167,17 +199,17 @@ fn decode_manifest(uuid: [u8; 16], input: &[u8]) -> Option<Vec<VkFastKey>> {
     Some(keys)
 }
 
-type VkFastFlight = Arc<OnceLock<Result<Arc<VkFastProgram>>>>;
+type VkFastFlight = Arc<OnceLock<Result<Compiled>>>;
 
 #[derive(Default)]
 struct VkFastEntries {
-    ready: VecDeque<(VkFastKey, Arc<VkFastProgram>)>,
+    ready: VecDeque<(VkFastKey, Compiled)>,
     active: Vec<(VkFastKey, VkFastFlight)>,
     bytes: usize,
 }
 
 impl VkFastEntries {
-    fn insert(&mut self, key: VkFastKey, value: Arc<VkFastProgram>) {
+    fn insert(&mut self, key: VkFastKey, value: Compiled) {
         if self.ready.iter().any(|(k, _)| *k == key) {
             return;
         }
@@ -203,8 +235,8 @@ impl VkFastStore {
     fn get_or_compile(
         &self,
         key: VkFastKey,
-        build: impl FnOnce(&VkFastKey) -> Result<Arc<VkFastProgram>>,
-    ) -> Result<(Arc<VkFastProgram>, bool)> {
+        build: impl FnOnce(&VkFastKey) -> Result<Compiled>,
+    ) -> Result<(Compiled, bool)> {
         let slot = {
             let mut table = self.0.lock().unwrap();
             if let Some(i) = table.ready.iter().position(|(k, _)| *k == key) {
@@ -256,6 +288,7 @@ impl VkFastCache {
         revision: u32,
         app: [u8; 32],
         ops: &'static g31_abi::GraphicsVk,
+        kernels: Option<&'static g31_abi::GraphicsVkKernels>,
     ) -> Self {
         if cfg!(test) {
             return Self::default();
@@ -264,37 +297,13 @@ impl VkFastCache {
         let Some(disk) = Disk::open(VK_FAST_DRIVER, VK_FAST_SALT, id, app) else {
             return Self::default();
         };
-        Self::start(disk, id, move |k| {
-            let raw = unsafe {
-                (ops.compile_vk)(
-                    k.vs_words.as_ptr(),
-                    k.vs_words.len(),
-                    k.vs_entry.as_ptr(),
-                    k.fs_words.as_ptr(),
-                    k.fs_words.len(),
-                    k.fs_entry.as_ptr(),
-                )
-            };
-            if raw.is_null() {
-                return Err(UNSUPPORTED);
-            }
-            let mut pinfo = g31_abi::vk::ProgramInfo::default();
-            if unsafe { !(ops.program_vk_info)(raw, &mut pinfo) } {
-                unsafe { (ops.destroy_vk_program)(raw) };
-                return Err(UNSUPPORTED);
-            }
-            Ok(Arc::new(VkFastProgram {
-                ops,
-                raw,
-                info: pinfo,
-            }))
-        })
+        Self::start(disk, id, move |k| k.compile(Some(ops), kernels))
     }
 
     fn start(
         disk: Disk,
         uuid: [u8; 16],
-        compile: impl Fn(&VkFastKey) -> Result<Arc<VkFastProgram>> + Send + 'static,
+        compile: impl Fn(&VkFastKey) -> Result<Compiled> + Send + 'static,
     ) -> Self {
         let disk = Arc::new(disk);
         let memory = Arc::<VkFastStore>::default();
@@ -332,8 +341,8 @@ impl VkFastCache {
     pub(in crate::device) fn get_or_compile(
         &self,
         key: VkFastKey,
-        build: impl FnOnce(&VkFastKey) -> Result<Arc<VkFastProgram>>,
-    ) -> Result<(Arc<VkFastProgram>, bool)> {
+        build: impl FnOnce(&VkFastKey) -> Result<Compiled>,
+    ) -> Result<(Compiled, bool)> {
         self.used.store(true, Ordering::Relaxed);
         self.memory.get_or_compile(key, build)
     }
@@ -419,7 +428,7 @@ mod tests {
         let fs = spv(include_bytes!(
             "../../../../compiler/tests/shaders/vulkan.frag.spv"
         ));
-        let key = VkFastKey::new(&vs, c"main", &fs, c"main").unwrap();
+        let key = VkFastKey::new(&[(&vs, c"main", &[]), (&fs, c"main", &[])]).unwrap();
         let encoded = encode_manifest(id, std::slice::from_ref(&key));
         assert_eq!(decode_manifest(id, &encoded).unwrap(), vec![key.clone()]);
         assert!(decode_manifest(uuid(0x7004, 1), &encoded).is_none());
@@ -445,7 +454,7 @@ mod tests {
         let fs = spv(include_bytes!(
             "../../../../compiler/tests/shaders/vulkan.frag.spv"
         ));
-        let k1 = VkFastKey::new(&vs, c"main", &fs, c"main").unwrap();
+        let k1 = VkFastKey::new(&[(&vs, c"main", &[]), (&fs, c"main", &[])]).unwrap();
         let k2 = k1.clone();
         let api = unsafe {
             g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::GRAPHICS_VK_FEATURES).unwrap()
@@ -453,29 +462,17 @@ mod tests {
         let ops = unsafe { api.graphics_vk().unwrap() };
         let cache = VkFastCache::default();
         let compiles = AtomicUsize::new(0);
-        let compile = |k: &VkFastKey| -> Result<Arc<VkFastProgram>> {
+        let compile = |k: &VkFastKey| {
             compiles.fetch_add(1, Ordering::Relaxed);
-            let raw = unsafe {
-                (ops.compile_vk)(
-                    k.vs_words.as_ptr(),
-                    k.vs_words.len(),
-                    k.vs_entry.as_ptr(),
-                    k.fs_words.as_ptr(),
-                    k.fs_words.len(),
-                    k.fs_entry.as_ptr(),
-                )
-            };
-            if raw.is_null() {
-                return Err(UNSUPPORTED);
-            }
-            let mut info = g31_abi::vk::ProgramInfo::default();
-            assert!(unsafe { (ops.program_vk_info)(raw, &mut info) });
-            Ok(Arc::new(VkFastProgram { ops, raw, info }))
+            k.compile(Some(ops), None)
         };
         let (p1, hit1) = cache.get_or_compile(k1, compile).unwrap();
         let (p2, hit2) = cache.get_or_compile(k2, compile).unwrap();
         assert!(!hit1);
         assert!(hit2);
+        let (Compiled::Graphics(p1), Compiled::Graphics(p2)) = (p1, p2) else {
+            panic!("compute shaders");
+        };
         assert!(Arc::ptr_eq(&p1, &p2));
         assert_eq!(compiles.load(Ordering::Relaxed), 1);
     }

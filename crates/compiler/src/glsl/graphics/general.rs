@@ -354,6 +354,10 @@ fn compile_tokens<'a>(
     let max_names = if translated { 8192 } else { 1024 };
     let (p, language, ext_blend_func_extended) = preamble_tokens(stage, tokens, true)?;
     let default_precision = !matches!(language, Language::Es(_)) || stage != Stage::Fragment;
+    let mut blocks = blocks::Declarations::new(stage, language, 72);
+    if translated {
+        blocks.most_storage = blocks::TRANSLATED_BUFFERS;
+    }
     Reader {
         p,
         stage,
@@ -362,7 +366,7 @@ fn compile_tokens<'a>(
         default_precision,
         names: reserve(MAX_NAMES).map_err(|_| error(1, "out of memory"))?,
         uniforms: Vec::new(),
-        blocks: blocks::Declarations::new(stage, language, 72),
+        blocks,
         block_nodes: Vec::new(),
         tables: Vec::new(),
         integer: Default::default(),

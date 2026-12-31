@@ -20,6 +20,19 @@ pub const MAX_MIPS: usize = 15;
 /// A core without them compiles no program that has any.
 pub const PUSH_SET: u32 = u32::MAX;
 
+/// Storage buffers that a shader can have.
+pub const MAX_STAGE_BUFFERS: u32 = 16;
+/// Storage and uniform buffers of a compute shader.
+pub const MAX_KERNEL_BUFFERS: usize = 32;
+/// Buffers of a compute shader start at multiples of this in their memory.
+pub const KERNEL_ALIGNMENT: u64 = 16;
+/// Workgroups along each axis, the threads in one of them along each axis and
+/// all together, and the bytes that they share.
+pub const MAX_KERNEL_GROUPS: u32 = 65535;
+pub const MAX_KERNEL_LOCAL: [u32; 3] = [128, 128, 64];
+pub const MAX_KERNEL_THREADS: u32 = 128;
+pub const MAX_KERNEL_SHARED: u32 = 32768;
+
 pub const LOAD_OP_LOAD: u32 = 0;
 pub const LOAD_OP_CLEAR: u32 = 1;
 pub const LOAD_OP_DONT_CARE: u32 = 2;
@@ -66,6 +79,31 @@ pub struct ProgramInfo {
     pub ubo_count: u32,
     pub samplers: [SamplerBinding; MAX_SAMPLERS],
     pub ubos: [UboBinding; MAX_UBOS],
+}
+
+/// A buffer that a compute shader uses.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KernelBuffer {
+    pub set: u32,
+    pub binding: u32,
+    /// Not zero for a uniform buffer.
+    pub uniform: u32,
+    /// Not zero if the shader can change it.
+    pub changed: u32,
+}
+
+/// What a compute shader uses.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KernelInfo {
+    pub local_size: [u32; 3],
+    /// The end of the push constants that it reads.
+    pub push_bytes: u32,
+    pub buffer_count: u32,
+    pub sampler_count: u32,
+    pub buffers: [KernelBuffer; MAX_KERNEL_BUFFERS],
+    pub samplers: [SamplerBinding; MAX_SAMPLERS],
 }
 
 #[repr(C)]
@@ -162,6 +200,33 @@ pub struct BoundUbo {
     pub bo: Handle,
     pub offset: u64,
     pub range: u64,
+}
+
+/// A part of a buffer, or nothing if `bo` is null.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BoundBuffer {
+    pub bo: Handle,
+    pub offset: u64,
+    pub range: u64,
+}
+
+/// A run of a compute shader. The arrays are in the order of `KernelInfo`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DispatchDesc {
+    pub kernel: Handle,
+    /// Workgroups along each axis, if `arguments` is null.
+    pub groups: [u32; 3],
+    pub push_bytes: u32,
+    pub push: *const u8,
+    /// The buffer that has these three numbers.
+    pub arguments: Handle,
+    pub arguments_offset: u64,
+    pub buffers: *const BoundBuffer,
+    pub textures: *const BoundTexture,
+    pub buffer_count: u32,
+    pub texture_count: u32,
 }
 
 #[repr(C)]

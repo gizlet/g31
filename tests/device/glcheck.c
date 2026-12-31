@@ -6425,11 +6425,6 @@ static uint32_t operand(uint32_t n, uint32_t by) {
     uint32_t v = (n + 1) * by >> (n & 31);
     return n & 32 ? ~v : v;
 }
-static uint32_t bits_of(float v) {
-    uint32_t bits;
-    memcpy(&bits, &v, 4);
-    return bits;
-}
 static int highest(uint32_t v) { return v ? 31 - __builtin_clz(v) : -1; }
 struct operands { uint32_t a, b; int at, count, e, exponent; float x; };
 static uint32_t of_reverse(struct operands o) {
@@ -7613,7 +7608,7 @@ static void drawn_in_parts(int arg) {
 
 // ------------------------------------------------------------ compute shaders
 
-#include "compute.h"
+#include "compute_gl.h"
 
 // ---------------------------------------------------------------------- main
 

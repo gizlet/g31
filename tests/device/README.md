@@ -54,5 +54,12 @@ Building the checks does not need Python.
 
 `modules.h` holds what [glslang](https://github.com/KhronosGroup/glslang) makes of
 the shaders in `glsl/`, as they are and after its optimizer. The tests of the
-compiler read this file, too. After a change run
+compiler and of the Vulkan driver read this file, too. After a change run
 `python3 glsl.py /path/to/glslang modules.h`.
+
+`compute.h` has the checks of compute shaders that both APIs share, with the text
+of their shaders. `compute_gl.h` and `compute_vk.h` bring the functions for it and
+the checks that only one API has. `kernels.h` holds the modules of these shaders
+for Vulkan. After a change of a shader run
+`python3 kernels.py /path/to/glslang kernels.h`, which needs a C compiler. A check
+whose shader is missing there says so.
