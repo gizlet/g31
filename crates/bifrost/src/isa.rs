@@ -571,12 +571,14 @@ pub enum GraphicsOp {
     InterpolateClip(u8),
     /// Load a four-lane f32 varying from the primitive's provoking vertex.
     InterpolateFlat(u8),
-    /// Load a smooth vec4 varying `slot` (0..3) into `r[dst_base..dst_base+4]`,
-    /// or a flat one as its descriptor says, which has words or floats.
-    /// Only encoded by `general::encode`.
+    /// Load the first `lanes` of a smooth varying `slot` into the registers from
+    /// `dst_base` on, or of a flat one as its descriptor says, which has words or
+    /// floats. The registers up to `dst_base + 3` belong to it in any case. Only
+    /// encoded by `general::encode`.
     InterpolateInto {
         slot: u8,
         dst_base: u8,
+        lanes: u8,
         flat: bool,
     },
     DiscardNegative(u8),

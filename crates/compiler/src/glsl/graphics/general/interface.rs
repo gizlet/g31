@@ -1,6 +1,7 @@
 //! Declarations of what a shader exchanges with the application, with the other
 //! stage and with the framebuffer.
 use super::*;
+use crate::glsl::graphics::blocks::Precision;
 use std::borrow::Cow;
 
 /// Everything in front of the type of a declaration.
@@ -10,7 +11,7 @@ struct Qualifiers {
     index: u8,
     interpolation: Interpolation,
     invariant: bool,
-    precision: bool,
+    precision: Option<Precision>,
     input: bool,
     output: bool,
     uniform: bool,
@@ -100,7 +101,7 @@ impl<'a> Reader<'a> {
                     continue;
                 }
                 "highp" | "mediump" | "lowp" => {
-                    q.precision = true;
+                    q.precision = Precision::parse(t.text);
                     self.p.take()?;
                     continue;
                 }
@@ -190,7 +191,10 @@ impl<'a> Reader<'a> {
             Some(array) => Ty { array, ..ty },
             None => ty,
         };
-        if !q.precision && !self.default_precision && self.has_floats(ty) && ty.struct_id.is_none()
+        if q.precision.is_none()
+            && !self.default_precision
+            && self.has_floats(ty)
+            && ty.struct_id.is_none()
         {
             return Err(error(line, "expected explicit floating-point precision"));
         }
@@ -281,8 +285,10 @@ impl<'a> Reader<'a> {
         self.p.at = after;
         let Some(name) = instance else {
             for (field, interpolation) in fields {
+                // A member can have a precision that is not known here.
                 let q = Qualifiers {
                     interpolation,
+                    precision: Some(Precision::High),
                     ..*q
                 };
                 let item = Item {
@@ -362,6 +368,11 @@ impl<'a> Reader<'a> {
         self.vectors(item.ty, 0, &mut parts);
         let first = self.varyings(q).len();
         let simple = parts.len() == 1;
+        // The members of a structure have precisions of their own.
+        let coarse = q.input
+            && matches!(self.language, Language::Es(_))
+            && item.ty.struct_id.is_none()
+            && q.precision.or(self.blocks.float_precision()) != Some(Precision::High);
         for (k, part) in parts.iter().enumerate() {
             if !matches!(part.ty.class, Class::Float | Class::Sint | Class::Uint) {
                 return Err(error(item.line, "unsupported type between the stages"));
@@ -377,6 +388,7 @@ impl<'a> Reader<'a> {
                 class: part.ty.class,
                 part: k as u8,
                 location: q.location.map(|n| (n + k as u32) as u8),
+                coarse: coarse && part.ty.class == Class::Float,
                 value: None,
             };
             self.varyings(q).push(varying);

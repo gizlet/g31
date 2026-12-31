@@ -234,7 +234,13 @@ impl Reader<'_> {
             let pointer = m.address(at);
             assert_eq!(pointer & 63, 1, "outputs are in a plain buffer");
             let [stride, size] = [8, 12].map(|a| u64::from(m.word(at + a)));
-            let bytes = if word >> 22 == 199 { 2 } else { 16 };
+            // One to four words, floats or halves, or a position.
+            let bytes = match u64::from(word >> 22) {
+                format @ 126..=157 => (format - 125) / 2,
+                format @ 160..=191 => (format - 159) / 2,
+                format @ 192..=223 => (format - 191) / 4,
+                _ => 16,
+            };
             assert!(stride * (vertices - 1) + offset + bytes <= size);
             (word >> 10, (pointer & !63) + offset, stride, bytes)
         };
@@ -292,6 +298,19 @@ impl Reader<'_> {
     }
 }
 
+/// The program of a draw and the number of its constants.
+fn shader<'a>(draw: &ListDraw<'a>) -> (&'a Program, usize) {
+    match draw {
+        ListDraw::Arrays(a) => (a.program, a.uniforms.len()),
+        ListDraw::GeneralMesh {
+            program, uniforms, ..
+        } => (*program, uniforms.len()),
+        ListDraw::Indexed {
+            program, uniforms, ..
+        } => (*program, uniforms.len()),
+    }
+}
+
 /// Follow the chain of jobs from `first`.
 fn follow(
     memory: &Memory,
@@ -304,15 +323,7 @@ fn follow(
     let mut all = Vec::new();
     let mut job = first;
     for draw in draws {
-        let (program, uniforms) = match draw {
-            ListDraw::Arrays(a) => (a.program, a.uniforms.len()),
-            ListDraw::GeneralMesh {
-                program, uniforms, ..
-            } => (*program, uniforms.len()),
-            ListDraw::Indexed {
-                program, uniforms, ..
-            } => (*program, uniforms.len()),
-        };
+        let (program, uniforms) = shader(draw);
         let reader = Reader {
             memory,
             program,
@@ -1092,7 +1103,17 @@ fn compare(
     let other = with(start, reference.memory, reference.code);
     let targets = pass.frame.count;
     let (mut written, new) = follow(&own, first, context, draws, targets);
-    let (_, old) = follow(&other, start, context, draws, targets);
+    let (_, mut old) = follow(&other, start, context, draws, targets);
+    // The other encoder has four lanes for each varying in any case.
+    for (old, draw) in old.iter_mut().zip(draws) {
+        let (program, _) = shader(draw);
+        let formats = old.outputs.iter_mut().skip(1);
+        for (i, format) in formats.take(program.interpolator_count()).enumerate() {
+            let words = program.flat_mask() >> i & 1 != 0;
+            assert_eq!(*format, triangle::output_format(words) >> 10, "{label}");
+            *format = program.stored_varying(i).format() >> 10;
+        }
+    }
     for (i, (new, old)) in new.iter().zip(&old).enumerate() {
         if new != old {
             let [new, old] = [new, old].map(|seen| format!("{seen:#?}"));

@@ -122,7 +122,7 @@ fn outputs(layout: &GeneralMeshLayout, program: &Program) -> [usize; 3] {
     let sizes = 2 * vertices * usize::from(program.writes_point_size());
     [
         (vertices * encode::VECTOR).next_multiple_of(64),
-        (vertices * encode::VECTOR * program.interpolator_count()).next_multiple_of(64),
+        (vertices * program.varying_bytes()).next_multiple_of(64),
         sizes.next_multiple_of(64),
     ]
 }

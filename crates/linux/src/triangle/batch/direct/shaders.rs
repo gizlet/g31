@@ -240,10 +240,10 @@ impl<'a> Shaders<'a> {
         // Positions, varyings of a vertex side by side, sizes of points.
         let mut outputs = [0u32; 2 * (2 + MAX_VARYINGS)];
         outputs[0] = SNAP4;
-        let words = self.program.flat_mask();
         for i in 0..count {
-            outputs[2 + 2 * i] = triangle::output_format(words >> i & 1 != 0) | 1;
-            outputs[3 + 2 * i] = (encode::VECTOR * i) as u32;
+            let varying = self.program.stored_varying(i);
+            outputs[2 + 2 * i] = varying.format() | 1;
+            outputs[3 + 2 * i] = varying.offset.into();
         }
         let mut used = 2 + 2 * count;
         if self.program.writes_point_size() {

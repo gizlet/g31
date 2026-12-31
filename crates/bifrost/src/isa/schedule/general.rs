@@ -304,6 +304,7 @@ enum MsgKind {
     InterpolateInto {
         slot: u8,
         dst_base: u8,
+        lanes: u8,
         flat: bool,
     },
     PointCoord,
@@ -813,11 +814,13 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
         InterpolateInto {
             slot,
             dst_base,
+            lanes: lanes @ 1..=4,
             flat,
         } if slot < super::super::MAX_VARYINGS && dst_base <= 56 => {
             Lowered::Msg(MsgKind::InterpolateInto {
                 slot,
                 dst_base,
+                lanes,
                 flat,
             })
         }
@@ -2509,8 +2512,11 @@ fn pack_tuple_bits(
             MsgKind::InterpolateClip(slot) => 0x50304 | (u32::from(slot) << 3),
             MsgKind::InterpolateFlat(slot) => 0x53b03 | (u32::from(slot) << 3),
             // LD_VAR_FLAT_IMM.auto or LD_VAR_IMM.f32.
-            MsgKind::InterpolateInto { slot, flat, .. } => {
-                (if flat { 0xcfb03 } else { 0x50304 }) | (u32::from(slot) << 3)
+            MsgKind::InterpolateInto {
+                slot, lanes, flat, ..
+            } => {
+                let base = if flat { 0xcf803 } else { 0x50004 };
+                base | (u32::from(slot) << 3) | (u32::from(lanes - 1) << 8)
             }
             MsgKind::PointCoord => 0x528a4,
             MsgKind::FragCoordInto { w, .. } => 0x528a4 | (if w { 2 } else { 3 }) << 3,
@@ -4891,6 +4897,7 @@ pub fn encode(
                 slot: 0,
                 dst_base,
                 flat: false,
+                ..
             }) if !has_cfg || dst_base == 0 => Some(dst_base),
             _ => None,
         }
@@ -5606,9 +5613,10 @@ mod tests {
     #[test]
     fn words_between_the_stages_are_not_converted() {
         use GraphicsOp::*;
-        let load = |flat| InterpolateInto {
+        let load = |flat, lanes| InterpolateInto {
             slot: 1,
             dst_base: 8,
+            lanes,
             flat,
         };
         for (fragment, ops, expected) in [
@@ -5616,8 +5624,9 @@ mod tests {
             (false, vec![WordsAddress(1), StoreVarying], 0xc8000),
             (false, vec![VaryingAddressOf(9), StoreVarying], 0xc0c00),
             (false, vec![WordsAddressOf(9), StoreVarying], 0xc8400),
-            (true, vec![load(false), AlphaTest, Blend], 0x50200),
-            (true, vec![load(true), AlphaTest, Blend], 0xcfa00),
+            (true, vec![load(false, 4), AlphaTest, Blend], 0x50200),
+            (true, vec![load(false, 2), AlphaTest, Blend], 0x50000),
+            (true, vec![load(true, 4), AlphaTest, Blend], 0xcfa00),
         ] {
             let mut code = Vec::new();
             encode(&ops, fragment, &mut code).unwrap().unwrap();
@@ -5639,6 +5648,7 @@ mod tests {
         let load = |slot: u8| InterpolateInto {
             slot,
             dst_base: 44 + 4 * slot,
+            lanes: 4,
             flat: slot == 3,
         };
         let sample = |dst_base, u| Sample2DInto {
@@ -5793,6 +5803,7 @@ mod tests {
         let load = InterpolateInto {
             slot: 0,
             dst_base: 0,
+            lanes: 4,
             flat: false,
         };
         let sample = |uv: [u8; 2]| Sample2DInto {
