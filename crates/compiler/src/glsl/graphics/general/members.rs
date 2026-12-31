@@ -251,11 +251,9 @@ impl<'a> Reader<'a> {
             Part::Record(name) => self.resolve_type(name)?,
             Part::Array(count, _) => {
                 let element = self.block_type(&place.element())?;
-                if element.array > 0 {
-                    return None;
-                }
+                let outer = Lengths::one(count as usize);
                 Ty {
-                    array: count as usize,
+                    array: element.array.within(outer)?,
                     ..element
                 }
             }

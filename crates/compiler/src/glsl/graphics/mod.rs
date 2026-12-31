@@ -185,8 +185,7 @@ struct Value {
     // four scalar nodes, so length alone cannot describe an operand.
     columns: usize,
     struct_id: Option<u16>,
-    // Number of elements, or 0 for a value that is not an array.
-    array: usize,
+    array: general::Lengths,
 }
 
 /// Scalars that one value can have.
@@ -203,7 +202,7 @@ impl Value {
         len: 0,
         columns: 1,
         struct_id: None,
-        array: 0,
+        array: general::Lengths::NONE,
     };
     fn boolean(i: usize) -> Self {
         Self {
@@ -218,7 +217,7 @@ impl Value {
             len,
             columns,
             struct_id: None,
-            array: 0,
+            array: general::Lengths::NONE,
         }
     }
     fn single(i: usize) -> Self {
@@ -228,7 +227,7 @@ impl Value {
             len: 1,
             columns: 1,
             struct_id: None,
-            array: 0,
+            array: general::Lengths::NONE,
         }
     }
     /// A value of the type, without its scalars.
@@ -243,7 +242,7 @@ impl Value {
     fn ty(&self) -> general::Ty {
         general::Ty {
             class: self.class,
-            width: self.len / self.array.max(1),
+            width: self.len / self.array.all().max(1),
             columns: self.columns,
             struct_id: self.struct_id,
             array: self.array,
@@ -254,6 +253,9 @@ impl Value {
         let mut part = Self::of(ty);
         part.idx[..part.len].copy_from_slice(&self.idx[first..first + part.len]);
         part
+    }
+    fn is_array(&self) -> bool {
+        !self.array.is_empty()
     }
     fn component(&self, lane: usize) -> usize {
         self.idx[if self.len == 1 { 0 } else { lane }]

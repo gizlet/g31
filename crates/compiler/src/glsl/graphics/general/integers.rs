@@ -54,7 +54,7 @@ impl<'a> Reader<'a> {
         line: usize,
     ) -> Result<(Value, Vec<Value>)> {
         let wrong = error(line, "wrong argument type of a builtin function");
-        if args.iter().any(|v| v.columns != 1 || v.array > 0) {
+        if args.iter().any(|v| v.columns != 1 || v.is_array()) {
             return Err(wrong);
         }
         let a = args[0].clone();

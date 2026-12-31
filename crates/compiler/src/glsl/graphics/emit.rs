@@ -144,6 +144,11 @@ pub struct Uniform {
     pub columns: u8,
     /// Array element count (`1` for non-array uniforms, `> 1` for uniform arrays).
     pub array_len: u16,
+    /// Whether it is an array, which can have only one element.
+    pub array: bool,
+    /// Lengths of the arrays around these elements. The innermost ones become
+    /// uniforms of their own at the end.
+    pub(super) around: super::general::Lengths,
     /// Uniform offset in the caller's packed 32-bit word input slice.
     pub word: u16,
     /// Element scalar type (`Float`, `Int`, or `Uint`).
@@ -2893,6 +2898,8 @@ fn prepare<'a>(
                 components: u.width as u8,
                 columns: if u.width == 16 { 4 } else { 1 },
                 array_len: 1,
+                array: false,
+                around: super::general::Lengths::NONE,
                 word,
                 scalar: super::blocks::Scalar::Float,
                 initial: Vec::new(),

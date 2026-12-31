@@ -967,7 +967,9 @@ fn location(p: u32, name: *const c_char, uniform: bool) -> i32 {
                     .public_uniforms()
                     .iter()
                     .enumerate()
-                    .find(|(_, u)| u.name.as_bytes() == stem && elem < usize::from(u.array_len))
+                    .find(|(_, u)| {
+                        u.array && u.name.as_bytes() == stem && elem < usize::from(u.array_len)
+                    })
                     .map(|(idx, _)| link.public_location((idx as i32) | ((elem as i32) << 16))));
             }
             Ok(None)

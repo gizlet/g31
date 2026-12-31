@@ -173,6 +173,8 @@ fn combine_defaults(raw: &mut Program, api: &mut Program) -> Result<()> {
             components: u.components,
             columns: u.columns,
             array_len: u.array_len,
+            array: u.array,
+            around: u.around,
             word: u.word,
             scalar: u.scalar,
             initial: u.initial.clone(),

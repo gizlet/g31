@@ -269,7 +269,7 @@ impl Executable {
         if u.builtin
             || width != usize::from(u.components)
             || element >= length
-            || (length == 1 && count != 1)
+            || (!u.array && count != 1)
         {
             return Err(INVALID_OPERATION);
         }

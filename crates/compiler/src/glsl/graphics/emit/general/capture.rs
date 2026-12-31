@@ -59,7 +59,7 @@ impl Request {
                     });
                     let ty = found.ty;
                     let shape = (scalar_of(ty.class, 1)?, ty.width / ty.columns, ty.columns);
-                    (words.collect(), shape, ty.array.max(1))
+                    (words.collect(), shape, ty.array.all())
                 }
             };
             let (scalar, rows, columns) = shape;

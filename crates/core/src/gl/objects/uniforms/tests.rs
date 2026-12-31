@@ -178,3 +178,51 @@ fn locations_of_the_shader_are_those_of_the_commands() {
     assert!(matches!(value(9), Ok(UniformValue::Sampler(6))));
     assert!(value(3).is_err());
 }
+
+#[test]
+fn an_array_of_one_element_is_an_array() {
+    let gl = using(
+        Client::Es,
+        "#version 310 es\nprecision highp float; ",
+        "uniform ivec3 cell[1]; uniform float gain; uniform vec2 table[2][3];
+        uniform int i; out vec4 color;
+        void main() { color = vec4(vec3(cell[0]), gain) + table[i][i + 1].xyxy; }",
+    );
+    let link = |name: &[u8]| {
+        let table = lock(&gl.objects);
+        let link = table.program(gl.current()).unwrap();
+        crate::gl::interface::find_uniform(link.binary().unwrap(), name)
+    };
+    let table = lock(&gl.objects);
+    let program = table.program(gl.current()).unwrap();
+    let mut names: Vec<_> = crate::gl::interface::linked_uniforms(program)
+        .map(|u| {
+            (
+                u.name.to_string(),
+                crate::gl::interface::array_size(program, &u),
+            )
+        })
+        .collect();
+    drop(table);
+    names.sort();
+    let expected = [
+        ("cell[0]", 1),
+        ("gain", 1),
+        ("i", 1),
+        ("table[0][0]", 3),
+        ("table[1][0]", 3),
+    ];
+    assert_eq!(names, expected.map(|(name, size)| (name.to_string(), size)));
+    let [cell, gain] = [b"cell".as_slice(), b"gain"].map(|name| link(name).unwrap());
+    assert_eq!(link(b"cell[0]"), Some(cell));
+    assert_eq!(link(b"gain[0]"), None);
+    assert_eq!(link(b"table[1]"), link(b"table[1][0]"));
+    assert_eq!(link(b"table"), None);
+    // More values than an array has are no mistake, more than one for a single
+    // uniform are.
+    gl.set_integers(cell, 3, true, &[1, 2, 3, 4, 5, 6]).unwrap();
+    assert_eq!(gl.words("cell"), [1, 2, 3]);
+    // SAFETY: two numbers for two elements.
+    let refused = unsafe { gl.uniform_array_ptr(gain, 1, 2, [8.0f32; 2].as_ptr()) };
+    assert_eq!(refused, Err(INVALID_OPERATION));
+}

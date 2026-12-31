@@ -46,7 +46,7 @@ impl<'a> Exports<'a> {
             }
             None => ty.columns,
         };
-        element * ty.array.max(1)
+        element * ty.array.all()
     }
 
     /// The variable, element or member `path`. A structure as a whole has no
@@ -59,7 +59,7 @@ impl<'a> Exports<'a> {
         while !rest.is_empty() {
             if let Some(member) = rest.strip_prefix('.') {
                 let (name, behind) = member.split_at(split(member));
-                let id = ty.struct_id.filter(|_| ty.array == 0)?;
+                let id = ty.struct_id.filter(|_| !ty.is_array())?;
                 let fields = &self.structs[usize::from(id)].fields;
                 let at = fields.iter().position(|f| f.name == name)?;
                 first += fields[..at].iter().map(|f| self.count(f.ty)).sum::<usize>();
@@ -68,7 +68,7 @@ impl<'a> Exports<'a> {
                 let (number, behind) = rest[1..].split_once(']')?;
                 let digits = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
                 let k: usize = number.parse().ok().filter(|_| digits)?;
-                if k >= ty.array {
+                if k >= ty.array.outer() {
                     return None;
                 }
                 ty = ty.element();

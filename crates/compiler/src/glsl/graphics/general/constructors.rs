@@ -17,7 +17,9 @@ impl<'a> Reader<'a> {
 
     /// The numbers of a value as numbers of another class.
     fn convert(&mut self, mut value: Value, class: Class, line: usize) -> Result<Value> {
-        if value.struct_id.is_some() || value.array > 0 || matches!(value.class, Class::Sampler(..))
+        if value.struct_id.is_some()
+            || value.is_array()
+            || matches!(value.class, Class::Sampler(..))
         {
             return Err(error(line, "unsupported conversion"));
         }
@@ -184,7 +186,7 @@ impl<'a> Reader<'a> {
         let (mut a, mut b) = (a, b);
         if a.ty() != b.ty() {
             // Desktop GLSL converts integers here, too.
-            if a.struct_id.is_some() || b.struct_id.is_some() || a.array + b.array > 0 {
+            if a.struct_id.is_some() || b.struct_id.is_some() || a.is_array() || b.is_array() {
                 return Err(error(line, "comparison of different types"));
             }
             a = self.float_operand(a, line)?;

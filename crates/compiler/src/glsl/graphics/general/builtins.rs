@@ -103,10 +103,10 @@ impl<'a> Reader<'a> {
     fn combined(&mut self, name: &str, args: &[Value], line: usize) -> Result<Value> {
         let wrong = error(line, "wrong argument type of a builtin function");
         let a = args[0].clone();
-        if a.struct_id.is_some() || a.array > 0 {
+        if a.struct_id.is_some() || a.is_array() {
             return Err(wrong);
         }
-        let vector = |v: &Value| v.class == Class::Float && v.columns == 1 && v.array == 0;
+        let vector = |v: &Value| v.class == Class::Float && v.columns == 1 && !v.is_array();
         match name {
             "transpose" | "determinant" | "inverse" | "matrixCompMult" => {
                 if a.columns == 1 {

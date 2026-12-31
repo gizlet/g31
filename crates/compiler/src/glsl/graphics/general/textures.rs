@@ -169,7 +169,7 @@ impl<'a> Reader<'a> {
         let wrong = error(line, "wrong arguments of a texture function");
         let mut args = args.iter().cloned();
         let vector = |v: Option<Value>| {
-            v.filter(|v| v.columns == 1 && v.array == 0 && v.struct_id.is_none())
+            v.filter(|v| v.columns == 1 && !v.is_array() && v.struct_id.is_none())
                 .ok_or(wrong)
         };
         let position = vector(args.next())?;
@@ -355,7 +355,7 @@ impl<'a> Reader<'a> {
     ) -> Result<Value> {
         let wrong = error(line, "wrong arguments of textureGather");
         let mut args = args.iter().cloned();
-        let mut next = || args.next().filter(|v| v.columns == 1 && v.array == 0);
+        let mut next = || args.next().filter(|v| v.columns == 1 && !v.is_array());
         let coordinates = kind.coordinates();
         if kind == SamplerKind::Tex3D || position.len != coordinates {
             return Err(wrong);

@@ -248,8 +248,8 @@ shader once and makes a graph of scalar values of it.
   for that.
 - A loop with few iterations is copied. Any other loop runs on the GPU if
   nothing speaks against it.
-- Structures, arrays and matrices are sets of scalars. An index that is known
-  only at run time selects between them.
+- Structures, arrays, also of arrays, and matrices are sets of up to 4096
+  scalars. An index that is known only at run time selects between them.
 - A lookup can have an offset, a bias, a level or gradients, and compare depths,
   in every kind of texture that the language allows. With gradients the texture
   unit first finds the level and then looks up with it. On a cube, the steps of
