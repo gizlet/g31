@@ -103,7 +103,7 @@ impl<M> Arguments<M> {
 
     /// Whether some draw may have fragments.
     pub(super) fn may_draw(&self) -> bool {
-        let draws = |numbers: &Numbers| numbers.instances != 0 && numbers.count >= 3;
+        let draws = |numbers: &Numbers| !numbers.empty();
         match self {
             Self::Direct(numbers) => draws(numbers),
             Self::Several(all) => all.iter().any(draws),
