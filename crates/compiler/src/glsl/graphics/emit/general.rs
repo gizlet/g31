@@ -3,6 +3,7 @@
 //! enough. The limits are in `general.rs` of the front end.
 use super::*;
 use crate::Type;
+pub(super) mod capture;
 mod offset;
 mod skips;
 mod spill;
@@ -5149,12 +5150,20 @@ fn try_build_general_var_tex_fp16(
     })
 }
 
+/// What a vertex shader stores.
+#[derive(Clone, Copy, Default)]
+struct Exports<'a> {
+    vectors: &'a [PackedVarying],
+    /// The tiler gets a position, and a size if the shader has one.
+    drawn: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_general_stage(
     shader: &Shader<'_>,
     plan: StageUniformPlan,
     ubo_linked_word: Vec<u16>,
-    packed_vs_varyings: &[PackedVarying],
+    exports: Exports<'_>,
     fs_var_loc: &[Option<(u8, u8)>],
     fs_var_slot_flat: [bool; MAX_VARYINGS],
     vs_attr_hw_slot: &[Option<u8>],
@@ -5406,7 +5415,8 @@ fn build_general_stage(
         && colors.secondary.is_none();
     // Retry narrow allocation on register exhaustion. The wide retry targets
     // spill traffic and only runs after saving a working wide program.
-    let roots = general_roots(shader, true, packed_vs_varyings, true);
+    let Exports { vectors, drawn } = exports;
+    let roots = general_roots(shader, drawn, vectors, drawn);
     let demand = skips::Demand::new(shader, &live_nodes, &roots, fs_var_loc);
     let first = [
         (true, false, false, false),
@@ -5439,7 +5449,7 @@ fn build_general_stage(
         if compact_alu && (!can_reorder || (wide_regs && fallback.is_none())) {
             continue;
         }
-        if joint_varyings && (shader.stage != Stage::Vertex || packed_vs_varyings.len() <= 1) {
+        if joint_varyings && (shader.stage != Stage::Vertex || vectors.len() <= 1) {
             continue;
         }
         code.truncate(code_start);
@@ -5504,17 +5514,20 @@ fn build_general_stage(
         let emit_res: Result<()> = (|| {
             if shader.stage == Stage::Vertex {
                 if joint_varyings {
-                    let all_lanes: Vec<usize> = packed_vs_varyings
+                    let all_lanes: Vec<usize> = vectors
                         .iter()
                         .flat_map(|pv| pv.lanes.iter().copied())
                         .collect();
                     emitter.eval_phase(&all_lanes)?;
                 }
-                // Export all packed varyings into slots 1..=streams
-                for (i, pv) in packed_vs_varyings.iter().enumerate() {
+                // The position has the first slot, if there is one.
+                for (pv, slot) in vectors.iter().zip(usize::from(drawn)..) {
                     emitter.place_outputs(&pv.lanes, true, 0x7f, 1)?;
-                    emitter.varying_address(i + 1, pv.flat)?;
+                    emitter.varying_address(slot, pv.flat)?;
                     emitter.emit(Op::StoreVaryingN(pv.lanes.len() as u8))?;
+                }
+                if !drawn {
+                    return Ok(());
                 }
                 if let Some(ps) = shader.point_size {
                     emitter.place_outputs(&[ps], false, 0x7f, 1)?;
@@ -5526,7 +5539,7 @@ fn build_general_stage(
                         })?;
                         emitter.emit(Op::Arithmetic { dst: 0, op })?;
                     }
-                    emitter.varying_address(1 + packed_vs_varyings.len(), false)?;
+                    emitter.varying_address(1 + vectors.len(), false)?;
                     emitter.emit(Op::StoreVaryingN(1))?;
                 }
                 // Export gl_Position into slot 0 (use inline literals for perspective bounds
@@ -6686,6 +6699,7 @@ pub(super) fn link_general(
     mask: u8,
     enabled: u8,
     binding: impl Fn(&str) -> Option<(u32, u32)>,
+    capture: Option<capture::Request>,
 ) -> Result<Program> {
     if !vertex.general || !fragment.general {
         return Err(error(1, "both stages must use general profile"));
@@ -6910,9 +6924,18 @@ pub(super) fn link_general(
     // 4. Vertex liveness -> compact live attributes.
     let (vs_live, vs_live_lookups, vs_rem_uses) =
         mark_general_live_roots(vertex, true, packed_vs_varyings, true);
+    let form = capture.as_ref().map(|c| c.form(vertex)).transpose()?;
+    // What the vertex shader reads in any of its forms.
+    let either = |live: &[bool], other: Option<&Vec<bool>>| -> Vec<bool> {
+        let other = other.map_or(&[][..], Vec::as_slice).iter();
+        let other = other.copied().chain(std::iter::repeat(false));
+        live.iter().zip(other).map(|(&a, b)| a || b).collect()
+    };
+    let vs_used = either(&vs_live, form.as_ref().map(|f| &f.live));
+    let vs_used_lookups = either(&vs_live_lookups, form.as_ref().map(|f| &f.lookups));
     let mut samplers = Samplers::default();
     let lookup_unit = samplers.add(fragment, &fs_live_lookups)?;
-    let vs_lookup_unit = samplers.add(vertex, &vs_live_lookups)?;
+    let vs_lookup_unit = samplers.add(vertex, &vs_used_lookups)?;
     let vertex_samples = vs_live_lookups.contains(&true);
     let Samplers {
         names: samplers,
@@ -6921,7 +6944,7 @@ pub(super) fn link_general(
     } = samplers;
     let mut vs_attr_live = vec![false; vertex.general_attrs.len()];
     for (i, &e) in vertex.nodes.iter().enumerate() {
-        if !vs_live[i] {
+        if !vs_used[i] {
             continue;
         }
         if let Expr::Input(_, slot) = e
@@ -6985,6 +7008,16 @@ pub(super) fn link_general(
         &mut words,
         &mut ubuf_fragment_uniforms,
     )?;
+    let form_plan = form.as_ref().map(|form| {
+        plan_stage_uniforms(
+            vertex,
+            &form.live,
+            &mut uniforms,
+            &mut words,
+            &mut Vec::new(),
+        )
+    });
+    let form_plan = form_plan.transpose()?;
 
     let mut taken: Vec<_> = uniforms
         .iter()
@@ -7011,7 +7044,7 @@ pub(super) fn link_general(
                 linked.iter().position(|b| b.name == name)
             };
         for (i, &e) in vertex.nodes.iter().enumerate() {
-            if vs_live[i]
+            if vs_used[i]
                 && let Expr::UniformLoad { base_word, .. } = e
                 && base_word >= GENERAL_UBO_TAG
             {
@@ -7107,11 +7140,15 @@ pub(super) fn link_general(
     } else {
         Vec::new()
     };
+    let form_ubo_words = form.is_some().then(|| vs_ubo_linked_word.clone());
     let vs_built = build_general_stage(
         vertex,
         vs_plan,
         vs_ubo_linked_word,
-        packed_vs_varyings,
+        Exports {
+            vectors: packed_vs_varyings,
+            drawn: true,
+        },
         &[],
         [false; MAX_VARYINGS],
         &vs_attr_hw_slot,
@@ -7127,7 +7164,7 @@ pub(super) fn link_general(
         fragment,
         fs_plan,
         fs_ubo_linked_word,
-        &[],
+        Exports::default(),
         &varyings.places,
         fs_var_slot_flat,
         &[],
@@ -7192,6 +7229,20 @@ pub(super) fn link_general(
         .map(|k| owned(fragment.general_varyings_in[k].decl.name))
         .transpose()?;
 
+    let capture = match (capture, form, form_plan, form_ubo_words) {
+        (Some(capture), Some(form), Some(plan), Some(ubo_words)) => Some(capture.emit(
+            form,
+            vertex,
+            plan,
+            ubo_words,
+            &vs_attr_hw_slot,
+            &vs_lookup_unit,
+            colors,
+            words,
+        )?),
+        _ => None,
+    };
+
     let push_flags = super::PushFlags::from_pushes(&vs_built.push, &fs_built.push, words);
     let fs_code_len = code.len().saturating_sub(fragment_entry);
     Ok(Program {
@@ -7247,7 +7298,7 @@ pub(super) fn link_general(
         point_size: vertex.point_size.is_some(),
         flat_mask,
         point_coord: fs_point_coord,
-        capture: None,
+        capture,
         polygon: None,
         polygon_input: false,
         fast_scheduled: true,

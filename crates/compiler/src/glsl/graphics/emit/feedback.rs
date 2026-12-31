@@ -14,20 +14,33 @@ pub struct FeedbackOutput {
 #[derive(Debug, PartialEq, Eq)]
 pub struct FeedbackVarying {
     pub name: String,
-    /// Vector width and number of array elements in the public GL query.
+    pub scalar: blocks::Scalar,
+    /// Rows and columns, and the number of array elements in the public GL query.
     pub components: u8,
-    pub size: u8,
+    pub columns: u8,
+    pub size: u16,
+}
+
+/// The form of a general vertex shader that writes to buffers.
+#[derive(Clone, Copy, Debug)]
+pub struct CaptureStage {
+    pub wide_registers: bool,
+    /// Memory that a thread needs.
+    pub private_bytes: u32,
+    pub samples: bool,
 }
 
 #[derive(Debug)]
 pub struct FeedbackProgram {
-    code: Vec<u8>,
+    pub(super) code: Vec<u8>,
     pub(super) push: Vec<Push>,
     pub(super) words: usize,
-    outputs: Vec<FeedbackOutput>,
-    varyings: Vec<FeedbackVarying>,
-    strides: Vec<u32>,
-    interleaved: bool,
+    pub(super) outputs: Vec<FeedbackOutput>,
+    pub(super) varyings: Vec<FeedbackVarying>,
+    pub(super) strides: Vec<u32>,
+    pub(super) interleaved: bool,
+    /// None for a program that is not general.
+    pub(super) stage: Option<CaptureStage>,
 }
 
 impl FeedbackProgram {
@@ -51,7 +64,9 @@ impl FeedbackProgram {
             });
             varyings.push(FeedbackVarying {
                 name: owned(name)?,
+                scalar: blocks::Scalar::Float,
                 components: 4,
+                columns: 1,
                 size: 1,
             });
         }
@@ -63,6 +78,7 @@ impl FeedbackProgram {
             varyings,
             strides: vec![names.len() as u32 * 16],
             interleaved: true,
+            stage: None,
         })
     }
     pub fn code(&self) -> &[u8] {
@@ -79,6 +95,26 @@ impl FeedbackProgram {
     }
     pub fn interleaved(&self) -> bool {
         self.interleaved
+    }
+    pub fn stage(&self) -> Option<CaptureStage> {
+        self.stage
+    }
+    /// Whether a general form loads some uniforms from memory.
+    pub fn uses_uniform_buffer(&self) -> bool {
+        self.push.contains(&Push::UniformBufferLo)
+    }
+    /// The constants of a general form. Returns their number.
+    pub fn push_into(
+        &self,
+        values: &[f32],
+        uniforms: u64,
+        instance: u32,
+        out: &mut [u32; 64],
+    ) -> Result<usize> {
+        if values.len() != self.words || instance > i32::MAX as u32 {
+            return Err(error(1, "uniform data size mismatch"));
+        }
+        push_words(&self.push, [1; 2], values, uniforms, Some(instance), out)
     }
     pub fn push(&self, values: &[f32]) -> Result<Vec<u32>> {
         if values.len() != self.words {
@@ -291,6 +327,11 @@ pub(super) fn unbound(
     if vertex.stage != Stage::Vertex || vertex.language == Language::Spirv {
         return Err(error(1, "transform feedback requires a GLSL vertex shader"));
     }
+    if let Some(fragment) = fragment.filter(|f| vertex.general && f.general) {
+        let request = general::capture::Request::new(vertex, names, interleaved)?;
+        let request = (!names.is_empty()).then_some(request);
+        return general::link_general(vertex, fragment, clip, enabled, bound(bindings), request);
+    }
     if !names.is_empty() && !vertex.attributes.is_empty() {
         return Err(error(1, "capture with four input arrays is unsupported"));
     }
@@ -333,8 +374,10 @@ pub(super) fn unbound(
         }
         varyings.push(FeedbackVarying {
             name: owned(name)?,
+            scalar: blocks::Scalar::Float,
             components,
-            size,
+            columns: 1,
+            size: size.into(),
         });
         let buffer = if interleaved { 0 } else { i };
         for start in (0..count).step_by(4) {
@@ -421,6 +464,7 @@ pub(super) fn unbound(
         varyings,
         strides,
         interleaved,
+        stage: None,
     });
     Ok(program)
 }

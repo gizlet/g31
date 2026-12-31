@@ -518,6 +518,52 @@ enum FastPushOp {
     InstanceId { dst: u8 },
 }
 
+/// The constants for `slots`, one after the other. Returns their number.
+fn push_words(
+    slots: &[Push],
+    viewport: [u32; 2],
+    values: &[f32],
+    ubuf_va: u64,
+    instance: Option<u32>,
+    out: &mut [u32; 64],
+) -> Result<usize> {
+    let padded = slots.len().next_multiple_of(2);
+    if padded > out.len() {
+        return Err(error(1, "push bank overflow"));
+    }
+    for (dst, s) in out[..slots.len()].iter_mut().zip(slots) {
+        *dst = match *s {
+            Push::Uniform(i) => values[usize::from(i)].to_bits(),
+            Push::UniformF16Pair(lo, hi) => {
+                pack_v2f16(values[usize::from(lo)], values[usize::from(hi)])
+            }
+            Push::UniformF16ConstHi(lo, hi) => {
+                u32::from(f32_to_f16(values[usize::from(lo)])) | (u32::from(hi) << 16)
+            }
+            Push::UniformBufferLo => ubuf_va as u32,
+            Push::UniformBufferHi => (ubuf_va >> 32) as u32,
+            Push::FragCoordYScale => 1.0f32.to_bits(),
+            Push::FragCoordYBias => 0.5f32.to_bits(),
+            Push::Literal(bits) => bits,
+            Push::Viewport(axis) => (viewport[usize::from(axis)] as f32 * 0.5).to_bits(),
+            Push::Depth => 0.5f32.to_bits(),
+            Push::InstanceId => instance.ok_or(error(1, "unsupported fast push slot"))?,
+            Push::AlphaReference
+            | Push::Block(_)
+            | Push::PrimitiveId
+            | Push::TexelCount
+            | Push::TexelExtent
+            | Push::FlatInteger
+            | Push::FlatInstance(_)
+            | Push::Draw(_) => return Err(error(1, "unsupported fast push slot")),
+        };
+    }
+    if padded > slots.len() {
+        out[slots.len()] = 0;
+    }
+    Ok(padded)
+}
+
 fn compile_fast_push(slots: &[Push], words: usize) -> Option<(Vec<FastPushOp>, u8)> {
     let padded = slots.len().next_multiple_of(2);
     if padded > 64 {
@@ -886,6 +932,11 @@ impl Program {
     /// Which of these the shader reads as integers.
     pub fn integer_inputs(&self) -> Integers {
         self.integer_inputs
+    }
+    /// Whether draws are the same with and without transform feedback, because
+    /// only a form of its own writes to buffers.
+    pub fn draws_apart(&self) -> bool {
+        self.feedback().is_none() || self.is_general()
     }
     /// Whether this program was linked via the general 28-register backend.
     pub fn is_general(&self) -> bool {
@@ -1498,41 +1549,7 @@ impl Program {
             Stage::Vertex => &self.vertex_push,
             Stage::Fragment => &self.fragment_push,
         };
-        let padded = slots.len().next_multiple_of(2);
-        if padded > out.len() {
-            return Err(error(1, "push bank overflow"));
-        }
-        for (dst, s) in out[..slots.len()].iter_mut().zip(slots) {
-            *dst = match *s {
-                Push::Uniform(i) => values[usize::from(i)].to_bits(),
-                Push::UniformF16Pair(lo, hi) => {
-                    pack_v2f16(values[usize::from(lo)], values[usize::from(hi)])
-                }
-                Push::UniformF16ConstHi(lo, hi) => {
-                    u32::from(f32_to_f16(values[usize::from(lo)])) | (u32::from(hi) << 16)
-                }
-                Push::UniformBufferLo => ubuf_va as u32,
-                Push::UniformBufferHi => (ubuf_va >> 32) as u32,
-                Push::FragCoordYScale => 1.0f32.to_bits(),
-                Push::FragCoordYBias => 0.5f32.to_bits(),
-                Push::Literal(bits) => bits,
-                Push::Viewport(axis) => (viewport[usize::from(axis)] as f32 * 0.5).to_bits(),
-                Push::Depth => 0.5f32.to_bits(),
-                Push::InstanceId => instance.ok_or(error(1, "unsupported fast push slot"))?,
-                Push::AlphaReference
-                | Push::Block(_)
-                | Push::PrimitiveId
-                | Push::TexelCount
-                | Push::TexelExtent
-                | Push::FlatInteger
-                | Push::FlatInstance(_)
-                | Push::Draw(_) => return Err(error(1, "unsupported fast push slot")),
-            };
-        }
-        if padded > slots.len() {
-            out[slots.len()] = 0;
-        }
-        Ok(padded)
+        push_words(slots, viewport, values, ubuf_va, instance, out)
     }
 
     pub fn push_with_ubuf(
@@ -3211,12 +3228,15 @@ fn link_indexed(
     bindings: &[(&str, u32, u32)],
     enabled: u8,
 ) -> Result<Program> {
-    link_bound(vertex, fragment, mask, enabled, |name| {
-        bindings
-            .iter()
-            .rev()
-            .find_map(|&(n, loc, index)| (n == name).then_some((loc, index)))
-    })
+    link_bound(vertex, fragment, mask, enabled, bound(bindings))
+}
+
+/// The location and the index of the color `name` in `bindings`.
+fn bound(bindings: &[(&str, u32, u32)]) -> impl Fn(&str) -> Option<(u32, u32)> {
+    move |name| {
+        let mut last = bindings.iter().rev();
+        last.find_map(|&(n, loc, index)| (n == name).then_some((loc, index)))
+    }
 }
 
 fn check_uniforms(vertex: &Shader<'_>, fragment: &Shader<'_>) -> Result<()> {
@@ -3248,7 +3268,7 @@ fn link_bound(
         return Err(error(1, "language version mismatch"));
     }
     if vertex.general || fragment.general {
-        return general::link_general(vertex, fragment, mask, enabled, binding);
+        return general::link_general(vertex, fragment, mask, enabled, binding, None);
     }
     if mask & !vertex.clip_outputs() != 0 {
         return Err(error(1, "enabled clip distance has no vertex output"));

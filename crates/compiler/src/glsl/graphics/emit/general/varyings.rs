@@ -13,6 +13,17 @@ pub(super) struct PackedVarying {
     pub lanes: Vec<usize>,
 }
 
+impl PackedVarying {
+    /// Those that nothing converts on the way.
+    pub fn words(lanes: Vec<usize>) -> Self {
+        Self {
+            flat: true,
+            coarse: false,
+            lanes,
+        }
+    }
+}
+
 /// A varying that the fragment shader reads.
 struct Passed {
     index: usize,

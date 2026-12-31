@@ -2999,6 +2999,7 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         general_attrs: shader.general_attrs.clone(),
         general_varyings_in: shader.general_varyings_in.clone(),
         general_varyings_out: shader.general_varyings_out.clone(),
+        exports: shader.exports.clone(),
         general_samplers: shader.general_samplers.clone(),
         general_uniforms: shader.general_uniforms.clone(),
         uniform_locations: shader.uniform_locations,

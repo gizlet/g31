@@ -339,6 +339,7 @@ pub struct Shader<'a> {
     general_attrs: Vec<general::Attribute<'a>>,
     general_varyings_in: Vec<general::Varying<'a>>,
     general_varyings_out: Vec<general::Varying<'a>>,
+    exports: general::Exports<'a>,
     general_samplers: Vec<general::GeneralSampler<'a>>,
     general_uniforms: Vec<general::GeneralUniform<'a>>,
     /// The shader names a location for some uniform.
@@ -559,6 +560,7 @@ struct Reader<'a> {
     general_attrs: Vec<general::Attribute<'a>>,
     general_varyings_in: Vec<general::Varying<'a>>,
     general_varyings_out: Vec<general::Varying<'a>>,
+    exports: general::Exports<'a>,
     /// Variables of outputs, and the nodes of those without a value.
     general_outputs: Vec<general::OutputVariable>,
     undefined: [usize; 2],
@@ -1725,6 +1727,7 @@ impl<'a> Reader<'a> {
             general_attrs: Vec::new(),
             general_varyings_in: Vec::new(),
             general_varyings_out: Vec::new(),
+            exports: Default::default(),
             general_samplers: Vec::new(),
             general_uniforms: Vec::new(),
             uniform_locations: false,
@@ -1922,6 +1925,7 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         general_attrs: Vec::new(),
         general_varyings_in: Vec::new(),
         general_varyings_out: Vec::new(),
+        exports: Default::default(),
         general_outputs: Vec::new(),
         undefined: [usize::MAX; 2],
         discards: Vec::new(),

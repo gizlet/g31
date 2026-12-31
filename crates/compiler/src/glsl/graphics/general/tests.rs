@@ -4,6 +4,7 @@ use g31_bifrost::{isa::GraphicsOp as Op, triangle::list::Integers};
 use interp::{Env, outputs};
 use std::collections::HashMap;
 
+mod capture;
 mod forms;
 mod integers;
 pub(in crate::glsl::graphics) mod interp;
