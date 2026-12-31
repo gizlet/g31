@@ -1650,7 +1650,8 @@ All float formats of OpenGL ES 3.1 are textures. A
 [table](../crates/core/src/gl/texture/floats.rs) says what each of them holds and
 converts single texels. A level keeps the texels as they are uploaded, except that
 three half floats get a fourth one, because the texture unit has no format with
-three. RGB9_E5 and RGB8_SNORM are textures as well.
+three. RGB9_E5 is a texture as well. The texture unit filters all of them, so the
+driver offers `GL_OES_texture_float_linear`.
 
 R16F, R11F_G11F_B10F and the formats with one, two or four floats of 32 bits are
 targets with [raw tiles](#textures-of-integers), as integers are. RG16F and RGBA16F
@@ -1659,9 +1660,18 @@ lose bits of a target with floats of 32 bits. A draw into one therefore uses the
 variant of its program that has 32 bits in its registers, the same as for blend
 programs. Blending works in all of these formats.
 
+The formats with one, two or four signed bytes for numbers from −1 to 1, such as
+RGBA8_SNORM, are treated like floats: the same table converts them, and
+`GL_EXT_render_snorm` makes them targets with raw tiles. The program that
+[blends](#tile-blending) limits colors and the constant to these
+numbers first. It does not limit the factors, just as Mesa: one minus a color of −1
+is two.
+
 `glReadPixels` returns floats of 32 or 16 bits with all four channels, or the texels
-as they are. The checks `floats-*` of `glcheck` compare every bit of what programs
-upload, draw, clear, copy, blend and read with a model on the CPU.
+as they are. Signed bytes come back as such. The checks `floats-*` of `glcheck`
+compare every bit of what programs upload, draw, clear, copy, blend and read with a
+model on the CPU, and `signed-*` do so for signed bytes, with all pairs of blend
+factors.
 
 ### Framebuffer copies to textures
 
@@ -1676,10 +1686,10 @@ pack and unpack buffers, the viewport and the scissor do not take part.
 [GL 3.3 section 3.8.4](https://registry.khronos.org/OpenGL/specs/gl/glspec33.core.pdf#page=168)
 and [ES 3.2 section 8.6](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf#page=191)
 have separate conversion rules. Copies go into all formats of normalized colors
-and floats except RGB9_E5 and those with a sign. A new level of a sized format needs
-the component sizes of the framebuffer in ES. Desktop GL can also define SRGB8
-and SRGB8_ALPHA8 from a linear source. Both profiles can update those
-existing sRGB levels. Stored bytes are preserved through the copy. Sampling
+and floats except RGB9_E5. In ES, a new level needs the kind of numbers that the
+framebuffer has, and one of a sized format its component sizes, too. Desktop GL can
+also define SRGB8 and SRGB8_ALPHA8 from a linear source. Both profiles can update
+those existing sRGB levels. Stored bytes are preserved through the copy. Sampling
 a resulting sRGB level decodes RGB once and leaves alpha unchanged. A
 multisampled read FBO requires an explicit resolve first. Compressed and depth
 copies are outside this path. A side of a cube map, a layer of an array and a
