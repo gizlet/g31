@@ -5678,6 +5678,128 @@ static void coarse(int which) {
             fail("the varyings of vertex %d arrived as %d %d %d %d", n, got[n][0], got[n][1], got[n][2], got[n][3]);
 }
 
+// ---------------------------------- functions for the bits of numbers
+
+// Each pixel has operands of its own. The shaders make them in the same way.
+#define OPERANDS \
+    "uint operand(uint n, uint by) { uint v = (n + 1u) * by >> (n & 31u); return (n & 32u) != 0u ? ~v : v; }\n" \
+    "uint result(uint n) {\n" \
+    "  uint a = operand(n, 0x9E3779B1u), b = operand(n * 7u + 3u, 0x85EBCA77u), c, d, r = 0u;\n" \
+    "  int at = int(n % 33u), count = int(n / 33u % uint(33 - at)), e = int(b % 255u) - 126, i, j;\n" \
+    "  uint exponent = 64u + b % 127u; float x = uintBitsToFloat((a & 0x807fffffu) | exponent << 23), y;\n"
+static uint32_t operand(uint32_t n, uint32_t by) {
+    uint32_t v = (n + 1) * by >> (n & 31);
+    return n & 32 ? ~v : v;
+}
+static uint32_t bits_of(float v) {
+    uint32_t bits;
+    memcpy(&bits, &v, 4);
+    return bits;
+}
+static int highest(uint32_t v) { return v ? 31 - __builtin_clz(v) : -1; }
+struct operands { uint32_t a, b; int at, count, e, exponent; float x; };
+static uint32_t of_reverse(struct operands o) {
+    uint32_t r = 0;
+    for (int i = 0; i < 32; i++) r |= (o.a >> i & 1) << (31 - i);
+    return r;
+}
+static uint32_t of_count(struct operands o) { return __builtin_popcount(o.a); }
+static uint32_t of_lowest(struct operands o) { return o.a & o.b ? __builtin_ctz(o.a & o.b) : -1; }
+static uint32_t of_highest(struct operands o) { return highest(o.a); }
+static uint32_t of_highest_signed(struct operands o) { return highest(o.a >> 31 ? ~o.a : o.a); }
+static uint32_t low_bits(int count) { return (1ull << count) - 1; }
+static uint32_t of_extract(struct operands o) { return (uint64_t)o.a >> o.at & low_bits(o.count); }
+static uint32_t of_extract_signed(struct operands o) {
+    uint32_t v = of_extract(o);
+    return o.count && v >> (o.count - 1) ? v | ~low_bits(o.count) : v;
+}
+static uint32_t of_insert(struct operands o) {
+    uint32_t mask = (uint64_t)low_bits(o.count) << o.at;
+    return (o.a & ~mask) | ((uint64_t)o.b << o.at & mask);
+}
+static uint32_t of_carry(struct operands o) { return (o.a + o.b) ^ (o.a + o.b < o.a) * 0x5555u; }
+static uint32_t of_borrow(struct operands o) { return (o.a - o.b) ^ (o.a < o.b) * 0x5555u; }
+static uint32_t of_product(struct operands o) {
+    uint64_t v = (uint64_t)o.a * o.b;
+    return (v >> 32) ^ (uint32_t)v * 3;
+}
+static uint32_t of_product_signed(struct operands o) {
+    uint64_t v = (int64_t)(int32_t)o.a * (int32_t)o.b;
+    return (v >> 32) ^ (uint32_t)v * 3;
+}
+static uint32_t of_parts(struct operands o) {
+    int e;
+    float m = frexpf(o.x, &e);
+    return bits_of(m) + e * 977u;
+}
+static uint32_t of_scale(struct operands o) {
+    int e = o.exponent + o.e; // nothing says what becomes of results that are too large or small
+    return e > 0 && e < 255 ? bits_of(ldexpf(o.x, o.e)) : 0;
+}
+static uint32_t of_unorm(struct operands o) { return o.a; }
+static uint32_t of_snorm(struct operands o) { // both 0x80 and 0x81 stand for -1
+    for (int i = 0; i < 32; i += 8) o.a += (o.a >> i & 255) == 128 ? 1u << i : 0;
+    return o.a;
+}
+static const struct { const char *name, *code; uint32_t (*right)(struct operands); } bit_functions[] = {
+    {"reverse", "r = bitfieldReverse(a);", of_reverse},
+    {"count", "r = uint(bitCount(a));", of_count},
+    {"lowest", "r = uint(findLSB(a & b));", of_lowest},
+    {"highest", "r = uint(findMSB(a));", of_highest},
+    {"highest-signed", "r = uint(findMSB(int(a)));", of_highest_signed},
+    {"extract", "r = bitfieldExtract(a, at, count);", of_extract},
+    {"extract-signed", "r = uint(bitfieldExtract(int(a), at, count));", of_extract_signed},
+    {"insert", "r = bitfieldInsert(a, b, at, count);", of_insert},
+    {"carry", "r = uaddCarry(a, b, c); r ^= c * 0x5555u;", of_carry},
+    {"borrow", "r = usubBorrow(a, b, c); r ^= c * 0x5555u;", of_borrow},
+    {"product", "umulExtended(a, b, c, d); r = c ^ d * 3u;", of_product},
+    {"product-signed", "imulExtended(int(a), int(b), i, j); r = uint(i ^ j * 3);", of_product_signed},
+    {"parts", "y = frexp(x, i); r = floatBitsToUint(y) + uint(i) * 977u;", of_parts},
+    {"scale", "y = ldexp(x, e); i = int(exponent) + e; if (i > 0 && i < 255) r = floatBitsToUint(y);", of_scale},
+    {"unorm", "r = packUnorm4x8(unpackUnorm4x8(a));", of_unorm},
+    {"snorm", "r = packSnorm4x8(unpackSnorm4x8(a));", of_snorm},
+};
+#define BIT_FUNCTIONS ((int)(sizeof bit_functions / sizeof *bit_functions))
+static void bit_function(int k) { // in the pixels of a square, or in the vertices of points
+    static struct target t;
+    static unsigned char got[H * W][4];
+    int points = k >= BIT_FUNCTIONS;
+    k %= BIT_FUNCTIONS;
+    char body[1500], vs[2200], fs[2200];
+    snprintf(body, sizeof body, "#version 310 es\nprecision highp float;\nprecision highp int;\n%s  %s\n  return r;\n}\n", OPERANDS, bit_functions[k].code);
+    snprintf(vs, sizeof vs, "%sflat out uint r;\nvoid main() { uint n = uint(gl_VertexID); r = result(n); gl_PointSize = 1.0;\n"
+             "  gl_Position = vec4((vec2(n & 63u, n >> 6) + 0.5) / 32.0 - 1.0, 0.0, 1.0); }\n", body);
+    snprintf(fs, sizeof fs, "%s%s;\nout vec4 o;\nvoid main() { uvec2 at = uvec2(gl_FragCoord.xy); uint n = at.x + at.y * 64u;\n"
+             "  %s o = vec4(r & 255u, r >> 8 & 255u, r >> 16 & 255u, r >> 24) / 255.0; }\n",
+             body, points ? "flat in uint r" : "", points ? "" : "uint r = result(n);");
+    char square[600];
+    snprintf(square, sizeof square, "#version 310 es%s", strchr(RECT_VS, '\n'));
+    GLuint p = program(points ? vs : square, fs);
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    if (points) {
+        glUseProgram(p);
+        glDisableVertexAttribArray(0);
+        glDrawArrays(GL_POINTS, 0, W * H);
+        glEnableVertexAttribArray(0);
+    } else draw_rect(p, 0, 0, W, H, 0);
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    no_error("calling the function");
+    int wrong = 0;
+    for (uint32_t n = 0; n < W * H; n++) {
+        struct operands o = {operand(n, 0x9E3779B1u), operand(n * 7 + 3, 0x85EBCA77u), n % 33, 0, 0, 0, 0};
+        o.count = n / 33 % (33 - o.at);
+        o.e = (int)(o.b % 255) - 126;
+        o.exponent = 64 + o.b % 127;
+        uint32_t x = (o.a & 0x807fffff) | (uint32_t)o.exponent << 23, right, found = 0;
+        memcpy(&o.x, &x, 4);
+        right = bit_functions[k].right(o);
+        for (int i = 0; i < 4; i++) found |= (uint32_t)got[n][i] << 8 * i;
+        if (found != right && !wrong++)
+            fail("%s of %#x and %#x, %d bits at %d, 2^%d: %#x instead of %#x", bit_functions[k].name, o.a, o.b, o.count, o.at, o.e, found, right);
+    }
+}
+
 static void facing(int how) { // which side of a triangle is seen, and where in a point a pixel is
     static struct target t;
     int dot = how == 2;
@@ -6586,6 +6708,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < KINDS; i++) add(uniforms, i, "uniforms-%s", kinds[i]);
     for (int i = 0; i < W_KINDS; i++) add(flat_words, i, "words-%s", word_kinds[i]);
     for (int i = 0; i < 3 * HALF_KINDS; i++) add(coarse, i, "coarse-%s%s", coarse_kinds[i / 3], (const char *[]){"", "-instances", "-indexed"}[i % 3]);
+    for (int i = 0; i < 2 * BIT_FUNCTIONS; i++) add(bit_function, i, "bits-%s%s", bit_functions[i % BIT_FUNCTIONS].name, i < BIT_FUNCTIONS ? "" : "-vertex");
     add(facing, 0, "sides");
     add(facing, 1, "sides-clockwise");
     add(facing, 2, "sides-point");
