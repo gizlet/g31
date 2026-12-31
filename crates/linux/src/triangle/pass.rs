@@ -1173,8 +1173,7 @@ impl Device {
     ) -> io::Result<Fence> {
         dst.validate(self, offset)?;
         if depth.format == crate::DepthFormat::D16 {
-            if dst.buffer.shares_image(depth.buffer)
-                || dst.buffer.handle() == depth.buffer.handle()
+            if !depth.disjoint_from_color(dst, offset)?
                 || pass_count(ops, !matches!(load, ColorLoad::Clear(_)), true)?
                     > MAX_BATCH_DRAWS - 2
             {
