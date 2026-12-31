@@ -850,10 +850,7 @@ fn halve_volume(
         slices.push(level.ok_or(INVALID_OPERATION)?);
     }
     let base = slices[0].clone();
-    if base.block().is_some()
-        || word_type(base.internal).is_some()
-        || is_extended_format(base.internal) && half_float_bpp(base.internal).is_none()
-    {
+    if base.block().is_some() || word_type(base.internal).is_some() || !converts(base.internal) {
         return Err(INVALID_OPERATION);
     }
     let immutable = lock(slot).immutable;
@@ -904,6 +901,12 @@ fn average(slices: &[Arc<Level>], i: usize, count: usize) -> Result<Arc<Level>> 
             let value = |p: &Pixels| f16_to_f32(u16::from_le_bytes(p.bytes.as_chunks().0[at]));
             let sum: f32 = parts.iter().map(|(p, w)| value(p) * *w as f32).sum();
             *bits = f32_to_f16(sum / all as f32).to_le_bytes();
+        }
+    } else if first.internal == RGB10_A2 {
+        for (at, texel) in out.bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let one = |p: &Pixels| u32::from_le_bytes(p.bytes.as_chunks().0[at]);
+            let texels = parts.iter().map(|(p, w)| (one(p), *w));
+            *texel = ten::average(texels, all as u64).to_le_bytes();
         }
     } else {
         let decode = first.srgb().then(|| &*srgb::DECODE);

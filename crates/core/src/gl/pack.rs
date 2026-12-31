@@ -22,8 +22,8 @@ pub(super) fn set(c: &mut Binding, name: u32, value: i32) -> Result<()> {
 pub(super) fn get(c: &Binding, name: u32) -> Result<i32> {
     if matches!(name, 0x8b9a | 0x8b9b) {
         c.frames.require_read()?;
-        if let Some(ty) = c.frames.read_integer_type() {
-            return Ok(if name == 0x8b9a { ty as i32 } else { 0x8d94 });
+        if let Some((format, ty)) = c.frames.read_layout() {
+            return Ok(if name == 0x8b9a { ty } else { format } as i32);
         }
     }
     match name {
@@ -35,6 +35,38 @@ pub(super) fn get(c: &Binding, name: u32) -> Result<i32> {
         0x8b9b => Ok(0x1908),
         _ => Err(INVALID_ENUM),
     }
+}
+
+/// GL_RGBA and GL_UNSIGNED_INT_2_10_10_10_REV.
+pub(super) const TEN_BITS: (u32, u32) = (0x1908, 0x8368);
+
+/// Whether the texels of an image are the words that a program asks for.
+pub(super) fn wants_words(internal: u32, request: Request) -> bool {
+    internal == super::texture::RGB10_A2 && (request.format, request.ty) == TEN_BITS
+}
+
+/// Copy words of 32 bits as they are.
+///
+/// # Safety
+/// The same as for `read`.
+pub(super) unsafe fn read_words(
+    c: &Binding,
+    request: Request,
+    src: Source,
+    fetch: impl FnMut(u64, &mut [u8]) -> Result<()>,
+) -> Result<()> {
+    if c.legacy.in_begin() {
+        return Err(INVALID_OPERATION);
+    }
+    // To the common code they are integers, GL_RED_INTEGER and GL_UNSIGNED_INT.
+    let request = Request {
+        format: 0x8d94,
+        ty: 0x1405,
+        ..request
+    };
+    super::vertex::with_pack(c, |dst| unsafe {
+        g31_abi::pixel::read_word_locked(c.pack, request, src, dst, fetch)
+    })
 }
 
 /// Direct zero-staging fast path for default-pack client-memory `RGBA8`

@@ -58,6 +58,7 @@ fn is_color_renderbuffer(format: u32) -> bool {
             | R8
             | RG8
             | SRGB8_ALPHA8
+            | texture::RGB10_A2
             | texture::RG16F
             | texture::RGBA16F
     )
@@ -71,6 +72,7 @@ pub(super) fn target_format_for_gl(format: u32) -> g31_linux::TargetFormat {
         RG8 => g31_linux::TargetFormat::Rg8,
         RGB565 => g31_linux::TargetFormat::Rgb565,
         SRGB8_ALPHA8 => g31_linux::TargetFormat::Srgb8Alpha8,
+        texture::RGB10_A2 => g31_linux::TargetFormat::Rgb10A2,
         texture::RG16F => g31_linux::TargetFormat::Rg16Float,
         texture::RGBA16F => g31_linux::TargetFormat::Rgba16Float,
         _ => g31_linux::TargetFormat::Rgba8,
@@ -82,6 +84,7 @@ pub(super) fn fourcc_for_gl(format: u32) -> u32 {
         RG8 => RG8_FOURCC,
         RGB565 => RGB565_FOURCC,
         SRGB8_ALPHA8 => SRGB8_ALPHA8_FOURCC,
+        texture::RGB10_A2 => RGB10_A2_FOURCC,
         texture::RG16F => RG16F_FOURCC,
         texture::RGBA16F => RGBA16F_FOURCC,
         RGB8 | texture::RGB => u32::from_le_bytes(*b"XB24"),
@@ -106,6 +109,7 @@ pub(super) fn gl_for_fourcc(fourcc: u32) -> u32 {
         RGB565_FOURCC => RGB565,
         RGBA4_FOURCC => RGBA4,
         SRGB8_ALPHA8_FOURCC => SRGB8_ALPHA8,
+        RGB10_A2_FOURCC => texture::RGB10_A2,
         RG16F_FOURCC => texture::RG16F,
         RGBA16F_FOURCC => texture::RGBA16F,
         _ if matches!(&fourcc.to_le_bytes(), b"XR24" | b"XB24") => RGB8,
@@ -123,7 +127,13 @@ fn only_formats_with_alpha_feed_it_to_blending() {
     for format in [R8, RG8, RGB565, RGB8, texture::RGB, texture::RG16F] {
         assert!(lacks_alpha(fourcc_for_gl(format)), "{format:#x}");
     }
-    for format in [RGBA4, RGBA8, SRGB8_ALPHA8, texture::RGBA16F] {
+    for format in [
+        RGBA4,
+        RGBA8,
+        SRGB8_ALPHA8,
+        texture::RGB10_A2,
+        texture::RGBA16F,
+    ] {
         assert!(!lacks_alpha(fourcc_for_gl(format)), "{format:#x}");
     }
     // The window surface comes with or without alpha.
@@ -158,10 +168,10 @@ fn plane_copies_sample_the_source_format_and_keep_encoded_bytes() {
     ] {
         assert_eq!(&view(same, same), same);
     }
-    for half in [b"RF16", b"AB4H"] {
-        assert_eq!(&view(half, half), half);
-        assert_eq!(&view(half, b"AB24"), half);
-        assert_eq!(&view(b"AB24", half), b"AB24");
+    for finer in [b"RF16", b"AB4H", b"AB30"] {
+        assert_eq!(&view(finer, finer), finer);
+        assert_eq!(&view(finer, b"AB24"), finer);
+        assert_eq!(&view(b"AB24", finer), b"AB24");
     }
     assert_eq!(&view(b"SB24", b"AB24"), b"AB24");
     assert_eq!(&view(b"AB24", b"SB24"), b"SB24");
@@ -184,6 +194,7 @@ pub(super) const RG8_FOURCC: u32 = u32::from_le_bytes(*b"GR88");
 pub(super) const RGB565_FOURCC: u32 = u32::from_le_bytes(*b"RG16");
 pub(super) const RGBA4_FOURCC: u32 = u32::from_le_bytes(*b"RA44");
 pub(super) const SRGB8_ALPHA8_FOURCC: u32 = u32::from_le_bytes(*b"SB24");
+pub(super) const RGB10_A2_FOURCC: u32 = u32::from_le_bytes(*b"AB30");
 pub(super) const RG16F_FOURCC: u32 = u32::from_le_bytes(*b"RF16");
 pub(super) const RGBA16F_FOURCC: u32 = u32::from_le_bytes(*b"AB4H");
 pub(super) const Z24X8_FOURCC: u32 = u32::from_le_bytes(*b"Z24X");
@@ -515,10 +526,11 @@ impl Plane {
             }
             return Ok(plane);
         }
-        if target_fmt == g31_linux::TargetFormat::Srgb8Alpha8 {
+        let four_samples = samples == 4 && target_fmt == g31_linux::TargetFormat::Rgb10A2;
+        if target_fmt == g31_linux::TargetFormat::Srgb8Alpha8 || four_samples {
             let mut plane = Self::storage_for_format(device, size, samples, true)?;
             plane.buffer.set_target_format(target_fmt);
-            plane.format = SRGB8_ALPHA8_FOURCC;
+            plane.format = fourcc_for_gl(gl_format);
             return Ok(plane);
         }
         if samples != 0 {
@@ -1615,14 +1627,21 @@ impl Bindings {
         }
         Ok(())
     }
-    pub(super) fn read_integer_type(&self) -> Option<u32> {
+    /// The format and the type to read the framebuffer with, unless those are
+    /// colors of eight bits.
+    pub(super) fn read_layout(&self) -> Option<(u32, u32)> {
         if self.read == 0 {
             return None;
         }
-        let Attachment::Texture(slot, level) = self.frame(READ).ok()?.read_attachment()? else {
-            return None;
+        let internal = match self.frame(READ).ok()?.read_attachment()? {
+            Attachment::Texture(slot, level) => texture::info(slot, *level)?.1,
+            Attachment::Buffer(image) => lock(image).format,
         };
-        texture::word_type(texture::info(slot, *level)?.1)
+        const RED_INTEGER: u32 = 0x8d94;
+        match internal {
+            texture::RGB10_A2 => Some(super::pack::TEN_BITS),
+            _ => Some((RED_INTEGER, texture::word_type(internal)?)),
+        }
     }
     pub(super) fn require_read(&self) -> Result<()> {
         if !self.read_color() {
@@ -2017,12 +2036,17 @@ unsafe extern "C" fn read(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, 
             bgra: view.bgra(),
             opaque: view.opaque(),
         };
+        let format = gl_for_fourcc(plane.format);
+        if super::pack::wants_words(format, request) {
+            let words = |at, row: &mut [u8]| view.read_linear(at, row);
+            // SAFETY: this forwards the contract of the destination.
+            return unsafe { super::pack::read_words(c, request, source, words) };
+        }
         if let Some(bytes) = view.contiguous_bytes()
             && unsafe { super::pack::read_contiguous_rgba8(c, request, source, bytes)? }
         {
             return Ok(());
         }
-        let format = gl_for_fourcc(plane.format);
         let (source, rows) =
             texture::texels::rgba8_rows(format, source, |at, row| view.read_linear(at, row));
         // SAFETY: the conversion leaves the destination contract as it is.

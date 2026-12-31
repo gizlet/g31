@@ -319,6 +319,23 @@ fn copies_convert_between_normalized_and_half_float_levels() {
 }
 
 #[test]
+fn copies_convert_to_and_from_ten_bits() {
+    let word = |parts: [u32; 4]| ten::join(parts).to_le_bytes();
+    let color = || stored([1, 1], RGB10_A2, &word([1023, 2, 341, 2]));
+    // Between levels of the same format every bit stays.
+    let got = copy_one(RGB10_A2, &[7; 16], color()).unwrap();
+    assert_eq!(got[..12], [7; 12]);
+    assert_eq!(got[12..], word([1023, 2, 341, 2]));
+    let normalized = stored([1, 1], RGBA8, &[255, 1, 85, 170]);
+    let got = copy_one(RGB10_A2, &[7; 16], normalized).unwrap();
+    assert_eq!(got[12..], word([1023, 4, 341, 2]));
+    let got = copy_one(RGBA8, &[7; 16], color()).unwrap();
+    assert_eq!(got[12..], [255, 0, 85, 170]);
+    let got = copy_one(R8, &[7; 16], color()).unwrap();
+    assert_eq!(got[12..], [255, 7, 7, 7]);
+}
+
+#[test]
 fn copies_fill_the_old_formats_as_shaders_see_them() {
     let color = || stored([1, 1], RGBA8, &[10, 20, 30, 40]);
     for (internal, want) in [
@@ -358,7 +375,6 @@ fn copies_refuse_levels_that_cannot_store_framebuffer_colors() {
         (RG32F, 8),
         (RGB32F, 12),
         (RGBA32F, 16),
-        (RGB10_A2, 4),
         (R11F_G11F_B10F, 4),
         (R8_SNORM, 1),
         (RG8_SNORM, 2),
