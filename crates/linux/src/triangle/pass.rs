@@ -62,9 +62,9 @@ pub struct RectClear {
     pub depth: Option<f32>,
     /// Reference and write mask. Unmasked bits are retained.
     pub stencil: Option<(u8, u8)>,
-    /// The targets with half floats, one bit for each. Only a blend shader can
-    /// leave some of their channels as they are.
-    pub half_floats: u8,
+    /// The targets that the blend unit can only store, one bit for each. A
+    /// shader has to leave some of their channels as they are.
+    pub raw: u8,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -224,6 +224,7 @@ impl ColorAttachment<'_> {
             crate::TargetFormat::Srgb8Alpha8 => *b"SB24",
             crate::TargetFormat::Rg16Float => *b"RF16",
             crate::TargetFormat::Rgba16Float => *b"AB4H",
+            crate::TargetFormat::Raw(raw) => super::raster::raw_fourcc(raw).to_le_bytes(),
         };
         self.validate_texels(device, offset, format.bytes_per_pixel())?;
         let mut view = device.sample_linear_with_sampler(
@@ -242,7 +243,7 @@ impl ColorAttachment<'_> {
 impl RectClear {
     /// How the color gets into the channels of `mask` in one of the targets.
     pub(super) fn blend(&self, slot: usize, mask: u8) -> BlendMode {
-        if mask == 15 || self.half_floats >> slot & 1 == 0 {
+        if mask == 15 || self.raw >> slot & 1 == 0 {
             BlendMode::Replace
         } else {
             BlendMode::Arithmetic(Arithmetic::REPLACE)
@@ -317,6 +318,40 @@ in vec2 uv;
 uniform highp sampler2D source;
 out vec4 color;
 void main() { color = texture(source, uv); }";
+
+/// A program that brings what an image has into one of the targets, for formats
+/// that need all 32 bits of the registers.
+pub(super) fn raw_copy(slot: usize, class: crate::TexelClass) -> io::Result<&'static Program> {
+    use crate::TexelClass::{Float, Sint, Uint};
+    static PROGRAMS: [[OnceLock<Program>; 8]; 3] = [const { [const { OnceLock::new() }; 8] }; 3];
+    let (number, kind, vector) = match class {
+        Float => (0, "", "vec4"),
+        Sint => (1, "i", "ivec4"),
+        Uint => (2, "u", "uvec4"),
+    };
+    let cell = &PROGRAMS[number][slot];
+    if let Some(program) = cell.get() {
+        return Ok(program);
+    }
+    let source = format!(
+        "#version 300 es
+        precision highp float;
+        precision highp int;
+        uniform highp {kind}sampler2D source;
+        out highp {vector} color;
+        void main() {{ color = texelFetch(source, ivec2(gl_FragCoord.xy), 0); }}"
+    );
+    let compile = g31_compiler::graphics::compile_general_shader;
+    let mut vertex = compile(ShaderStage::Vertex, CLEAR_VERTEX).map_err(io::Error::other)?;
+    let mut fragment = compile(ShaderStage::Fragment, &source).map_err(io::Error::other)?;
+    fragment.require_fp32_blend();
+    vertex.enable_fast_opt();
+    fragment.enable_fast_opt();
+    let targets = [("color", slot as u32)];
+    let program = g31_compiler::graphics::link_with_targets(&vertex, &fragment, 0, &targets)
+        .map_err(io::Error::other)?;
+    Ok(cell.get_or_init(|| program))
+}
 
 pub(super) fn clear_uv_shader() -> io::Result<&'static Program> {
     static CLEAR_UV: OnceLock<Program> = OnceLock::new();

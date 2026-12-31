@@ -140,10 +140,7 @@ impl Bindings {
                 bits | (held >> image & 1) << slot
             })
         };
-        Targets {
-            opaque: routed(held.opaque),
-            half_floats: routed(held.half_floats),
-        }
+        held.routed(routed)
     }
     pub(in crate::gl) fn selected_slots(&self) -> u8 {
         if self.draw == 0 {

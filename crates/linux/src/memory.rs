@@ -305,7 +305,7 @@ impl Storage {
             heap_warm: AtomicBool::new(a.flags & HEAP == 0),
             sealed: AtomicBool::new(false),
             storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
-            target_format: AtomicU8::new(crate::TargetFormat::Rgba8 as u8),
+            target_format: AtomicU8::new(crate::TargetFormat::Rgba8.to_u8()),
         }
     }
 
@@ -877,7 +877,9 @@ impl Buffer {
         crate::TargetFormat::from_u8(self.0.target_format.load(Ordering::Relaxed))
     }
     pub fn set_target_format(&self, format: crate::TargetFormat) {
-        self.0.target_format.store(format as u8, Ordering::Relaxed);
+        self.0
+            .target_format
+            .store(format.to_u8(), Ordering::Relaxed);
     }
     pub fn set_utiled(&self, tiled: bool) {
         self.set_storage_layout(if tiled {

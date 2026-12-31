@@ -5,6 +5,14 @@ use stream::Pass;
 
 const REPLACE: [BlendMode; 8] = [BlendMode::Replace; 8];
 
+/// The one that loads an image with this format.
+fn copy(slot: usize, format: crate::TargetFormat) -> io::Result<&'static Program> {
+    match format {
+        crate::TargetFormat::Raw(raw) => pass::raw_copy(slot, raw.class()),
+        _ => program(slot, true),
+    }
+}
+
 fn program(slot: usize, copy: bool) -> io::Result<&'static Program> {
     static COPY: [OnceLock<Program>; 8] = [const { OnceLock::new() }; 8];
     static CLEAR: [OnceLock<Program>; 8] = [const { OnceLock::new() }; 8];
@@ -45,7 +53,7 @@ impl Loads<'_> {
         if self.mode == SampleMode::Single && !super::super::batch::strict_audit() {
             let (program, image, raster) = if let Some(index) = slot {
                 let view = src.load_view_target_format(self.device, offset, format)?;
-                (program(index, true)?, view, RasterState::default())
+                (copy(index, format)?, view, RasterState::default())
             } else {
                 (
                     restore_shader()?,
@@ -78,24 +86,24 @@ impl Loads<'_> {
         } else {
             self.inputs
         };
-        let (copy, ready) = self
+        let (kept, ready) = self
             .device
             .snapshot_writeback(src.buffer, offset, bytes, waits, None)?;
         self.previous = Some(ready);
         let snapshot = ColorAttachment {
-            buffer: &copy,
+            buffer: &kept,
             ..src
         };
         for layer in 0..layers {
             let offset = layer * step;
             let (program, image, mut raster) = if let Some(index) = slot {
                 let view = snapshot.load_view_target_format(self.device, offset, format)?;
-                (program(index, true)?, view, RasterState::default())
+                (copy(index, format)?, view, RasterState::default())
             } else {
                 (
                     restore_shader()?,
                     self.device
-                        .depth_pair(&copy, offset, src.size, src.stride)?,
+                        .depth_pair(&kept, offset, src.size, src.stride)?,
                     RasterState::depth_restore(),
                 )
             };
@@ -195,7 +203,7 @@ impl Pass<'_> {
                     let format = src.buffer.target_format();
                     let image = src.load_view_target_format(d, at, format)?;
                     loads.seeds.push(Seed {
-                        program: program(slot, true)?,
+                        program: copy(slot, format)?,
                         image,
                         raster: RasterState::default(),
                     });

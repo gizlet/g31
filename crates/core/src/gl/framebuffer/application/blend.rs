@@ -261,7 +261,7 @@ fn a_shader_blends_half_floats_without_limits_beside_other_targets() {
         assert_eq!(pair.masks()[..3], [0, 15, 0]);
         assert_eq!(four.masks()[..3], [11, 0, 0]);
         let clear = four.rect_clear(SIDE as u32, false, false, *mask, *color)?;
-        assert_eq!(clear.half_floats & 0b111, 0b011);
+        assert_eq!(clear.raw & 0b111, 0b011);
         Ok(())
     });
 }

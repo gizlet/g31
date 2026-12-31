@@ -8,7 +8,7 @@ use super::{
     Program, SampleMode,
     batch::vertex_bindings,
     invalid,
-    pass::{d16, quad, restore_shader},
+    pass::{self, d16, quad, restore_shader},
 };
 use crate::ClearColor;
 use crate::{

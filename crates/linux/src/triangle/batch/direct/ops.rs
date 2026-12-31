@@ -109,10 +109,14 @@ fn loads(device: &Device, targets: &DrawTargets<'_>, frame: &Frame) -> io::Resul
                 } else {
                     pass::plane_bytes(target.size, target.stride, format.bytes_per_pixel())?
                 };
+                let program = match format {
+                    crate::TargetFormat::Raw(raw) => pass::raw_copy(slot, raw.class())?,
+                    _ => program(slot, true)?,
+                };
                 for plane in 0..planes {
                     let at = color.offset as u32 + plane * step;
                     loads.push(Load {
-                        program: program(slot, true)?,
+                        program,
                         image: target.load_view_target_format(device, at, format)?,
                         state: sample(RasterState::default(), plane),
                         masks: [15; 8],

@@ -117,7 +117,7 @@ impl Shader {
     }
     /// How a sum ends. Floats have no limits.
     fn clamp(&self) -> u32 {
-        if self.format.half_floats() { 0 } else { SAT }
+        if self.format.raw().is_some() { 0 } else { SAT }
     }
 
     /// RSHIFT_AND from one high preloaded register. Port 1 is disabled and
@@ -387,7 +387,7 @@ pub fn compile(
         return Err(Error::InvalidTarget);
     }
     if let BlendMode::Arithmetic(a) = state.blend {
-        a.validate(format.half_floats())?;
+        a.validate(format.raw().is_some())?;
         if a.uses_src1() && target != 0 {
             return Err(Error::InvalidTarget);
         }
@@ -408,13 +408,13 @@ pub fn compile(
         .try_reserve_exact(MAX_BYTES)
         .map_err(|_| Error::InvalidJob)?;
     shader.load(target, multisample)?;
-    if format == TargetFormat::Rg16Float && state.blend.reads_dst_alpha() {
+    if format.raw().is_some_and(|raw| raw.channels < 4) && state.blend.reads_dst_alpha() {
         shader.literal(11, ONE)?;
     }
     let inputs = if state.blend.uses_src1() { 8 } else { 4 };
     let used = used_source_mask(state);
     // The advanced equations only have a meaning for colors up to one.
-    let keep = format.half_floats() && !matches!(state.blend, BlendMode::Advanced(_));
+    let keep = format.raw().is_some() && !matches!(state.blend, BlendMode::Advanced(_));
     for reg in 0..inputs {
         if used & (1 << reg) == 0 {
             continue;

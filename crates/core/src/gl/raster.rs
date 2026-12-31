@@ -3,7 +3,7 @@
 use super::{dispatch::current, objects::*, queries::Answer};
 use g31_linux::{
     Advanced, Arithmetic, BlendMode, Channel, ColorState, Compare, DepthTest, Equation, Factor,
-    LogicOp, RasterState, StencilOp, StencilTest, TargetFormat,
+    LogicOp, RasterState, RawColors, StencilOp, StencilTest, TargetFormat, TexelClass,
 };
 use std::{ffi::c_void, ptr::null};
 
@@ -38,24 +38,54 @@ struct Color {
 pub(super) struct Targets {
     /// Colors without alpha. Blending reads one in its place.
     pub opaque: u8,
-    /// Half floats. The blend unit cannot blend them or leave some of their
-    /// channels as they are, so a shader does that.
-    pub half_floats: u8,
+    /// Floats and integers. The blend unit can only store them, so a shader
+    /// blends them or leaves some of their channels as they are.
+    pub raw: u8,
+    /// Integers, which do not blend.
+    pub integers: u8,
+    /// No blue either.
+    pub narrow: u8,
 }
 impl Targets {
     /// Whether all are alike.
     fn uniform(self) -> bool {
-        matches!(self.opaque, 0 | u8::MAX) && matches!(self.half_floats, 0 | u8::MAX)
+        let all = [self.opaque, self.raw, self.integers, self.narrow];
+        all.iter().all(|bits| matches!(bits, 0 | &u8::MAX))
     }
-    /// How a target with half floats holds them.
-    fn floats(self, i: usize) -> Option<TargetFormat> {
-        if self.half_floats >> i & 1 == 0 {
-            None
-        } else if self.opaque >> i & 1 != 0 {
-            Some(TargetFormat::Rg16Float)
-        } else {
-            Some(TargetFormat::Rgba16Float)
+    /// Add the target with this number.
+    pub fn insert(&mut self, i: usize, format: TargetFormat, opaque: bool) {
+        self.opaque |= u8::from(opaque) << i;
+        if let Some(raw) = format.raw() {
+            self.raw |= 1 << i;
+            self.integers |= u8::from(raw.class != TexelClass::Float) << i;
+            self.narrow |= u8::from(raw.channels < 3) << i;
         }
+    }
+    /// The same for the slots of a draw.
+    pub fn routed(self, route: impl Fn(u8) -> u8) -> Self {
+        Self {
+            opaque: route(self.opaque),
+            raw: route(self.raw),
+            integers: route(self.integers),
+            narrow: route(self.narrow),
+        }
+    }
+    /// What a blend shader has to know about a target. A single channel is as
+    /// good as two here.
+    fn raw_colors(self, i: usize) -> Option<RawColors> {
+        let has = |bits: u8| bits >> i & 1 != 0;
+        has(self.raw).then(|| RawColors {
+            channels: match (has(self.narrow), has(self.opaque)) {
+                (true, _) => 2,
+                (_, true) => 3,
+                _ => 4,
+            },
+            class: if has(self.integers) {
+                TexelClass::Uint
+            } else {
+                TexelClass::Float
+            },
+        })
     }
 }
 impl Color {
@@ -95,20 +125,20 @@ impl Color {
             constant,
         }
     }
-    /// The same for a target with half floats.
-    fn resolve_floats(
+    /// The same for a raw target.
+    fn resolve_raw(
         self,
         logic: Option<LogicOp>,
         constant: [f32; 4],
-        format: TargetFormat,
+        target: RawColors,
     ) -> BlendMode {
         // Logic operations do nothing to floats and turn blending off.
-        let blend = self.blend && logic.is_none();
+        let blend = self.blend && logic.is_none() && target.class == TexelClass::Float;
         if let Some(mode) = self.advanced.filter(|_| blend) {
             return BlendMode::Advanced(mode);
         }
         let blend = blend.then(|| self.arithmetic(constant.map(f32::to_bits)));
-        ColorState::for_half_floats(format, blend, self.mask).blend
+        ColorState::for_raw(target, blend, self.mask).blend
     }
 }
 #[derive(Clone, PartialEq)]
@@ -315,7 +345,9 @@ impl State {
     #[inline]
     fn mask_at(&self, i: usize) -> u8 {
         let mask = self.color_at(i).mask;
-        self.targets.floats(i).map_or(mask, |f| f.written(mask))
+        self.targets
+            .raw_colors(i)
+            .map_or(mask, |raw| raw.written(mask))
     }
     /// Whether all targets get the same.
     #[inline]
@@ -510,7 +542,7 @@ impl State {
     }
     #[inline]
     pub(super) fn masks(&self) -> [u8; 8] {
-        if self.targets.half_floats & self.targets.opaque != 0 {
+        if self.targets.raw & self.targets.opaque != 0 {
             return std::array::from_fn(|i| self.mask_at(i));
         }
         if self.single_slot_routed {
@@ -543,9 +575,9 @@ impl State {
     }
     fn blend_mode(&self, i: usize) -> BlendMode {
         let logic = self.logic_enabled.then_some(self.logic);
-        if let Some(format) = self.targets.floats(i) {
+        if let Some(target) = self.targets.raw_colors(i) {
             let color = self.color_at(i);
-            return color.resolve_floats(logic, self.blend_color, format);
+            return color.resolve_raw(logic, self.blend_color, target);
         }
         let constant = self.blend_color.map(|v| v.clamp(0., 1.).to_bits());
         let color = |i: usize| match self.targets.opaque >> i & 1 {
@@ -555,7 +587,7 @@ impl State {
         let mode = |i| color(i).resolve(logic, constant);
         let own = mode(i);
         // The blend unit has one constant for all targets.
-        let by_unit = |i: &usize| self.targets.floats(*i).is_none();
+        let by_unit = |i: &usize| self.targets.raw_colors(*i).is_none();
         if let Some(needed) = own.unit_constant()
             && let Some(first) = (0..i).filter(by_unit).find_map(|i| mode(i).unit_constant())
             && first != needed
@@ -909,7 +941,7 @@ impl State {
             } else {
                 0
             },
-            half_floats: self.targets.half_floats,
+            raw: self.targets.raw,
             scissor,
             depth: (zs && mask & 0x100 != 0 && self.depth_test.write).then_some(self.clear_depth),
             stencil: (zs && mask & 0x400 != 0 && self.stencil_test.write_mask != 0)
@@ -1299,8 +1331,10 @@ mod tests {
 
         // A shader blends half floats, so their constant is none for the unit.
         gl.draw_into(Targets {
-            half_floats: 0b110,
+            raw: 0b110,
             opaque: 0b010,
+            narrow: 0b010,
+            ..Targets::default()
         });
         let modes = gl.blends();
         for mode in &modes[1..3] {

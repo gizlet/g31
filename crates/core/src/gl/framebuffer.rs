@@ -1207,9 +1207,8 @@ impl Frame {
                 None => None,
             };
             if let Some(format) = format {
-                held.opaque |= u8::from(lacks_alpha(fourcc_for_gl(format))) << i;
-                let half = target_format_for_gl(format).half_floats();
-                held.half_floats |= u8::from(half) << i;
+                let opaque = lacks_alpha(fourcc_for_gl(format));
+                held.insert(i, target_format_for_gl(format), opaque);
             }
         }
         held

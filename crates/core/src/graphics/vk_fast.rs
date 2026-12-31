@@ -2415,8 +2415,8 @@ fn map_blend(b: abi::BlendDesc, constants: [f32; 4]) -> BlendMode {
 fn color_state(b: abi::BlendDesc, constants: [f32; 4], format: u32) -> ColorState {
     let mask = b.mask & 0xf;
     let target = vk_target_format(format);
-    if target.half_floats() {
-        return ColorState::for_half_floats(target, arithmetic(b, constants), mask);
+    if let Some(raw) = target.raw() {
+        return ColorState::for_raw(raw, arithmetic(b, constants), mask);
     }
     let blend = map_blend(b, constants);
     let blend = if lacks_alpha(format) {

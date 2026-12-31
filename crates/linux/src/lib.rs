@@ -41,7 +41,7 @@ pub use g31_bifrost::image::{Grid as ImageStoreGrid, Kernel as ImageStoreKernel}
 pub use g31_bifrost::mip::MipFormat;
 pub use g31_bifrost::raster::{
     BlendMode, ColorState, Compare, DepthBias, DepthTest, MAX_LINE_WIDTH, MAX_POINT_SIZE,
-    Primitive, RasterState, StencilOp, StencilTest, TargetFormat,
+    Primitive, RasterState, RawColors, RawFormat, StencilOp, StencilTest, TargetFormat,
 };
 pub use g31_bifrost::scatter;
 pub use g31_bifrost::texel::{Class as TexelClass, Format as TexelFormat};
@@ -87,7 +87,8 @@ pub use triangle::pass::{
 pub use triangle::polygon::Expanded;
 pub use triangle::raster::{
     BlockSupport, DepthFormat, DepthStencil, LinearMip, Packing, RasterDraw, SampledImage, Texels,
-    afbc_texture_bytes, texture_bytes, utiled_texture_bytes, validate_mips,
+    afbc_texture_bytes, raw_fourcc, raw_of_fourcc, texture_bytes, utiled_texture_bytes,
+    validate_mips,
 };
 pub use triangle::vertices::VertexBatch;
 pub use triangle::{MarkedTriangle, TriangleCode, TriangleTiming};

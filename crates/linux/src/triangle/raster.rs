@@ -485,7 +485,21 @@ pub(super) struct Plane {
     pub format: Format,
 }
 
+/// Raw formats have no codes that others know.
+pub const fn raw_fourcc(format: crate::RawFormat) -> u32 {
+    u32::from_le_bytes([b'R', b'A', b'W', format as u8])
+}
+pub fn raw_of_fourcc(value: u32) -> Option<crate::RawFormat> {
+    let [b'R', b'A', b'W', number] = value.to_le_bytes() else {
+        return None;
+    };
+    crate::RawFormat::ALL.get(usize::from(number)).copied()
+}
+
 fn fourcc(value: u32) -> io::Result<(Format, bool)> {
+    if let Some(raw) = raw_of_fourcc(value) {
+        return Ok((raw.texture(), false));
+    }
     match &value.to_le_bytes() {
         b"AB24" => Ok((Format::Rgba8, false)),
         b"SB24" => Ok((Format::Rgba8, true)),
@@ -788,8 +802,15 @@ impl TextureInfo {
                             | Format::Rgb565
                             | Format::Rgba4444
                             | Format::Rgb10A2Unorm
+                            | Format::Rgb10A2Uint
+                            | Format::R11fG11fB10f
+                            | Format::R16Float
                             | Format::Rg16Float
                             | Format::Rgba16Float
+                            | Format::R32Float
+                            | Format::Rg32Float
+                            | Format::Rgba32Float
+                            | Format::Texel(_)
                             | Format::Z16
                             | Format::Z24X8,
                         false

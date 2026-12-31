@@ -3,7 +3,10 @@
 //! old tile contents must use a separate draw or preload pass.
 
 use crate::{
-    Error, JobType, MAX_COLORS, Samples, TileLayout, double, end, raster::TargetFormat, single,
+    Error, JobType, MAX_COLORS, Samples, TileLayout, double, end,
+    raster::{RawFormat, TargetFormat},
+    single,
+    texel::Class,
     word,
 };
 
@@ -245,6 +248,45 @@ fn half(v: f32) -> u16 {
     sign | ((bits + 0xfff + (bits >> 13 & 1)) >> 13) as u16
 }
 
+/// The nearest float without a sign, with five bits for the exponent and so
+/// many behind the point. Large numbers become the largest one.
+fn unsigned(v: f32, mantissa: u32) -> u32 {
+    let infinity = 31 << mantissa;
+    if v.is_nan() {
+        return infinity | 1;
+    }
+    if v == f32::INFINITY {
+        return infinity;
+    }
+    let shift = 23 - mantissa;
+    const BIAS: f32 = f32::from_bits((127 - 112) << 23);
+    let bits = (v.max(0.) * BIAS).to_bits();
+    let rounded = (bits + (1 << (shift - 1)) - 1 + (bits >> shift & 1)) >> shift;
+    rounded.min(infinity - 1)
+}
+
+/// The texel of a raw format, in the lowest bits.
+fn raw_texel(format: RawFormat, clear: ClearColor) -> u128 {
+    let mut texel = 0;
+    let mut at = 0;
+    let channels = format.widths().into_iter().zip(clear.0);
+    for (bits, word) in channels.take(format.channels().into()) {
+        let value = match (format.class(), bits) {
+            (Class::Uint, 32) | (Class::Sint, 32) | (Class::Float, 32) => word,
+            (Class::Uint, _) => word.min((1 << bits) - 1),
+            (Class::Sint, _) => {
+                let most = (1 << (bits - 1)) - 1;
+                (word as i32).clamp(-most - 1, most) as u32 & ((1 << bits) - 1)
+            }
+            (Class::Float, 16) => half(f32::from_bits(word)).into(),
+            (Class::Float, _) => unsigned(f32::from_bits(word), u32::from(bits) - 5),
+        };
+        texel |= u128::from(value) << at;
+        at += u32::from(bits);
+    }
+    texel
+}
+
 fn srgb(linear: f32) -> f32 {
     let c = linear.clamp(0., 1.);
     if c <= 0.003_130_8 {
@@ -274,6 +316,8 @@ pub enum Color {
     Rgb10A2(u32),
     /// Four-channel IEEE-754 binary16 writeback (v7 `RAW64` = 35/5).
     Rgba16Float([u16; 4]),
+    Raw8(u8),
+    Raw16(u16),
     Raw32(u32),
     Raw64([u32; 2]),
     Raw128([u32; 4]),
@@ -315,12 +359,23 @@ impl Color {
                 Self::Raw32(u32::from(half(color[0])) | u32::from(half(color[1])) << 16)
             }
             TargetFormat::Rgba16Float => Self::Rgba16Float(color.map(half)),
+            TargetFormat::Raw(format) => {
+                let texel = raw_texel(format, clear);
+                let words = [0, 32, 64, 96].map(|at| (texel >> at) as u32);
+                match format.bytes() {
+                    1 => Self::Raw8(texel as u8),
+                    2 => Self::Raw16(texel as u16),
+                    4 => Self::Raw32(words[0]),
+                    8 => Self::Raw64([words[0], words[1]]),
+                    _ => Self::Raw128(words),
+                }
+            }
         }
     }
     fn cpp(self) -> u32 {
         match self {
-            Self::R8(_) => 1,
-            Self::Rg8(_) | Self::Rgb565(_) => 2,
+            Self::R8(_) | Self::Raw8(_) => 1,
+            Self::Rg8(_) | Self::Rgb565(_) | Self::Raw16(_) => 2,
             Self::Rgba16Float(_) | Self::Raw64(_) => 8,
             Self::Raw128(_) => 16,
             _ => 4,
@@ -330,6 +385,8 @@ impl Color {
     /// (including R8/RG8) occupy 4 bytes in the v7 tile buffer.
     fn tile_cpp(self) -> u32 {
         match self {
+            Self::Raw8(_) => 1,
+            Self::Raw16(_) => 2,
             Self::Rgba16Float(_) | Self::Raw64(_) => 8,
             Self::Raw128(_) => 16,
             _ => 4,
@@ -358,6 +415,8 @@ impl Color {
                 let hi = u32::from(b) | (u32::from(a) << 16);
                 (35, 5, RGBA, [lo, hi, lo, hi])
             }
+            Self::Raw8(x) => (32, 0, RGBA, [u32::from(x) * 0x0101_0101; 4]),
+            Self::Raw16(x) => (33, 1, RGBA, [u32::from(x) * 0x0001_0001; 4]),
             Self::Raw32(x) => (34, 3, RGBA, [x; 4]),
             Self::Raw64([x, y]) => (35, 5, RGBA, [x, y, x, y]),
             Self::Raw128(words) => (36, 7, RGBA, words),

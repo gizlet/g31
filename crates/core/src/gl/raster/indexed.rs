@@ -198,8 +198,8 @@ impl ColorUpdate {
                     return Ok(());
                 }
                 apply_slots(&mut c.raster, index, uniform_all, |slot| slot.mask = value);
-                // A shader leaves out channels of half floats.
-                c.raster.blend_dirty |= c.raster.targets.half_floats != 0;
+                // A shader leaves out channels of raw targets.
+                c.raster.blend_dirty |= c.raster.targets.raw != 0;
             }
             Self::Enable(DITHER, on) if index.is_none() => c.raster.dither = on,
             Self::Enable(LOGIC, on) if index.is_none() && c.client == Client::Desktop => {
