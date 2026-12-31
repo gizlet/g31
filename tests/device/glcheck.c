@@ -3820,6 +3820,65 @@ static void mixed_parts(int seed_) {
 #undef RANDOM
 }
 
+// Smaller levels of a texture that a pass has drawn. 1: it has had them before,
+// 2: the framebuffer is not bound anymore
+static void drawn_mipmap(int arg) {
+    static struct target t;
+    static color level[H][W], half[H][W];
+    int i = arg / 4;
+    if (!make(&t, i, 0)) return;
+    const struct format *f = t.f;
+    if (arg & 1) {
+        clear(&t, A, -1);
+        glGenerateMipmap(GL_TEXTURE_2D);
+    }
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    GLuint p = program(RECT_VS, "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nuniform int l;\nout vec4 o;\n"
+                                "void main() { o = texelFetch(t, ivec2(gl_FragCoord.xy), l); }\n");
+    GLuint squares = program(RECT_VS, "#version 300 es\nprecision highp float;\nuniform int turn;\nout vec4 o;\nvoid main() {\n"
+                                      "  ivec2 at = ivec2(gl_FragCoord.xy) / 4; if (turn == 1) at = 15 - at;\n"
+                                      "  o = vec4(at.x, at.y, (at.x + at.y) / 2, 15) / vec4(15); }\n");
+    GLuint seen = framebuffer(texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE), 0);
+    for (int turn = 0; turn < 3 && !failures; turn++) {
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        glViewport(0, 0, W, H);
+        glUseProgram(squares);
+        glUniform1i(glGetUniformLocation(squares, "turn"), turn);
+        draw_rect(squares, 0, 0, W, H, 0);
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                int u = turn == 1 ? 15 - x / 4 : x / 4, v = turn == 1 ? 15 - y / 4 : y / 4;
+                color c = {u / 15.f, v / 15.f, (u + v) / 2 / 15.f, 1};
+                for (int k = 0; k < 4; k++) level[y][x][k] = k < f->parts ? c[k] : k == 3;
+            }
+        if (arg & 2) glBindFramebuffer(GL_FRAMEBUFFER, seen);
+        glBindTexture(GL_TEXTURE_2D, t.tex);
+        glGenerateMipmap(GL_TEXTURE_2D);
+        no_error("glGenerateMipmap");
+        for (int l = 0, w = W, h = H; w; l++, w /= 2, h /= 2) {
+            static unsigned char got[H][W][4];
+            glBindFramebuffer(GL_FRAMEBUFFER, seen);
+            glUseProgram(p);
+            glUniform1i(glGetUniformLocation(p, "l"), l);
+            draw_rect(p, 0, 0, W, H, 0);
+            glPixelStorei(GL_PACK_ROW_LENGTH, W);
+            glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, got);
+            glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+            no_error("reading a level");
+            for (int at = 0; at < w * h * 4; at++) {
+                int y = at / 4 / w, x = at / 4 % w, k = at % 4, want = lroundf(level[y][x][k] * 255);
+                if (abs(got[y][x][k] - want) > f->tol + l + 1)
+                    return fail("part %d of texel %d,%d in level %d is %d instead of %d in turn %d", k, x, y, l, got[y][x][k], want, turn);
+            }
+            for (int y = 0; y < h / 2; y++)
+                for (int x = 0; x < w / 2; x++)
+                    for (int k = 0; k < 4; k++)
+                        half[y][x][k] = (level[2 * y][2 * x][k] + level[2 * y][2 * x + 1][k] + level[2 * y + 1][2 * x][k] + level[2 * y + 1][2 * x + 1][k]) / 4;
+            memcpy(level, half, sizeof level);
+        }
+    }
+}
+
 // Buffers that keep parts of what they were given while the program writes many
 // other megabytes. 1: they start with zeros, 2: which are not their first contents
 static void lasting(int how) {
@@ -7171,6 +7230,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 4; i++) add(patched, i, "stream-patched%s%s", i & 1 ? "-elements" : "", i & 2 ? "-map" : "");
     for (int i = 0; i < 3; i++) add(lasting, i, "stream-lasting%s", i == 2 ? "-zeroed" : i ? "-zeros" : "");
     for (int i = 0; i < 24; i++) add(mixed_parts, i, "part-mixed-%d", i);
+    for (int i = 0; i < 4 * FORMATS; i++) add(drawn_mipmap, i, "drawnmipmap-%s%s%s", formats[i / 4].name, i & 1 ? "-again" : "", i & 2 ? "-left" : "");
     for (int i = 0; i < R_FORMS * R_WAYS * R_SIZES; i++)
         add(rows, i, "row-%s-%s-%d%s%s%s", i & R_FAN ? "fan" : "strip", row_ways[i / R_FORMS % R_WAYS], row_sizes[i / R_FORMS / R_WAYS],
             i & R_FIRST ? "-first" : "", i & R_INSTANCES ? "-instances" : "", i & R_NUMBER ? "-number" : "");

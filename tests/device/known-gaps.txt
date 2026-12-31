@@ -44,6 +44,10 @@ blitupload-rgb10a2
 blitbuffer-rgb10a2
 blitwindow-from-rgb10a2
 blitwindow-buffer-rgb10a2
+drawnmipmap-rgb10a2
+drawnmipmap-rgb10a2-again
+drawnmipmap-rgb10a2-left
+drawnmipmap-rgb10a2-again-left
 opaque-rg16f
 blend-rg16f-alpha
 blend-rg16f-keepalpha

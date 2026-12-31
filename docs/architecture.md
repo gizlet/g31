@@ -1534,6 +1534,18 @@ framebuffer color readback. sRGB texture uploads do not
 enable rendering to sRGB attachments. Attachment queries inspect user
 framebuffers and reject unsupported default framebuffer queries.
 
+### Smaller levels
+
+`glGenerateMipmap` first submits the pass that draws to the texture, if there is
+one, because the level gets its image on the GPU only then. A texture whose first
+level was drawn has all levels in one buffer afterwards. A
+[compute shader](../crates/bifrost/src/mip.rs) averages four texels of one level
+for each of the next one, in one submission for all levels. It has no exact sRGB
+curve, but an area of a single color keeps it, so that the levels do not become
+brighter one after the other. Where a level is an odd number of texels wide or
+high, or has half floats, the CPU averages what each texel covers.
+The checks `drawnmipmap-*` of `glcheck` compare all levels in all formats.
+
 ### Changing a part of a texture
 
 A draw keeps the texels that it was recorded with. A texture whose texels lie
