@@ -1979,6 +1979,19 @@ pub(super) fn finish_mesh_prefix(c: &mut Binding) -> Result<()> {
     }
 }
 
+/// Hand over the draws into the current framebuffer object, before a dispatch
+/// that may read their results.
+pub(super) fn finish_draws(c: &mut Binding) -> Result<()> {
+    if !vertex::has_work(c) || c.frames.draw == 0 {
+        return Ok(());
+    }
+    match handoff::flush_draw_async(c)? {
+        0 => Ok(()),
+        g31_abi::FRAME_DECLINED => flush_current(c),
+        status => flush_result(status),
+    }
+}
+
 fn flush_current(c: &mut Binding) -> Result<()> {
     if vertex::lost(c) {
         return Err(0x507);

@@ -118,9 +118,11 @@ fn limit(c: &Binding, name: u32) -> Option<Answer> {
         0x8872 | 0x8b4c => one(TEXTURE_UNITS),
         0x8904 | 0x8e5e => Some(Answer::numbers([-8])),
         0x8905 | 0x8e5f => one(7),
-        0x8b49 | 0x8b4a => one(UNIFORM_COMPONENTS),
+        0x8b49 | 0x8b4a | 0x8263 => one(UNIFORM_COMPONENTS),
         0x8dfb | 0x8dfd => one(UNIFORM_COMPONENTS / 4),
-        0x8a31 | 0x8a33 => one(UNIFORM_COMPONENTS + blocks::PER_STAGE as u32 * BLOCK_COMPONENTS),
+        0x8a31 | 0x8a33 | 0x8266 => {
+            one(UNIFORM_COMPONENTS + blocks::PER_STAGE as u32 * BLOCK_COMPONENTS)
+        }
         0x8b4b | 0x9122 | 0x9125 => one(4 * VARYING_VECTORS),
         0x8dfc => one(VARYING_VECTORS),
         0x8d6b => one(u32::MAX),

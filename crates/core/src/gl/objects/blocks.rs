@@ -83,7 +83,7 @@ impl Link {
 
     pub(in crate::gl) fn member_base(&self) -> usize {
         self.binary()
-            .map_or(0, |p| p.uniforms().len() + p.sampler_count())
+            .map_or(0, |p| p.public_uniforms().len() + p.sampler_count())
     }
 
     pub(in crate::gl) fn member(&self, index: usize) -> Option<&Uniform> {
@@ -99,7 +99,7 @@ impl Link {
             .executable
             .as_ref()
             .ok_or(INVALID_OPERATION)?
-            .graphics()?;
+            .linked()?;
         if index >= executable.program.blocks().blocks.len() {
             return Err(INVALID_VALUE);
         }
@@ -115,7 +115,7 @@ impl Link {
             .executable
             .as_ref()
             .ok_or(INVALID_OPERATION)?
-            .graphics()?;
+            .linked()?;
         let mut values = lock(&executable.values);
         values.bindings[index as usize] = binding;
         values.changes = values.changes.wrapping_add(1);

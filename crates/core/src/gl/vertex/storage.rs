@@ -9,6 +9,8 @@ mod geometry;
 mod image;
 pub(in crate::gl) use image::{dispatch_image, dispatch_vector, dispatch_word};
 mod indirect;
+mod kernel;
+pub(in crate::gl) use kernel::dispatch_kernel;
 mod texels;
 pub(super) mod uniform;
 use g31_compiler::ScalarKernel;
@@ -27,7 +29,7 @@ pub(super) const DRAW: u32 = 0x8f3f;
 const BINDING: u32 = 0x90d3;
 const START: u32 = 0x90d4;
 const SIZE: u32 = 0x90d5;
-const MAX_BINDINGS: usize = 8;
+pub(in crate::gl) const MAX_BINDINGS: usize = 16;
 const ALIGN: usize = 4;
 const COUNTS: [u32; 3] = [65535, 1, 1];
 const LOCAL: [u32; 3] = [64, 1, 1];
@@ -71,8 +73,9 @@ pub(super) struct Bindings {
     // A discarded raster packet and an unobserved output have no Write
     // to retain their submission. Track each final JS1 fence separately.
     generated: VecDeque<Fence>,
-    /// Outputs of earlier captures.
+    /// Outputs of earlier captures and dispatches.
     spares: Arc<Spares>,
+    codes: codes::Codes,
     issued: u64,
     last_feedback: u64,
     failed: Arc<AtomicBool>,
@@ -203,15 +206,28 @@ pub(super) struct Write {
     // loss latch independent of queue membership and client buffer names.
     failed: Arc<AtomicBool>,
     _charge: Arc<Charge>,
-    /// Who takes the buffer once nothing needs the bytes any more.
-    heir: Option<Arc<Spares>>,
+    heir: Option<Arc<Heir>>,
 }
-impl Drop for Write {
+/// Hands a buffer on once nothing needs its bytes any more. Writes that follow
+/// each other in the same memory share it.
+struct Heir {
+    buffer: Buffer,
+    to: Arc<Spares>,
+    failed: Arc<AtomicBool>,
+}
+impl Heir {
+    fn new(storage: &Bindings, buffer: &Buffer) -> Arc<Self> {
+        Arc::new(Self {
+            buffer: buffer.clone(),
+            to: storage.spares.clone(),
+            failed: storage.failed.clone(),
+        })
+    }
+}
+impl Drop for Heir {
     fn drop(&mut self) {
-        if let Some(heir) = &self.heir
-            && !self.failed.load(Ordering::Acquire)
-        {
-            heir.give(self.buffer.clone());
+        if !self.failed.load(Ordering::Acquire) {
+            self.to.give(self.buffer.clone());
         }
     }
 }
@@ -449,7 +465,8 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         0x8f43 => Ok(number(&c.inputs.storage.draw)),
         0x90d6 | 0x90da => Ok(0),
         0x90dd => Ok(MAX_BINDINGS as i32),
-        0x90de => Ok(LIMIT as i32),
+        // Bytes of a storage block, as many as ES 3.1 asks for.
+        0x90de => Ok(1 << 27),
         0x90df => Ok(ALIGN as i32),
         _ => Err(INVALID_ENUM),
     }
@@ -704,6 +721,16 @@ fn arguments(c: &Binding, offset: isize) -> Result<(Store, Range<usize>)> {
         .filter(|&n| n <= b.data.len())
         .ok_or(INVALID_OPERATION)?;
     Ok((store.clone(), offset..end))
+}
+
+/// The numbers of workgroups that are in a buffer, once the GPU has written
+/// them.
+pub(in crate::gl) fn indirect_groups(c: &Binding, offset: isize) -> Result<[u32; 3]> {
+    let (store, range) = arguments(c, offset)?;
+    let mut bytes = lock(&store);
+    bytes.sync_range(range.clone())?;
+    let words = bytes.data[range].as_chunks::<4>().0;
+    Ok(std::array::from_fn(|i| u32::from_le_bytes(words[i])))
 }
 
 /// Only the CPU fixture can inspect command words. Even in a shared
@@ -1022,6 +1049,7 @@ pub(super) fn capture(
     let fence = run(&dst, &deps).map_err(|e| classify(device, e))?;
     for (t, (buffer, charge)) in targets.iter().zip(outputs) {
         let bytes = &mut locked[which(t)];
+        let heir = Heir::new(buffers, &buffer);
         let w = Arc::new(Write {
             projection: None,
             buffer,
@@ -1029,7 +1057,7 @@ pub(super) fn capture(
             fence: fence.clone(),
             failed: buffers.failed.clone(),
             _charge: Arc::new(charge),
-            heir: Some(buffers.spares.clone()),
+            heir: Some(heir),
         });
         bytes.writes.retain(|old| !covered(&old.target, &t.range));
         bytes.writes.push_back(w.clone());
@@ -1166,7 +1194,7 @@ mod tests {
                     Ok(())
                 });
             }
-            for (slot, offset, len) in [(8, 0, 8), (2, 2, 12), (2, -4, 1), (2, 0, 0), (2, 4, -1)] {
+            for (slot, offset, len) in [(16, 0, 8), (2, 2, 12), (2, -4, 1), (2, 0, 0), (2, 4, -1)] {
                 bind(SHADER, slot, names[0], offset, len);
                 assert_eq!(error(), INVALID_VALUE);
                 assert_eq!([get(START, 2), get(SIZE, 2)], [4, 12]);
@@ -1181,7 +1209,7 @@ mod tests {
             assert_eq!(get(0x91be, 0), 65535);
             assert_eq!(
                 [get(0x91bf, 0), get(0x91bf, 1), get(0x91bf, 2)],
-                [64, 64, 1]
+                [128, 128, 64]
             );
             assert_eq!(get(0x91be, 3), -1);
             assert_eq!(error(), INVALID_VALUE);
@@ -1372,7 +1400,7 @@ mod tests {
                     memory(0x10);
                     assert_eq!(error(), INVALID_VALUE);
                     wide(0x90de, &mut max);
-                    assert_eq!(max, LIMIT as i64);
+                    assert_eq!(max, 1 << 27);
                     assert_eq!(finish(), 0);
                 }
                 assert!((api.unbind)(c));

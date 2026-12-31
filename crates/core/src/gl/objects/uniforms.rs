@@ -43,7 +43,7 @@ impl Places {
         if !program.uniform_locations() {
             return Self(None);
         }
-        let uniforms = program.uniforms().iter();
+        let uniforms = program.public_uniforms().iter();
         let uniforms = uniforms.map(|u| (u.location, u.array_len));
         let samplers = (0..program.sampler_count()).map(|i| (program.sampler_place(i).location, 1));
         let mut own = Vec::new();
@@ -86,7 +86,7 @@ impl Link {
     /// What `glGetUniformLocation` answers for a uniform with this number.
     pub(in crate::gl) fn public_location(&self, own: i32) -> i32 {
         match &self.executable {
-            Some(Installed::Graphics(bin)) => bin.places.public(own),
+            Some(Installed::Linked(bin)) => bin.places.public(own),
             _ => own,
         }
     }
@@ -134,7 +134,7 @@ impl Binding {
             return Ok(());
         }
         let count = words.len() / width;
-        if let Installed::Compute(program) = bin {
+        if let Installed::Special(program) = bin {
             if words.len() != 1 {
                 return Err(INVALID_OPERATION);
             }
@@ -145,7 +145,7 @@ impl Binding {
             };
             return program.set(location, ty, words[0]);
         }
-        let bin = bin.graphics()?;
+        let bin = bin.linked()?;
         let Some(location) = bin.places.own(location) else {
             return Ok(());
         };
@@ -217,7 +217,7 @@ impl Binding {
         if location == -1 {
             return Ok(());
         }
-        let bin = bin.graphics()?;
+        let bin = bin.linked()?;
         let Some(location) = bin.places.own(location) else {
             return Ok(());
         };

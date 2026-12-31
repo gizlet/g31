@@ -173,7 +173,7 @@ pub(super) fn attributes(p: &Program) -> impl Iterator<Item = Variable<'_>> {
 }
 
 pub(super) fn uniforms(p: &Program) -> impl Iterator<Item = Variable<'_>> {
-    p.uniforms()
+    p.public_uniforms()
         .iter()
         .enumerate()
         .map(|(index, u)| Variable {
@@ -203,7 +203,7 @@ pub(super) fn uniforms(p: &Program) -> impl Iterator<Item = Variable<'_>> {
                         SamplerKind::Buffer => 0x8dc2,
                     }
                 }),
-                index: p.uniforms().len() + i,
+                index: p.public_uniforms().len() + i,
             })
         }))
 }
@@ -221,7 +221,7 @@ pub(super) fn find_uniform(p: &Program, name: &[u8]) -> Option<i32> {
 /// Number of elements of a variable outside of all blocks.
 pub(super) fn array_size(link: &Link, var: &Variable<'_>) -> i32 {
     let program = link.binary().ok();
-    let uniform = program.and_then(|p| p.uniforms().get(var.index));
+    let uniform = program.and_then(|p| p.public_uniforms().get(var.index));
     uniform.map_or(1, |u| i32::from(u.array_len))
 }
 
@@ -272,7 +272,7 @@ pub(super) fn linked_uniforms(link: &Link) -> impl Iterator<Item = Variable<'_>>
         .flat_map(uniforms)
         .chain(members)
         .chain(
-            link.compute()
+            link.special()
                 .into_iter()
                 .flat_map(|p| p.uniforms.iter())
                 .map(|u| Variable {

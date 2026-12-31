@@ -2,6 +2,7 @@
 //! relink invalidates the link status without revoking code already installed
 //! on a context. Uniform words are copied before recording work.
 use super::{Locations, MAX_INPUTS, MAX_SAMPLERS, SamplerUnits, compute::ComputeProgram};
+use g31_compiler::glsl::compile_compute_stage;
 pub(super) mod blocks;
 pub(super) mod library;
 mod patches;
@@ -221,9 +222,10 @@ impl Shader {
                 self.log.push_str("compute requires a GLES context");
                 return;
             }
-            match g31_compiler::glsl::compile_compute_stage(&self.source) {
-                Ok(_) => self.compiled = Some(self.source.clone()),
-                Err(e) => self.log = e.to_string(),
+            let general = graphics::compile_general_shader(Stage::Compute, &self.source);
+            match general.map(drop) {
+                Err(e) if compile_compute_stage(&self.source).is_err() => self.log = e.to_string(),
+                _ => self.compiled = Some(self.source.clone()),
             }
             return;
         };
@@ -293,7 +295,7 @@ struct FastUniform {
 
 static NEXT_EXEC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-struct Executable {
+pub(super) struct Executable {
     id: u64,
     /// The only stage that the program has.
     alone: Option<Stage>,
@@ -710,7 +712,7 @@ impl Executable {
                 *value = f32::from_bits(word);
             }
         }
-        let uniforms = program.uniforms().iter();
+        let uniforms = program.public_uniforms().iter();
         let builtin_mvp = uniforms
             .clone()
             .find(|u| u.name == graphics::COMPAT_MVP)
@@ -730,6 +732,7 @@ impl Executable {
             builtin: u.name.starts_with("gl_"),
         });
         let alone = match sources.each_ref().map(|s| s.is_empty()) {
+            _ if program.kernel().is_some() => Some(Stage::Compute),
             [true, _] => Some(Stage::Fragment),
             [_, true] if !program.vertex_only() => Some(Stage::Vertex),
             _ => None,
@@ -924,6 +927,9 @@ impl Executable {
     }
 }
 impl Executable {
+    pub(super) fn reads_textures(&self) -> bool {
+        self.sampler_count != 0
+    }
     /// The form of the program for these uniforms. None if one of them is not
     /// a value that code can depend on.
     fn specialization(&self, numeric: &[f32]) -> Option<SpecKey> {
@@ -1144,17 +1150,29 @@ impl Values {
     }
 }
 #[derive(Clone)]
-enum Installed {
-    Graphics(Arc<Executable>),
-    Compute(Arc<ComputeProgram>),
+pub(super) enum Installed {
+    Linked(Arc<Executable>),
+    /// A form of compute shader that the general compiler does not know.
+    Special(Arc<ComputeProgram>),
 }
 /// The program that another one has replaced for a moment.
 pub(super) struct ProgramInUse(Option<(u32, Installed)>);
 impl Installed {
-    fn graphics(&self) -> Result<&Executable> {
+    fn linked(&self) -> Result<&Executable> {
         match self {
-            Self::Graphics(bin) => Ok(bin),
-            Self::Compute(_) => Err(INVALID_OPERATION),
+            Self::Linked(bin) => Ok(bin),
+            Self::Special(_) => Err(INVALID_OPERATION),
+        }
+    }
+    /// The same for draws.
+    fn graphics(&self) -> Result<&Executable> {
+        let drawing = |bin: &&Executable| bin.program.kernel().is_none();
+        self.linked().ok().filter(drawing).ok_or(INVALID_OPERATION)
+    }
+    pub(super) fn local_size(&self) -> Option<[u32; 3]> {
+        match self {
+            Self::Linked(bin) => bin.program.kernel().map(|kernel| kernel.local_size),
+            Self::Special(bin) => Some(bin.local),
         }
     }
 }
@@ -1224,24 +1242,32 @@ impl Link {
             .executable
             .as_ref()
             .ok_or(INVALID_OPERATION)?
-            .graphics()?
+            .linked()?
             .program)
     }
-    pub(super) fn compute(&self) -> Option<&ComputeProgram> {
+    /// A compute shader of a form that only the driver knows.
+    pub(super) fn special(&self) -> Option<&ComputeProgram> {
         match &self.executable {
-            Some(Installed::Compute(bin)) => Some(bin),
+            Some(Installed::Special(bin)) => Some(bin),
             _ => None,
         }
     }
+    /// What the program has if it is one of a compute shader.
+    pub(super) fn kernel(&self) -> Option<&graphics::Kernel> {
+        self.binary().ok()?.kernel()
+    }
+    pub(super) fn local_size(&self) -> Option<[u32; 3]> {
+        self.executable.as_ref()?.local_size()
+    }
     pub fn attribute(&self, name: &[u8]) -> Result<Option<i32>> {
-        if self.compute().is_some() {
+        if self.local_size().is_some() {
             return Ok(None);
         }
         let executable = self
             .executable
             .as_ref()
             .ok_or(INVALID_OPERATION)?
-            .graphics()?;
+            .linked()?;
         Ok(super::interface::attributes(&executable.program)
             .find(|a| a.name.as_bytes() == name)
             .map(|a| {
@@ -1254,10 +1280,10 @@ impl Link {
     }
     pub(super) fn uniform_value(&self, location: i32) -> Result<UniformValue> {
         let binary = self.executable.as_ref().ok_or(INVALID_OPERATION)?;
-        if let Installed::Compute(bin) = binary {
+        if let Installed::Special(bin) = binary {
             return bin.value(location);
         }
-        let bin = binary.graphics()?;
+        let bin = binary.linked()?;
         let location = bin.places.own(location).ok_or(INVALID_OPERATION)?;
         if location < 0 {
             return Err(INVALID_OPERATION);
@@ -1266,12 +1292,13 @@ impl Link {
         let index = ((location as u32) & 0xffff) as usize;
         let values = lock(&bin.values);
         if elem == 0
-            && let Some(ordinal) = index.checked_sub(bin.program.uniforms().len())
+            && let Some(ordinal) = index.checked_sub(bin.uniform_fast.len())
             && ordinal < bin.program.sampler_count()
         {
             return Ok(UniformValue::Sampler(values.samplers[ordinal]));
         }
-        let u = bin.program.uniforms().get(index).ok_or(INVALID_OPERATION)?;
+        let u = bin.program.public_uniforms().get(index);
+        let u = u.ok_or(INVALID_OPERATION)?;
         if u.name.starts_with("gl_") || elem >= usize::from(u.array_len) {
             return Err(INVALID_OPERATION);
         }
@@ -1457,9 +1484,9 @@ impl Objects {
         // uniforms may name the same unit, but both units must exist.
         p.validated = false;
         p.log.clear();
-        if p.compute().is_some() {
+        if p.special().is_some() {
             p.validated = true;
-        } else if let Some(Installed::Graphics(bin)) = &p.executable {
+        } else if let Some(Installed::Linked(bin)) = &p.executable {
             if lock(&bin.values).samplers[..bin.program.sampler_count()]
                 .iter()
                 .any(|&unit| unit as usize >= super::texture::UNITS)
@@ -2170,12 +2197,19 @@ impl Binding {
     pub(super) fn geometry(&self) -> Option<Arc<Geometry>> {
         self.bound.as_ref()?.1.graphics().ok()?.geometry.clone()
     }
-    pub(super) fn compute_program(&self) -> Result<Arc<ComputeProgram>> {
-        match &self.bound {
-            None | Some((0, _)) => self.pipeline_compute(),
-            Some((_, Installed::Compute(bin))) => Ok(bin.clone()),
-            Some(_) => Err(INVALID_OPERATION),
-        }
+    /// The program that a dispatch runs.
+    pub(super) fn compute_program(&self) -> Result<Installed> {
+        let found = match &self.bound {
+            None | Some((0, _)) => self.pipeline_compute()?,
+            Some((_, bin)) => bin.clone(),
+        };
+        found.local_size().ok_or(INVALID_OPERATION)?;
+        Ok(found)
+    }
+    /// Uniforms and textures for a dispatch, without the words that belong to
+    /// the driver.
+    pub(super) fn record_dispatch(&self, bin: &Executable) -> Result<Recorded> {
+        self.capture_of(bin, true)
     }
     pub(super) fn feedback_program(&self) -> Result<Arc<Program>> {
         let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
@@ -2219,15 +2253,14 @@ impl Binding {
                     .compiled
                     .as_ref()
                     .ok_or_else(|| "compute shader is not compiled".to_owned())
-                    .and_then(|src| ComputeProgram::link(src))
+                    .and_then(|source| self.link_compute(source))
             };
             let link = table.programs.get_mut(&name).unwrap();
             link.validated = false;
             let epoch = PROGRAM_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
             match result {
-                Ok(bin) => {
+                Ok(binary) => {
                     link.feedback_separate = link.feedback.separate;
-                    let binary = Installed::Compute(Arc::new(bin));
                     link.log.clear();
                     link.executable = Some(binary.clone());
                     drop(table);
@@ -2276,7 +2309,7 @@ impl Binding {
             )) => {
                 link.feedback_separate = link.feedback.separate;
                 let bin = Executable::new(self, program, sources, geometry, locations, None)?;
-                let binary = Installed::Graphics(Arc::new(bin));
+                let binary = Installed::Linked(Arc::new(bin));
                 link.log.clear();
                 link.executable = Some(binary.clone());
                 drop(table);
@@ -2294,6 +2327,31 @@ impl Binding {
             }
         }
         Ok(())
+    }
+    fn link_compute(&self, source: &Arc<str>) -> std::result::Result<Installed, String> {
+        let shader = graphics::compile_general_shader(Stage::Compute, source);
+        let general = shader.and_then(|shader| graphics::link_compute(&shader));
+        let program = match general {
+            Ok(program) => program,
+            Err(error) => {
+                let special = ComputeProgram::link(source).map_err(|_| error.to_string());
+                return special.map(|bin| Installed::Special(Arc::new(bin)));
+            }
+        };
+        let limit = super::vertex::uniform_binding_limit(self.client);
+        if program.blocks().blocks.iter().any(|b| b.binding >= limit) {
+            return Err("invalid uniform block binding".into());
+        }
+        let buffers = program.kernel().map_or(&[][..], |kernel| &kernel.buffers);
+        let limit = super::vertex::MAX_BINDINGS as u32;
+        if buffers.iter().any(|b| b.binding >= limit) {
+            return Err("storage block binding exceeds the device limit".into());
+        }
+        let sources = [source.clone(), Arc::from("")];
+        let locations = [0; MAX_INPUTS];
+        let bin = Executable::new(self, Arc::new(program), sources, None, locations, None);
+        let bin = bin.map_err(|_| "out of memory")?;
+        Ok(Installed::Linked(Arc::new(bin)))
     }
     pub fn use_program(&mut self, p: u32) -> Result<()> {
         if self.inputs.feedback_running() {
@@ -2316,8 +2374,8 @@ impl Binding {
                 .as_ref()
                 .ok_or(INVALID_OPERATION)?
                 .clone();
-            if matches!(&binary,Installed::Graphics(g) if g.needs_compatibility&&!self.compatibility)
-                || matches!(&binary,Installed::Compute(_) if self.client!=Client::Es)
+            if matches!(&binary, Installed::Linked(bin) if bin.needs_compatibility && !self.compatibility)
+                || binary.local_size().is_some() && self.client != Client::Es
             {
                 return Err(INVALID_OPERATION);
             }
@@ -2371,7 +2429,7 @@ impl Binding {
         if location < 0 {
             return Err(INVALID_OPERATION);
         }
-        if let Installed::Compute(program) = bin {
+        if let Installed::Special(program) = bin {
             if !(1..=4).contains(&width) || count != 1 {
                 return Err(INVALID_OPERATION);
             }
@@ -2385,7 +2443,7 @@ impl Binding {
             }
             return program.set_float(location, &data[..width]);
         }
-        let bin = bin.graphics()?;
+        let bin = bin.linked()?;
         let Some(location) = bin.places.own(location) else {
             return Ok(());
         };
@@ -2443,7 +2501,7 @@ impl Binding {
         if location < 0 {
             return Err(INVALID_OPERATION);
         }
-        let bin = bin.graphics()?;
+        let bin = bin.linked()?;
         let Some(location) = bin.places.own(location) else {
             return Ok(());
         };
@@ -2518,13 +2576,13 @@ impl Binding {
         if location < 0 {
             return Err(INVALID_OPERATION);
         }
-        if let Installed::Compute(program) = bin {
+        if let Installed::Special(program) = bin {
             if count != 1 || values.len() != width {
                 return Err(INVALID_OPERATION);
             }
             return program.set_float(location, values);
         }
-        let bin = bin.graphics()?;
+        let bin = bin.linked()?;
         let Some(location) = bin.places.own(location) else {
             return Ok(());
         };
@@ -2561,9 +2619,9 @@ impl Binding {
         if location == -1 {
             return Ok(());
         }
-        let bin = bin.graphics()?;
+        let bin = bin.linked()?;
         let ordinal = (location as usize)
-            .checked_sub(bin.program.uniforms().len())
+            .checked_sub(bin.uniform_fast.len())
             .filter(|&i| i < bin.program.sampler_count())
             .ok_or(INVALID_OPERATION)?;
         let mut values = lock(&bin.values);
@@ -2616,7 +2674,9 @@ impl Binding {
     }
     fn capture(&self, discard: bool) -> Result<Recorded> {
         let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
-        let bin = bin.graphics()?;
+        self.capture_of(bin.graphics()?, discard)
+    }
+    fn capture_of(&self, bin: &Executable, discard: bool) -> Result<Recorded> {
         bin.refresh();
         if !bin.texture_sizes.is_empty() {
             self.update_texture_sizes(bin)?;
@@ -2929,8 +2989,9 @@ impl Binding {
                 .copy_from_slice(&self.legacy.model_view_projection());
         }
         // What is not drawn needs no textures, unless vertices for transform
-        // feedback read them.
+        // feedback or a dispatch read them.
         let sampled = !discard
+            || program.kernel().is_some()
             || self.inputs.feedback_running()
                 && program
                     .feedback()

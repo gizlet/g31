@@ -10,6 +10,7 @@ mod capture;
 #[cfg(test)]
 #[path = "framebuffer/clear/tests.rs"]
 mod clears;
+mod codes;
 mod facts;
 mod feedback;
 mod geometry;
@@ -57,8 +58,8 @@ pub(in crate::gl) use storage::uniform::{
     UniformRead, gather_uniforms, points as uniform_binding_limit,
 };
 pub(super) use storage::{
-    dispatch, dispatch_atomic, dispatch_image, dispatch_indirect, dispatch_vector, dispatch_word,
-    finish, indirect, retire_images,
+    MAX_BINDINGS, dispatch, dispatch_atomic, dispatch_image, dispatch_indirect, dispatch_kernel,
+    dispatch_vector, dispatch_word, finish, indirect, indirect_groups, retire_images,
 };
 pub(super) use vao::{CurrentAttribute, CurrentValues};
 
@@ -67,7 +68,8 @@ const TRIANGLES: u32 = 4;
 const PATCHES: u32 = 0x000e;
 const ARRAY: u32 = 0x8892;
 const ELEMENT: u32 = 0x8893;
-const LIMIT: usize = 64 << 20;
+/// Bytes of all buffer objects of a share group together. Boards have 1 GB.
+const LIMIT: usize = 512 << 20;
 // Four full 8192-quad desktop batches. The byte budget below usually
 // binds first for workloads with many small draws and uniform snapshots.
 pub(super) const MAX_TRIANGLES: usize = 65_536;
@@ -151,7 +153,14 @@ impl Bytes {
     /// client-ordered GPU BO for zero-copy multi-BO `GeneralMesh::new_direct_multi`.
     fn static_gpu_buffer(&mut self, device: &g31_linux::Device) -> Option<g31_linux::Buffer> {
         const MAX_STATIC_GPU_BYTES: usize = 8 << 20;
-        if device.is_lost() || self.data.is_empty() || self.data.len() > MAX_STATIC_GPU_BYTES {
+        if self.data.len() > MAX_STATIC_GPU_BYTES {
+            return None;
+        }
+        self.gpu_copy(device)
+    }
+    /// A buffer object with these bytes, which stays until they change.
+    fn gpu_copy(&mut self, device: &g31_linux::Device) -> Option<g31_linux::Buffer> {
+        if device.is_lost() || self.data.is_empty() {
             return None;
         }
         let dev_id = device.id();

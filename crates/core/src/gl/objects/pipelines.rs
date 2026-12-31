@@ -58,8 +58,9 @@ impl Installed {
     /// Whether the program has this stage.
     fn has(&self, stage: usize) -> bool {
         match self {
-            Self::Compute(_) => stage == COMPUTE,
-            Self::Graphics(bin) => match (stage, bin.alone) {
+            Self::Special(_) => stage == COMPUTE,
+            Self::Linked(bin) => match (stage, bin.alone) {
+                (_, Some(Stage::Compute)) => stage == COMPUTE,
                 (VERTEX, alone) => alone != Some(Stage::Fragment),
                 (FRAGMENT, alone) => alone != Some(Stage::Vertex) && !bin.program.vertex_only(),
                 (COMPUTE, _) => false,
@@ -74,8 +75,8 @@ impl Pipeline {
     /// The program of a stage, for draws.
     fn stage(&self, stage: usize) -> Option<&Arc<Executable>> {
         match &self.stages[stage].as_ref()?.binary {
-            Installed::Graphics(bin) => Some(bin),
-            Installed::Compute(_) => None,
+            Installed::Linked(bin) => Some(bin),
+            Installed::Special(_) => None,
         }
     }
 
@@ -153,7 +154,8 @@ impl Binding {
             return self.install_pipeline();
         }
         Ok(match &self.bound {
-            Some((_, Installed::Graphics(bin))) => bin.alone.is_none(),
+            // Draws with a compute shader are errors.
+            Some((_, Installed::Linked(bin))) => matches!(bin.alone, None | Some(Stage::Compute)),
             _ => true,
         })
     }
@@ -173,18 +175,16 @@ impl Binding {
             (Some(vertex), None) if vertex.program.vertex_only() => vertex.clone(),
             _ => return Ok(false),
         };
-        self.bound = Some((0, Installed::Graphics(bin)));
+        self.bound = Some((0, Installed::Linked(bin)));
         self.pipelines.stale = false;
         Ok(true)
     }
 
     /// The compute stage of the bound pipeline.
-    pub(super) fn pipeline_compute(&self) -> Result<Arc<ComputeProgram>> {
+    pub(super) fn pipeline_compute(&self) -> Result<Installed> {
         let pipeline = self.pipelines.bound().ok_or(INVALID_OPERATION)?;
-        match pipeline.stages[COMPUTE].as_ref().map(|part| &part.binary) {
-            Some(Installed::Compute(bin)) => Ok(bin.clone()),
-            _ => Err(INVALID_OPERATION),
-        }
+        let part = pipeline.stages[COMPUTE].as_ref();
+        Ok(part.ok_or(INVALID_OPERATION)?.binary.clone())
     }
 
     /// The name of the program that vertices come from.
