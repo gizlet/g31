@@ -3668,6 +3668,158 @@ static void patched(int how) { // changes parts of a buffer and draws other part
 #undef RANDOM
 }
 
+// Draws that read one part of the same buffers after the other, with whatever
+// changes between them: the shape, the indices, the texture, a uniform, the
+// window, the program, the pointers, or the contents of the buffers.
+enum { PT_QUADS, PT_TRIANGLES, PT_LINES, PT_POINTS, PT_REGIONS, PT_BYTES = PT_REGIONS, PT_SHAPES = PT_BYTES + 3 };
+enum { PT_SIDE = 16, PT_SQUARES = PT_SIDE * PT_SIDE, PT_FEW = 64, PT_SHIFT = 3 };
+static const int part_corners[PT_REGIONS] = {4, 6, 8, 1}, part_start[PT_REGIONS] = {0, 4 * PT_SQUARES, 10 * PT_SQUARES, 18 * PT_SQUARES};
+static struct { // what is in the buffers, and which place and color each square has
+    struct vertex { float p[2]; unsigned char c[4]; } all[19 * PT_SQUARES + PT_SHIFT];
+    unsigned char bytes[6 * PT_FEW];
+    unsigned short shorts[6 * PT_SQUARES];
+    unsigned ints[6 * PT_SQUARES];
+    int place[PT_REGIONS][PT_SQUARES], shade[PT_REGIONS][PT_SQUARES], quad[3][PT_SQUARES];
+} part;
+static const unsigned char part_shades[3][4] = {{255, 255, 255, 255}, {102, 255, 204, 255}, {255, 51, 153, 255}};
+static void part_vertices(int region, int i) { // of the square `i` of this shape
+    static const int order[6] = {0, 1, 2, 2, 1, 3};
+    float x = part.place[region][i] % PT_SIDE * 4, y = part.place[region][i] / PT_SIDE * 4;
+    for (int k = 0; k < part_corners[region]; k++) {
+        struct vertex *v = &part.all[part_start[region] + i * part_corners[region] + k];
+        int j = region == PT_TRIANGLES ? order[k] : k;
+        if (region == PT_POINTS) v->p[0] = x + 2, v->p[1] = y + 2;
+        else if (region == PT_LINES) v->p[0] = x + k % 2 * 4, v->p[1] = y + k / 2 + .5f;
+        else v->p[0] = x + (j & 1) * 4, v->p[1] = y + (j >> 1) * 4;
+        memcpy(v->c, part_shades[part.shade[region][i]], 4);
+    }
+}
+static void part_indices(int type, int i) {
+    static const int order[6] = {0, 1, 2, 2, 1, 3};
+    for (int k = 0; k < 6; k++) {
+        int v = 4 * part.quad[type][i] + order[k];
+        if (type == 0) part.bytes[6 * i + k] = v; else if (type == 1) part.shorts[6 * i + k] = v; else part.ints[6 * i + k] = v;
+    }
+}
+static void mixed_parts(int seed_) {
+    enum { TEXTURES = 6, DRAWS = 70 };
+    static const GLenum modes[PT_REGIONS] = {GL_TRIANGLE_STRIP, GL_TRIANGLES, GL_LINES, GL_POINTS};
+    static const int lists[3] = {0, 6 * PT_FEW, 6 * PT_FEW + 12 * PT_SQUARES};
+    static const float tints[3][4] = {{1, 1, 1, 1}, {.4f, 1, .8f, 1}, {.2f, .6f, 1, 1}};
+    static const color more[3] = {{1, .2f, 0, 1}, {0, .4f, 1, 1}, {.8f, 1, .2f, 1}};
+    static struct target t;
+    unsigned seed = 77 + seed_;
+#define RANDOM(n) (int)((seed = seed * 1103515245 + 12345) / 65536 % (n))
+    GLuint vao[2], b[2], tex[TEXTURES], drawn, p[2];
+    color colors[TEXTURES];
+    const char *vs = "#version 300 es\nlayout(location = 0) in vec2 p;\nlayout(location = 1) in vec4 c;\nout vec4 shade;\n"
+                     "void main() { shade = c; gl_Position = vec4(p / 32.0 - 1.0, 0.0, 1.0);";
+    for (int i = 0; i < 2; i++) {
+        char text[2][400];
+        snprintf(text[0], sizeof *text, "%s%s }\n", vs, i ? "" : " gl_PointSize = 4.0;");
+        snprintf(text[1], sizeof *text, "#version 300 es\nprecision highp float;\nuniform sampler2D t;\nuniform vec4 tint;\nin vec4 shade;\nout vec4 o;\n"
+                                        "void main() { o = texture(t, vec2(0.5))%s * tint * shade; }\n", i ? ".gbra" : "");
+        p[i] = program(text[0], text[1]);
+    }
+    if (!make(&t, RGBA8, 0)) return;
+    for (int i = 0; i < TEXTURES; i++) {
+        memcpy(colors[i], i < 4 ? palette[i] : more[i - 4], sizeof(color));
+        tex[i] = texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
+        void *data = texels(&formats[RGBA8], W * H, colors[i]);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, data);
+        free(data);
+    }
+    drawn = framebuffer(tex[0], 0);
+    for (int i = 0; i < PT_SQUARES; i++) {
+        for (int r = 0; r < PT_REGIONS; r++) part.place[r][i] = i, part.shade[r][i] = 0, part_vertices(r, i);
+        for (int k = 0; k < 3; k++) if (k || i < PT_FEW) part.quad[k][i] = i, part_indices(k, i);
+    }
+    glGenVertexArrays(2, vao);
+    glGenBuffers(2, b);
+    glBindBuffer(GL_ARRAY_BUFFER, b[0]);
+    glBufferData(GL_ARRAY_BUFFER, sizeof part.all, part.all, GL_DYNAMIC_DRAW);
+    for (int i = 0; i < 2; i++) { // the second one starts a few vertices later
+        glBindVertexArray(vao[i]);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b[1]);
+        glVertexAttribPointer(0, 2, GL_FLOAT, 0, sizeof *part.all, (void *)(i * PT_SHIFT * sizeof *part.all));
+        glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, 1, sizeof *part.all, (void *)(i * PT_SHIFT * sizeof *part.all + 8));
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(1);
+    }
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, lists[2] + sizeof part.ints, 0, GL_DYNAMIC_DRAW);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof part.bytes, part.bytes);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, lists[1], sizeof part.shorts, part.shorts);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, lists[2], sizeof part.ints, part.ints);
+    clear(&t, D, -1);
+    for (int round = 0; round < 4; round++) {
+        int now = 0, tint[2] = {0, 0}, image = 0, cut[4] = {0, 0, PT_SIDE, PT_SIDE};
+        if (round) { // another pass draws one of the textures
+            memcpy(colors[0], palette[round], sizeof(color));
+            glBindFramebuffer(GL_FRAMEBUFFER, drawn);
+            glClearColor(colors[0][0], colors[0][1], colors[0][2], colors[0][3]);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        glViewport(0, 0, W, H);
+        glScissor(0, 0, W, H);
+        glEnable(GL_SCISSOR_TEST);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, tex[0]);
+        glBindVertexArray(vao[0]);
+        glBindBuffer(GL_ARRAY_BUFFER, b[0]);
+        for (int i = 0; i < 2; i++) {
+            glUseProgram(p[i]);
+            glUniform4fv(glGetUniformLocation(p[i], "tint"), 1, tints[0]);
+        }
+        glUseProgram(p[0]);
+        for (int step = 0; step < DRAWS; step++) {
+            if (RANDOM(10) < 6) glBindTexture(GL_TEXTURE_2D, tex[image = RANDOM(seed_ % 2 ? 3 : TEXTURES)]);
+            if (RANDOM(10) < 2) glUseProgram(p[now = !now]);
+            if (RANDOM(10) < 3) glUniform4fv(glGetUniformLocation(p[now], "tint"), 1, tints[tint[now] = RANDOM(3)]);
+            if (RANDOM(12) == 0) {
+                for (int k = 0; k < 2; k++) cut[k] = RANDOM(PT_SIDE / 2), cut[k + 2] = cut[k] + 1 + RANDOM(PT_SIDE - cut[k]);
+                glScissor(cut[0] * 4, cut[1] * 4, (cut[2] - cut[0]) * 4, (cut[3] - cut[1]) * 4);
+            }
+            if (RANDOM(8) == 0) { // some squares move and change their colors
+                int r = RANDOM(PT_REGIONS), n = 1 + RANDOM(20), first = RANDOM(PT_SQUARES - n + 1), from = part_start[r] + first * part_corners[r];
+                for (int i = first; i < first + n; i++) part.place[r][i] = RANDOM(PT_SQUARES), part.shade[r][i] = RANDOM(3), part_vertices(r, i);
+                glBufferSubData(GL_ARRAY_BUFFER, from * sizeof *part.all, n * part_corners[r] * sizeof *part.all, part.all + from);
+            }
+            if (RANDOM(12) == 0) { // or lists name others
+                int type = RANDOM(3), most = type ? PT_SQUARES : PT_FEW, n = 1 + RANDOM(20), first = RANDOM(most - n + 1), wide = 6 << type;
+                for (int i = first; i < first + n; i++) part.quad[type][i] = RANDOM(most), part_indices(type, i);
+                const char *from = type == 0 ? (void *)part.bytes : type == 1 ? (void *)part.shorts : (void *)part.ints;
+                glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, lists[type] + first * wide, n * wide, from + first * wide);
+            }
+            if (RANDOM(50) == 0) glFlush();
+            int shape = RANDOM(PT_SHAPES), type = shape - PT_BYTES, most = shape == PT_BYTES ? PT_FEW : PT_SQUARES, twice = RANDOM(12) == 0;
+            if (shape == PT_POINTS && now) shape = PT_LINES; // the other program has no size
+            int n = shape == PT_QUADS ? 1 : 1 + RANDOM(step % 5 ? 12 : 60), first = RANDOM(most - n + 1), later = shape < PT_REGIONS && RANDOM(4) == 0;
+            glBindVertexArray(vao[later]);
+            if (shape < PT_REGIONS) {
+                int from = part_start[shape] + first * part_corners[shape] - later * PT_SHIFT, count = n * part_corners[shape];
+                if (from < 0) from += PT_SHIFT, glBindVertexArray(vao[0]);
+                if (twice) glDrawArraysInstanced(modes[shape], from, count, 2); else glDrawArrays(modes[shape], from, count);
+            } else {
+                void *at = (void *)(size_t)(lists[type] + first * (6 << type));
+                GLenum wide = type == 0 ? GL_UNSIGNED_BYTE : type == 1 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT;
+                if (twice) glDrawElementsInstanced(GL_TRIANGLES, 6 * n, wide, at, 2); else glDrawElements(GL_TRIANGLES, 6 * n, wide, at);
+            }
+            for (int i = first; i < first + n; i++) {
+                int r = shape < PT_REGIONS ? shape : PT_QUADS, one = shape < PT_REGIONS ? i : part.quad[type][i];
+                int x = part.place[r][one] % PT_SIDE, y = part.place[r][one] / PT_SIDE;
+                color c;
+                for (int k = 0; k < 4; k++) c[k] = colors[image][now && k < 3 ? (k + 1) % 3 : k] * tints[tint[now]][k] * part_shades[part.shade[r][one]][k] / 255;
+                if (x >= cut[0] && x < cut[2] && y >= cut[1] && y < cut[3]) put(&t, 4 * x, 4 * y, 4 * x + 4, 4 * y + 4, c);
+            }
+        }
+        glDisable(GL_SCISSOR_TEST);
+        no_error("drawing");
+        check(&t, round ? "in a later pass" : "in the first pass");
+    }
+#undef RANDOM
+}
+
 // Buffers that keep parts of what they were given while the program writes many
 // other megabytes. 1: they start with zeros, 2: which are not their first contents
 static void lasting(int how) {
@@ -7018,6 +7170,7 @@ int main(int argc, char **argv) {
     }
     for (int i = 0; i < 4; i++) add(patched, i, "stream-patched%s%s", i & 1 ? "-elements" : "", i & 2 ? "-map" : "");
     for (int i = 0; i < 3; i++) add(lasting, i, "stream-lasting%s", i == 2 ? "-zeroed" : i ? "-zeros" : "");
+    for (int i = 0; i < 24; i++) add(mixed_parts, i, "part-mixed-%d", i);
     for (int i = 0; i < R_FORMS * R_WAYS * R_SIZES; i++)
         add(rows, i, "row-%s-%s-%d%s%s%s", i & R_FAN ? "fan" : "strip", row_ways[i / R_FORMS % R_WAYS], row_sizes[i / R_FORMS / R_WAYS],
             i & R_FIRST ? "-first" : "", i & R_INSTANCES ? "-instances" : "", i & R_NUMBER ? "-number" : "");
