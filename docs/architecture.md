@@ -1771,6 +1771,21 @@ Blits of depth or stencil, to several targets, of multisampled images and of
 images from other processes are direct copies, which wait. So are blits whose
 source is the window.
 
+### Copies between images
+
+`glCopyImageSubData` copies [between all kinds of images](../crates/core/src/gl/framebuffer/blit/images.rs):
+2D textures, layers, sides, slices and renderbuffers. It keeps the bits, also
+between two formats whose texels have the same size. A block of a compressed
+format counts as one texel of 8 or 16 bytes, so that a program can write blocks as
+integers and copy them into a compressed texture.
+
+If both images can be color targets or have depths, a pass copies them. Copies
+between RGBA8 textures are draws like blits, and the application does not wait. All
+others are done by the CPU, which takes and gives
+[the texels as a program would](../crates/core/src/gl/texture/given.rs). A
+renderbuffer is only within reach of the GPU, so another image stands between. The
+checks `image-copy-*` of `glcheck` copy between all kinds in several formats.
+
 ## Compressed 2D textures
 
 The [GL level store](../crates/core/src/gl/texture/blocks.rs) retains

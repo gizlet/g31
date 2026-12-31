@@ -45,6 +45,17 @@ impl Spec {
             Bc4Snorm | Bc5Snorm | EacR11Snorm | EacRg11Snorm
         )
     }
+    /// Its blocks without the encoding of their numbers.
+    pub fn kind(self) -> BlockFormat {
+        use BlockFormat::*;
+        match self.format {
+            Bc4Snorm => Bc4,
+            Bc5Snorm => Bc5,
+            EacR11Snorm => EacR11,
+            EacRg11Snorm => EacRg11,
+            other => other,
+        }
+    }
     pub fn bits(self, channel: u32) -> i32 {
         use BlockFormat::*;
         if channel >= self.channels() {
