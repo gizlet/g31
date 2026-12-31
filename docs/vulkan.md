@@ -211,6 +211,11 @@ numbers from memory. The dispatches, buffer copies and image copies before the
 pass have ended by then, those of the same submission too. A command can have
 65,535 draws. The forms with a count read that at the same time.
 
+The images that a pass draws into can lie in one allocation, with the depth and
+with whatever else the application keeps there. Only their bytes must not
+overlap. An image that the driver compresses is the exception, but it only does
+that if the allocation has nothing else in it.
+
 Pipelines can have a depth bias, fixed or dynamic, without the clamp.
 
 Vertices can come in all formats of 8, 16 and 32 bits per component that Vulkan
@@ -220,7 +225,7 @@ Both stages can read textures. A texture that both read is one entry in the
 table of the draw. Only the encoder above has a table for vertex shaders.
 
 `vkcheck push indirect- depthbias- samples4- input- pulled- repeat-` tests this
-on a board.
+on a board, and `vkcheck -s` runs all checks in a single allocation.
 
 ## Texel buffers
 

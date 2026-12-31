@@ -93,7 +93,11 @@ static void open_device(uint32_t version, const void *more) {
     VkFenceCreateInfo f = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     must(vkCreateFence(dev, &f, 0, &fence), "vkCreateFence");
 }
-static void start(void) { open_device(VK_API_VERSION_1_0, 0); }
+static void share_memory(VkDeviceSize size);
+static void start(void) {
+    open_device(VK_API_VERSION_1_0, 0);
+    if (share) share_memory(64 << 20);
+}
 
 // Change to a device that takes the number of draws from a buffer, if there is one.
 static int counted_draws(VkPhysicalDeviceVulkan12Features *f) {
