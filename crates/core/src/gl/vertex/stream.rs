@@ -1090,7 +1090,7 @@ impl Batch {
             let targets = self.colors.each_ref().map(|p| {
                 p.as_ref().map(|plane| MrtColor {
                     opaque: plane.opaque(),
-                    rg16f: plane.rg16f(),
+                    format: plane.target_format(),
                     target: color(plane),
                     offset: u64::from(plane.offset),
                     load,

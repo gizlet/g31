@@ -974,9 +974,7 @@ fn old_primitives(
     plan.mode = mode;
     plan.mrt = batch.as_ref();
     if let Some((pass, _)) = several {
-        let batch = batch.as_ref().unwrap();
-        let first = pass.primary.target.buffer;
-        plan.target_formats = pass.frame.target_formats_for(first, &batch.extra);
+        plan.target_formats = pass.frame.formats();
     }
     for (i, r) in rasters.iter().enumerate() {
         if let Some(t) = r.texture {
@@ -1736,7 +1734,7 @@ fn compare_random_primitives() {
                         bgra: false,
                     },
                     opaque: formats[slot] == rgba8 && random.next(3) == 0,
-                    rg16f: false,
+                    format: formats[slot],
                     offset: 0,
                     load: crate::ColorLoad::Clear([1, 2, 3, 4]),
                 })

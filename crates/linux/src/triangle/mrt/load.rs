@@ -39,13 +39,8 @@ impl Loads<'_> {
         slot: Option<usize>,
         src: ColorAttachment<'_>,
         offset: u32,
-        rg16f: bool,
+        format: crate::TargetFormat,
     ) -> io::Result<()> {
-        let format = if rg16f {
-            crate::TargetFormat::Rg16Float
-        } else {
-            src.buffer.target_format()
-        };
         let layers = self.mode.color_planes();
         if self.mode == SampleMode::Single && !super::super::batch::strict_audit() {
             let (program, image, raster) = if let Some(index) = slot {
@@ -173,8 +168,10 @@ impl Pass<'_> {
             let Some(color) = c else {
                 continue;
             };
-            if color.target.buffer.handle() != dst.buffer.handle() {
-                extra.push(color.target.buffer);
+            let buffer = color.target.buffer;
+            let mut known = extra.iter().copied().chain([dst.buffer]);
+            if !known.any(|old: &Buffer| old.handle() == buffer.handle()) {
+                extra.push(buffer);
             }
             let load = if continued {
                 if let Some(plane) = &mut frame.slots[slot] {
@@ -187,7 +184,7 @@ impl Pass<'_> {
             match load {
                 ColorLoad::Clear(_) => (),
                 ColorLoad::Keep => {
-                    loads.restore(Some(slot), color.target, color.offset as u32, color.rg16f)?
+                    loads.restore(Some(slot), color.target, color.offset as u32, color.format)?
                 }
                 ColorLoad::From(src) | ColorLoad::FromAt(src, _) => {
                     let at = if let ColorLoad::FromAt(_, at) = load {
@@ -195,11 +192,7 @@ impl Pass<'_> {
                     } else {
                         0
                     };
-                    let format = if color.rg16f {
-                        crate::TargetFormat::Rg16Float
-                    } else {
-                        src.buffer.target_format()
-                    };
+                    let format = src.buffer.target_format();
                     let image = src.load_view_target_format(d, at, format)?;
                     loads.seeds.push(Seed {
                         program: program(slot, true)?,
@@ -236,7 +229,7 @@ impl Pass<'_> {
                         bgra: false,
                     },
                     z.offset,
-                    false,
+                    crate::TargetFormat::Rgba8,
                 )?;
             }
         }

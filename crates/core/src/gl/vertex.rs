@@ -4549,7 +4549,7 @@ fn try_submit_bound(
     let targets = colors.each_ref().map(|p| {
         p.as_ref().map(|plane| MrtColor {
             opaque: plane.opaque(),
-            rg16f: plane.rg16f(),
+            format: plane.target_format(),
             target: stream::color(plane),
             offset: u64::from(plane.offset),
             load,

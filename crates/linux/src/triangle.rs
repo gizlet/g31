@@ -352,14 +352,13 @@ fn batch_graph(
         suballocated && mrt.is_none() && depth.is_none() && output_end <= dst.size;
     let word = |at: usize| u32::from_le_bytes(f[at..at + 4].try_into().unwrap());
     if let Some(frame) = mrt {
-        frame.reference_with_formats(
+        frame.reference(
             &mut space,
             &mut second,
             fb,
             [geom, frag, code, heap, dst],
             depth,
             mode,
-            &target_formats,
             f,
         )?;
     } else {

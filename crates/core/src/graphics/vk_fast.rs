@@ -5351,7 +5351,7 @@ fn submit_pass_inner(
                 let colors = [Some(MrtColor {
                     target,
                     opaque: false,
-                    rg16f: false,
+                    format: vk_target_format(c.format),
                     offset: c.offset,
                     load,
                 })];
@@ -5850,7 +5850,7 @@ fn submit_pass_inner(
                         bgra: c.format == VK_FMT_B8G8R8A8_UNORM,
                     },
                     opaque: false,
-                    rg16f: c.format == VK_FMT_R16G16_SFLOAT,
+                    format: vk_target_format(c.format),
                     offset: c.offset,
                     load,
                 });

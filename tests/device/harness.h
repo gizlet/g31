@@ -1,8 +1,9 @@
 // Runs a list of checks, each in a process of its own, so that a crash or a
 // lost device ends only that check.
 //
-// usage: PROGRAM [-l] [-k FILE] [NAME-PREFIX...]
+// usage: PROGRAM [-l] [-s] [-k FILE] [NAME-PREFIX...]
 //   -l        print the names and run nothing
+//   -s        put all buffers and images into one allocation, if the API has them
 //   -k FILE   names of checks that are known to fail, one on a line
 #include <signal.h>
 #include <stdarg.h>
@@ -21,7 +22,7 @@ static struct entry entries[4000];
 static int count;
 static const struct entry *current;
 
-static int failures, skipped;
+static int failures, skipped, share;
 static char why[400];
 
 __attribute__((format(printf, 3, 4))) static void add(void (*run)(int), int arg, const char *fmt, ...) {
@@ -82,8 +83,9 @@ static void read_known(const char *file) {
 // after the check.
 static int run_checks(int argc, char **argv, void (*start)(void), void (*end)(void)) {
     int list = 0, total[RESULTS] = {0};
-    for (int c; (c = getopt(argc, argv, "lk:")) != -1;) {
+    for (int c; (c = getopt(argc, argv, "lsk:")) != -1;) {
         if (c == 'l') list = 1;
+        else if (c == 's') share = 1;
         else if (c == 'k') read_known(optarg);
         else return 2;
     }

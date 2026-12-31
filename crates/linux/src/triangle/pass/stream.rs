@@ -43,7 +43,7 @@ struct Plane {
     offset: u64,
     bgra: bool,
     opaque: bool,
-    rg16f: bool,
+    format: crate::TargetFormat,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -79,7 +79,7 @@ impl Identity {
                     offset: c.offset,
                     bgra: c.target.bgra,
                     opaque: c.opaque,
-                    rg16f: c.rg16f,
+                    format: c.format,
                 })
             }),
             depth: depth.map(|z| (z.buffer.generation(), z.stride, z.offset, z.format)),
@@ -392,7 +392,7 @@ impl Target<'_> {
         let color = crate::MrtColor {
             target: self.dst,
             opaque: false,
-            rg16f: false,
+            format: self.dst.buffer.target_format(),
             offset: self.offset,
             load,
         };

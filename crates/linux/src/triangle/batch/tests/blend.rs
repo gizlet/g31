@@ -152,7 +152,7 @@ fn shared_blend_binary_returns_to_each_callers_actual_next_clause() {
         stride: 256,
         bgra: false,
         opaque: false,
-        rg16f: false,
+        format: crate::TargetFormat::Rgba8,
         clear: INPUT.clear,
     };
     frame.slots[0] = Some(plane);
@@ -296,7 +296,7 @@ fn inactive_high_exports_do_not_require_a_second_advanced_target() {
         stride: 256,
         bgra: false,
         opaque: true,
-        rg16f: false,
+        format: crate::TargetFormat::Rgba8,
         clear: INPUT.clear,
     });
     let route = frame.routes(

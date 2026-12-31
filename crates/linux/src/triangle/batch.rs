@@ -1470,13 +1470,7 @@ impl<'a> Plan<'a> {
                     .map_err(io::Error::other)?;
                 let part = &mut fragment[..self.fragment_bytes()];
                 if let Some(mrt) = self.mrt {
-                    mrt.frame.encode_with_formats(
-                        addresses,
-                        self.depth,
-                        self.mode,
-                        &self.target_formats,
-                        part,
-                    )?;
+                    mrt.frame.encode(addresses, self.depth, self.mode, part)?;
                 } else if let Some(depth) = self.depth {
                     depth.frame_with_store_format(
                         item.triangle,
@@ -3850,7 +3844,7 @@ impl Device {
         plan.texture_features = self.info().texture_features;
         plan.color_layout = dst.storage_layout();
         if let Some(mrt) = plan.mrt {
-            plan.target_formats = mrt.frame.target_formats_for(dst, &mrt.extra);
+            plan.target_formats = mrt.frame.formats();
         } else {
             plan.target_formats[0] = dst.target_format();
         }
