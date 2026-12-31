@@ -535,18 +535,30 @@ impl Plan<'_> {
     pub(super) fn verify_code(&self, bo: Mapping) -> io::Result<()> {
         bo.executable(0, self.code.len() as u64)
             .map_err(io::Error::other)?;
-        let mut end = 0;
+        // The programs do not have to be in the order of the draws.
+        let mut programs = Vec::new();
+        programs
+            .try_reserve_exact(self.draws.len())
+            .map_err(io::Error::other)?;
         for (draw, &offset) in self.draws.iter().zip(&self.offsets) {
             let bytes = draw.program.code();
             let start = usize::try_from(offset).map_err(io::Error::other)?;
             let stop = start
                 .checked_add(bytes.len())
                 .ok_or_else(|| invalid("program end overflow"))?;
-            if start > end
-                || !start.is_multiple_of(CLAUSE)
-                || self.code.get(start..stop) != Some(bytes)
-            {
+            if programs.last() == Some(&(start, stop)) {
+                continue;
+            }
+            if !start.is_multiple_of(CLAUSE) || self.code.get(start..stop) != Some(bytes) {
                 return Err(invalid("invalid uploaded program"));
+            }
+            programs.push((start, stop));
+        }
+        programs.sort_unstable();
+        let mut end = 0;
+        for (start, stop) in programs {
+            if start > end {
+                return Err(invalid("a gap between the uploaded programs"));
             }
             end = end.max(stop);
         }

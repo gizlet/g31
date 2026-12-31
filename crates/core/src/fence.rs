@@ -41,7 +41,8 @@ pub(crate) fn issue(start: impl FnOnce() -> std::io::Result<Fence>) -> Handle {
             unsafe { *slot = Some(fence) };
             slot.cast()
         }
-        Err(_) => {
+        Err(e) => {
+            g31_linux::report(format_args!("a job was left out: {e}"));
             // SAFETY: no caller can observe this slot.
             unsafe { release(slot) };
             null_mut()

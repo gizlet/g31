@@ -344,6 +344,28 @@ fn inactive_high_exports_do_not_require_a_second_advanced_target() {
     assert!(!valid(&plan, &image, mappings));
 }
 
+/// Release builds sort the programs of a batch by their numbers.
+#[test]
+fn the_programs_of_a_batch_can_be_in_any_order() {
+    let other = "#version 330 core\nlayout(location=0) out vec4 a;layout(location=1) out vec4 b;void main(){a=vec4(0.5);b=vec4(0.25);}";
+    let (first, second) = (plain(), program(other));
+    assert_ne!(first.code(), second.code());
+    let draws = [draw(&first), draw(&second), draw(&first)];
+    let mut plan = Plan::new(&draws).unwrap();
+    plan.link_blends().unwrap();
+    let code = maps(SampleMode::Single)[2];
+    plan.verify_code(code).unwrap();
+    let (a, b) = (first.code(), second.code());
+    plan.code = [b, a].concat();
+    assert!(plan.verify_code(code).is_err());
+    plan.offsets = vec![b.len() as u64, 0, b.len() as u64];
+    plan.verify_code(code).unwrap();
+    // Everything in the buffer belongs to a program.
+    plan.code = [b, &[0; 16], a].concat();
+    plan.offsets = vec![b.len() as u64 + 16, 0, b.len() as u64 + 16];
+    assert!(plan.verify_code(code).is_err());
+}
+
 #[test]
 fn secondary_source_requires_a_live_secondary_value_only_if_really_consumed() {
     let dual = program(
