@@ -1932,31 +1932,26 @@ impl Arrays {
                     *dst = w.to_le_bytes();
                 }
             };
-            let attr = array.attrs.get(location);
-            if attr.is_some_and(|a| a.enabled && a.integer) {
-                // SAFETY: caller pins client streams for the duration of this draw.
-                let rows = unsafe { self.gather_integer::<4>(location, rows, false)? };
-                for (row, tri) in rows.iter().enumerate() {
-                    for (corner, &words) in tri.iter().enumerate() {
-                        put(row, corner, words);
+            // A mesh has the bits of integers, whatever their signs.
+            let integers = array.attrs.get(location).is_some_and(|a| match a.enabled {
+                true => a.integer,
+                false => self.values[location].is_integer(),
+            });
+            let mut row = 0usize;
+            // SAFETY: caller pins client streams for the duration of this draw.
+            unsafe {
+                self.gather_lanes(location, integers, rows, |tri| {
+                    if row == 0
+                        && !integers
+                        && let Some(first) = first_tri.get_mut(slot)
+                    {
+                        *first = tri;
                     }
-                }
-            } else {
-                let mut row = 0usize;
-                // SAFETY: caller pins client streams for the duration of this draw.
-                unsafe {
-                    self.gather_with(location, false, rows, |tri| {
-                        if row == 0
-                            && let Some(first) = first_tri.get_mut(slot)
-                        {
-                            *first = tri;
-                        }
-                        for (corner, vec4) in tri.iter().enumerate() {
-                            put(row, corner, vec4.map(f32::to_bits));
-                        }
-                        row += 1;
-                    })?;
-                }
+                    for (corner, vec4) in tri.iter().enumerate() {
+                        put(row, corner, vec4.map(f32::to_bits));
+                    }
+                    row += 1;
+                })?;
             }
         }
         match g31_linux::GeneralMesh::new_instanced(

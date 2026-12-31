@@ -122,6 +122,9 @@ impl Value {
             Self::Unsigned(v) => v.map(|x| x as i32),
         }
     }
+    fn is_integer(self) -> bool {
+        matches!(self, Self::Signed(_) | Self::Unsigned(_))
+    }
     /// The words that an attribute of integers has.
     fn words(self) -> [u32; 4] {
         match self {
