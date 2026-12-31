@@ -65,7 +65,8 @@
     X(glVertexAttribIPointer, VERTEXATTRIBIPOINTER) X(glVertexAttribI4ui, VERTEXATTRIBI4UI) X(glProgramUniform1i, PROGRAMUNIFORM1I) X(glProgramUniform4f, PROGRAMUNIFORM4F) X(glProgramUniformMatrix4fv, PROGRAMUNIFORMMATRIX4FV)
 // A driver without one of these fails the checks that call it.
 #define MORE_GL_CALLS(X) \
-    X(glClearBufferfv, CLEARBUFFERFV) \
+    X(glClearBufferfv, CLEARBUFFERFV) X(glClearBufferfi, CLEARBUFFERFI) X(glClearBufferiv, CLEARBUFFERIV) X(glClearBufferuiv, CLEARBUFFERUIV) \
+    X(glBindImageTexture, BINDIMAGETEXTURE) X(glCopyTexImage2D, COPYTEXIMAGE2D) X(glGetActiveUniform, GETACTIVEUNIFORM) \
     X(glActiveShaderProgram, ACTIVESHADERPROGRAM) X(glBindProgramPipeline, BINDPROGRAMPIPELINE) \
     X(glCreateShaderProgramv, CREATESHADERPROGRAMV) X(glDeleteProgram, DELETEPROGRAM) \
     X(glDeleteProgramPipelines, DELETEPROGRAMPIPELINES) X(glGenProgramPipelines, GENPROGRAMPIPELINES) \
@@ -7610,6 +7611,10 @@ static void drawn_in_parts(int arg) {
 
 #include "compute_gl.h"
 
+// -------------------------------------------------------- images of integers
+
+#include "integers_gl.h"
+
 // ---------------------------------------------------------------------- main
 
 static void start(void) {
@@ -7801,6 +7806,7 @@ int main(int argc, char **argv) {
     add(capture_names, 0, "capture-names");
     for (int i = 0; i < FROM_WAYS; i++) add(capture_from, i, "capture-from-%s", (const char *[]){"mapped", "often", "fixed", "buffers"}[i]);
     add_compute();
+    add_integers();
     add(facing, 0, "sides");
     add(facing, 1, "sides-clockwise");
     add(facing, 2, "sides-point");
