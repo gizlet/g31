@@ -1644,6 +1644,25 @@ Copies and blits convert between the integer formats of one kind, and
 or the texels as they are. The checks `intimage-*` of `glcheck` compare uploads,
 lookups, draws, clears, copies and blits in all formats with a model on the CPU.
 
+### Textures of floats
+
+All float formats of OpenGL ES 3.1 are textures. A
+[table](../crates/core/src/gl/texture/floats.rs) says what each of them holds and
+converts single texels. A level keeps the texels as they are uploaded, except that
+three half floats get a fourth one, because the texture unit has no format with
+three. RGB9_E5 and RGB8_SNORM are textures as well.
+
+R16F, R11F_G11F_B10F and the formats with one, two or four floats of 32 bits are
+targets with [raw tiles](#textures-of-integers), as integers are. RG16F and RGBA16F
+have formats of their own. A program returns half floats by default, which would
+lose bits of a target with floats of 32 bits. A draw into one therefore uses the
+variant of its program that has 32 bits in its registers, the same as for blend
+programs. Blending works in all of these formats.
+
+`glReadPixels` returns floats of 32 or 16 bits with all four channels, or the texels
+as they are. The checks `floats-*` of `glcheck` compare every bit of what programs
+upload, draw, clear, copy, blend and read with a model on the CPU.
+
 ### Framebuffer copies to textures
 
 The [copy path](../crates/core/src/gl/framebuffer/blit/copy.rs) resolves
@@ -1656,8 +1675,9 @@ pack and unpack buffers, the viewport and the scissor do not take part.
 
 [GL 3.3 section 3.8.4](https://registry.khronos.org/OpenGL/specs/gl/glspec33.core.pdf#page=168)
 and [ES 3.2 section 8.6](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf#page=191)
-have separate conversion rules. The implemented subset copies normalized
-2D color into R8, RG8, RGB8 and RGBA8. Desktop GL can also define SRGB8
+have separate conversion rules. Copies go into all formats of normalized colors
+and floats except RGB9_E5 and those with a sign. A new level of a sized format needs
+the component sizes of the framebuffer in ES. Desktop GL can also define SRGB8
 and SRGB8_ALPHA8 from a linear source. Both profiles can update those
 existing sRGB levels. Stored bytes are preserved through the copy. Sampling
 a resulting sRGB level decodes RGB once and leaves alpha unchanged. A
