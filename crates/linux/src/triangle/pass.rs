@@ -12,8 +12,8 @@ pub(in crate::triangle) mod stream;
 use super::{Buffer, Device, Fence, MemoryKind, Program, ShaderStage, invalid};
 use crate::Contents;
 use crate::{
-    BatchDraw, Compare, DepthStencil, DepthTest, MAX_BATCH_DRAWS, RasterDraw, RasterState,
-    SampledImage, Sampler, StencilOp, StencilTest, Triangle,
+    Arithmetic, BatchDraw, BlendMode, Compare, DepthStencil, DepthTest, MAX_BATCH_DRAWS,
+    RasterDraw, RasterState, SampledImage, Sampler, StencilOp, StencilTest, Triangle,
 };
 use g31_bifrost::triangle::SampleMode;
 use std::{io, sync::OnceLock};
@@ -61,6 +61,9 @@ pub struct RectClear {
     pub depth: Option<f32>,
     /// Reference and write mask. Unmasked bits are retained.
     pub stencil: Option<(u8, u8)>,
+    /// The targets with half floats, one bit for each. Only a blend shader can
+    /// leave some of their channels as they are.
+    pub half_floats: u8,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -236,6 +239,14 @@ impl ColorAttachment<'_> {
 }
 
 impl RectClear {
+    /// How the color gets into the channels of `mask` in one of the targets.
+    pub(super) fn blend(&self, slot: usize, mask: u8) -> BlendMode {
+        if mask == 15 || self.half_floats >> slot & 1 == 0 {
+            BlendMode::Replace
+        } else {
+            BlendMode::Arithmetic(Arithmetic::REPLACE)
+        }
+    }
     pub fn state(self, zs: bool) -> io::Result<RasterState> {
         if self.color_mask > 15
             || self.scissor.is_some_and(|r| r[2] < 0 || r[3] < 0)
@@ -248,6 +259,7 @@ impl RectClear {
         // and viewport. The clear mask and scissor still apply.
         Ok(RasterState {
             scissor: self.scissor,
+            blend: self.blend(0, self.color_mask),
             color_mask: self.color_mask,
             depth_range: self.depth.map_or([0., 1.], |d| [d, d]),
             depth: self.depth.map(|_| DepthTest {

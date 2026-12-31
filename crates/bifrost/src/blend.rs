@@ -113,6 +113,15 @@ impl Factor {
             Self::Src1Color | Self::OneMinusSrc1Color | Self::Src1Alpha | Self::OneMinusSrc1Alpha
         )
     }
+    pub fn uses_constant(self) -> bool {
+        matches!(
+            self,
+            Self::ConstantColor
+                | Self::OneMinusConstantColor
+                | Self::ConstantAlpha
+                | Self::OneMinusConstantAlpha
+        )
+    }
     pub fn reads_dst_alpha(self) -> bool {
         matches!(
             self,
@@ -152,17 +161,22 @@ pub struct Channel {
 }
 impl Default for Channel {
     fn default() -> Self {
-        Self {
-            src: Factor::One,
-            dst: Factor::Zero,
-            equation: Equation::Add,
-        }
+        Self::REPLACE
     }
 }
 impl Channel {
+    pub const REPLACE: Self = Self {
+        src: Factor::One,
+        dst: Factor::Zero,
+        equation: Equation::Add,
+    };
     pub fn uses_src1(self) -> bool {
         !matches!(self.equation, Equation::Min | Equation::Max)
             && (self.src.uses_src1() || self.dst.uses_src1())
+    }
+    pub fn uses_constant(self) -> bool {
+        !matches!(self.equation, Equation::Min | Equation::Max)
+            && (self.src.uses_constant() || self.dst.uses_constant())
     }
     pub fn reads_dst_alpha(self) -> bool {
         !matches!(self.equation, Equation::Min | Equation::Max)
@@ -180,10 +194,16 @@ impl Channel {
 pub struct Arithmetic {
     pub rgb: Channel,
     pub alpha: Channel,
-    /// Normalized, finite f32 components, kept as bits for stable shader keys.
+    /// Finite f32 components, kept as bits for stable shader keys. They are
+    /// normalized unless the target has half floats.
     pub constant: [u32; 4],
 }
 impl Arithmetic {
+    pub const REPLACE: Self = Self {
+        rgb: Channel::REPLACE,
+        alpha: Channel::REPLACE,
+        constant: [0; 4],
+    };
     pub fn uses_src1(self) -> bool {
         self.rgb.uses_src1() || self.alpha.uses_src1()
     }
@@ -197,12 +217,15 @@ impl Arithmetic {
             constant: self.constant,
         }
     }
-    pub fn validate(self) -> Result<(), Error> {
-        if self
-            .constant
-            .iter()
-            .any(|&word| !(0.0..=1.0).contains(&f32::from_bits(word)))
-        {
+    pub fn uses_constant(self) -> bool {
+        self.rgb.uses_constant() || self.alpha.uses_constant()
+    }
+    pub fn validate(self, half_floats: bool) -> Result<(), Error> {
+        let valid = |&word: &u32| {
+            let v = f32::from_bits(word);
+            v.is_finite() && (half_floats || (0.0..=1.0).contains(&v))
+        };
+        if !self.constant.iter().all(valid) {
             return Err(Error::InvalidUniform);
         }
         Ok(())

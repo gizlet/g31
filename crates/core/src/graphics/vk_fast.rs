@@ -8,13 +8,13 @@ use g31_compiler::graphics::{
 };
 use g31_linux::{
     Arithmetic, BatchDraw, BatchPool, BlendMode, Buffer, Channel, ColorAttachment, ColorLoad,
-    Compare, DepthBias, DepthFormat, DepthStencil, DepthTest, Device, DrawState, DrawTarget,
-    DrawTargets, Equation, Factor, Fence, Filter, GeneralMesh, ImageWrite, IndexType, Layers,
-    ListDraw, ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MemoryKind, MrtColor,
-    MrtOp, Occlusion, PassOp, PreparedLists, Primitive, RasterDraw, RasterState, RectClear,
-    RenderOp, SampledImage, Sampler, SamplerParams, Status, StencilOp, StencilTest, StorageLayout,
-    Texels, TextureCharge, TextureFormat, Triangle, TriangleArrays, Wrap, afbc_tiled_layout,
-    clear_quad_program, color_preload_program, report, utiled_texture_bytes,
+    ColorState, Compare, DepthBias, DepthFormat, DepthStencil, DepthTest, Device, DrawState,
+    DrawTarget, DrawTargets, Equation, Factor, Fence, Filter, GeneralMesh, ImageWrite, IndexType,
+    Layers, ListDraw, ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MemoryKind,
+    MrtColor, MrtOp, Occlusion, PassOp, PreparedLists, Primitive, RasterDraw, RasterState,
+    RectClear, RenderOp, SampledImage, Sampler, SamplerParams, Status, StencilOp, StencilTest,
+    StorageLayout, Texels, TextureCharge, TextureFormat, Triangle, TriangleArrays, Wrap,
+    afbc_tiled_layout, clear_quad_program, color_preload_program, report, utiled_texture_bytes,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -2395,11 +2395,27 @@ fn map_blend_op(v: u8) -> Equation {
 }
 
 fn map_blend(b: abi::BlendDesc, constants: [f32; 4]) -> BlendMode {
-    match arithmetic(b, constants) {
+    match arithmetic(b, constants.map(|v| v.clamp(0.0, 1.0))) {
         None => BlendMode::Replace,
         Some(a) => BlendMode::from_channels_const(a.rgb, a.alpha, a.constant)
             .unwrap_or(BlendMode::Arithmetic(a)),
     }
+}
+
+/// How an image with this format gets the color of a draw.
+fn color_state(b: abi::BlendDesc, constants: [f32; 4], format: u32) -> ColorState {
+    let mask = b.mask & 0xf;
+    let target = vk_target_format(format);
+    if target.half_floats() {
+        return ColorState::for_half_floats(target, arithmetic(b, constants), mask);
+    }
+    let blend = map_blend(b, constants);
+    let blend = if lacks_alpha(format) {
+        blend.for_opaque_target()
+    } else {
+        blend
+    };
+    ColorState { blend, mask }
 }
 
 /// What a target gets if blending is on.
@@ -2420,7 +2436,7 @@ fn arithmetic(b: abi::BlendDesc, constants: [f32; 4]) -> Option<Arithmetic> {
     Some(Arithmetic {
         rgb,
         alpha,
-        constant: constants.map(|v| v.clamp(0.0, 1.0).to_bits()),
+        constant: constants.map(f32::to_bits),
     })
 }
 
@@ -4828,6 +4844,7 @@ fn submit_pass_inner(
                     scissor: Some(d.scissor),
                     depth: clear_depth,
                     stencil: clear_stencil,
+                    ..Default::default()
                 },
             ));
             continue;
@@ -4980,18 +4997,17 @@ fn submit_pass_inner(
         }
         let bc = (d.blend_count as usize).min(8);
         for i in 0..bc {
-            let opaque = colors.get(i).is_some_and(|c| lacks_alpha(c.format));
-            blends[i] = map_blend(d.blends[i], d.blend_constants);
-            if opaque {
-                blends[i] = blends[i].for_opaque_target();
-            }
-            masks[i] = d.blends[i].mask & 0xf;
+            let format = colors.get(i).map_or(VK_FMT_R8G8B8A8_UNORM, |c| c.format);
+            let state = color_state(d.blends[i], d.blend_constants, format);
+            (blends[i], masks[i]) = (state.blend, state.mask);
             // The blend unit has one constant for all targets.
-            if let Some(constant) = blends[i].unit_constant()
+            let constants = d.blend_constants.map(|v| v.clamp(0.0, 1.0));
+            if let Some(constant) = state.blend.unit_constant()
                 && let Some(first) = blends[..i].iter().find_map(|b| b.unit_constant())
                 && first != constant
-                && let Some(a) = arithmetic(d.blends[i], d.blend_constants)
+                && let Some(a) = arithmetic(d.blends[i], constants)
             {
+                let opaque = lacks_alpha(format);
                 blends[i] = BlendMode::Arithmetic(if opaque { a.for_opaque_target() } else { a });
             }
         }

@@ -829,9 +829,9 @@ fn try_append_mesh(
     let clear = RectClear {
         color: c.inputs.clear.ok_or(INVALID_OPERATION)?.to_le_bytes(),
         color_mask: 15,
-        scissor: None,
         depth: (depth.is_some() && aspects.0).then_some(c.inputs.depth),
         stencil: (depth.is_some() && aspects.1).then_some((c.inputs.stencil, 255)),
+        ..RectClear::default()
     };
     if !c.inputs.open_batches.slots.borrow().is_empty() {
         dispatch_open(c, true)?;
@@ -1025,9 +1025,9 @@ pub(super) fn append(
     let clear = RectClear {
         color: i.clear.ok_or(INVALID_OPERATION)?.to_le_bytes(),
         color_mask: 15,
-        scissor: None,
         depth: aspects.0.then_some(i.depth),
         stencil: aspects.1.then_some((i.stencil, 255)),
+        ..RectClear::default()
     };
     let (mut action, external) = choose(
         i.open_batches

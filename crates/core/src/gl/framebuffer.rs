@@ -765,9 +765,10 @@ impl Plane {
     pub fn opaque(&self) -> bool {
         matches!(&self.format.to_le_bytes(), b"XR24" | b"XB24")
     }
-    /// Blending has to read one as the alpha of this target.
+    /// Blending has to read one as the alpha of this target. A draw into half
+    /// floats does so by itself.
     pub fn lacks_alpha(&self) -> bool {
-        lacks_alpha(self.format)
+        lacks_alpha(self.format) && !self.rg16f()
     }
     pub fn bgra(&self) -> bool {
         matches!(&self.format.to_le_bytes(), b"AR24" | b"XR24")
@@ -1207,6 +1208,8 @@ impl Frame {
             };
             if let Some(format) = format {
                 held.opaque |= u8::from(lacks_alpha(fourcc_for_gl(format))) << i;
+                let half = target_format_for_gl(format).half_floats();
+                held.half_floats |= u8::from(half) << i;
             }
         }
         held

@@ -130,7 +130,7 @@ fn separate_equations_and_constant_bits_are_frozen_at_draw_time() {
         let eq = gl!(c"glBlendEquationSeparate", Bind);
         assert_eq!(get_color(), [0.; 4]);
         constant(-2., 0.25, 0.5, 2.);
-        assert_eq!(get_color(), [0., 0.25, 0.5, 1.]);
+        assert_eq!(get_color(), [-2., 0.25, 0.5, 2.]);
         gl!(c"glEnable", Cap)(BLEND);
         functions(0x8001, 0x8002, 0x8003, 0x8004);
         eq(0x800a, 0x800b);
@@ -185,6 +185,85 @@ fn separate_equations_and_constant_bits_are_frozen_at_draw_time() {
             assert_eq!(query(0x8009), 0x8007);
         }
     }
+}
+
+#[test]
+fn a_shader_blends_half_floats_without_limits_beside_other_targets() {
+    const APP: &str = include_str!("../../../../../egl/tests/blend.c");
+    let _scene = Scene::open(false);
+    let [fbo] = names::<1>(gl!(c"glGenFramebuffers", Generate));
+    gl!(c"glBindFramebuffer", Bind)(FBO, fbo);
+    let images = names::<3>(gl!(c"glGenRenderbuffers", Generate));
+    let formats = [RGBA8, 0x881a, 0x822f]; // the last two are RGBA16F and RG16F
+    for (i, (name, format)) in images.into_iter().zip(formats).enumerate() {
+        gl!(c"glBindRenderbuffer", Bind)(RBO, name);
+        let storage = gl!(c"glRenderbufferStorage", extern "C" fn(u32, u32, i32, i32));
+        storage(RBO, format, SIDE, SIDE);
+        gl!(
+            c"glFramebufferRenderbuffer",
+            extern "C" fn(u32, u32, u32, u32)
+        )(FBO, ALL[i], RBO, name);
+    }
+    // The bytes come last.
+    routes(&[ALL[1], ALL[2], ALL[0]]);
+    gl!(c"glUseProgram", Cap)(link_program(stages(APP, false, "fragment")));
+    draw(6);
+    gl!(c"glEnable", Cap)(BLEND);
+    gl!(c"glBlendFuncSeparate", Separate)(0x8001, 1, 0x304, 0x305);
+    gl!(c"glBlendColor", ColorFn)(2., -1., 0.5, 4.);
+    gl!(c"glColorMask", extern "C" fn(u8, u8, u8, u8))(1, 1, 0, 1);
+    draw(6);
+    let clear = gl!(
+        c"glClearBufferfv",
+        unsafe extern "C" fn(u32, i32, *const f32)
+    );
+    for index in [1, 0] {
+        // SAFETY: a color has four components.
+        unsafe { clear(0x1800, index, [1f32; 4].as_ptr()) }
+    }
+    expect(0);
+    current(|c| {
+        let [plain, blended] = &c.inputs.pending[..] else {
+            panic!("two draws")
+        };
+        assert_eq!(plain.blends()[..3], [BlendMode::Replace; 3]);
+        assert_eq!(plain.raster.masks()[..3], [15; 3]);
+        let rgb = Channel {
+            src: Factor::ConstantColor,
+            dst: Factor::One,
+            equation: Equation::Add,
+        };
+        let alpha = Channel {
+            src: Factor::DstAlpha,
+            dst: Factor::OneMinusDstAlpha,
+            equation: Equation::Add,
+        };
+        let mode = |alpha, constant: [f32; 4]| {
+            let constant = constant.map(f32::to_bits);
+            BlendMode::Arithmetic(Arithmetic {
+                rgb,
+                alpha,
+                constant,
+            })
+        };
+        let expected = [
+            mode(alpha, [2., -1., 0.5, 4.]),
+            mode(Channel::REPLACE, [2., -1., 0.5, 4.]),
+            mode(alpha, [1., 0., 0.5, 1.]),
+        ];
+        assert_eq!(blended.blends()[..3], expected);
+        // Two channels are all that the second target has.
+        assert_eq!(blended.raster.masks()[..3], [11, 15, 11]);
+        assert!(!blended.state.program.fragment_config().fp16_blend);
+        let [.., (_, pair, ..), (_, four, mask, color)] = &c.inputs.clears[..] else {
+            panic!("two clears")
+        };
+        assert_eq!(pair.masks()[..3], [0, 15, 0]);
+        assert_eq!(four.masks()[..3], [11, 0, 0]);
+        let clear = four.rect_clear(SIDE as u32, false, false, *mask, *color)?;
+        assert_eq!(clear.half_floats & 0b111, 0b011);
+        Ok(())
+    });
 }
 
 #[test]

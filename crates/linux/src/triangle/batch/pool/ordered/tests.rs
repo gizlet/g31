@@ -46,9 +46,9 @@ fn clear(n: u8) -> RectClear {
     RectClear {
         color: [n, 5, 7, 255],
         color_mask: 15,
-        scissor: None,
         depth: Some(f32::from(n) / 255.),
         stencil: Some((n, 255)),
+        ..RectClear::default()
     }
 }
 

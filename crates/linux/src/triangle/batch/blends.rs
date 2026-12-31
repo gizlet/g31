@@ -247,7 +247,8 @@ pub(in crate::triangle) fn validate(
             .checked_add(blend::MAX_BYTES)
             .ok_or_else(|| invalid("shader size overflow"))?;
         if let crate::BlendMode::Arithmetic(a) = color.blend {
-            a.validate()
+            // Its range depends on the target. The compiler knows that one.
+            a.validate(true)
                 .map_err(|_| invalid("invalid blend constant"))?;
         }
         // ES 3.2 §15.1.5.3: only draw buffer zero can receive an

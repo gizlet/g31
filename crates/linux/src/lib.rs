@@ -39,8 +39,8 @@ pub use g31_bifrost::dot::Shape as DotShape;
 pub use g31_bifrost::image::{Grid as ImageStoreGrid, Kernel as ImageStoreKernel};
 pub use g31_bifrost::mip::MipFormat;
 pub use g31_bifrost::raster::{
-    BlendMode, Compare, DepthBias, DepthTest, MAX_LINE_WIDTH, MAX_POINT_SIZE, Primitive,
-    RasterState, StencilOp, StencilTest, TargetFormat,
+    BlendMode, ColorState, Compare, DepthBias, DepthTest, MAX_LINE_WIDTH, MAX_POINT_SIZE,
+    Primitive, RasterState, StencilOp, StencilTest, TargetFormat,
 };
 pub use g31_bifrost::scatter;
 pub use g31_bifrost::texel::{Class as TexelClass, Format as TexelFormat};

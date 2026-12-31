@@ -18,18 +18,15 @@ pub struct Inputs {
     pub link: u32,
     /// How the tile has to be read and written.
     pub conversion: u32,
-    /// The color in a tile with ten bits for red, green and blue and two for
-    /// alpha, instead of `dst`.
-    pub ten: Option<[u16; 4]>,
+    /// The color in a tile without bytes, instead of `dst`.
+    pub tile: Option<[f32; 4]>,
 }
 
 impl Inputs {
     /// The color in the tile.
     pub fn previous(self) -> [f32; 4] {
-        match self.ten {
-            Some(v) => std::array::from_fn(|i| f32::from(v[i]) / [1023., 1023., 1023., 3.][i]),
-            None => self.dst.map(|v| f32::from(v) / 255.),
-        }
+        self.tile
+            .unwrap_or_else(|| self.dst.map(|v| f32::from(v) / 255.))
     }
     pub fn run(self, program: &[u8]) -> [f32; 4] {
         assert!(program.len().is_multiple_of(16) && program.len() <= MAX_BYTES);

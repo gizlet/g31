@@ -254,6 +254,16 @@ mod tests {
         assert_eq!(state.color_mask, 5);
         assert_eq!(state.depth_range, [0.125; 2]);
         assert_eq!(state.blend, crate::BlendMode::Replace);
+        // The blend unit cannot leave out channels of half floats.
+        let half_floats = RectClear {
+            half_floats: 1,
+            ..clear
+        };
+        let by_shader = crate::BlendMode::Arithmetic(crate::Arithmetic::REPLACE);
+        assert_eq!(half_floats.state(true).unwrap().blend, by_shader);
+        assert_eq!(half_floats.blend(0, 15), crate::BlendMode::Replace);
+        assert_eq!(half_floats.blend(1, 5), crate::BlendMode::Replace);
+        assert!(!clear_shader().unwrap().fragment_config().fp16_blend);
         assert_eq!(state.stencil.unwrap().pass, StencilOp::Replace);
         assert_eq!(state.stencil.unwrap().write_mask, 127);
         assert_eq!(state.depth.unwrap().compare, Compare::Always);

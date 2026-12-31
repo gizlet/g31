@@ -1,7 +1,7 @@
 //! V7 raster state for one point, line or triangle. Vertex transforms
 //! and scissor use window coordinates. Render target format conversion is
 //! deliberately separate from the tile-buffer blend.
-use crate::blend::{Advanced, Arithmetic, BlendLink, Links, LogicOp};
+use crate::blend::{Advanced, Arithmetic, BlendLink, Channel, Factor, Links, LogicOp};
 mod forward;
 mod primitive;
 use crate::{
@@ -638,6 +638,21 @@ impl TargetFormat {
             Self::Rgba8 | Self::Srgb8Alpha8 | Self::Rg16Float | Self::Rgb10A2 => 4,
         }
     }
+    /// The blend unit can store half floats, but it cannot blend them or leave
+    /// some channels as they are. That takes a shader, for which
+    /// `ColorState::for_half_floats` makes the state.
+    pub const fn half_floats(self) -> bool {
+        matches!(self, Self::Rg16Float | Self::Rgba16Float)
+    }
+    /// The channels that a draw with a color mask writes. Those that the tile
+    /// does not have count as written if any other one is.
+    pub const fn written(self, mask: u8) -> u8 {
+        match self {
+            Self::Rg16Float if mask & 3 == 0 => 0,
+            Self::Rg16Float => mask | 12,
+            _ => mask,
+        }
+    }
     const fn blend_mem_format_and_srgb(self) -> (u32, u32) {
         match self {
             // R8, RG8, RGBA8 and SRGB8_ALPHA8 all use the R8G8B8A8 internal
@@ -687,6 +702,37 @@ const _: () =
     assert!(BLENDS + 16 * MAX_COLORS == 704 && MRT_TLS.is_multiple_of(64) && MRT_TLS + 32 <= 960);
 
 impl ColorState {
+    /// The state for a target with half floats, whose values have no limits.
+    /// Everything but a draw that replaces all channels takes a shader.
+    pub fn for_half_floats(format: TargetFormat, blend: Option<Arithmetic>, mask: u8) -> Self {
+        let mut a = blend.unwrap_or(Arithmetic::REPLACE);
+        if format == TargetFormat::Rg16Float {
+            a.alpha = Channel::REPLACE;
+            // The alpha of the target is one. The factor of
+            // `GL_SRC_ALPHA_SATURATE` is not always zero then, because the
+            // alpha of the source can be negative.
+            for factor in [&mut a.rgb.src, &mut a.rgb.dst] {
+                *factor = match *factor {
+                    Factor::DstAlpha => Factor::One,
+                    Factor::OneMinusDstAlpha => Factor::Zero,
+                    other => other,
+                };
+            }
+        }
+        a.constant = if a.uses_constant() {
+            let finite = |bits| f32::from_bits(bits).clamp(f32::MIN, f32::MAX);
+            a.constant.map(|bits| finite(bits).to_bits())
+        } else {
+            Default::default()
+        };
+        let mask = format.written(mask);
+        let blend = if a == Arithmetic::REPLACE && matches!(mask, 0 | 15) {
+            BlendMode::Replace
+        } else {
+            BlendMode::Arithmetic(a)
+        };
+        Self { blend, mask }
+    }
     pub fn needs_shader(self) -> bool {
         self.mask != 0
             && matches!(
@@ -752,7 +798,7 @@ impl ColorState {
                 return Err(Error::InvalidTarget);
             }
             if let BlendMode::Arithmetic(eq) = self.blend {
-                eq.validate()?
+                eq.validate(fmt.half_floats())?
             }
             // Shader mode shares the low bits of the return address (zero).
             // The shader performs both channel masking and quantization.
@@ -765,7 +811,8 @@ impl ColorState {
         }
         // The tile color is always logical RGBA. Plane order is applied
         // only by the corresponding JS0 writeback descriptor.
-        let load = self.blend != BlendMode::Replace || self.mask != 15;
+        let mask = fmt.written(self.mask);
+        let load = self.blend != BlendMode::Replace || mask != 15;
         let (mut mem_fmt, srgb_bit) = fmt.blend_mem_format_and_srgb();
         if load && mem_fmt & 0xff == RGB1 {
             // Only an opaque draw may name this component order. The blend
@@ -780,7 +827,7 @@ impl ColorState {
                 | (1 << 11)
                 | (u32::from(alpha_to_one) << 8)
                 | u32::from(load),
-            self.blend.equation(self.mask),
+            self.blend.equation(mask),
             (u32::from(target) << 16) | (3 << 3) | if load { 2 } else { 1 },
             mem_fmt | (1 << 24),
         ])

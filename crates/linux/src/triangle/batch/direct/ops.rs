@@ -1,7 +1,7 @@
 //! Passes with several targets or samples, and the draws that they start with.
 use super::*;
 use crate::triangle::{mrt, pass};
-use crate::{BlendMode, ColorLoad, RectClear, StorageLayout};
+use crate::{Arithmetic, BlendMode, ColorLoad, RectClear, StorageLayout};
 use std::sync::OnceLock;
 
 /// The images that a pass draws into, at the locations of the outputs.
@@ -31,6 +31,8 @@ pub enum PassOp<'a> {
 const POINTS: [[[f32; 2]; 3]; 1] = [[[-1., -1.], [3., -1.], [-1., 3.]]];
 const COORDINATES: [[[f32; 2]; 3]; 1] = [[[0., 0.], [2., 0.], [0., 2.]]];
 const REPLACE: [BlendMode; 8] = [BlendMode::Replace; 8];
+/// The same by a shader, which can leave out channels of any format.
+const BY_SHADER: [BlendMode; 8] = [BlendMode::Arithmetic(Arithmetic::REPLACE); 8];
 
 /// Programs that write a texture or a constant to one of the outputs.
 fn program(slot: usize, copy: bool) -> io::Result<&'static Program> {
@@ -47,7 +49,8 @@ fn program(slot: usize, copy: bool) -> io::Result<&'static Program> {
             .and_then(|v| Ok((v, compile_sampled_fragment(pass::COPY_FRAGMENT)?)))
     } else {
         compile_general_shader(ShaderStage::Vertex, pass::CLEAR_VERTEX).and_then(|v| {
-            let fragment = compile_general_shader(ShaderStage::Fragment, pass::CLEAR_FRAGMENT)?;
+            let mut fragment = compile_general_shader(ShaderStage::Fragment, pass::CLEAR_FRAGMENT)?;
+            fragment.require_fp32_blend();
             Ok((v, fragment))
         })
     };
@@ -201,7 +204,11 @@ impl<'a> Draws<'a> {
         let has_depth = frame.depth.is_some();
         for slot in (0..frame.count).filter(|&slot| frame.writes(slot, masks[slot])) {
             let draw = cover(program(slot, false)?, color, None, clear.state(has_depth)?);
-            self.push(draw, &REPLACE, masks);
+            let blend = match clear.blend(slot, masks[slot]) {
+                BlendMode::Replace => &REPLACE,
+                _ => &BY_SHADER,
+            };
+            self.push(draw, blend, masks);
             (clear.depth, clear.stencil) = (None, None);
         }
         if clear.depth.is_some() || clear.stencil.is_some() {
