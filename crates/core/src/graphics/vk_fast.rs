@@ -2395,8 +2395,17 @@ fn map_blend_op(v: u8) -> Equation {
 }
 
 fn map_blend(b: abi::BlendDesc, constants: [f32; 4]) -> BlendMode {
+    match arithmetic(b, constants) {
+        None => BlendMode::Replace,
+        Some(a) => BlendMode::from_channels_const(a.rgb, a.alpha, a.constant)
+            .unwrap_or(BlendMode::Arithmetic(a)),
+    }
+}
+
+/// What a target gets if blending is on.
+fn arithmetic(b: abi::BlendDesc, constants: [f32; 4]) -> Option<Arithmetic> {
     if b.enable == 0 {
-        return BlendMode::Replace;
+        return None;
     }
     let rgb = Channel {
         src: map_factor(b.src_rgb),
@@ -2408,14 +2417,10 @@ fn map_blend(b: abi::BlendDesc, constants: [f32; 4]) -> BlendMode {
         dst: map_factor(b.dst_a),
         equation: map_blend_op(b.op_a),
     };
-    let const_bits = constants.map(|v| v.clamp(0.0, 1.0).to_bits());
-    if let Some(mode) = BlendMode::from_channels_const(rgb, alpha, const_bits) {
-        return mode;
-    }
-    BlendMode::Arithmetic(Arithmetic {
+    Some(Arithmetic {
         rgb,
         alpha,
-        constant: const_bits,
+        constant: constants.map(|v| v.clamp(0.0, 1.0).to_bits()),
     })
 }
 
@@ -4975,11 +4980,20 @@ fn submit_pass_inner(
         }
         let bc = (d.blend_count as usize).min(8);
         for i in 0..bc {
+            let opaque = colors.get(i).is_some_and(|c| lacks_alpha(c.format));
             blends[i] = map_blend(d.blends[i], d.blend_constants);
-            if colors.get(i).is_some_and(|c| lacks_alpha(c.format)) {
+            if opaque {
                 blends[i] = blends[i].for_opaque_target();
             }
             masks[i] = d.blends[i].mask & 0xf;
+            // The blend unit has one constant for all targets.
+            if let Some(constant) = blends[i].unit_constant()
+                && let Some(first) = blends[..i].iter().find_map(|b| b.unit_constant())
+                && first != constant
+                && let Some(a) = arithmetic(d.blends[i], d.blend_constants)
+            {
+                blends[i] = BlendMode::Arithmetic(if opaque { a.for_opaque_target() } else { a });
+            }
         }
         if prog.inner.program.written_colors() == 0 {
             masks = [0; 8];

@@ -13,6 +13,7 @@ pub(super) mod samples;
 use super::{
     dispatch::{associate, current},
     objects::*,
+    raster::Targets,
     texture::{self, Slot},
     vertex,
 };
@@ -1116,6 +1117,8 @@ struct Frame {
     stencil: Option<Attachment>,
     complete_epoch: std::cell::Cell<u64>,
     storage_complete_epoch: std::cell::Cell<u64>,
+    /// What the color attachments hold, known since it is complete.
+    held: std::cell::Cell<Targets>,
     resolved_single: std::cell::RefCell<Option<ResolvedSingle>>,
 }
 impl Frame {
@@ -1183,6 +1186,7 @@ impl Frame {
             return COMPLETE;
         }
         let result = self.compute_status();
+        self.held.set(self.find_held());
         if result == COMPLETE && COMPLETE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch
         {
             self.complete_epoch.set(epoch);
@@ -1190,6 +1194,22 @@ impl Frame {
             self.complete_epoch.set(0);
         }
         result
+    }
+    fn find_held(&self) -> Targets {
+        let mut held = Targets::default();
+        for (i, color) in self.colors.iter().enumerate() {
+            let format = match color {
+                Some(Attachment::Texture(slot, level)) => {
+                    texture::info(slot, *level).map(|(_, format)| format)
+                }
+                Some(Attachment::Buffer(image)) => Some(lock(image).format),
+                None => None,
+            };
+            if let Some(format) = format {
+                held.opaque |= u8::from(lacks_alpha(fourcc_for_gl(format))) << i;
+            }
+        }
+        held
     }
     fn compute_status(&self) -> u32 {
         let physical = self.storage_status();

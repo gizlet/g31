@@ -32,6 +32,19 @@ struct Color {
     alpha: Channel,
     mask: u8,
 }
+/// What the targets of a draw hold, one bit for each. Slots without a target
+/// are like the first one that has a target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Targets {
+    /// Colors without alpha. Blending reads one in its place.
+    pub opaque: u8,
+}
+impl Targets {
+    /// Whether all are alike.
+    fn uniform(self) -> bool {
+        matches!(self.opaque, 0 | u8::MAX)
+    }
+}
 impl Color {
     fn resolve(self, logic: Option<LogicOp>, constant: [u32; 4]) -> BlendMode {
         if let Some(op) = logic {
@@ -53,11 +66,21 @@ impl Color {
         if let Some(mode) = BlendMode::from_channels_const(self.rgb, self.alpha, constant) {
             return mode;
         }
-        BlendMode::Arithmetic(Arithmetic {
+        BlendMode::Arithmetic(self.arithmetic(constant))
+    }
+    fn for_opaque_target(self) -> Self {
+        Self {
+            rgb: self.rgb.for_opaque_target(false),
+            alpha: self.alpha.for_opaque_target(true),
+            ..self
+        }
+    }
+    fn arithmetic(self, constant: [u32; 4]) -> Arithmetic {
+        Arithmetic {
             rgb: self.rgb,
             alpha: self.alpha,
             constant,
-        })
+        }
     }
 }
 #[derive(Clone, PartialEq)]
@@ -84,6 +107,7 @@ pub(super) struct State {
     slot0_mode: BlendMode,
     color0: Color,
     colors_rest: Option<Box<[Color; 7]>>,
+    targets: Targets,
     pub blend_color: [f32; 4],
     logic: LogicOp,
     logic_enabled: bool,
@@ -178,6 +202,7 @@ impl Default for State {
                 mask: 15,
             },
             colors_rest: None,
+            targets: Targets::default(),
             blend_color: [0.; 4],
             logic: LogicOp::Copy,
             logic_enabled: false,
@@ -256,6 +281,19 @@ impl State {
         }
         self.colors_rest.as_deref().unwrap()[i - 1]
     }
+    /// Whether all targets get the same.
+    #[inline]
+    fn uniform(&self) -> bool {
+        self.uniform_color_slots && self.targets.uniform()
+    }
+    /// Take into account what the targets hold.
+    #[inline]
+    pub(super) fn draw_into(&mut self, targets: Targets) {
+        if self.targets != targets {
+            self.targets = targets;
+            self.blend_dirty = true;
+        }
+    }
     #[inline]
     fn for_each_color_mut(&mut self, mut f: impl FnMut(&mut Color)) {
         f(&mut self.color0);
@@ -308,11 +346,9 @@ impl State {
     }
     fn refresh_blend_cache(&mut self) {
         self.blend_dirty = false;
-        let logic = self.logic_enabled.then_some(self.logic);
-        let constant = self.blend_color.map(f32::to_bits);
-        let first_mode = self.color0.resolve(logic, constant);
+        let first_mode = self.blend_mode(0);
         self.slot0_mode = first_mode;
-        if self.uniform_color_slots {
+        if self.uniform() {
             let c = self.color0;
             self.blend_mask = if c.blend { 0xff } else { 0 };
             self.uniform_blend = true;
@@ -339,7 +375,7 @@ impl State {
             let mode = if i == 0 {
                 first_mode
             } else {
-                let m = c.resolve(logic, constant);
+                let m = self.blend_mode(i);
                 if m != first_mode {
                     uniform = false;
                 }
@@ -466,18 +502,30 @@ impl State {
             .enumerate()
             .fold(0, |bits, (i, &m)| bits | (u8::from(m != 0) << i))
     }
-    fn blend_mode(&self, slot: Color) -> BlendMode {
-        slot.resolve(
-            self.logic_enabled.then_some(self.logic),
-            self.blend_color.map(f32::to_bits),
-        )
+    fn blend_mode(&self, i: usize) -> BlendMode {
+        let logic = self.logic_enabled.then_some(self.logic);
+        let constant = self.blend_color.map(f32::to_bits);
+        let color = |i: usize| match self.targets.opaque >> i & 1 {
+            0 => self.color_at(i),
+            _ => self.color_at(i).for_opaque_target(),
+        };
+        let mode = |i| color(i).resolve(logic, constant);
+        let own = mode(i);
+        // The blend unit has one constant for all targets.
+        if let Some(needed) = own.unit_constant()
+            && let Some(first) = (0..i).find_map(|i| mode(i).unit_constant())
+            && first != needed
+        {
+            return BlendMode::Arithmetic(color(i).arithmetic(constant));
+        }
+        own
     }
     #[inline]
     pub(super) fn slot0_blend(&self) -> BlendMode {
         if !self.blend_dirty {
             self.slot0_mode
         } else {
-            self.blend_mode(self.color0)
+            self.blend_mode(0)
         }
     }
     #[inline]
@@ -485,10 +533,10 @@ impl State {
         if !self.blend_dirty && self.uniform_blend {
             return [self.slot0_mode; 8];
         }
-        if self.uniform_color_slots {
-            return [self.blend_mode(self.color0); 8];
+        if self.uniform() {
+            return [self.blend_mode(0); 8];
         }
-        std::array::from_fn(|i| self.blend_mode(self.color_at(i)))
+        std::array::from_fn(|i| self.blend_mode(i))
     }
     #[inline]
     pub(super) fn any_advanced_blend(&self) -> bool {
@@ -511,17 +559,13 @@ impl State {
         if self.logic_enabled {
             return true;
         }
-        let check = |c: Color| {
+        let slots = if self.uniform() { 1 } else { 8 };
+        (0..slots).any(|i| {
             matches!(
-                self.blend_mode(c),
+                self.blend_mode(i),
                 BlendMode::Logic(_) | BlendMode::Arithmetic(_) | BlendMode::Advanced(_)
             )
-        };
-        if self.uniform_color_slots {
-            check(self.color0)
-        } else {
-            (0..8).any(|i| check(self.color_at(i)))
-        }
+        })
     }
     /// Validate routing against draw selectors before masking out missing
     /// images or unwritten channels. GLES 3.2 15.1.5.3 permits only slot 0.
@@ -685,7 +729,7 @@ impl State {
                 None
             },
             blend: if self.blend_dirty {
-                self.blend_mode(self.color0)
+                self.blend_mode(0)
             } else {
                 self.slot0_mode
             },
@@ -740,14 +784,14 @@ impl State {
                 slots == 1
                     && self.color0.mask == 15
                     && (if self.blend_dirty {
-                        self.blend_mode(self.color0)
+                        self.blend_mode(0)
                     } else {
                         self.slot0_mode
                     }) == BlendMode::Replace
             } else if self.uniform_color_slots {
                 self.color0.mask == 15
                     && (if self.blend_dirty {
-                        self.blend_mode(self.color0)
+                        self.blend_mode(0)
                     } else {
                         self.slot0_mode
                     }) == BlendMode::Replace
@@ -756,8 +800,7 @@ impl State {
                     if slots & (1 << i) == 0 {
                         true
                     } else {
-                        let c = self.color_at(i);
-                        c.mask == 15 && self.blend_mode(c) == BlendMode::Replace
+                        self.color_at(i).mask == 15 && self.blend_mode(i) == BlendMode::Replace
                     }
                 })
             }
@@ -1193,6 +1236,80 @@ mod tests {
         assert!(!covers(Some([-4, -8, 67, 40])));
         assert!(!covers(Some([i32::MIN, 0, i32::MAX, 32])));
         assert!(!covers(Some([0, i32::MIN, 64, i32::MAX])));
+    }
+
+    fn blending(src: Factor, dst: Factor) -> Color {
+        let channel = Channel {
+            src,
+            dst,
+            equation: Equation::Add,
+        };
+        Color {
+            blend: true,
+            rgb: channel,
+            alpha: channel,
+            ..State::default().color0
+        }
+    }
+
+    #[test]
+    fn targets_with_other_constants_are_blended_by_shaders() {
+        let mut gl = State {
+            blend_color: [0.5, 0.5, 0.5, 0.25],
+            ..State::default()
+        };
+        gl.split_color_slots();
+        let rest = gl.colors_rest.as_deref_mut().unwrap();
+        rest[0] = blending(Factor::ConstantAlpha, Factor::One);
+        rest[1] = blending(Factor::OneMinusConstantAlpha, Factor::Zero);
+        rest[2] = blending(Factor::ConstantColor, Factor::Zero);
+        rest[2].alpha = Channel::default();
+        gl.blend_dirty = true;
+        let modes = gl.blends();
+        assert_eq!(modes[0], BlendMode::Replace);
+        let first = modes[1].unit_constant();
+        assert!(first.is_some());
+        assert_eq!(modes[2].unit_constant(), first);
+        assert!(matches!(modes[3], BlendMode::Arithmetic(_)), "{modes:?}");
+        assert!(gl.needs_fp32_blend());
+        gl.ensure_blend_cache();
+        assert_eq!(gl.blends(), modes);
+        assert!(gl.needs_fp32_blend());
+    }
+
+    #[test]
+    fn targets_without_alpha_read_one() {
+        let mut gl = State {
+            color0: blending(Factor::DstAlpha, Factor::OneMinusDstAlpha),
+            blend_dirty: true,
+            ..State::default()
+        };
+        let reading = gl.blends()[0];
+        assert!(reading.reads_dst_alpha());
+        assert!(gl.uniform());
+        gl.draw_into(Targets { opaque: 0b110 });
+        assert!(!gl.uniform());
+        let modes = gl.blends();
+        assert_eq!(
+            modes[..4],
+            [reading, BlendMode::Replace, BlendMode::Replace, reading]
+        );
+        gl.draw_into(Targets { opaque: u8::MAX });
+        gl.ensure_blend_cache();
+        assert!(gl.uniform());
+        assert_eq!(gl.blends(), [BlendMode::Replace; 8]);
+
+        // Nor does a shader read it.
+        gl.blend_color = [0.5, 0.5, 0.5, 0.25];
+        gl.color0 = blending(Factor::ConstantAlpha, Factor::Zero);
+        gl.split_color_slots();
+        let mut other = blending(Factor::ConstantColor, Factor::DstAlpha);
+        other.alpha = Channel::default();
+        gl.colors_rest.as_deref_mut().unwrap()[0] = other;
+        gl.blend_dirty = true;
+        let mode = gl.blends()[1];
+        assert!(matches!(mode, BlendMode::Arithmetic(_)), "{mode:?}");
+        assert!(!mode.reads_dst_alpha());
     }
 
     #[test]

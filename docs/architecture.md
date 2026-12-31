@@ -1978,6 +1978,12 @@ tile, eight for each channel or ten and two for alpha. A four-sample
 draw with a programmable blend and multisampling enabled requests
 sample-frequency execution and the sample ID preload.
 
+The blend unit has one constant for all targets and takes it from the
+descriptor of target 0, also if nothing is drawn there. A target that needs
+another one gets a program. Targets without alpha read one in its place: the
+[state of a draw](../crates/core/src/gl/raster.rs) knows which these are and
+replaces the factors before it chooses the equation.
+
 Desktop GLSL 3.30 can assign two vectors to location zero through explicit
 indices or `glBindFragDataLocationIndexed`. Both feed one blend operation.
 The limit for secondary sources is one draw buffer. Ordinary draws can

@@ -352,19 +352,23 @@ pub(super) fn lookup(n: &[u8]) -> *const c_void {
     match n {
         b"glLogicOp" => logic as _,
         b"glBlendColor" | b"glBlendColorEXT" => color as _,
-        b"glEnablei" => enable_i::<true> as _,
-        b"glDisablei" => enable_i::<false> as _,
-        b"glIsEnabledi" => enabled as _,
+        b"glEnablei" | b"glEnableiOES" | b"glEnableiEXT" => enable_i::<true> as _,
+        b"glDisablei" | b"glDisableiOES" | b"glDisableiEXT" => enable_i::<false> as _,
+        b"glIsEnabledi" | b"glIsEnablediOES" | b"glIsEnablediEXT" => enabled as _,
         b"glColorMask" => mask as _,
-        b"glColorMaski" => mask_i as _,
+        b"glColorMaski" | b"glColorMaskiOES" | b"glColorMaskiEXT" => mask_i as _,
         b"glBlendFunc" => func as _,
-        b"glBlendFunci" => func_i as _,
+        b"glBlendFunci" | b"glBlendFunciOES" | b"glBlendFunciEXT" => func_i as _,
         b"glBlendFuncSeparate" => separate as _,
-        b"glBlendFuncSeparatei" => separate_i as _,
+        b"glBlendFuncSeparatei" | b"glBlendFuncSeparateiOES" | b"glBlendFuncSeparateiEXT" => {
+            separate_i as _
+        }
         b"glBlendEquation" => equation as _,
-        b"glBlendEquationi" => equation_i as _,
+        b"glBlendEquationi" | b"glBlendEquationiOES" | b"glBlendEquationiEXT" => equation_i as _,
         b"glBlendEquationSeparate" => equations as _,
-        b"glBlendEquationSeparatei" => equations_i as _,
+        b"glBlendEquationSeparatei"
+        | b"glBlendEquationSeparateiOES"
+        | b"glBlendEquationSeparateiEXT" => equations_i as _,
         _ => null(),
     }
 }
