@@ -129,15 +129,14 @@ fn parts(
     image: &Binding,
     r: vk::ImageSubresourceRange,
 ) -> Result<impl Iterator<Item = (u32, u32)>> {
-    let levels = image.levels();
-    let parts = range(image, r)?;
-    Ok(parts.iter().map(move |part| (part % levels, part / levels)))
+    let (levels, layers) = range(image, r)?;
+    Ok(layers.flat_map(move |layer| levels.clone().map(move |level| (level, layer))))
 }
 
 pub(super) unsafe extern "system" fn color(
     cmd: vk::CommandBuffer,
     image: vk::Image,
-    layout: L,
+    _layout: L,
     value: *const vk::ClearColorValue,
     n: u32,
     ranges: *const vk::ImageSubresourceRange,
@@ -147,16 +146,11 @@ pub(super) unsafe extern "system" fn color(
             if n == 0 || n as usize > queue::MAX_OPS {
                 return Err(INVALID);
             }
-            let dst = require(cmd.get()?.device, image.get()?, layout, U::TRANSFER_DST)?;
+            let dst = image.get()?.binding(cmd.get()?.device, U::TRANSFER_DST)?;
             let ranges = items(ranges, n)?;
-            let mut all = Parts::default();
-            for r in ranges {
-                all.add(range(dst, *r)?);
-            }
             let value = items(value, 1)?[0];
             // VkCmdClearColorImage does not accept a compressed format.
             let (texels, bpp) = texels(dst.format, value)?;
-            expect_layout(stream, dst, all, layout)?;
             for r in ranges {
                 for (mip, layer) in parts(dst, *r)? {
                     if let Some(format) = drawn_as(dst) {
@@ -223,7 +217,7 @@ fn fill_level(
 pub(super) unsafe extern "system" fn depth_stencil(
     cmd: vk::CommandBuffer,
     image: vk::Image,
-    layout: L,
+    _layout: L,
     value: *const vk::ClearDepthStencilValue,
     n: u32,
     ranges: *const vk::ImageSubresourceRange,
@@ -233,7 +227,7 @@ pub(super) unsafe extern "system" fn depth_stencil(
             if n == 0 || n as usize > queue::MAX_OPS {
                 return Err(INVALID);
             }
-            let dst = require(cmd.get()?.device, image.get()?, layout, U::TRANSFER_DST)?;
+            let dst = image.get()?.binding(cmd.get()?.device, U::TRANSFER_DST)?;
             let value = items(value, 1)?[0];
             if !matches!(
                 dst.format,
@@ -247,11 +241,6 @@ pub(super) unsafe extern "system" fn depth_stencil(
                 return Err(UNSUPPORTED);
             }
             let ranges = items(ranges, n)?;
-            let mut all = Parts::default();
-            for r in ranges {
-                all.add(range(dst, *r)?);
-            }
-            expect_layout(stream, dst, all, layout)?;
             for r in ranges {
                 let has = |aspect| r.aspect_mask.contains(aspect);
                 let to = ClearTo::Depth {

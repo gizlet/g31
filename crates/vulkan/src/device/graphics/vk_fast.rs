@@ -928,7 +928,7 @@ fn both<A, B>(a: &Option<A>, b: &Option<B>, same: impl FnOnce(&A, &B) -> bool) -
     }
 }
 
-type Inputs = Vec<Option<(rendering::Target, vk::ImageLayout)>>;
+type Inputs = Vec<Option<rendering::Target>>;
 
 /// What commands know of the pass that they are in, and what they leave there.
 /// A secondary command buffer has this before there is any pass.
@@ -1578,22 +1578,11 @@ impl RecordedPass {
         {
             return Err(Error::InvalidRange);
         }
-        let inputs: Vec<Option<(Arc<image::Binding>, vk::ImageLayout)>> = if self.inputs.is_empty()
-        {
-            Vec::new()
-        } else {
-            self.inputs
-                .iter()
-                .map(|entry| {
-                    entry
-                        .as_ref()
-                        .map(|(target, layout)| {
-                            target.resolve_input().map(|image| (image, *layout))
-                        })
-                        .transpose()
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?
-        };
+        let inputs = self
+            .inputs
+            .iter()
+            .map(|entry| entry.as_ref().map(|t| t.resolve_input()).transpose())
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut read_mask = 0;
         let mut draws = Vec::with_capacity(self.draws.len());
         for item in &self.draws {
@@ -1626,16 +1615,16 @@ impl RecordedPass {
             }
             let mut textures = SmallList::with_capacity(pinfo.sampler_count as usize);
             for s in &pinfo.samplers[..pinfo.sampler_count as usize] {
-                textures.push(sets.texture(s, |view, layout| {
-                    let (target, active) = inputs
+                textures.push(sets.texture(s, |view| {
+                    let target = inputs
                         .get(s.smp_binding as usize)
                         .and_then(Option::as_ref)
                         .ok_or(Error::StaleObject)?;
                     let image = view
                         .input_attachment(p.device)
                         .map_err(|_| Error::StaleObject)?;
-                    if !Arc::ptr_eq(&image, target) || layout != *active {
-                        return Err(Error::InvalidSync);
+                    if !Arc::ptr_eq(&image, target) {
+                        return Err(Error::InvalidRange);
                     }
                     if d.arguments.may_draw() {
                         read_mask |= 1 << s.smp_binding;
@@ -1817,18 +1806,17 @@ impl ResolvedPass {
             .collect()
     }
 
-    pub(crate) fn sampled_parts(
-        &self,
-    ) -> impl Iterator<Item = (&Arc<image::Binding>, image::Parts, vk::ImageLayout)> {
-        self.draws.iter().flat_map(|item| {
-            let slice = match item {
-                ResolvedItem::Draw(d) => Some(&d.textures),
-                ResolvedItem::Clear(_) => None,
-            };
-            slice
-                .into_iter()
-                .flat_map(|textures| textures.iter().filter_map(Texture::parts))
-        })
+    /// Where the images start that the draws read.
+    #[cfg(test)]
+    pub(in crate::device) fn read_offsets(&self) -> Vec<u64> {
+        let draws = self.draws.iter().filter_map(|item| match item {
+            ResolvedItem::Draw(d) => Some(&d.textures),
+            ResolvedItem::Clear(_) => None,
+        });
+        let textures = draws.flat_map(|textures| textures.iter());
+        textures
+            .map(|t| t.describe().unwrap().mip_offsets[0])
+            .collect()
     }
 
     pub(crate) fn belongs_to(&self, render: &Arc<Render>) -> bool {
@@ -2384,7 +2372,6 @@ impl ResolvedClear {
 pub(crate) struct RecordedBlit {
     pub(crate) src: Weak<image::Binding>,
     pub(crate) src_mip: u32,
-    pub(crate) src_layout: vk::ImageLayout,
     pub(crate) dst: Weak<image::Binding>,
     pub(crate) dst_mip: u32,
     pub(crate) src_rect: [i32; 4],
@@ -2396,7 +2383,6 @@ pub(crate) struct RecordedBlit {
 pub(crate) struct ResolvedBlit {
     pub(crate) src: Arc<image::Binding>,
     pub(crate) src_mip: u32,
-    pub(crate) src_layout: vk::ImageLayout,
     pub(crate) dst: Arc<image::Binding>,
     pub(crate) dst_mip: u32,
     pub(crate) src_rect: [i32; 4],
@@ -2420,7 +2406,6 @@ impl RecordedBlit {
         Ok(ResolvedBlit {
             src,
             src_mip: self.src_mip,
-            src_layout: self.src_layout,
             dst,
             dst_mip: self.dst_mip,
             src_rect: self.src_rect,

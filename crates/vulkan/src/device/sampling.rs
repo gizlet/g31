@@ -158,7 +158,6 @@ pub(super) struct Descriptor {
     pub device: vk::Device,
     view: Weak<rendering::View>,
     source: Source,
-    layout: vk::ImageLayout,
 }
 
 impl Descriptor {
@@ -168,15 +167,6 @@ impl Descriptor {
         immutable: Option<Settings>,
     ) -> Result<Self> {
         let logical = unsafe { device.get()? };
-        let layout = info.image_layout;
-        if !matches!(
-            layout,
-            vk::ImageLayout::GENERAL | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-        ) && !(layout == vk::ImageLayout::READ_ONLY_OPTIMAL && logical.synchronization2)
-            && !(layout == vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL && logical.vk_fast)
-        {
-            return Err(INVALID);
-        }
         let view = unsafe { info.image_view.get()? };
         if logical.vk_fast {
             view.sample_vk(device)?;
@@ -194,7 +184,6 @@ impl Descriptor {
             device,
             view: Arc::downgrade(view),
             source,
-            layout,
         })
     }
     pub fn copy_for(mut self, immutable: Option<Settings>) -> Self {
@@ -203,8 +192,8 @@ impl Descriptor {
         }
         self
     }
-    pub fn view_and_layout(&self) -> Result<(Arc<rendering::View>, vk::ImageLayout)> {
-        Ok((self.view.upgrade().ok_or(INVALID)?, self.layout))
+    pub fn view(&self) -> Result<Arc<rendering::View>> {
+        self.view.upgrade().ok_or(INVALID)
     }
     pub fn sampler_settings(&self) -> Result<Settings> {
         match &self.source {
@@ -224,7 +213,6 @@ impl Descriptor {
             settings,
             first: view.first,
             count: view.count,
-            layout: self.layout,
         })
     }
 }
@@ -234,7 +222,6 @@ pub(crate) struct Resolved {
     pub(super) settings: Settings,
     pub first: u32,
     pub count: u32,
-    pub layout: vk::ImageLayout,
 }
 
 impl Resolved {

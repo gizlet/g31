@@ -27,49 +27,47 @@ fn corners(
     Ok([ends[0].x, ends[0].y, ends[1].x, ends[1].y])
 }
 
-// The sampled path may fetch the entire source level and write back
-// complete tiles. Check the union across the command, even when a level
-// is read by one region and written by a different region. The parts
-// are ordered within both images but their memory bindings can differ.
-fn disjoint_levels(
+/// Whether the bytes that the regions read and write have some in common. The
+/// legacy path takes whole levels, whatever the regions are.
+fn levels_overlap(
     source: &image::Binding,
     target: &image::Binding,
     regions: impl Iterator<Item = vk::ImageBlit>,
-) -> Result {
-    let (mut reads, mut writes) = (image::Parts::default(), image::Parts::default());
-    for r in regions {
-        let part = |image: &image::Binding, sub: vk::ImageSubresourceLayers| {
-            let exists =
-                sub.mip_level < image.levels() && sub.base_array_layer < image.array_layers;
-            exists.then(|| image.part(sub.mip_level, sub.base_array_layer))
-        };
-        reads.insert(part(source, r.src_subresource).ok_or(INVALID)?);
-        writes.insert(part(target, r.dst_subresource).ok_or(INVALID)?);
-    }
-    let range = |image: &image::Binding, part| -> Result<_> {
-        let bytes = image.offset_of(part)?;
+) -> Result<bool> {
+    let range = |image: &image::Binding, sub: vk::ImageSubresourceLayers| {
+        if sub.mip_level >= image.levels() || sub.base_array_layer >= image.array_layers {
+            return Err(INVALID);
+        }
+        let bytes = image.offset_of(image.part(sub.mip_level, sub.base_array_layer))?;
         let at = image.backing.offset;
         Ok(at + bytes.start..at + bytes.end)
     };
+    let (mut reads, mut writes) = (Vec::new(), Vec::new());
+    for r in regions {
+        reads.push(range(source, r.src_subresource)?);
+        writes.push(range(target, r.dst_subresource)?);
+    }
+    // Two levels of one image are the same or have nothing in common.
+    for list in [&mut reads, &mut writes] {
+        list.sort_unstable_by_key(|r| r.start);
+        list.dedup();
+    }
     let (mut reads, mut writes) = (reads.iter().peekable(), writes.iter().peekable());
-    while let (Some(&read), Some(&write)) = (reads.peek(), writes.peek()) {
-        let (src, dst) = (range(source, read)?, range(target, write)?);
-        if src.end <= dst.start {
+    while let (Some(read), Some(write)) = (reads.peek(), writes.peek()) {
+        if read.end <= write.start {
             reads.next();
-        } else if dst.end <= src.start {
+        } else if write.end <= read.start {
             writes.next();
         } else {
-            return Err(INVALID);
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 struct Op {
     src: vk::Image,
     dst: vk::Image,
-    read: L,
-    write: L,
     filter: vk::Filter,
 }
 impl Op {
@@ -101,11 +99,7 @@ impl Op {
         if regions.clone().next().is_none() {
             return Err(INVALID);
         }
-        if !logical.sampled
-            || !matches!(self.filter, vk::Filter::NEAREST | vk::Filter::LINEAR)
-            || !matches!(self.read, L::GENERAL | L::TRANSFER_SRC_OPTIMAL)
-            || !matches!(self.write, L::GENERAL | L::TRANSFER_DST_OPTIMAL)
-        {
+        if !logical.sampled || !matches!(self.filter, vk::Filter::NEAREST | vk::Filter::LINEAR) {
             return Err(UNSUPPORTED);
         }
         let source = unsafe { self.src.get()?.binding(d, U::TRANSFER_SRC)? };
@@ -137,9 +131,6 @@ impl Op {
         {
             return Err(UNSUPPORTED);
         }
-        if Arc::ptr_eq(&source.backing.memory, &target.backing.memory) {
-            disjoint_levels(source, target, regions.clone())?;
-        }
         let use_vk = logical.vk_fast
             && matches!(
                 source.format,
@@ -152,6 +143,12 @@ impl Op {
                     | F::A8B8G8R8_UNORM_PACK32
                     | F::R16G16_SFLOAT
             );
+        if !use_vk
+            && Arc::ptr_eq(&source.backing.memory, &target.backing.memory)
+            && levels_overlap(source, target, regions.clone())?
+        {
+            return Err(UNSUPPORTED);
+        }
         for region in regions {
             let src = corners(source, region.src_subresource, region.src_offsets, false)?;
             let dst = corners(target, region.dst_subresource, region.dst_offsets, true)?;
@@ -161,15 +158,11 @@ impl Op {
             let (source, source_mip) = &place(source, region.src_subresource)?;
             let (target, target_mip) = place(target, region.dst_subresource)?;
             let target = &target;
-            stream
-                .image_layout_at(target, target_mip, Some(self.write), None)
-                .map_err(error)?;
             if use_vk {
                 stream
                     .vk_blit(vk_fast::RecordedBlit {
                         src: Arc::downgrade(source),
                         src_mip: *source_mip,
-                        src_layout: self.read,
                         dst: Arc::downgrade(target),
                         dst_mip: target_mip,
                         src_rect: src,
@@ -190,7 +183,6 @@ impl Op {
                         texture: Some(Texture::Blit {
                             source: Arc::downgrade(source),
                             mip: region.src_subresource.mip_level,
-                            layout: self.read,
                             filter: self.filter,
                             region: g31_abi::GraphicsBlit { src, dst },
                         }),
@@ -205,9 +197,9 @@ impl Op {
 unsafe extern "system" fn blit(
     cmd: vk::CommandBuffer,
     src: vk::Image,
-    read: L,
+    _: L,
     dst: vk::Image,
-    write: L,
+    _: L,
     count: u32,
     regions: *const vk::ImageBlit,
     filter: vk::Filter,
@@ -217,14 +209,7 @@ unsafe extern "system" fn blit(
             if count == 0 || count as usize > queue::MAX_OPS {
                 return Err(INVALID);
             }
-            Op {
-                src,
-                dst,
-                read,
-                write,
-                filter,
-            }
-            .record(cmd, stream, items(regions, count)?.iter().copied())
+            Op { src, dst, filter }.record(cmd, stream, items(regions, count)?.iter().copied())
         })
     }
 }
@@ -249,8 +234,6 @@ unsafe extern "system" fn blit2(cmd: vk::CommandBuffer, ptr: *const vk::BlitImag
             let op = Op {
                 src: info.src_image,
                 dst: info.dst_image,
-                read: info.src_image_layout,
-                write: info.dst_image_layout,
                 filter: info.filter,
             };
             op.record(

@@ -136,7 +136,7 @@ fn non_square_blocks_copy_mip_edge_and_tail_at_absolute_bo_offsets() {
 }
 
 #[test]
-fn source_and_destination_mips_can_have_distinct_layouts_and_share_one_binding() {
+fn source_and_destination_mips_can_share_one_binding() {
     let mut c = Client::features(true, true);
     let img = c.image(sampled(F::BC4_SNORM_BLOCK, 32, 16, 6), 64);
     let first = vk::ImageCopy::default()
@@ -159,30 +159,6 @@ fn source_and_destination_mips_can_have_distinct_layouts_and_share_one_binding()
         assert_eq!(e.src, e.dst);
         assert_eq!((e.start, e.offset, e.bytes), (64, at, 16));
     }
-    // Both transitions project valid values, then level 0 mismatches.
-    // The failed batch cannot publish its changes to either later mip.
-    c.begin();
-    transition(&c, img, WRITE, L::READ_ONLY_OPTIMAL, 1, 2);
-    transition(&c, img, WRITE, L::SHADER_READ_ONLY_OPTIMAL, 0, 1);
-    c.finish();
-    assert!(c.submit().is_err());
-    c.begin();
-    transition(&c, img, READ, L::SHADER_READ_ONLY_OPTIMAL, 0, 1);
-    transition(&c, img, WRITE, L::SHADER_READ_ONLY_OPTIMAL, 1, 2);
-    transition(&c, img, L::SHADER_READ_ONLY_OPTIMAL, READ, 2, 1);
-    // Equal layouts with synchronization2 leave both original layouts intact.
-    transition(
-        &c,
-        img,
-        L::UNDEFINED,
-        L::UNDEFINED,
-        0,
-        vk::REMAINING_MIP_LEVELS,
-    );
-    transition(&c, img, L::SHADER_READ_ONLY_OPTIMAL, READ, 0, 2);
-    c.finish();
-    c.run();
-    assert_eq!(c.trace().events, events);
 }
 
 #[test]
@@ -234,7 +210,6 @@ fn block_copies_validate_every_offset_footprint_and_non_edge_before_submission()
     let mut c = Client::features(true, true);
     let img = c.image(astc(), 128);
     let mismatch = c.image(sampled(F::EAC_R11_SNORM_BLOCK, 47, 19, 6), 128);
-    let no_sample = c.image(astc().usage(ImageUsage::TRANSFER_DST), 0);
     let good = vk::BufferImageCopy::default()
         .buffer_offset(16)
         .buffer_row_length(30)
@@ -278,16 +253,6 @@ fn block_copies_validate_every_offset_footprint_and_non_edge_before_submission()
             .dst_subresource(layers())
             .extent(extent(20, 4));
         c.reject(|a, k| a.cmd_copy_image(k, img, READ, mismatch, WRITE, &[one]));
-        c.reject(|_, _| {
-            transition(
-                &c,
-                no_sample,
-                L::UNDEFINED,
-                L::SHADER_READ_ONLY_OPTIMAL,
-                0,
-                1,
-            )
-        });
         for (base, n) in [
             (0, 0),
             (5, 2),
@@ -343,14 +308,6 @@ fn srgb_mip_clear_converts_rgb_only_and_leaves_untouched_levels_alone() {
         assert_eq!((e.offset, e.bytes), expected);
         assert_eq!(e.word.to_le_bytes(), [225, 188, 137, 128]);
     }
-    // READ_ONLY_OPTIMAL is a synchronization2-only layout.
-    let mut c = Client::new(true);
-    let img = c.image(sampled(RGBA, 4, 2, 3), 0);
-    c.reject(|_, _| c.transition(img, L::UNDEFINED, L::READ_ONLY_OPTIMAL));
-    c.begin();
-    c.transition(img, L::UNDEFINED, L::SHADER_READ_ONLY_OPTIMAL);
-    c.finish();
-    c.run();
 }
 
 #[test]

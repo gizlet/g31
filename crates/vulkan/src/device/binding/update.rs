@@ -58,8 +58,7 @@ unsafe fn write(dst: &Set, w: &vk::WriteDescriptorSet<'_>) -> Result {
             for (index, slot) in data.values[span].iter_mut().enumerate() {
                 let info = info.add(index);
                 let mut image = vk::DescriptorImageInfo::default()
-                    .image_view(ptr::addr_of!((*info).image_view).read())
-                    .image_layout(ptr::addr_of!((*info).image_layout).read());
+                    .image_view(ptr::addr_of!((*info).image_view).read());
                 if !dst.layout.immutable_sampler() {
                     image.sampler = ptr::addr_of!((*info).sampler).read();
                 }
@@ -77,9 +76,6 @@ unsafe fn write(dst: &Set, w: &vk::WriteDescriptorSet<'_>) -> Result {
             // Ignore the unused sampler field, which need not be initialized.
             for (index, slot) in data.values[span].iter_mut().enumerate() {
                 let info = info.add(index);
-                if ptr::addr_of!((*info).image_layout).read() != vk::ImageLayout::GENERAL {
-                    return Err(INVALID);
-                }
                 let handle = ptr::addr_of!((*info).image_view).read();
                 let view = handle.get()?;
                 view.storage(d)?;
@@ -95,23 +91,13 @@ unsafe fn write(dst: &Set, w: &vk::WriteDescriptorSet<'_>) -> Result {
             for (index, slot) in data.values[span].iter_mut().enumerate() {
                 let info = info.add(index);
                 let image_view = ptr::addr_of!((*info).image_view).read();
-                let image_layout = ptr::addr_of!((*info).image_layout).read();
-                if !matches!(
-                    image_layout,
-                    vk::ImageLayout::GENERAL
-                        | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                        | vk::ImageLayout::READ_ONLY_OPTIMAL
-                        | vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                ) {
-                    return Err(INVALID);
-                }
                 let view = image_view.get()?;
                 if s.ty == Ty::INPUT_ATTACHMENT {
                     view.input_attachment(d)?;
                 } else {
                     view.sample_vk(d)?;
                 }
-                *slot = Some(Value::SampledImage(Arc::downgrade(view), image_layout));
+                *slot = Some(Value::SampledImage(Arc::downgrade(view)));
             }
         } else if s.ty == Ty::SAMPLER {
             let info = w.p_image_info;

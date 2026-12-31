@@ -10,7 +10,7 @@ use crate::Error;
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError, Weak,
+        Arc, Condvar, Mutex, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -28,7 +28,6 @@ pub struct Cancellation(Arc<Stop>);
 #[derive(Default)]
 struct Stop {
     error: OnceLock<Error>,
-    publication: Mutex<()>,
 }
 
 impl Cancellation {
@@ -36,27 +35,7 @@ impl Cancellation {
         self.0.error.get().copied().map_or(Ok(()), Err)
     }
 
-    /// Publish a prepared group of metadata stores atomically with respect
-    /// to device cancellation. The caller already owns every destination
-    /// lock and must release them all before retrying a false result. Only
-    /// plain copies run under this gate, without callbacks or queue access.
-    pub fn publish<T: Copy>(&self, updates: &mut [(MutexGuard<'_, T>, T)]) -> Result<bool, Error> {
-        let _gate = match self.0.publication.try_lock() {
-            Ok(lock) => lock,
-            Err(TryLockError::WouldBlock) => return Ok(false),
-            Err(TryLockError::Poisoned(_)) => return Err(Error::DeviceLost),
-        };
-        self.check()?;
-        for (destination, value) in updates {
-            **destination = *value;
-        }
-        Ok(true)
-    }
-
     fn stop(&self, error: Error) -> bool {
-        // The scheduler lock may precede this lock. A publisher never
-        // acquires the scheduler lock or any other lock while inside it.
-        let _gate = self.0.publication.lock().unwrap_or_else(|e| e.into_inner());
         self.0.error.set(error).is_ok()
     }
 }
@@ -820,25 +799,6 @@ impl Device {
     pub fn lose(&self) {
         self.shared.stop(Error::DeviceLost);
     }
-}
-
-#[test]
-fn publication_is_all_or_none_when_cancellation_races_held_metadata() {
-    let cancel = Cancellation(Arc::default());
-    let values = [Mutex::new(0), Mutex::new(0)];
-    let mut slots = values.each_ref().map(|v| (v.lock().unwrap(), 1u32));
-    let guard = cancel.0.publication.lock().unwrap();
-    assert_eq!(cancel.publish(&mut slots), Ok(false));
-    assert!(slots.iter().all(|(cell, _)| **cell == 0));
-    drop(guard);
-    assert_eq!(cancel.publish(&mut slots), Ok(true));
-    assert!(slots.iter().all(|(cell, _)| **cell == 1));
-    assert!(cancel.stop(Error::DeviceLost));
-    for (_, value) in &mut slots {
-        *value = 2;
-    }
-    assert_eq!(cancel.publish(&mut slots), Err(Error::DeviceLost));
-    assert!(slots.iter().all(|(cell, _)| **cell == 1));
 }
 
 #[test]

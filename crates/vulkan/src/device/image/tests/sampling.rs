@@ -104,13 +104,9 @@ fn format_features_and_memory_requirements_cover_every_declared_block_shape() {
                     },
                     "format {raw}"
                 );
-                assert!(
-                    *binding.layout_at(index as u32).unwrap().lock().unwrap() == Layout::UNDEFINED
-                );
                 cursor += length;
             }
             assert!(binding.level(u32::MAX).is_err());
-            assert!(binding.layout_at(6).is_none());
             assert_eq!(binding.range(), 128..128 + cursor);
             assert_eq!(api.get_image_memory_requirements(image).size, cursor);
             api.destroy_image(image, None);

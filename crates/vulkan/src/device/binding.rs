@@ -30,7 +30,7 @@ enum Value {
     Buffer(Descriptor),
     Texture(sampling::Descriptor),
     StorageImage(std::sync::Weak<rendering::View>),
-    SampledImage(std::sync::Weak<rendering::View>, vk::ImageLayout),
+    SampledImage(std::sync::Weak<rendering::View>),
     Sampler(std::sync::Weak<sampling::Sampler>),
     Texels(std::sync::Weak<texels::View>),
 }
@@ -226,7 +226,7 @@ impl Bound {
                 .is_some_and(|view| match view {
                     Value::Buffer(v) => v.shifted(self.delta(s)).is_ok(),
                     Value::Texture(v) => v.resolve().is_ok(),
-                    Value::SampledImage(v, _) | Value::StorageImage(v) => v.upgrade().is_some(),
+                    Value::SampledImage(v) | Value::StorageImage(v) => v.upgrade().is_some(),
                     Value::Sampler(v) => v.upgrade().is_some(),
                     Value::Texels(v) => v.upgrade().is_some(),
                 })
@@ -376,14 +376,11 @@ impl LockedBound<'_> {
             _ => Err(INVALID),
         }
     }
-    pub(super) fn image_view(
-        &self,
-        binding: u32,
-    ) -> Result<(Arc<rendering::View>, vk::ImageLayout)> {
+    pub(super) fn image_view(&self, binding: u32) -> Result<Arc<rendering::View>> {
         let s = self.layout.slot(binding).ok_or(INVALID)?;
         match &self.data.values[usize::from(s.first)] {
-            Some(Value::SampledImage(v, layout)) => Ok((v.upgrade().ok_or(INVALID)?, *layout)),
-            Some(Value::Texture(t)) => t.view_and_layout(),
+            Some(Value::SampledImage(v)) => v.upgrade().ok_or(INVALID),
+            Some(Value::Texture(t)) => t.view(),
             _ => Err(INVALID),
         }
     }

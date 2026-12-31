@@ -94,11 +94,9 @@ unsafe fn acquire(
                     return Err(INVALID);
                 }
                 state.slots[i].owner = Ownership::Application;
-                state.slots[i].mark(true);
                 if let Some(b) = &sem
                     && let Err(e) = queue.backend.sync().acquired(b)
                 {
-                    state.slots[i].mark(false);
                     state.slots[i].owner = Ownership::Available;
                     return Err(error(e));
                 }
@@ -170,15 +168,7 @@ impl Request {
     fn reserve(&self) -> Result<vk::Result> {
         let mut state = self.shared.state.lock().unwrap();
         let slot = state.slots.get(self.index).ok_or(INVALID)?;
-        if !matches!(slot.owner, Ownership::Application)
-            || slot
-                .binding
-                .projected
-                .read(&slot.binding, 0)
-                .map_err(error)?
-                .0
-                != vk::ImageLayout::PRESENT_SRC_KHR
-        {
+        if !matches!(slot.owner, Ownership::Application) {
             return Err(INVALID);
         }
         let mut result = state.failure.unwrap_or(vk::Result::SUCCESS);
@@ -191,17 +181,14 @@ impl Request {
         }
         let slot = &mut state.slots[self.index];
         slot.owner = Ownership::Reserved;
-        slot.mark(false);
         Ok(result)
     }
     fn finish(&self, ticket: Option<&Ticket>) {
         let mut state = self.shared.state.lock().unwrap();
         if let Some(slot) = state.slots.get_mut(self.index) {
-            slot.owner = if let Some(t) = ticket {
-                Ownership::Submitted(t.clone())
-            } else {
-                slot.mark(true);
-                Ownership::Application
+            slot.owner = match ticket {
+                Some(t) => Ownership::Submitted(t.clone()),
+                None => Ownership::Application,
             };
         }
     }

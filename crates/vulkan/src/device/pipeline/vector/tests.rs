@@ -1,7 +1,7 @@
 //! Exercise the ICD's real parser, pipeline, descriptor, grid and command
 //! paths with recorder allocations only. Nothing submits to a render node.
 use super::*;
-use vk::{DescriptorType as D, ImageLayout as L, ImageUsageFlags as U, PipelineStageFlags as S};
+use vk::{DescriptorType as D, ImageLayout as L, ImageUsageFlags as U};
 const ROWS: &[u8] = include_bytes!("../../../../../compiler/tests/shaders/vector/rows.spv");
 const EXCHANGE: &[u8] = include_bytes!("../../../../../compiler/tests/shaders/vector/exchange.spv");
 fn entry(binding: u32, ty: D) -> vk::DescriptorSetLayoutBinding<'static> {
@@ -174,27 +174,8 @@ fn replay_retains_two_axes_dynamic_uniform_and_general_image() {
                     .command_buffer_count(1),
             )
             .unwrap()[0];
-        let record = |groups_y, transition| {
+        let record = |groups_y| {
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
-            if transition {
-                let barrier = vk::ImageMemoryBarrier::default()
-                    .old_layout(L::UNDEFINED)
-                    .new_layout(L::GENERAL)
-                    .image(image)
-                    .subresource_range(range)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_access_mask(vk::AccessFlags::SHADER_WRITE);
-                d.cmd_pipeline_barrier(
-                    cmd,
-                    S::TOP_OF_PIPE,
-                    S::COMPUTE_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[barrier],
-                );
-            }
             d.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
@@ -211,7 +192,7 @@ fn replay_retains_two_axes_dynamic_uniform_and_general_image() {
         };
         let inspect = || queue::inspect_dispatches(&cmd.get().unwrap().stream);
         update(1152, L::GENERAL);
-        record(3, true).unwrap();
+        record(3).unwrap();
         let pair = inspect().unwrap();
         assert_eq!(pair.len(), 2);
         assert_eq!(
@@ -247,14 +228,10 @@ fn replay_retains_two_axes_dynamic_uniform_and_general_image() {
         }
         update(1151, L::GENERAL);
         assert!(inspect().is_err());
-        assert!(record(3, true).is_err());
-        update(1152, L::SHADER_READ_ONLY_OPTIMAL);
-        assert!(record(3, true).is_err());
+        assert!(record(3).is_err());
         update(1152, L::GENERAL);
-        record(3, false).unwrap();
-        assert!(inspect().is_err());
-        assert!(record(513, true).is_err());
-        record(3, true).unwrap();
+        assert!(record(513).is_err());
+        record(3).unwrap();
         d.destroy_image_view(view, None);
         assert!(inspect().is_err());
         drop(pair);

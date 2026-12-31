@@ -2,8 +2,8 @@
 //! pitched planes. Resolve regions stay in texels and run as GPU jobs.
 use super::*;
 use g31_abi::GraphicsRegion;
-use image::{Binding, Block, Parts};
-use std::sync::Weak;
+use image::{Binding, Block};
+use std::{ops::Range, sync::Weak};
 use vk::{
     BufferUsageFlags as B, ImageLayout as L, ImageUsageFlags as U, SampleCountFlags as Samples,
 };
@@ -12,9 +12,8 @@ mod clear;
 #[cfg(test)]
 mod tests;
 
-// Collect the parts independently so a many-region command never records
-// duplicate layout assertions per row.
-fn range(image: &Binding, r: vk::ImageSubresourceRange) -> Result<Parts> {
+/// The levels and the layers of a range.
+fn range(image: &Binding, r: vk::ImageSubresourceRange) -> Result<(Range<u32>, Range<u32>)> {
     let end = match r.level_count {
         vk::REMAINING_MIP_LEVELS => image.levels(),
         count => r.base_mip_level.checked_add(count).ok_or(INVALID)?,
@@ -40,7 +39,7 @@ fn range(image: &Binding, r: vk::ImageSubresourceRange) -> Result<Parts> {
     {
         return Err(INVALID);
     }
-    Ok(image.parts_of(r.base_mip_level..end, r.base_array_layer..layer_end))
+    Ok((r.base_mip_level..end, r.base_array_layer..layer_end))
 }
 
 /// The image and the level that a region with one layer means.
@@ -48,129 +47,17 @@ fn planes(image: &Arc<Binding>, r: vk::ImageSubresourceLayers) -> Result<(Arc<Bi
     image.plane(r.mip_level, r.base_array_layer)
 }
 
-/// The parts of a region. The caller has checked that the image has them.
-fn layers(image: &Binding, r: vk::ImageSubresourceLayers) -> Parts {
-    let layers = r.base_array_layer..r.base_array_layer + r.layer_count;
-    image.parts_of(r.mip_level..r.mip_level + 1, layers)
-}
-
-fn usage(layout: L, vk_fast: bool) -> Result<U> {
-    match layout {
-        L::GENERAL | L::PRESENT_SRC_KHR => Ok(U::empty()),
-        L::SHADER_READ_ONLY_OPTIMAL | L::READ_ONLY_OPTIMAL => Ok(U::SAMPLED),
-        L::TRANSFER_SRC_OPTIMAL => Ok(U::TRANSFER_SRC),
-        L::TRANSFER_DST_OPTIMAL => Ok(U::TRANSFER_DST),
-        L::COLOR_ATTACHMENT_OPTIMAL | L::ATTACHMENT_OPTIMAL => Ok(U::COLOR_ATTACHMENT),
-        L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL | L::DEPTH_STENCIL_READ_ONLY_OPTIMAL if vk_fast => {
-            Ok(U::DEPTH_STENCIL_ATTACHMENT)
-        }
-        _ => Err(UNSUPPORTED),
-    }
-}
+/// What an image is used for does not depend on its layout, so that a transition
+/// is a barrier like any other. An application that is wrong about the layout
+/// gets the right picture nevertheless.
 pub(super) unsafe fn transition(
-    stream: &queue::Buffer,
     device: vk::Device,
     handle: vk::Image,
     r: vk::ImageSubresourceRange,
-    old: L,
-    new: L,
-    sync2: bool,
-) -> Result {
-    let barrier = unsafe { validate_transition(device, handle, r, old, new, sync2)? };
-    for part in barrier.parts.iter() {
-        stream
-            .image_layout_at(&barrier.image, part, barrier.before, barrier.after)
-            .map_err(error)?;
-    }
-    Ok(())
-}
-
-pub(super) struct Transition {
-    pub(super) image: Arc<Binding>,
-    pub(super) parts: Parts,
-    pub(super) before: Option<L>,
-    pub(super) after: Option<L>,
-}
-
-pub(super) unsafe fn validate_transition(
-    device: vk::Device,
-    handle: vk::Image,
-    r: vk::ImageSubresourceRange,
-    old: L,
-    new: L,
-    sync2: bool,
-) -> Result<Transition> {
-    let image = unsafe { handle.get()? };
-    let vk_fast = unsafe { device.get()? }.vk_fast;
-    if !sync2
-        && [old, new]
-            .iter()
-            .any(|&l| matches!(l, L::ATTACHMENT_OPTIMAL | L::READ_ONLY_OPTIMAL))
-    {
-        return Err(UNSUPPORTED);
-    }
-    // With synchronization2, equal layout values express a pure memory
-    // dependency. In particular, UNDEFINED -> UNDEFINED discards nothing.
-    let (mut flags, before, after) = if sync2 && old == new {
-        (U::empty(), None, None)
-    } else {
-        // Synchronization2's generic attachment layout follows the selected
-        // aspect. The binding and range checks below still verify its format.
-        let required = |layout| {
-            if vk_fast
-                && layout == L::ATTACHMENT_OPTIMAL
-                && r.aspect_mask
-                    .intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
-            {
-                Ok(U::DEPTH_STENCIL_ATTACHMENT)
-            } else {
-                usage(layout, vk_fast)
-            }
-        };
-        let mut flags = required(new)?;
-        if !matches!(old, L::UNDEFINED | L::PREINITIALIZED) {
-            flags |= required(old)?;
-        }
-        (flags, (old != L::UNDEFINED).then_some(old), Some(new))
-    };
-    // Shader-read layouts permit either sampled images or input attachments.
-    if flags.contains(U::SAMPLED)
-        && image
-            .binding(device, U::empty())?
-            .usage
-            .contains(U::INPUT_ATTACHMENT)
-    {
-        flags &= !U::SAMPLED;
-    }
-    let image = image.binding(device, flags)?;
-    Ok(Transition {
-        parts: range(image, r)?,
-        image: image.clone(),
-        before,
-        after,
-    })
-}
-
-fn require(d: vk::Device, im: &image::Image, layout: L, access: U) -> Result<&Arc<Binding>> {
-    let vk_fast = unsafe { d.get()? }.vk_fast;
-    if layout != L::GENERAL && usage(layout, vk_fast)? != access {
-        return Err(INVALID);
-    }
-    im.binding(d, access)
-}
-
-fn expect_layout(
-    stream: &queue::Buffer,
-    binding: &Arc<Binding>,
-    parts: Parts,
-    layout: L,
-) -> Result {
-    for part in parts.iter() {
-        stream
-            .image_layout_at(binding, part, Some(layout), None)
-            .map_err(error)?;
-    }
-    Ok(())
+) -> Result<Arc<Binding>> {
+    let image = unsafe { handle.get()? }.binding(device, U::empty())?;
+    range(image, r)?;
+    Ok(image.clone())
 }
 
 type Spans = Vec<(u64, u64, u64)>;
@@ -307,7 +194,6 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
     cmd: vk::CommandBuffer,
     b: vk::Buffer,
     img: vk::Image,
-    layout: L,
     regions: impl ExactSizeIterator<Item = Result<vk::BufferImageCopy>>,
 ) {
     unsafe {
@@ -316,10 +202,8 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                 return Err(INVALID);
             }
             let d = cmd.get()?.device;
-            let i = require(
+            let i = img.get()?.binding(
                 d,
-                img.get()?,
-                layout,
                 if UPLOAD {
                     U::TRANSFER_DST
                 } else {
@@ -344,7 +228,6 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                 Block::of(i.format)?
             };
             if i.vk_fast && block.width == 1 && block.height == 1 {
-                let mut parts = Parts::default();
                 let mut ops = Vec::with_capacity(regions.len());
                 for r in regions {
                     let r = r?;
@@ -423,7 +306,6 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                     if ops.len().saturating_add(count as usize) > queue::MAX_OPS {
                         return Err(INVALID);
                     }
-                    parts.add(layers(i, sub));
                     for li in 0..count {
                         ops.push(graphics::vk_fast::RecordedCopy {
                             upload: UPLOAD,
@@ -445,19 +327,16 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                         });
                     }
                 }
-                expect_layout(stream, i, parts, layout)?;
                 for op in ops {
                     stream.vk_copy(op).map_err(error)?;
                 }
                 return Ok(());
             }
             let mut list = Vec::new();
-            let mut parts = Parts::default();
             for r in regions {
                 let r = r?;
                 let image = Plane::image(i, r.image_subresource, r.image_offset, r.image_extent)?;
                 let buf = Plane::buffer(binding.offset, buffer.size, &r, block)?;
-                parts.add(layers(i, r.image_subresource));
                 let (src, dst) = if UPLOAD { (buf, image) } else { (image, buf) };
                 src.rows(dst, r.image_extent, block, &mut list)?;
             }
@@ -466,7 +345,6 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
             } else {
                 (&i.backing, binding)
             };
-            expect_layout(stream, i, parts, layout)?;
             transfer::copy_spans(stream, src, dst, list, UPLOAD.then_some(i))
         })
     }
@@ -542,9 +420,7 @@ fn each_layer(
 unsafe fn image_copy<const RESOLVE: bool>(
     cmd: vk::CommandBuffer,
     a: vk::Image,
-    old: L,
     b: vk::Image,
-    new: L,
     regions: impl ExactSizeIterator<Item = Result<vk::ImageCopy>>,
 ) {
     unsafe {
@@ -554,8 +430,8 @@ unsafe fn image_copy<const RESOLVE: bool>(
             }
             let regions = each_layer(regions)?;
             let d = cmd.get()?.device;
-            let a = require(d, a.get()?, old, U::TRANSFER_SRC)?;
-            let b = require(d, b.get()?, new, U::TRANSFER_DST)?;
+            let a = a.get()?.binding(d, U::TRANSFER_SRC)?;
+            let b = b.get()?.binding(d, U::TRANSFER_DST)?;
             if !RESOLVE && a.samples != b.samples {
                 return Err(INVALID);
             }
@@ -599,16 +475,6 @@ unsafe fn image_copy<const RESOLVE: bool>(
                 let (dst, dst_mip) = planes(b, r.dst_subresource)?;
                 let extent = r.extent;
                 let _dst = Plane::image(b, r.dst_subresource, r.dst_offset, extent)?;
-                let read = layers(a, r.src_subresource);
-                let mut written = layers(b, r.dst_subresource);
-                if Arc::ptr_eq(a, b) && read.meets(written) {
-                    if old != L::GENERAL || new != L::GENERAL {
-                        return Err(INVALID);
-                    }
-                    written.remove(read);
-                }
-                expect_layout(stream, a, read, old)?;
-                expect_layout(stream, b, written, new)?;
                 let srect = [
                     r.src_offset.x,
                     r.src_offset.y,
@@ -625,7 +491,6 @@ unsafe fn image_copy<const RESOLVE: bool>(
                     .vk_blit(graphics::vk_fast::RecordedBlit {
                         src: Arc::downgrade(&src),
                         src_mip,
-                        src_layout: old,
                         dst: Arc::downgrade(&dst),
                         dst_mip,
                         src_rect: srect,
@@ -635,8 +500,6 @@ unsafe fn image_copy<const RESOLVE: bool>(
                     })
                     .map_err(error);
             }
-            let mut read = Parts::default();
-            let mut written = Parts::default();
             let mut list = Vec::new();
             let mut rects = Vec::new();
             let mut places = Vec::new();
@@ -649,8 +512,6 @@ unsafe fn image_copy<const RESOLVE: bool>(
                 let dst = Plane::image(b, r.dst_subresource, r.dst_offset, extent)?;
                 let from = planes(a, r.src_subresource)?;
                 let to = planes(b, r.dst_subresource)?;
-                read.add(layers(a, r.src_subresource));
-                written.add(layers(b, r.dst_subresource));
                 let region = GraphicsRegion {
                     src: [r.src_offset.x as u32, r.src_offset.y as u32],
                     dst: [r.dst_offset.x as u32, r.dst_offset.y as u32],
@@ -674,14 +535,6 @@ unsafe fn image_copy<const RESOLVE: bool>(
                 }
             }
             disjoint(&rects)?;
-            if Arc::ptr_eq(a, b) && read.meets(written) {
-                if old != L::GENERAL || new != L::GENERAL {
-                    return Err(INVALID);
-                }
-                written.remove(read);
-            }
-            expect_layout(stream, a, read, old)?;
-            expect_layout(stream, b, written, new)?;
             if RESOLVE {
                 for ((_, r), (_, (dst, mip))) in rects.into_iter().zip(places) {
                     stream
@@ -723,7 +576,6 @@ unsafe fn image_copy<const RESOLVE: bool>(
                     batch = Some(graphics::vk_fast::RecordedBlit {
                         src: Arc::downgrade(&src),
                         src_mip,
-                        src_layout: old,
                         dst: Arc::downgrade(&dst),
                         dst_mip,
                         src_rect: srect,
@@ -756,51 +608,51 @@ unsafe extern "system" fn upload(
     cmd: vk::CommandBuffer,
     b: vk::Buffer,
     i: vk::Image,
-    l: L,
+    _: L,
     n: u32,
     p: *const vk::BufferImageCopy,
 ) {
     unsafe {
         if let Some(data) = input(cmd, p, n) {
-            buffer_copy::<true>(cmd, b, i, l, data.iter().copied().map(Ok))
+            buffer_copy::<true>(cmd, b, i, data.iter().copied().map(Ok))
         }
     }
 }
 unsafe extern "system" fn download(
     cmd: vk::CommandBuffer,
     i: vk::Image,
-    l: L,
+    _: L,
     b: vk::Buffer,
     n: u32,
     p: *const vk::BufferImageCopy,
 ) {
     unsafe {
         if let Some(data) = input(cmd, p, n) {
-            buffer_copy::<false>(cmd, b, i, l, data.iter().copied().map(Ok))
+            buffer_copy::<false>(cmd, b, i, data.iter().copied().map(Ok))
         }
     }
 }
 unsafe extern "system" fn copy(
     cmd: vk::CommandBuffer,
     a: vk::Image,
-    old: L,
+    _: L,
     b: vk::Image,
-    new: L,
+    _: L,
     n: u32,
     p: *const vk::ImageCopy,
 ) {
     unsafe {
         if let Some(data) = input(cmd, p, n) {
-            image_copy::<false>(cmd, a, old, b, new, data.iter().copied().map(Ok))
+            image_copy::<false>(cmd, a, b, data.iter().copied().map(Ok))
         }
     }
 }
 unsafe extern "system" fn resolve(
     cmd: vk::CommandBuffer,
     a: vk::Image,
-    old: L,
+    _: L,
     b: vk::Image,
-    new: L,
+    _: L,
     n: u32,
     p: *const vk::ImageResolve,
 ) {
@@ -810,9 +662,7 @@ unsafe extern "system" fn resolve(
             image_copy::<true>(
                 cmd,
                 a,
-                old,
                 b,
-                new,
                 data.iter().map(|r| {
                     Ok(vk::ImageCopy {
                         src_subresource: r.src_subresource,
@@ -872,13 +722,7 @@ unsafe extern "system" fn upload2(
 ) {
     unsafe {
         let (i, data) = info!(cmd, p, COPY_BUFFER_TO_IMAGE_INFO_2);
-        buffer_copy::<true>(
-            cmd,
-            i.src_buffer,
-            i.dst_image,
-            i.dst_image_layout,
-            data.iter().map(row),
-        )
+        buffer_copy::<true>(cmd, i.src_buffer, i.dst_image, data.iter().map(row))
     }
 }
 unsafe extern "system" fn download2(
@@ -887,39 +731,24 @@ unsafe extern "system" fn download2(
 ) {
     unsafe {
         let (i, data) = info!(cmd, p, COPY_IMAGE_TO_BUFFER_INFO_2);
-        buffer_copy::<false>(
-            cmd,
-            i.dst_buffer,
-            i.src_image,
-            i.src_image_layout,
-            data.iter().map(row),
-        )
+        buffer_copy::<false>(cmd, i.dst_buffer, i.src_image, data.iter().map(row))
     }
 }
 unsafe extern "system" fn copy2(cmd: vk::CommandBuffer, p: *const vk::CopyImageInfo2<'_>) {
     unsafe {
         let (i, data) = info!(cmd, p, COPY_IMAGE_INFO_2);
-        image_copy::<false>(
-            cmd,
-            i.src_image,
-            i.src_image_layout,
-            i.dst_image,
-            i.dst_image_layout,
-            data.iter().map(rect),
-        )
+        image_copy::<false>(cmd, i.src_image, i.dst_image, data.iter().map(rect))
     }
 }
 unsafe extern "system" fn resolve2(cmd: vk::CommandBuffer, p: *const vk::ResolveImageInfo2<'_>) {
     // SAFETY: validate the typed outer record and every region before
-    // emitting any operation from this call, including layout assertions.
+    // emitting any operation from this call.
     unsafe {
         let (i, data) = info!(cmd, p, RESOLVE_IMAGE_INFO_2);
         image_copy::<true>(
             cmd,
             i.src_image,
-            i.src_image_layout,
             i.dst_image,
-            i.dst_image_layout,
             data.iter().map(|r| {
                 if r.s_type != vk::StructureType::IMAGE_RESOLVE_2 || !r.p_next.is_null() {
                     return Err(INVALID);

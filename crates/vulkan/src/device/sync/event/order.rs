@@ -174,15 +174,6 @@ impl Recorded {
         deps.iter().flat_map(|d| d.0.iter()).map(|s| &s.resource)
     }
 
-    pub(crate) fn extra_ops(&self) -> usize {
-        self.resources()
-            .map(|resource| match resource {
-                Barrier::Image(b) => b.levels(),
-                _ => 0,
-            })
-            .sum()
-    }
-
     pub(crate) fn retained_bytes(&self) -> usize {
         let refs = self.events.capacity() * size_of::<Weak<Event>>();
         let scopes = match &self.action {

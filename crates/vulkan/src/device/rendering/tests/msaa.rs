@@ -188,10 +188,9 @@ fn both_pass_apis_resolve_after_clear_for_either_attachment_order() {
                     let begin = base.clear_values(&clears);
                     let scope = pass::scope(d, &begin, inline).unwrap();
                     assert_eq!(scope.clear, Some(0xff00_80ff));
-                    assert!(scope.final_layout == Some(L::GENERAL));
                     let dest = scope.resolve.as_ref().unwrap();
-                    assert!(dest.final_layout == Some(L::TRANSFER_SRC_OPTIMAL));
-                    assert!(dest.image.samples == ONE && scope.target.samples == FOUR);
+                    assert!(dest.resolve().unwrap().samples == ONE);
+                    assert!(scope.target.samples == FOUR);
                     app.record(|| {
                         if modern {
                             api.cmd_begin_render_pass2(
@@ -212,7 +211,7 @@ fn both_pass_apis_resolve_after_clear_for_either_attachment_order() {
                     check_order(&work, true);
                     api.destroy_framebuffer(fb, None);
                     assert!(queue::inspect_graphics(&stream).is_err());
-                    assert!(dest.references.resolve().is_err());
+                    assert!(dest.resolve().is_err());
                     check_order(&work, true);
                     api.destroy_render_pass(pass, None);
                 }
@@ -296,7 +295,8 @@ fn imageless_resolve_uses_description_indices_and_the_selected_pair_at_each_begi
                 .unwrap();
                 assert_eq!(scope.clear, Some(0xff00_80ff));
                 assert!(scope.target.samples == FOUR);
-                assert!(scope.resolve.as_ref().unwrap().image.samples == ONE);
+                let dest = scope.resolve.as_ref().unwrap().resolve();
+                assert!(dest.unwrap().samples == ONE);
                 app.record(|| {
                     for src in [source.view, other.view] {
                         views = order(src);
@@ -342,30 +342,17 @@ fn traditional_resolve_checks_both_slot_indices_formats_samples_and_usages() {
             [a[0].samples(ONE), a[1]],
             [a[0], a[1].samples(FOUR)],
             [a[0], a[1].format(BGRA)],
-            [a[0], a[1].load_op(Load::LOAD)],
-            [a[0], a[1].final_layout(L::UNDEFINED)],
         ] {
             assert!(pass_handle(api, modern, bad, [0, 1]).is_err());
         }
         let pass = pass_handle(api, modern, a, [0, 1]).unwrap();
         assert!(framebuffer(api, pass, &[source.view]).is_err());
-        // The final transfer-source layout needs TRANSFER_SRC on the destination.
-        assert!(framebuffer(api, pass, &[source.view, limited.view]).is_err());
-        let generic =
-            pass_handle(api, modern, [a[0], a[1].final_layout(L::GENERAL)], [0, 1]).unwrap();
-        assert!(framebuffer(api, generic, &[source.view, overlaps.view]).is_err());
-        let fb = framebuffer(api, generic, &[source.view, limited.view]).unwrap();
-        // A compatible pass at begin must independently check layout-derived usage.
+        assert!(framebuffer(api, pass, &[source.view, overlaps.view]).is_err());
+        // The final layout asks for no other usage.
+        let fb = framebuffer(api, pass, &[source.view, limited.view]).unwrap();
         unsafe {
-            let begin = app
-                .begin()
-                .framebuffer(fb)
-                .render_pass(pass)
-                .clear_values(&[COLOR]);
-            assert!(pass::scope(api.handle(), &begin, vk::SubpassContents::INLINE).is_err());
             api.destroy_framebuffer(fb, None);
             api.destroy_render_pass(pass, None);
-            api.destroy_render_pass(generic, None);
         }
     }
 }
@@ -434,7 +421,7 @@ fn a_dynamic_load_preserves_all_four_layers_and_resolves_after_the_clear() {
 }
 
 #[test]
-fn both_layout_transitions_publish_only_on_successful_queue_admission() {
+fn a_loaded_source_and_a_cleared_destination_need_no_clear() {
     let app = App::new(RGBA, true);
     let api = &app.api;
     let src = Extra::new(&app, RGBA, FOUR, AFTER);
@@ -462,32 +449,16 @@ fn both_layout_transitions_publish_only_on_successful_queue_admission() {
         let inline = vk::SubpassContents::INLINE;
         assert!(pass::scope(api.handle(), &base.clear_values(&[COLOR]), inline).is_err());
         let begin = base.clear_values(&[COLOR, COLOR]);
-        let scope = pass::scope(api.handle(), &begin, inline).unwrap();
-        let destination = &scope.resolve.as_ref().unwrap().image;
-        let record = |images: &[vk::Image]| {
-            app.record(|| {
-                for &image in images {
-                    transition(&app, image, L::GENERAL);
-                }
-                api.cmd_begin_render_pass(app.cmd, &begin, inline);
-                api.cmd_end_render_pass(app.cmd);
-            })
-            .unwrap();
-        };
-        for only in [src.image, app.image] {
-            record(&[only]);
-            assert!(matches!(admit(), Err(Error::InvalidSync)));
-            assert!(*scope.target.layout_at(0).unwrap().lock().unwrap() == L::UNDEFINED);
-            assert!(*destination.layout_at(0).unwrap().lock().unwrap() == L::UNDEFINED);
-        }
-        record(&[src.image, app.image]);
+        app.record(|| {
+            api.cmd_begin_render_pass(app.cmd, &begin, inline);
+            api.cmd_end_render_pass(app.cmd);
+        })
+        .unwrap();
         // LOAD on the multisample image emits no clear. CLEAR on the
         // destination is fully superseded by the resolve.
         check_order(&queue::inspect_graphics(&commands).unwrap(), false);
         let ticket = admit().unwrap();
         assert!(ticket.status().is_none());
-        assert!(*scope.target.layout_at(0).unwrap().lock().unwrap() == L::GENERAL);
-        assert!(*destination.layout_at(0).unwrap().lock().unwrap() == L::TRANSFER_SRC_OPTIMAL);
         queue.sync().lose();
         assert_eq!(ticket.status(), Some(Err(Error::DeviceLost)));
         api.destroy_framebuffer(fb, None);
@@ -496,7 +467,7 @@ fn both_layout_transitions_publish_only_on_successful_queue_admission() {
 }
 
 #[test]
-fn dynamic_resolve_checks_samples_layout_extent_and_both_view_lifetimes() {
+fn dynamic_resolve_checks_samples_extent_and_both_view_lifetimes() {
     let app = App::new(BGRA, true);
     let api = &app.api;
     let source = Extra::new(&app, BGRA, FOUR, AFTER);
@@ -520,15 +491,11 @@ fn dynamic_resolve_checks_samples_layout_extent_and_both_view_lifetimes() {
             a.resolve_image_view(small.view),
             a.resolve_image_view(overlap.view),
             a.resolve_image_view(source.view),
-            a.resolve_image_layout(L::UNDEFINED),
-            a.resolve_image_layout(L::TRANSFER_SRC_OPTIMAL),
         ] {
             assert!(dynamic_scope(app.cmd, &rendering(&[invalid])).is_err());
         }
         let scope = dynamic_scope(app.cmd, &rendering(&[a])).unwrap();
-        assert!(scope.initial == Some(L::GENERAL) && scope.final_layout.is_none());
         let end = scope.resolve.as_ref().unwrap();
-        assert!(end.initial == Some(ACTIVE) && end.final_layout.is_none());
         app.record(|| {
             api.cmd_begin_rendering(app.cmd, &rendering(&[a]));
             api.cmd_end_rendering(app.cmd);
@@ -536,7 +503,7 @@ fn dynamic_resolve_checks_samples_layout_extent_and_both_view_lifetimes() {
         .unwrap();
         assert_eq!(stream(&app).state(), queue::State::Executable);
         drop(dest);
-        assert!(end.references.resolve().is_err());
+        assert!(end.resolve().is_err());
         assert_eq!(stream(&app).state(), queue::State::Invalid);
         assert!(scope.capture().resolve().is_ok());
         drop(source);
@@ -545,7 +512,7 @@ fn dynamic_resolve_checks_samples_layout_extent_and_both_view_lifetimes() {
 }
 
 #[test]
-fn dynamic_resolve_needs_explicit_layouts_and_preserves_load_order() {
+fn dynamic_resolve_preserves_load_order() {
     let app = App::new(RGBA, true);
     let source = Extra::new(&app, RGBA, FOUR, AFTER);
     let cmd = stream(&app);
@@ -558,24 +525,13 @@ fn dynamic_resolve_needs_explicit_layouts_and_preserves_load_order() {
             .resolve_mode(ResolveMode::AVERAGE)
             .resolve_image_view(app.view)
             .resolve_image_layout(ACTIVE)];
-        for ready in [false, true] {
-            // SAFETY: app owns both attachments until after inspection.
-            app.record(|| unsafe {
-                transition(&app, source.image, L::GENERAL);
-                if ready {
-                    transition(&app, app.image, ACTIVE);
-                }
-                app.api.cmd_begin_rendering(app.cmd, &rendering(&colors));
-                app.api.cmd_end_rendering(app.cmd);
-            })
-            .unwrap();
-            let observed = queue::inspect_graphics(&cmd);
-            if ready {
-                check_order(&observed.unwrap(), load != Load::LOAD);
-            } else {
-                assert!(matches!(observed, Err(Error::InvalidSync)));
-            }
-        }
+        // SAFETY: app owns both attachments until after inspection.
+        app.record(|| unsafe {
+            app.api.cmd_begin_rendering(app.cmd, &rendering(&colors));
+            app.api.cmd_end_rendering(app.cmd);
+        })
+        .unwrap();
+        check_order(&queue::inspect_graphics(&cmd).unwrap(), load != Load::LOAD);
     }
 }
 

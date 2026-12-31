@@ -2,8 +2,6 @@
 //! The diagnostic device shares the same ready queue and lifetime rules.
 //! Recordings own their payloads. The queue pins BOs at submission.
 
-mod layouts;
-pub(crate) use layouts::Projections;
 mod render;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod sealed;
@@ -46,7 +44,6 @@ impl Budget {
             Op::Graphics(packet) => packet.preparation_ops(),
             Op::VkPass(p) => p.clear_count(),
             Op::Query(q) => q.extra_ops(),
-            Op::Event(e) => e.extra_ops(),
             _ => 0,
         };
         if ops > MAX_OPS - self.ops || extra > INLINE_LIMIT - self.inline {
@@ -76,7 +73,6 @@ enum Op {
     VkCopy(vk_fast::RecordedCopy),
     VkClear(vk_fast::RecordedClear),
     VkDispatch(general::Recorded),
-    Layout(layouts::Transition),
     Clear(Clear),
     Compute(crate::device::Recorded),
     Address(address::Recorded),
@@ -261,13 +257,9 @@ impl Queue {
         {
             return Err(Error::ForeignFile);
         }
-        // Image waits can be held behind a timeline or discarded after a
-        // failed job. Keep their projected layouts separate until retirement.
         let cancel = self.service.cancellation();
-        let commit = batch.layouts.reserve(&cancel)?;
-        let projection = commit.as_ref().map(layouts::Commit::admission);
         let submit_id = self.submit_seq.fetch_add(1, Ordering::Relaxed);
-        let light = commit.is_none() && Work::light(&batch.work);
+        let light = Work::light(&batch.work);
         let vk_session = self.vk_session.clone();
         let handover = render::Handover::default();
         let handed = handover.clone();
@@ -278,15 +270,8 @@ impl Queue {
             submit,
             light,
             move || render::encode(batch.work, cancel, submit_id, vk_session, handover),
-            move || Ok(render::finish(&handed, commit, waker)),
+            move || Ok(render::finish(&handed, waker)),
         )?;
-        // The sole queue's domain lock remains held. These are projected
-        // layouts at queue tail, never a GPU completion or visibility signal.
-        if let Some(p) = projection {
-            p.admit();
-        } else {
-            batch.layouts.publish();
-        }
         for buffer in batch.buffers {
             buffer.data.lock().unwrap().pending.push(ticket.clone());
         }
@@ -299,7 +284,6 @@ struct Batch {
     session: Option<Arc<vk_fast::Session>>,
     vertices: crate::device::graphics::VertexScratch,
     addresses: Option<Arc<address::Snapshot>>,
-    layouts: layouts::Pending,
     budget: Budget,
     buffers: Vec<Arc<Buffer>>,
     work: Vec<Work>,
@@ -340,18 +324,6 @@ impl Batch {
             match op {
                 Op::Graphics(packet) => {
                     if let Some(mut draw) = packet.resolve()? {
-                        // Validate the view selected at queue admission, including
-                        // update-after-bind replacements and every visible mip.
-                        if let Some((image, parts, layout)) = draw.sampled_parts() {
-                            for part in parts.iter() {
-                                self.layouts.apply(&layouts::Transition::new(
-                                    image,
-                                    part,
-                                    Some(layout),
-                                    None,
-                                ))?;
-                            }
-                        }
                         if packet.preparation_ops() != 0 {
                             self.work
                                 .try_reserve(1 + packet.preparation_ops())
@@ -378,19 +350,10 @@ impl Batch {
                     }
                 }
                 Op::VkPass(pass) => {
-                    let resolved = pass.resolve(Some(&mut uses))?;
-                    for (image, parts, layout) in resolved.sampled_parts() {
-                        for part in parts.iter() {
-                            self.layouts.apply_ref(image, part, Some(layout), None)?;
-                        }
-                    }
-                    self.work.push(Work::VkPass(resolved));
+                    self.work.push(Work::VkPass(pass.resolve(Some(&mut uses))?));
                 }
                 Op::VkBlit(blit) => {
                     let resolved = blit.resolve()?;
-                    let (image, part) = resolved.src.place(resolved.src_mip);
-                    let layout = Some(resolved.src_layout);
-                    self.layouts.apply_ref(&image, part, layout, None)?;
                     if let Some(Work::VkBlit(prev)) = self.work.last_mut()
                         && prev.try_merge(&resolved)
                     {
@@ -403,38 +366,17 @@ impl Batch {
                 }
                 Op::VkClear(clear) => self.work.push(Work::VkClear(clear.resolve()?)),
                 Op::VkDispatch(dispatch) => {
-                    let resolved = dispatch.resolve()?;
-                    for (image, parts, layout) in resolved.sampled_parts() {
-                        for part in parts.iter() {
-                            self.layouts.apply_ref(image, part, Some(layout), None)?;
-                        }
-                    }
-                    self.work.push(Work::VkDispatch(resolved));
+                    self.work.push(Work::VkDispatch(dispatch.resolve()?));
                 }
-                Op::Layout(layout) => self.layouts.apply(layout)?,
                 Op::Event(event) => {
-                    let job = event.resolve()?;
-                    event.wait_images(|image, part, before, after| {
-                        self.layouts
-                            .wait(&layouts::Transition::new(image, part, before, after))
-                    })?;
-                    self.work.push(Work::Event(job));
+                    self.work.push(Work::Event(event.resolve()?));
                 }
                 Op::Query(q) => self.work.push(Work::Query(q.resolve()?)),
                 Op::Samples(q) => self.work.push(Work::Samples(q.resolve(&mut uses)?)),
                 Op::Transfer(transfer) => self.work.push(Work::Transfer(transfer.resolve()?)),
                 Op::Clear(clear) => self.work.push(Work::Clear(clear.clone())),
                 Op::Compute(dispatch) => {
-                    let resolved = dispatch.resolve()?;
-                    if let Some(image) = &resolved.storage_image {
-                        self.layouts.apply_ref(
-                            image,
-                            0,
-                            Some(ash::vk::ImageLayout::GENERAL),
-                            None,
-                        )?;
-                    }
-                    self.work.push(Work::Compute(resolved));
+                    self.work.push(Work::Compute(dispatch.resolve()?));
                 }
                 Op::Address(packet) => self
                     .work
@@ -561,7 +503,6 @@ impl Buffer {
                 Op::Query(q) => !q.live(),
                 Op::Samples(q) => !q.live(),
                 Op::Transfer(transfer) => transfer.resolve().is_err(),
-                Op::Layout(layout) => layout.resolve().is_err(),
                 Op::Secondary(child, generation) => {
                     if generation.load(Ordering::Acquire) && seen.insert(Arc::as_ptr(generation)) {
                         child.inspect(seen);
@@ -678,31 +619,6 @@ impl Buffer {
             data.push(Op::Graphics(packet), &[])
         }
     }
-    pub(crate) fn image_layout(
-        &self,
-        image: &Arc<crate::device::image::Binding>,
-        before: Option<vk::ImageLayout>,
-        after: Option<vk::ImageLayout>,
-    ) -> Result<()> {
-        self.image_layout_at(image, 0, before, after)
-    }
-
-    pub(crate) fn image_layout_at(
-        &self,
-        image: &Arc<crate::device::image::Binding>,
-        part: u32,
-        before: Option<vk::ImageLayout>,
-        after: Option<vk::ImageLayout>,
-    ) -> Result<()> {
-        if part >= image.parts() {
-            return Err(Error::InvalidRange);
-        }
-        self.data.lock().unwrap().push(
-            Op::Layout(layouts::Transition::new(image, part, before, after)),
-            &[],
-        )
-    }
-
     pub(crate) fn transfer(&self, operation: transfer::Recorded) -> Result<()> {
         let mut data = self.data.lock().unwrap();
         let (read, write) = operation.resolve()?.accesses();
@@ -855,8 +771,8 @@ pub(crate) fn host_fixture() -> Queue {
 fn inspect_work<T>(buffer: &Arc<Buffer>, select: impl Fn(Work) -> Option<T>) -> Result<Vec<T>> {
     let _lock = buffer.domain.lock().unwrap();
     let mut batch = Batch::default();
-    // Resolve the real weak references and layout transitions in order,
-    // without publishing layouts or admitting work to a device.
+    // Resolve the real weak references in order, without admitting work to a
+    // device.
     batch.collect(buffer)?;
     batch
         .work
@@ -876,26 +792,6 @@ pub(crate) fn query_poll_fixture(
         matches!(work, Work::Query(_)).then_some(work)
     })?;
     render::encode(jobs, cancel, 0, None, render::Handover::default())
-}
-
-#[cfg(test)]
-pub(crate) fn layout_poll_fixture(
-    buffer: &Arc<Buffer>,
-    cancel: g31_execution::Cancellation,
-) -> Result<g31_execution::Poll> {
-    let _lock = buffer.domain.lock().unwrap();
-    let mut batch = Batch::default();
-    batch.collect(buffer)?;
-    let commit = batch.layouts.reserve(&cancel)?.ok_or(Error::InvalidRange)?;
-    commit.admission().admit();
-    let handover = render::Handover::default();
-    let mut encode = render::encode(batch.work, cancel, 0, None, handover.clone())?;
-    let mut finish = render::finish(&handover, Some(commit), g31_execution::Waker::default());
-    let mut handed = false;
-    Ok(Box::new(move || {
-        handed = handed || encode()?;
-        Ok(handed && finish()?)
-    }))
 }
 
 #[cfg(test)]

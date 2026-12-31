@@ -160,7 +160,7 @@ impl Recorded {
         let buffers = buffers.map(|b| sets.buffer(b.set, b.binding, b.uniform != 0));
         let buffers = buffers.collect::<std::result::Result<_, _>>()?;
         let textures = kernel.program.samplers().iter();
-        let textures = textures.map(|s| sets.texture(s, |_, _| Err(Error::InvalidRange)));
+        let textures = textures.map(|s| sets.texture(s, |_| Err(Error::InvalidRange)));
         let textures = textures.collect::<std::result::Result<_, _>>()?;
         let arguments = match &self.arguments {
             Some((backing, at)) => {
@@ -194,12 +194,6 @@ impl Resolved {
     /// Whether the core has to look into a buffer for the numbers of workgroups.
     pub(crate) fn is_indirect(&self) -> bool {
         self.arguments.is_some()
-    }
-
-    pub(crate) fn sampled_parts(
-        &self,
-    ) -> impl Iterator<Item = (&Arc<image::Binding>, image::Parts, vk::ImageLayout)> {
-        self.textures.iter().filter_map(Texture::parts)
     }
 
     pub(crate) fn belongs_to(&self, render: &Arc<Render>) -> bool {

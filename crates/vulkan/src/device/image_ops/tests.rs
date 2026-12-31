@@ -317,10 +317,6 @@ fn resolves_reject_invalid_shapes_aliases_and_a_late_bad_region() {
         }
     }
     unsafe {
-        assert!(
-            c.record(|api, cmd| api.cmd_resolve_image(cmd, src, WRITE, dst, WRITE, &[rect()]))
-                .is_err()
-        );
         let invalid = vk::ImageResolve2 {
             s_type: vk::StructureType::IMAGE_COPY_2,
             ..modern(rect())
@@ -356,51 +352,24 @@ fn resolves_reject_invalid_shapes_aliases_and_a_late_bad_region() {
 }
 
 #[test]
-fn projected_layouts_and_allocation_pins_belong_to_the_accepted_execution() {
+fn an_accepted_execution_holds_its_memory() {
     let mut c = Client::new();
     let (src, dst) = c.pair(BGRA, ONE);
     let stream = c.stream();
+    c.record(|_, _| c.resolve(src, dst, false, &[rect()]))
+        .unwrap();
     // SAFETY: the host queue can admit the command but cannot start it
     // behind the unsignaled gate. Explicitly retire it before teardown.
     unsafe {
         let q = &c.api.handle().get().unwrap().queue.backend;
         let gate = q.sync().timeline(0);
-        let submit = || {
-            q.submit(
-                std::slice::from_ref(&stream),
-                Submit {
-                    waits: vec![gate.at(1)],
-                    ..Default::default()
-                },
-            )
-        };
-        let layout = |image: vk::Image| {
-            let b = image
-                .get()
-                .unwrap()
-                .binding(c.api.handle(), U::empty())
-                .unwrap();
-            *b.layout_at(0).unwrap().lock().unwrap()
-        };
-        for (one, layout_value) in [(src, READ), (dst, WRITE)] {
-            c.record(|_, _| {
-                c.transition(one, layout_value);
-                c.resolve(src, dst, false, &[rect()]);
-            })
-            .unwrap();
-            assert!(matches!(submit(), Err(Error::InvalidSync)));
-            assert!(layout(src) == L::UNDEFINED && layout(dst) == L::UNDEFINED);
-        }
-        c.record(|_, _| {
-            c.transition(src, READ);
-            c.transition(dst, WRITE);
-            c.resolve(src, dst, false, &[rect()]);
-        })
-        .unwrap();
         let jobs = queue::inspect_graphics(&stream).unwrap();
-        let ticket = submit().unwrap();
+        let submit = Submit {
+            waits: vec![gate.at(1)],
+            ..Default::default()
+        };
+        let ticket = q.submit(std::slice::from_ref(&stream), submit).unwrap();
         assert_eq!(stream.state(), queue::State::Pending);
-        assert!(layout(src) == READ && layout(dst) == WRITE);
         q.sync().lose();
         assert_eq!(ticket.status(), Some(Err(Error::DeviceLost)));
         let memory = std::mem::replace(&mut c.allocation, vk::DeviceMemory::null());
@@ -502,7 +471,7 @@ fn both_image_copy_apis_preserve_sample_indices_and_independent_pitches() {
 }
 
 #[test]
-fn same_image_copy_requires_general_and_checks_the_union_of_all_regions() {
+fn same_image_copy_checks_the_union_of_all_regions() {
     let mut c = Client::new();
     let image = c.image(
         FOUR,
@@ -518,20 +487,17 @@ fn same_image_copy_requires_general_and_checks_the_union_of_all_regions() {
         .dst_offset(xy(4, 0))
         .extent(extent(2, 1));
     let second = first.src_offset(xy(4, 1)).dst_offset(xy(6, 0));
-    let copy = |read, write, last| {
+    let copy = |last| {
         c.record(|api, cmd| unsafe {
-            c.transition(image, L::GENERAL);
-            api.cmd_copy_image(cmd, image, read, image, write, &[first, last]);
+            let both = L::GENERAL;
+            api.cmd_copy_image(cmd, image, both, image, both, &[first, last]);
         })
     };
-    for (read, write) in [(READ, WRITE), (READ, L::GENERAL), (L::GENERAL, WRITE)] {
-        assert!(copy(read, write, second).is_err());
-    }
     // The second source touches a prior destination, then the two
     // destination rectangles touch the same column. Neither is legal.
-    assert!(copy(L::GENERAL, L::GENERAL, second.src_offset(xy(4, 0))).is_err());
-    assert!(copy(L::GENERAL, L::GENERAL, second.dst_offset(xy(5, 0))).is_err());
-    copy(L::GENERAL, L::GENERAL, second).unwrap();
+    assert!(copy(second.src_offset(xy(4, 0))).is_err());
+    assert!(copy(second.dst_offset(xy(5, 0))).is_err());
+    copy(second).unwrap();
     let jobs = queue::inspect_transfers(&c.stream()).unwrap();
     assert_eq!(jobs.len(), 8);
     for (i, job) in jobs.iter().enumerate() {

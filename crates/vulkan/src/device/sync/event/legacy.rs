@@ -46,11 +46,7 @@ pub(super) unsafe fn copy(
             ),
         );
     }
-    let mut remaining = queue::MAX_OPS - 1;
-    let mut seen = images::Overlaps::default();
     for b in images {
-        // Convert only image identity and layout fields. Equal layouts are
-        // memory-only when synchronization2 was actually enabled.
         let desc = vk::ImageMemoryBarrier2::default()
             .image(b.image)
             .subresource_range(b.subresource_range)
@@ -58,9 +54,7 @@ pub(super) unsafe fn copy(
             .new_layout(b.new_layout)
             .src_queue_family_index(b.src_queue_family_index)
             .dst_queue_family_index(b.dst_queue_family_index);
-        let image = unsafe { images::ImageScope::copy(device, &desc, sync2)? };
-        remaining = remaining.checked_sub(image.levels()).ok_or(OOM)?;
-        seen.unique(&image).map_err(error)?;
+        let image = unsafe { images::ImageScope::copy(device, &desc)? };
         push(b.src_access_mask, b.dst_access_mask, Barrier::Image(image));
     }
     Ok(Dependency(scopes))

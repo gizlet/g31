@@ -165,15 +165,7 @@ pub(super) unsafe extern "system" fn record(
                 info.p_image_memory_barriers,
                 info.image_memory_barrier_count,
             )? {
-                image_ops::transition(
-                    stream,
-                    device,
-                    m.image,
-                    m.subresource_range,
-                    m.old_layout,
-                    m.new_layout,
-                    true,
-                )?;
+                image_ops::transition(device, m.image, m.subresource_range)?;
             }
             Ok(())
         })
