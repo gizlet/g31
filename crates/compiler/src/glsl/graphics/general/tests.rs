@@ -758,17 +758,21 @@ type Refused = [bool; 3];
 fn check_program(program: &programs::Program, pixels: &[[i32; 2]], seed: u64) -> Result<Refused> {
     let few = [12, 17, 22, 28][seed as usize / 4 % 4];
     let source = program.source();
-    check_source(program, &source, 0, pixels)?;
+    let compile = compile_general_shader;
+    check_source(program, compile, [program.partner(), &source], 0, pixels)?;
     let source = [source.clone(), programs::with_uniforms(&source)];
-    Ok([(1, 0), (0, few), (1, few)]
-        .map(|(form, tight)| check_source(program, &source[form], tight, pixels).is_err()))
+    Ok([(1, 0), (0, few), (1, few)].map(|(form, tight)| {
+        let both = [program.partner(), &source[form]];
+        check_source(program, compile, both, tight, pixels).is_err()
+    }))
 }
 
 /// Check what a program computes for `pixels`, on the expression graph and on
 /// the instructions of every version of the shader.
 fn check_source(
     program: &programs::Program,
-    source: &str,
+    compile: fn(Stage, &str) -> Result<Shader<'_>>,
+    [partner, source]: [&str; 2],
     tight: usize,
     pixels: &[[i32; 2]],
 ) -> Result<()> {
@@ -778,12 +782,12 @@ fn check_source(
     };
     let position = [0.5, -0.25, 0.0, 1.0];
     let fragment = program.stage == Stage::Fragment;
-    let partner = match program.stage {
+    let other = match program.stage {
         Stage::Fragment => Stage::Vertex,
         _ => Stage::Fragment,
     };
-    let partner = compile_general_shader(partner, program.partner())?;
-    let shader = compile_general_shader(program.stage, source)?;
+    let partner = compile(other, partner)?;
+    let shader = compile(program.stage, source)?;
     emit::VERSIONS.take();
     emit::TIGHT.set(tight);
     let linked = if fragment {
@@ -825,7 +829,8 @@ fn check_source(
             env
         })
         .collect();
-    for (&pixel, found) in pixels.iter().zip(outputs(program.stage, source, &envs)) {
+    let found = interp::evaluate(&shader, source, &envs);
+    for (&pixel, found) in pixels.iter().zip(found) {
         let expected = program.run(pixel);
         // The position comes before the varyings.
         let found = found.map(|v| bytes(&v[v.len() - 4..]));
@@ -921,4 +926,68 @@ fn random_programs_compute_what_their_syntax_tree_says() {
     eprintln!("{} of {count} programs refused: {refused:?}", refused.len());
     eprintln!("other forms refused: {counts:?}");
     assert!(more.is_some() || refused.is_empty());
+}
+
+/// The same programs for Vulkan. `G31_GLSLANG` names a program that makes
+/// SPIR-V of GLSL as glslang does, and nothing happens without it.
+#[test]
+fn random_programs_survive_the_way_through_spirv() {
+    let Some(compiler) = std::env::var_os("G31_GLSLANG") else {
+        return;
+    };
+    let number = |name| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    let first = number("G31_PROGRAMS_FROM").unwrap_or(0);
+    let folder = std::env::temp_dir().join(format!("g31-spirv-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let module = |name: &str, source: &str, options: &[&str]| -> Vec<u32> {
+        let [from, to] = [name.to_owned(), format!("{name}.spv")].map(|n| folder.join(n));
+        std::fs::write(&from, source).unwrap();
+        let mut run = std::process::Command::new(&compiler);
+        let run = run.args(["-V", "--quiet"]).args(options);
+        let run = run.arg("-o").arg(&to).arg(&from).output().unwrap();
+        assert!(run.status.success(), "{run:?}\n{source}");
+        let bytes = std::fs::read(&to).unwrap();
+        let words = bytes.as_chunks::<4>().0.iter();
+        words.map(|b| u32::from_le_bytes(*b)).collect()
+    };
+    let vertex = module(
+        "partner.vert",
+        "#version 450\nlayout(location = 0) in vec2 p;
+         void main() { gl_Position = vec4(p, 0.0, 1.0); }",
+        &[],
+    );
+    let mut refused = Vec::new();
+    for seed in first..first + number("G31_PROGRAMS").unwrap_or(400) {
+        let program = programs::Program::new(Stage::Fragment, true, &mut programs::Random(seed));
+        let source = program.source();
+        let body = source.split_once("out vec4 color;\n").unwrap().1;
+        let source = format!(
+            "#version 450\nlayout(location = 0) out vec4 color;
+layout(set = 0, binding = 0) uniform sampler2D tex;\n{body}"
+        );
+        // As it is written, and after the optimizer has moved the blocks.
+        for options in [&[][..], &["-Os"], &["-O"]] {
+            let fragment = module("program.frag", &source, options);
+            let linked = super::super::link_spirv_general(&vertex, "main", &fragment, "main");
+            let checked = linked.and_then(|linked| {
+                let source = [&linked.vertex_glsl[..], &linked.fragment_glsl];
+                let pixels = [
+                    [0, 0],
+                    [1, 0],
+                    [3, 2],
+                    [5, 9],
+                    [7, 7],
+                    [8, 3],
+                    [12, 15],
+                    [15, 6],
+                ];
+                check_source(&program, compile_translated, source, 0, &pixels)
+            });
+            if let Err(e) = checked {
+                refused.push((seed, options.concat(), e.reason));
+            }
+        }
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+    eprintln!("{} refused: {refused:?}", refused.len());
 }

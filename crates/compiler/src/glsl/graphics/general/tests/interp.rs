@@ -415,16 +415,25 @@ pub(in crate::glsl::graphics) fn outputs(
 ) -> Vec<Option<Vec<f32>>> {
     let shader =
         compile_general_shader(stage, source).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
+    evaluate(&shader, source, envs)
+}
+
+/// The same for a shader that has been compiled from `source`.
+pub(in crate::glsl::graphics) fn evaluate(
+    shader: &Shader<'_>,
+    source: &str,
+    envs: &[Env],
+) -> Vec<Option<Vec<f32>>> {
     // The optimizer gives up on some large shaders.
-    let optimized = opt::optimize(&shader);
+    let optimized = opt::optimize(shader);
     let floats = |o: Outcome| {
         o.values
             .map(|v| v.into_iter().map(f32::from_bits).collect::<Vec<_>>())
     };
     envs.iter()
         .map(|env| {
-            let plain = floats(run(&shader, env));
-            let fast = floats(run(optimized.as_ref().unwrap_or(&shader), env));
+            let plain = floats(run(shader, env));
+            let fast = floats(run(optimized.as_ref().unwrap_or(shader), env));
             let close = match (&plain, &fast) {
                 (None, None) => true,
                 (Some(a), Some(b)) => a

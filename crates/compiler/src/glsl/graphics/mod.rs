@@ -531,6 +531,8 @@ struct Reader<'a> {
     p: Parser<'a>,
     stage: Stage,
     language: Language,
+    /// The source is not from an application, but made of SPIR-V.
+    translated: bool,
     default_precision: bool,
     names: Vec<(&'a str, Value)>,
     uniforms: Vec<Decl<'a>>,
@@ -1898,6 +1900,7 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         p,
         stage,
         language,
+        translated: false,
         default_precision,
         names: reserve(MAX_NAMES).map_err(|_| error(1, "out of memory"))?,
         uniforms: reserve(56).map_err(|_| error(1, "out of memory"))?,

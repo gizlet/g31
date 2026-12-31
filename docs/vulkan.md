@@ -227,6 +227,36 @@ table of the draw. Only the encoder above has a table for vertex shaders.
 `vkcheck push indirect- depthbias- samples4- input- pulled- repeat-` tests this
 on a board, and `vkcheck -s` runs all checks in a single allocation.
 
+### Shaders of these draws
+
+The [translator](../crates/compiler/src/glsl/graphics/spirv_glsl.rs) writes the
+modules of a pipeline as text for the
+[general compiler](architecture.md#general-shaders). Functions stand where they
+are called. [Statements](../crates/compiler/src/glsl/graphics/spirv_glsl/flow.rs)
+follow the merge blocks of SPIR-V:
+
+- Blocks become `if`, `while` and `switch`. A branch out of them becomes `break`,
+  `continue` or `return`, with a variable where that does not leave enough
+  statements at once.
+- What a loop does before its next iteration stands behind `continue:`. GLSL does
+  not have this label, but the compiler takes it in translated text.
+- SPIR-V declares all variables of a function at its start. Each iteration of a
+  loop would carry them. Those that no iteration and nothing behind the loop
+  [reads](../crates/compiler/src/glsl/graphics/spirv_glsl/live.rs) are declared in
+  the loop.
+- Blocks can use what an earlier block has computed, even if the braces around
+  its text are closed. The variables of such values are declared in front of
+  everything else.
+
+[glslang](https://github.com/KhronosGroup/glslang) can check all of this with
+random programs. The test compares the results with a model of their source code,
+for the plain modules and for those that its optimizer has changed:
+
+```console
+G31_GLSLANG=/path/to/glslang G31_PROGRAMS=1000 cargo test --release \
+    -p g31-compiler --lib random_programs_survive -- --nocapture
+```
+
 ### Secondary command buffers in passes
 
 Draws and clears of a secondary command buffer that continues a pass go into a

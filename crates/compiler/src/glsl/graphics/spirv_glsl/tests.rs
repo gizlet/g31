@@ -2,6 +2,7 @@
 use super::super::general::tests::interp::{Env, outputs};
 use super::*;
 
+mod flow;
 mod integers;
 
 // Ids that every module here has.

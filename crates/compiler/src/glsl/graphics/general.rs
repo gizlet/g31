@@ -331,7 +331,7 @@ pub(super) struct CtrlFlow {
 
 /// Compile a vertex or fragment shader with the general GLSL frontend.
 pub fn compile_general_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
-    let shader = compile_tokens(stage, lex(source)?, 1024)?;
+    let shader = compile_tokens(stage, lex(source)?, false)?;
     // Only Vulkan has something to give to them.
     let buffer = |s: &GeneralSampler<'_>| s.kind == SamplerKind::Buffer;
     if shader.general_samplers.iter().any(buffer) {
@@ -340,24 +340,25 @@ pub fn compile_general_shader(stage: Stage, source: &str) -> Result<Shader<'_>> 
     Ok(shader)
 }
 
-/// The SPIR-V translator names individual SSA values and snapshots loads.
-/// Keep public source and macro budgets unchanged while admitting this
-/// larger internal representation under the same general SSA node bound.
+/// The same for the text that the translator of SPIR-V writes. It has a name
+/// for every value, and statements that GLSL does not have.
 pub(super) fn compile_translated(stage: Stage, source: &str) -> Result<Shader<'_>> {
-    compile_tokens(stage, lex(source)?, 8192)
+    compile_tokens(stage, lex(source)?, true)
 }
 
 fn compile_tokens<'a>(
     stage: Stage,
     tokens: Vec<super::super::Token<'a>>,
-    max_names: usize,
+    translated: bool,
 ) -> Result<Shader<'a>> {
+    let max_names = if translated { 8192 } else { 1024 };
     let (p, language, ext_blend_func_extended) = preamble_tokens(stage, tokens, true)?;
     let default_precision = !matches!(language, Language::Es(_)) || stage != Stage::Fragment;
     Reader {
         p,
         stage,
         language,
+        translated,
         default_precision,
         names: reserve(MAX_NAMES).map_err(|_| error(1, "out of memory"))?,
         uniforms: Vec::new(),
@@ -1287,7 +1288,7 @@ impl<'a> Reader<'a> {
         depth: usize,
     ) -> Result<()> {
         while !self.p.eat("}") {
-            if self.is_dead() {
+            if self.is_dead() && !self.at_continued() {
                 // Current branch has statically exited via unconditional break/continue/return.
                 self.skip_statement_or_block()?;
                 continue;
@@ -1295,6 +1296,15 @@ impl<'a> Reader<'a> {
             self.general_stmt(iterations, ret, depth)?;
         }
         Ok(())
+    }
+
+    /// Whether `continue:` is next, the label where a translated loop goes on
+    /// after `continue;`. It is directly in the body of the loop.
+    fn at_continued(&self) -> bool {
+        let next = self.p.tokens.get(self.p.at + 1);
+        self.translated
+            && self.p.current().text == "continue"
+            && next.is_some_and(|t| t.text == ":")
     }
 
     fn general_stmt(
@@ -1331,9 +1341,15 @@ impl<'a> Reader<'a> {
             self.cf.active = Some(self.p.push(Expr::Literal(Type::F32, 0), t.line)?);
             return Ok(());
         }
+        let continued = self.at_continued();
         if self.p.eat("continue") {
             if !self.cf.in_loop {
                 return Err(error(t.line, "continue outside loop"));
+            }
+            if continued {
+                self.p.expect(":")?;
+                self.cf.continued = None;
+                return self.recompute_active(None, t.line);
             }
             self.p.expect(";")?;
             let act = match self.cf.active {
