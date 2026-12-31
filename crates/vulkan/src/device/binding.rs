@@ -96,6 +96,15 @@ pub(super) struct Bound {
 }
 
 impl Bound {
+    /// Whether both are one set, bound with the same layout and offsets.
+    pub(super) fn same(&self, other: &Self) -> bool {
+        let set = |bound: &Self| bound.set.as_ref().map(Arc::as_ptr);
+        set(self) == set(other)
+            && Arc::ptr_eq(&self.layout, &other.layout)
+            && self.revision == other.revision
+            && self.deltas == other.deltas
+    }
+
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn seal(&self, h: &mut sha2::Sha256) -> Option<()> {
         use sha2::Digest;

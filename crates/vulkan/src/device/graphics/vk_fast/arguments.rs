@@ -1,6 +1,7 @@
-//! The numbers of a draw. A direct draw brings them along. For an indirect one
-//! they are read when its pass is about to go to the core. Dispatches, buffer
-//! copies and copies out of images that come before it have ended by then.
+//! The numbers of a draw. A direct draw brings them along, and those that follow
+//! it without any change of the state share its place. For an indirect draw they
+//! are read when its pass is about to go to the core. Dispatches, buffer copies
+//! and copies out of images that come before it have ended by then.
 use super::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,6 +46,8 @@ pub(in crate::device) struct Place<M> {
 
 pub(in crate::device) enum Arguments<M> {
     Direct(Numbers),
+    /// Draws one after the other.
+    Several(Vec<Numbers>),
     Indirect(Box<Place<M>>),
 }
 
@@ -58,6 +61,7 @@ impl Arguments<Weak<memory::Backing>> {
         };
         Ok(match self {
             Self::Direct(numbers) => Arguments::Direct(*numbers),
+            Self::Several(all) => Arguments::Several(all.clone()),
             Self::Indirect(place) => Arguments::Indirect(Box::new(Place {
                 buffer: memory(&place.buffer)?,
                 start: place.start,
@@ -78,18 +82,31 @@ impl<M> Arguments<M> {
         matches!(self, Self::Indirect(_))
     }
 
+    /// Another draw behind these. False if the device knows them only.
+    pub(super) fn push(&mut self, next: Numbers) -> bool {
+        match self {
+            Self::Direct(first) => *self = Self::Several(vec![*first, next]),
+            Self::Several(all) => all.push(next),
+            Self::Indirect(_) => return false,
+        }
+        true
+    }
+
     /// How many draws there are at most.
     pub(super) fn most(&self) -> usize {
         match self {
             Self::Direct(_) => 1,
+            Self::Several(all) => all.len(),
             Self::Indirect(place) => place.draws as usize,
         }
     }
 
     /// Whether some draw may have fragments.
     pub(super) fn may_draw(&self) -> bool {
+        let draws = |numbers: &Numbers| numbers.instances != 0 && numbers.count >= 3;
         match self {
-            Self::Direct(numbers) => numbers.instances != 0 && numbers.count >= 3,
+            Self::Direct(numbers) => draws(numbers),
+            Self::Several(all) => all.iter().any(draws),
             Self::Indirect(_) => true,
         }
     }
@@ -98,7 +115,7 @@ impl<M> Arguments<M> {
 impl Arguments<Arc<memory::Allocation>> {
     pub(super) fn memories(&self) -> impl Iterator<Item = &Arc<memory::Allocation>> {
         let place = match self {
-            Self::Direct(_) => None,
+            Self::Direct(_) | Self::Several(_) => None,
             Self::Indirect(place) => Some(place),
         };
         place.into_iter().flat_map(|place| {
@@ -115,6 +132,10 @@ impl Arguments<Arc<memory::Allocation>> {
         let place = match self {
             Self::Direct(numbers) => {
                 each(*numbers);
+                return Ok(());
+            }
+            Self::Several(all) => {
+                all.iter().copied().for_each(each);
                 return Ok(());
             }
             Self::Indirect(place) => place,

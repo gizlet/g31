@@ -193,6 +193,13 @@ of up to 4,096 draws, with the [encoder that OpenGL uses](architecture.md#whole-
 Vertices and indices stay where the application has them if a draw has a list
 of triangles, or a strip or fan without indices.
 
+Draws that follow each other without a change of the state are one item of the
+command buffer, with a list of their numbers. The core sees all of them, but
+only the first one is prepared in full. The next ones share its program,
+uniforms, textures and state, and their meshes are other parts of the same
+buffers. The core compares the descriptions of the draws, so this works too if
+the application binds the same things again.
+
 A pipeline layout can give each stage several ranges of push constants. For the
 shader they are uniforms: some are constants of the draw, the others are loaded
 from memory. Each draw keeps the bytes that its pipeline reads, so a later
@@ -212,8 +219,8 @@ has, normalized, scaled or whole, and in those of 10 bits.
 Both stages can read textures. A texture that both read is one entry in the
 table of the draw. Only the encoder above has a table for vertex shaders.
 
-`vkcheck push indirect- depthbias- samples4- input- pulled-` tests this on a
-board.
+`vkcheck push indirect- depthbias- samples4- input- pulled- repeat-` tests this
+on a board.
 
 ## Texel buffers
 
