@@ -1990,6 +1990,7 @@ impl<'a> Reader<'a> {
             "gl_MaxVertexOutputVectors" if !old => &[16],
             "gl_MaxFragmentInputVectors" if !old => &[15],
             "gl_MaxVertexTextureImageUnits" | "gl_MaxTextureImageUnits" => &[16],
+            "gl_MaxCombinedTextureImageUnits" if matches!(self.language, Language::Es(_)) => &[48],
             "gl_MaxCombinedTextureImageUnits" => &[32],
             "gl_MinProgramTexelOffset" if !old => &[-8],
             "gl_MaxProgramTexelOffset" if !old => &[7],

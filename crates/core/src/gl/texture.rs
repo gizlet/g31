@@ -57,7 +57,36 @@ const TEXTURE_2D_ARRAY: u32 = 0x8c1a;
 const TEXTURE_3D: u32 = 0x806f;
 const MAX_3D: i32 = 2048;
 pub(super) const UNIT0: u32 = 0x84c0;
-pub(super) const UNITS: usize = 32;
+pub(super) const UNITS: usize = 48;
+/// Those of desktop OpenGL, whose old functions have a bit for each.
+pub(super) const OLD_UNITS: usize = 32;
+/// One of something for each unit.
+struct Each<T>([T; UNITS]);
+impl<T: Default> Default for Each<T> {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| T::default()))
+    }
+}
+impl<T> std::ops::Deref for Each<T> {
+    type Target = [T; UNITS];
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl<T> std::ops::DerefMut for Each<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+/// How many of them a client has.
+fn units(client: Client) -> usize {
+    match client {
+        Client::Es => UNITS,
+        Client::Desktop => OLD_UNITS,
+    }
+}
 const RGBA: u32 = 0x1908;
 const RGBA8: u32 = 0x8058;
 pub(super) const R32I: u32 = 0x8235;
@@ -2566,10 +2595,10 @@ pub(super) struct Units {
     pub(super) utiled: bool,
     images: [image::Unit; image::LIMIT as usize],
     active: usize,
-    ids: [u32; UNITS],
-    cube_ids: [u32; UNITS],
-    array_ids: [u32; UNITS],
-    samplers: [Option<Arc<sampler::Object>>; UNITS],
+    ids: Each<u32>,
+    cube_ids: Each<u32>,
+    array_ids: Each<u32>,
+    samplers: Each<Option<Arc<sampler::Object>>>,
     /// What a lookup without a texture finds, as floats and as integers with
     /// and without a sign.
     black: [std::sync::OnceLock<Arc<Level>>; 3],
@@ -2579,14 +2608,14 @@ pub(super) struct Units {
     default_cube: layers::NoCube,
     default_array: Slot,
     default_volume: Slot,
-    volumes: [Option<Slot>; UNITS],
-    multisampled: [Option<Slot>; UNITS],
+    volumes: Each<Option<Slot>>,
+    multisampled: Each<Option<Slot>>,
     default_multisampled: Slot,
-    textures: [Option<Slot>; UNITS],
-    cubes: [Option<Slot>; UNITS],
-    cube_faces: [Option<layers::Images>; UNITS],
-    arrays: [Option<Slot>; UNITS],
-    buffers: [Option<Slot>; UNITS],
+    textures: Each<Option<Slot>>,
+    cubes: Each<Option<Slot>>,
+    cube_faces: Each<Option<layers::Images>>,
+    arrays: Each<Option<Slot>>,
+    buffers: Each<Option<Slot>>,
     default_buffer: std::sync::OnceLock<Slot>,
     unpack: Unpack,
     tex2d_cache: Vec<(u32, Option<Slot>)>,
@@ -2980,7 +3009,7 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
                     c.frames.forget_texture(slot);
                     c.textures.forget_image(slot);
                 }
-                for slot in &mut c.textures.buffers {
+                for slot in c.textures.buffers.iter_mut() {
                     if slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &tex)) {
                         *slot = None;
                     }
@@ -3002,7 +3031,11 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
                     }
                 }
                 let units = &mut c.textures;
-                for slot in units.volumes.iter_mut().chain(&mut units.multisampled) {
+                for slot in units
+                    .volumes
+                    .iter_mut()
+                    .chain(units.multisampled.iter_mut())
+                {
                     if slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &tex)) {
                         *slot = None;
                     }
@@ -3190,7 +3223,7 @@ pub(super) fn bind_name(c: &mut Binding, target: u32, id: u32) -> Result<()> {
 }
 pub(super) fn select(c: &mut Binding, unit: u32) -> Result<()> {
     let id = unit.wrapping_sub(UNIT0) as usize;
-    if id >= UNITS {
+    if id >= units(c.client) {
         return Err(INVALID_ENUM);
     }
     c.textures.active = id;
@@ -3252,6 +3285,7 @@ fn param(target: u32, p: u32, v: i32) {
     current(|c| parameter(c, target, p, Value::Integer(v)))
 }
 pub(super) fn integer(c: &Binding, p: u32) -> Result<i32> {
+    let most = units(c.client);
     let units = &c.textures;
     let active = units.active;
     Ok(match p {
@@ -3262,7 +3296,7 @@ pub(super) fn integer(c: &Binding, p: u32) -> Result<i32> {
         0x806d => units.unpack.skip_images as i32,
         0x806e => units.unpack.image_height as i32,
         0x0d33 => 16384,
-        0x8b4d => UNITS as i32,
+        0x8b4d => most as i32,
         0x84e0 => (UNIT0 + active as u32) as i32,
         0x8069 => units.ids[active] as i32,
         0x806a => name(units.volume_unit(active)) as i32,
@@ -4849,7 +4883,7 @@ mod tests {
                 )
             }
         }
-        active(UNIT0 + 32); // invalid, must not change unit 1
+        active(UNIT0 + UNITS as u32); // invalid, must not change unit 1
         param(TARGET, MAG_FILTER, NEAREST);
         current(|c| {
             let a = c.textures.capture(0)?;
@@ -4859,7 +4893,7 @@ mod tests {
             assert_eq!(a.sampler.mag, Filter::Linear);
             assert_eq!(b.sampler.mag, Filter::Nearest);
             assert!(c.textures.capture(-1).is_err());
-            assert!(c.textures.capture(32).is_err());
+            assert!(c.textures.capture(UNITS as i32).is_err());
             Ok(())
         });
     }

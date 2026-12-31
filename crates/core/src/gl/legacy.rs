@@ -3,7 +3,7 @@
 use super::{
     dispatch::current,
     objects::*,
-    texture::{self, UNIT0, UNITS},
+    texture::{self, OLD_UNITS, UNIT0},
 };
 use std::{
     collections::BTreeMap,
@@ -172,8 +172,8 @@ pub(super) struct State {
     current: Vertex,
     enabled: u32,
     primitive_units: Option<u32>,
-    bindings: [u32; UNITS],
-    other_coords: [[f32; 4]; UNITS - 1],
+    bindings: [u32; OLD_UNITS],
+    other_coords: [[f32; 4]; OLD_UNITS - 1],
     primitive: Option<u32>,
     vertices: Vec<Vertex>,
     overflow: bool,
@@ -196,8 +196,8 @@ impl Default for State {
             },
             enabled: 0,
             primitive_units: None,
-            bindings: [0; UNITS],
-            other_coords: [[0., 0., 0., 1.]; UNITS - 1],
+            bindings: [0; OLD_UNITS],
+            other_coords: [[0., 0., 0., 1.]; OLD_UNITS - 1],
             primitive: None,
             vertices: Vec::new(),
             overflow: false,
@@ -501,7 +501,7 @@ impl Execution {
                     c.legacy.current.texcoord = *tc;
                     Ok(())
                 }
-                i if i < UNITS => {
+                i if i < OLD_UNITS => {
                     c.legacy.other_coords[i - 1] = *tc;
                     Ok(())
                 }
