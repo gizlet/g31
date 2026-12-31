@@ -602,12 +602,13 @@ impl Recorded {
 }
 
 impl Invocation {
-    pub(crate) fn sampled_levels(
+    pub(crate) fn sampled_parts(
         &self,
-    ) -> Option<(&Arc<image::Binding>, std::ops::Range<u32>, vk::ImageLayout)> {
-        self.sample
-            .as_ref()
-            .map(|s| (&s.image, s.first..s.first + s.count, s.layout))
+    ) -> Option<(&Arc<image::Binding>, image::Parts, vk::ImageLayout)> {
+        self.sample.as_ref().map(|s| {
+            let parts = s.image.parts_of(s.first..s.first + s.count, 0..1);
+            (&s.image, parts, s.layout)
+        })
     }
     pub(crate) fn sampled_access(&self) -> std::result::Result<Option<Access>, Error> {
         let Some(s) = &self.sample else {
@@ -764,9 +765,7 @@ impl Invocation {
                 Err(Error::DeviceLost)
             } else {
                 // Invalidate cached sampled views when a resolve ring wraps.
-                image
-                    .generation
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                image.written();
                 Ok((device.api, fence))
             };
         }

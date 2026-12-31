@@ -98,6 +98,14 @@ pub(crate) struct Backing {
 }
 
 impl Backing {
+    /// What starts `offset` bytes further.
+    pub(super) fn at(&self, offset: u64) -> Arc<Self> {
+        Arc::new(Self {
+            memory: self.memory.clone(),
+            offset: self.offset + offset,
+        })
+    }
+
     pub(super) fn bind(
         device: vk::Device,
         allocation: &Arc<Allocation>,

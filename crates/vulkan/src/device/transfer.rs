@@ -159,8 +159,7 @@ impl Invocation {
 
     pub(crate) fn bump_image_generation(&self) {
         if let Some(img) = &self.dst_image {
-            img.generation
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            img.written();
         }
     }
 

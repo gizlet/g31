@@ -10,8 +10,7 @@ fn corners(
     destination: bool,
 ) -> Result<[i32; 4]> {
     if sub.aspect_mask != vk::ImageAspectFlags::COLOR
-        || sub.base_array_layer != 0
-        || sub.layer_count != 1
+        || sub.base_array_layer >= image.array_layers
         || ends[0].z != 0
         || ends[1].z != 1
         || destination && (ends[0].x == ends[1].x || ends[0].y == ends[1].y)
@@ -30,34 +29,35 @@ fn corners(
 
 // The sampled path may fetch the entire source level and write back
 // complete tiles. Check the union across the command, even when a level
-// is read by one region and written by a different region. Mip levels
+// is read by one region and written by a different region. The parts
 // are ordered within both images but their memory bindings can differ.
 fn disjoint_levels(
     source: &image::Binding,
     target: &image::Binding,
     regions: impl Iterator<Item = vk::ImageBlit>,
 ) -> Result {
-    let (mut reads, mut writes) = (0u32, 0u32);
+    let (mut reads, mut writes) = (image::Parts::default(), image::Parts::default());
     for r in regions {
-        reads |= 1u32
-            .checked_shl(r.src_subresource.mip_level)
-            .ok_or(INVALID)?;
-        writes |= 1u32
-            .checked_shl(r.dst_subresource.mip_level)
-            .ok_or(INVALID)?;
+        let part = |image: &image::Binding, sub: vk::ImageSubresourceLayers| {
+            let exists =
+                sub.mip_level < image.levels() && sub.base_array_layer < image.array_layers;
+            exists.then(|| image.part(sub.mip_level, sub.base_array_layer))
+        };
+        reads.insert(part(source, r.src_subresource).ok_or(INVALID)?);
+        writes.insert(part(target, r.dst_subresource).ok_or(INVALID)?);
     }
-    let range = |image: &image::Binding, mip| -> Result<_> {
-        let level = image.level(mip)?;
-        let at = image.backing.offset + level.offset;
-        Ok(at..at + level.bytes)
+    let range = |image: &image::Binding, part| -> Result<_> {
+        let bytes = image.offset_of(part)?;
+        let at = image.backing.offset;
+        Ok(at + bytes.start..at + bytes.end)
     };
-    while reads != 0 && writes != 0 {
-        let src = range(source, reads.trailing_zeros())?;
-        let dst = range(target, writes.trailing_zeros())?;
+    let (mut reads, mut writes) = (reads.iter().peekable(), writes.iter().peekable());
+    while let (Some(&read), Some(&write)) = (reads.peek(), writes.peek()) {
+        let (src, dst) = (range(source, read)?, range(target, write)?);
         if src.end <= dst.start {
-            reads &= reads - 1;
+            reads.next();
         } else if dst.end <= src.start {
-            writes &= writes - 1;
+            writes.next();
         } else {
             return Err(INVALID);
         }
@@ -79,8 +79,28 @@ impl Op {
         stream: &queue::Buffer,
         regions: impl Iterator<Item = vk::ImageBlit> + Clone,
     ) -> Result {
+        // One region for each layer.
+        let regions = regions.flat_map(|r| {
+            let count = |sub: vk::ImageSubresourceLayers| sub.layer_count;
+            let layers = if count(r.src_subresource) == count(r.dst_subresource) {
+                count(r.src_subresource).min(u32::from(u8::MAX))
+            } else {
+                0
+            };
+            (0..layers).map(move |layer| {
+                let one = |sub: vk::ImageSubresourceLayers| {
+                    let base = sub.base_array_layer.saturating_add(layer);
+                    sub.base_array_layer(base).layer_count(1)
+                };
+                let (src, dst) = (one(r.src_subresource), one(r.dst_subresource));
+                r.src_subresource(src).dst_subresource(dst)
+            })
+        });
         let d = unsafe { cmd.get()?.device };
         let logical = unsafe { d.get()? };
+        if regions.clone().next().is_none() {
+            return Err(INVALID);
+        }
         if !logical.sampled
             || !matches!(self.filter, vk::Filter::NEAREST | vk::Filter::LINEAR)
             || !matches!(self.read, L::GENERAL | L::TRANSFER_SRC_OPTIMAL)
@@ -135,7 +155,12 @@ impl Op {
         for region in regions {
             let src = corners(source, region.src_subresource, region.src_offsets, false)?;
             let dst = corners(target, region.dst_subresource, region.dst_offsets, true)?;
-            let target_mip = region.dst_subresource.mip_level;
+            let place = |image: &Arc<image::Binding>, sub: vk::ImageSubresourceLayers| {
+                image.plane(sub.mip_level, sub.base_array_layer)
+            };
+            let (source, source_mip) = &place(source, region.src_subresource)?;
+            let (target, target_mip) = place(target, region.dst_subresource)?;
+            let target = &target;
             stream
                 .image_layout_at(target, target_mip, Some(self.write), None)
                 .map_err(error)?;
@@ -143,7 +168,7 @@ impl Op {
                 stream
                     .vk_blit(vk_fast::RecordedBlit {
                         src: Arc::downgrade(source),
-                        src_mip: region.src_subresource.mip_level,
+                        src_mip: *source_mip,
                         src_layout: self.read,
                         dst: Arc::downgrade(target),
                         dst_mip: target_mip,

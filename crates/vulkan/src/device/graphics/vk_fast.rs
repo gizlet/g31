@@ -5,11 +5,7 @@ use super::*;
 use crate::device::query::samples::{Active, Begun, Samples, Step, Uses};
 use g31_abi::{GraphicsVk, GraphicsVkCount, GraphicsVkMark, Handle as Token, vk as abi};
 use g31_execution::Waker;
-use std::{
-    borrow::Cow,
-    mem::MaybeUninit,
-    sync::{Weak, atomic::Ordering},
-};
+use std::{borrow::Cow, mem::MaybeUninit, sync::Weak};
 use vk::StructureType as Ty;
 
 mod arguments;
@@ -1762,6 +1758,13 @@ impl ResolvedPass {
         &self.depth_clears
     }
 
+    /// Where the colors go, and their size.
+    #[cfg(test)]
+    pub(in crate::device) fn targets(&self) -> Vec<(u64, [u32; 2])> {
+        let target = |(image, ..): &(Arc<image::Binding>, _, _)| (image.backing.offset, image.size);
+        self.colors.iter().map(target).collect()
+    }
+
     #[cfg(test)]
     pub(in crate::device) fn draws_of_items(&self) -> Vec<usize> {
         let plan = self.plan().unwrap();
@@ -1780,9 +1783,9 @@ impl ResolvedPass {
             .collect()
     }
 
-    pub(crate) fn sampled_levels(
+    pub(crate) fn sampled_parts(
         &self,
-    ) -> impl Iterator<Item = (&Arc<image::Binding>, std::ops::Range<u32>, vk::ImageLayout)> {
+    ) -> impl Iterator<Item = (&Arc<image::Binding>, image::Parts, vk::ImageLayout)> {
         self.draws.iter().flat_map(|item| {
             let slice = match item {
                 ResolvedItem::Draw(d) => Some(&d.textures),
@@ -1795,7 +1798,11 @@ impl ResolvedPass {
                         view,
                         layout,
                         ..
-                    } => Some((image, view.first..view.first + view.count, *layout)),
+                    } => {
+                        let layers = view.base_layer..view.base_layer + view.layer_count;
+                        let parts = image.parts_of(view.first..view.first + view.count, layers);
+                        Some((image, parts, *layout))
+                    }
                     ResolvedTex::Buffer(_) => None,
                 })
             })
@@ -1887,15 +1894,13 @@ impl ResolvedPass {
             session.wait()?;
         }
         if let Some((img, ..)) = &self.depth {
-            img.generation.fetch_add(1, Ordering::AcqRel);
+            img.written();
         }
         for (img, _, _) in &self.colors {
-            img.generation.fetch_add(1, Ordering::AcqRel);
+            img.written();
         }
         if resolved {
-            dst.ok_or(Error::DeviceLost)?
-                .generation
-                .fetch_add(1, Ordering::AcqRel);
+            dst.ok_or(Error::DeviceLost)?.written();
         }
         Ok(resolved)
     }
@@ -2024,15 +2029,22 @@ impl ResolvedPass {
                 let cnt = (view.count as usize).min(abi::MAX_MIPS);
                 let base_lvl = image.level(view.first).map_err(|_| Error::InvalidRange)?;
                 let base_size = base_lvl.size;
+                // A single layer is a plain image that starts further on. The
+                // GPU can read it where it is.
+                let (base_layer, skip) = match view.layer_count {
+                    1 => (0, u64::from(view.base_layer) * image.layer_stride),
+                    _ => (view.base_layer, 0),
+                };
+                let start = image.backing.offset + skip;
                 if cnt > 0 {
-                    mip_offsets[0] = image.backing.offset + base_lvl.offset;
+                    mip_offsets[0] = start + base_lvl.offset;
                     mip_pitches[0] = base_lvl.stride as u32;
                 }
                 for i in 1..cnt {
                     let lvl = image
                         .level(view.first + i as u32)
                         .map_err(|_| Error::InvalidRange)?;
-                    mip_offsets[i] = image.backing.offset + lvl.offset;
+                    mip_offsets[i] = start + lvl.offset;
                     mip_pitches[i] = lvl.stride as u32;
                 }
                 let (has_sampler, sampler) = match sampler {
@@ -2063,11 +2075,11 @@ impl ResolvedPass {
                     bo: image.backing.memory.bo,
                     base_offset: mip_offsets[0],
                     image_uid: image.uid,
-                    image_gen: image.generation.load(Ordering::Acquire),
+                    image_gen: image.writes(),
                     width: base_size[0],
                     height: base_size[1],
                     mip_count: cnt as u32,
-                    base_layer: view.base_layer,
+                    base_layer,
                     layer_count: image.volume_depth.unwrap_or(view.layer_count),
                     format: image.format.as_raw() as u32,
                     view_type: view.view_type.as_raw() as u32,
@@ -2640,7 +2652,7 @@ impl ResolvedCopy {
     pub(crate) fn execute(&self, session: &Session) -> std::result::Result<(), Error> {
         session.copy_image_buffer(&self.descriptor())?;
         if self.upload {
-            self.image.generation.fetch_add(1, Ordering::AcqRel);
+            self.image.written();
         }
         Ok(())
     }

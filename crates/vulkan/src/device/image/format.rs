@@ -375,7 +375,11 @@ pub(crate) fn properties_vk(
         } else {
             1
         },
-        max_array_layers: if optimal && !depth && !input { 15 } else { 1 },
+        max_array_layers: if optimal && !depth && !input {
+            MAX_LAYERS
+        } else {
+            1
+        },
         sample_counts: samples,
         max_resource_size: max_size,
     })

@@ -676,7 +676,7 @@ fn queued_present_uses_the_event_projection_but_never_presents_a_cancelled_image
                 .unwrap();
             assert_eq!(app.present(app.chain, index, rendered), R::SUCCESS);
             assert!(app.engine.0.lock().unwrap().submitted.is_empty());
-            assert!(*binding.layout.lock().unwrap() == L::UNDEFINED);
+            assert!(*binding.layout_at(0).unwrap().lock().unwrap() == L::UNDEFINED);
             assert!(binding.projected.read(binding, 0).unwrap() == (L::PRESENT_SRC_KHR, true));
             if cancel {
                 d.handle().get().unwrap().queue.backend.sync().lose();

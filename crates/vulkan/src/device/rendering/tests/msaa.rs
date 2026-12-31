@@ -477,8 +477,8 @@ fn both_layout_transitions_publish_only_on_successful_queue_admission() {
         for only in [src.image, app.image] {
             record(&[only]);
             assert!(matches!(admit(), Err(Error::InvalidSync)));
-            assert!(*scope.target.layout.lock().unwrap() == L::UNDEFINED);
-            assert!(*destination.layout.lock().unwrap() == L::UNDEFINED);
+            assert!(*scope.target.layout_at(0).unwrap().lock().unwrap() == L::UNDEFINED);
+            assert!(*destination.layout_at(0).unwrap().lock().unwrap() == L::UNDEFINED);
         }
         record(&[src.image, app.image]);
         // LOAD on the multisample image emits no clear. CLEAR on the
@@ -486,8 +486,8 @@ fn both_layout_transitions_publish_only_on_successful_queue_admission() {
         check_order(&queue::inspect_graphics(&commands).unwrap(), false);
         let ticket = admit().unwrap();
         assert!(ticket.status().is_none());
-        assert!(*scope.target.layout.lock().unwrap() == L::GENERAL);
-        assert!(*destination.layout.lock().unwrap() == L::TRANSFER_SRC_OPTIMAL);
+        assert!(*scope.target.layout_at(0).unwrap().lock().unwrap() == L::GENERAL);
+        assert!(*destination.layout_at(0).unwrap().lock().unwrap() == L::TRANSFER_SRC_OPTIMAL);
         queue.sync().lose();
         assert_eq!(ticket.status(), Some(Err(Error::DeviceLost)));
         api.destroy_framebuffer(fb, None);

@@ -185,9 +185,7 @@ impl View {
         if self.device != device
             || self.is_depth
             || self.view_type != vk::ImageViewType::TYPE_2D
-            || self.first != 0
             || self.count != 1
-            || self.base_layer != 0
             || self.layer_count != 1
             || self.swizzle != [0, 1, 2, 3]
             || image.samples != Samples::TYPE_1
@@ -196,25 +194,31 @@ impl View {
             return Err(INVALID);
         }
         color_format_vk(image.format)?;
-        Ok(image)
+        image.single(self.first, self.base_layer)
     }
     pub(super) fn binding(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
-        if self.device != device || self.is_depth || self.first != 0 || self.count != 1 {
-            return Err(INVALID);
-        }
-        self.image
-            .upgrade()
-            .filter(|i| i.live() && i.usage.contains(U::COLOR_ATTACHMENT))
-            .ok_or(INVALID)
+        self.attachment(device, false, U::COLOR_ATTACHMENT)
     }
     pub(super) fn binding_depth(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
-        if self.device != device || !self.is_depth || self.first != 0 || self.count != 1 {
+        self.attachment(device, true, U::DEPTH_STENCIL_ATTACHMENT)
+    }
+    /// The level and the layer that a pass draws into.
+    fn attachment(
+        &self,
+        device: vk::Device,
+        is_depth: bool,
+        usage: U,
+    ) -> Result<Arc<image::Binding>> {
+        if self.device != device
+            || self.is_depth != is_depth
+            || self.count != 1
+            || self.layer_count != 1
+        {
             return Err(INVALID);
         }
-        self.image
-            .upgrade()
-            .filter(|i| i.live() && i.usage.contains(U::DEPTH_STENCIL_ATTACHMENT))
-            .ok_or(INVALID)
+        let image = self.image.upgrade();
+        let image = image.filter(|i| i.live() && i.usage.contains(usage));
+        image.ok_or(INVALID)?.single(self.first, self.base_layer)
     }
 }
 

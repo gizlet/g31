@@ -124,14 +124,14 @@ fn drawn_as(image: &Binding) -> Option<vk::Format> {
     }
 }
 
-/// The levels, as a mask, and the layers of a range.
-fn parts(image: &Binding, r: vk::ImageSubresourceRange) -> Result<(u32, std::ops::Range<u32>)> {
-    let mips = range(image, r)?;
-    let end = match r.layer_count {
-        vk::REMAINING_ARRAY_LAYERS => image.array_layers,
-        count => r.base_array_layer + count,
-    };
-    Ok((mips, r.base_array_layer..end))
+/// The levels and layers of a range.
+fn parts(
+    image: &Binding,
+    r: vk::ImageSubresourceRange,
+) -> Result<impl Iterator<Item = (u32, u32)>> {
+    let levels = image.levels();
+    let parts = range(image, r)?;
+    Ok(parts.iter().map(move |part| (part % levels, part / levels)))
 }
 
 pub(super) unsafe extern "system" fn color(
@@ -149,18 +149,16 @@ pub(super) unsafe extern "system" fn color(
             }
             let dst = require(cmd.get()?.device, image.get()?, layout, U::TRANSFER_DST)?;
             let ranges = items(ranges, n)?;
-            let mut mask = 0;
+            let mut all = Parts::default();
             for r in ranges {
-                mask |= range(dst, *r)?;
+                all.add(range(dst, *r)?);
             }
             let value = items(value, 1)?[0];
             // VkCmdClearColorImage does not accept a compressed format.
             let (texels, bpp) = texels(dst.format, value)?;
-            expect_layout(stream, dst, mask, layout)?;
+            expect_layout(stream, dst, all, layout)?;
             for r in ranges {
-                let (mips, layers) = parts(dst, *r)?;
-                for (mip, layer) in selected(mips).flat_map(|m| layers.clone().map(move |l| (m, l)))
-                {
+                for (mip, layer) in parts(dst, *r)? {
                     if let Some(format) = drawn_as(dst) {
                         let to = ClearTo::Color(format, unorm8(dst.format, value.float32));
                         let clear = RecordedClear::new(dst, dst.level(mip)?, layer, to);
@@ -247,20 +245,18 @@ pub(super) unsafe extern "system" fn depth_stencil(
                 return Err(UNSUPPORTED);
             }
             let ranges = items(ranges, n)?;
-            let mut mask = 0;
+            let mut all = Parts::default();
             for r in ranges {
-                mask |= range(dst, *r)?;
+                all.add(range(dst, *r)?);
             }
-            expect_layout(stream, dst, mask, layout)?;
+            expect_layout(stream, dst, all, layout)?;
             for r in ranges {
-                let (mips, layers) = parts(dst, *r)?;
                 let has = |aspect| r.aspect_mask.contains(aspect);
                 let to = ClearTo::Depth {
                     depth: has(vk::ImageAspectFlags::DEPTH).then_some(value.depth),
                     stencil: has(vk::ImageAspectFlags::STENCIL).then_some(value.stencil as u8),
                 };
-                for (mip, layer) in selected(mips).flat_map(|m| layers.clone().map(move |l| (m, l)))
-                {
+                for (mip, layer) in parts(dst, *r)? {
                     let clear = RecordedClear::new(dst, dst.level(mip)?, layer, to);
                     stream.vk_clear(clear).map_err(error)?;
                 }

@@ -403,11 +403,11 @@ fn compatible_empty_loads_validate_only_the_begin_pass_and_its_selected_view() {
         record(second);
         api.destroy_image_view(second, None);
         assert_eq!(submit(), Err(INVALID));
-        assert!(*binding.layout.lock().unwrap() == L::UNDEFINED);
+        assert!(*binding.layout_at(0).unwrap().lock().unwrap() == L::UNDEFINED);
         record(app.view);
         submit().unwrap();
         api.queue_wait_idle(q).unwrap();
-        assert!(*binding.layout.lock().unwrap() == L::TRANSFER_SRC_OPTIMAL);
+        assert!(*binding.layout_at(0).unwrap().lock().unwrap() == L::TRANSFER_SRC_OPTIMAL);
         api.destroy_render_pass(load, None);
         assert_eq!(submit(), Err(INVALID));
         api.destroy_framebuffer(fb, None);
