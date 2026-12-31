@@ -290,9 +290,11 @@ static VkDescriptorSetLayout set_of(uint32_t n, const VkDescriptorSetLayoutBindi
     must(vkCreateDescriptorSetLayout(dev, &c, 0, &l), "vkCreateDescriptorSetLayout");
     return l;
 }
+#define OUT VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+#define PLAIN VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+#define BLOCK VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
 static void kernel_sets(int small) {
-    enum { STAGE = VK_SHADER_STAGE_COMPUTE_BIT, X = 6, Y = 5, GX = 3, GY = 2, ALL = X * Y * GX * GY, COUNT = 7, OUT = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC };
-    enum { PLAIN = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, BLOCK = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC };
+    enum { STAGE = VK_SHADER_STAGE_COMPUTE_BIT, X = 6, Y = 5, GX = 3, GY = 2, ALL = X * Y * GX * GY, COUNT = 7 };
     static const VkDescriptorSetLayoutBinding bindings[4][2] = {
         {{3, OUT, 1, STAGE, 0}}, {{0}}, {{9, PLAIN, 1, STAGE, 0}, {0, OUT, 1, STAGE, 0}}, {{1, BLOCK, 1, STAGE, 0}},
     };
@@ -365,6 +367,9 @@ static void kernel_sets(int small) {
         }
     }
 }
+#undef OUT
+#undef PLAIN
+#undef BLOCK
 
 // A picture that a pass draws, a shader reads, and a copy brings back.
 static void kernel_mixed(int small) {
