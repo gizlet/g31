@@ -2025,6 +2025,21 @@ from the same attribute snapshot. The draw is counted once. Geometry
 programs use a separate single-execution path described below.
 Point, line and triangle capture also work with rasterization enabled.
 
+Programs of the general linker have a
+[form of the vertex shader](../crates/compiler/src/glsl/graphics/emit/general/capture.rs)
+for transform feedback alone. It stores the words that the application has asked
+for and nothing for the tiler. [Vertex jobs](../crates/linux/src/triangle/batch/direct/capture.rs)
+run it on arrays that stay in their buffers, with every uniform, texture and
+instance that a draw can have. A draw itself is the same with and without
+feedback. Each capture writes to [memory](../crates/linux/src/spares.rs) that
+nothing reads any more, so that earlier draws still read the old bytes. A later
+draw whose vertices all come from the last capture reads them there, and the
+kernel puts the two jobs in order. The CPU copies them only when the application
+maps or changes the buffer, and it collects the inputs of a capture only if the
+GPU does not know their format or if they are in more than six places. Points, lines and triangles without
+indices can be captured this way, which are all that ES allows without a geometry
+stage. The checks `capture-*` of `glcheck` compare every word.
+
 The [public program](../crates/egl/tests/feedback.c) checks interleaved and
 four-stream layouts, indexed restart, instancing, short ranges, ES object
 switches and simultaneous triangle rendering. A separate
