@@ -70,22 +70,23 @@ unsafe fn record(
     first_instance: u32,
 ) {
     unsafe {
-        command::record_graphics(cmd, |stream, state, place| {
-            let place = place.ok_or(INVALID)?;
+        command::record_draw(cmd, |stream, state, place| {
+            let mut place = place.ok_or(INVALID)?;
+            let numbers = vk_fast::Numbers {
+                count,
+                instances,
+                first,
+                vertex_offset: base.unwrap_or(0),
+                first_instance,
+            };
+            if let Some(inside) = place.list()
+                && inside.repeat(state, numbers, base.is_some())
+            {
+                return Ok(());
+            }
             if let Some(vp) = state.vk_pipeline.upgrade() {
-                return vk_fast::record_draw(
-                    &vp,
-                    state,
-                    place,
-                    vk_fast::Arguments::Direct(vk_fast::Numbers {
-                        count,
-                        instances,
-                        first,
-                        vertex_offset: base.unwrap_or(0),
-                        first_instance,
-                    }),
-                    base.is_some(),
-                );
+                let numbers = vk_fast::Arguments::Direct(numbers);
+                return vk_fast::record_draw(&vp, state, place, numbers, base.is_some());
             }
             let rendering::Place::Pass(scope) = place else {
                 return Err(UNSUPPORTED);

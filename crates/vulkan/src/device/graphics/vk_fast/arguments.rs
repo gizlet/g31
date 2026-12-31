@@ -1,8 +1,7 @@
-//! The numbers of a draw. A direct draw brings them along, and those that follow
-//! it without any change of the state share its place. For an indirect draw they
-//! are read when its pass is about to go to the core. Buffer copies and copies
-//! out of images that come before it have ended by then, and the session waits
-//! for passes and dispatches that use the same memory.
+//! The numbers of a draw. A direct draw brings them along. For an indirect draw
+//! they are read when its pass is about to go to the core. Buffer copies and
+//! copies out of images that come before it have ended by then, and the session
+//! waits for passes and dispatches that use the same memory.
 use super::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -16,6 +15,18 @@ pub(in crate::device) struct Numbers {
 }
 
 impl Numbers {
+    /// A draw with these numbers, and with the rest of `step`.
+    pub(super) fn of(self, step: abi::Step) -> abi::Step {
+        abi::Step {
+            count: self.count,
+            instances: self.instances,
+            first: self.first,
+            vertex_offset: self.vertex_offset,
+            first_instance: self.first_instance,
+            ..step
+        }
+    }
+
     /// Whether nobody can tell that the draw is missing.
     fn empty(self) -> bool {
         self.count == 0 || self.instances == 0
@@ -45,105 +56,42 @@ pub(in crate::device) struct Place<M> {
     pub(in crate::device) counter: Option<(M, u64)>,
 }
 
-#[derive(Clone)]
 pub(in crate::device) enum Arguments<M> {
     Direct(Numbers),
-    /// Draws one after the other.
-    Several(Vec<Numbers>),
     Indirect(Box<Place<M>>),
 }
 
-impl Arguments<Weak<memory::Backing>> {
-    pub(super) fn resolve(&self) -> std::result::Result<Arguments<Arc<memory::Allocation>>, Error> {
+impl Place<Weak<memory::Backing>> {
+    pub(super) fn resolve(&self) -> std::result::Result<Place<Arc<memory::Allocation>>, Error> {
         let memory = |b: &Weak<memory::Backing>| {
             b.upgrade()
                 .filter(|b| b.memory.live())
                 .map(|b| b.memory.clone())
                 .ok_or(Error::StaleObject)
         };
-        Ok(match self {
-            Self::Direct(numbers) => Arguments::Direct(*numbers),
-            Self::Several(all) => Arguments::Several(all.clone()),
-            Self::Indirect(place) => Arguments::Indirect(Box::new(Place {
-                buffer: memory(&place.buffer)?,
-                start: place.start,
-                stride: place.stride,
-                draws: place.draws,
-                indexed: place.indexed,
-                counter: match &place.counter {
-                    Some((buffer, at)) => Some((memory(buffer)?, *at)),
-                    None => None,
-                },
-            })),
+        Ok(Place {
+            buffer: memory(&self.buffer)?,
+            start: self.start,
+            stride: self.stride,
+            draws: self.draws,
+            indexed: self.indexed,
+            counter: match &self.counter {
+                Some((buffer, at)) => Some((memory(buffer)?, *at)),
+                None => None,
+            },
         })
     }
 }
 
-impl<M> Arguments<M> {
-    pub(super) fn is_indirect(&self) -> bool {
-        matches!(self, Self::Indirect(_))
-    }
-
-    /// Another draw behind these. False if the device knows them only.
-    pub(super) fn push(&mut self, next: Numbers) -> bool {
-        match self {
-            Self::Direct(first) => *self = Self::Several(vec![*first, next]),
-            Self::Several(all) => all.push(next),
-            Self::Indirect(_) => return false,
-        }
-        true
-    }
-
-    /// How many draws there are at most.
-    pub(super) fn most(&self) -> usize {
-        match self {
-            Self::Direct(_) => 1,
-            Self::Several(all) => all.len(),
-            Self::Indirect(place) => place.draws as usize,
-        }
-    }
-
-    /// Whether some draw may have fragments.
-    pub(super) fn may_draw(&self) -> bool {
-        let draws = |numbers: &Numbers| !numbers.empty();
-        match self {
-            Self::Direct(numbers) => draws(numbers),
-            Self::Several(all) => all.iter().any(draws),
-            Self::Indirect(_) => true,
-        }
-    }
-}
-
-impl Arguments<Arc<memory::Allocation>> {
-    pub(super) fn memories(&self) -> impl Iterator<Item = &Arc<memory::Allocation>> {
-        let place = match self {
-            Self::Direct(_) | Self::Several(_) => None,
-            Self::Indirect(place) => Some(place),
-        };
-        place.into_iter().flat_map(|place| {
-            std::iter::once(&place.buffer).chain(place.counter.iter().map(|(m, _)| m))
-        })
-    }
-
+impl Place<Arc<memory::Allocation>> {
     /// All draws of the command that can have an effect.
     pub(super) fn numbers(
         &self,
         read: impl Fn(&memory::Allocation, u64, &mut [u8]) -> std::result::Result<(), Error>,
         mut each: impl FnMut(Numbers),
     ) -> std::result::Result<(), Error> {
-        let place = match self {
-            Self::Direct(numbers) => {
-                each(*numbers);
-                return Ok(());
-            }
-            Self::Several(all) => {
-                all.iter().copied().for_each(each);
-                return Ok(());
-            }
-            Self::Indirect(place) => place,
-        };
-        let mut draws = place.draws;
-        if let Some((buffer, at)) = &place.counter {
+        let mut draws = self.draws;
+        if let Some((buffer, at)) = &self.counter {
             let mut count = [0; 4];
             read(buffer, *at, &mut count)?;
             draws = draws.min(u32::from_le_bytes(count));
@@ -151,18 +99,18 @@ impl Arguments<Arc<memory::Allocation>> {
         if draws == 0 {
             return Ok(());
         }
-        let record = if place.indexed { 20 } else { 16 };
-        let stride = place.stride as usize;
+        let record = if self.indexed { 20 } else { 16 };
+        let stride = self.stride as usize;
         // Close records together, others one by one: this memory is slow.
         if draws == 1 || stride > 4 * record {
             let mut bytes = [0; 20];
             for i in 0..u64::from(draws) {
                 read(
-                    &place.buffer,
-                    place.start + i * u64::from(place.stride),
+                    &self.buffer,
+                    self.start + i * u64::from(self.stride),
                     &mut bytes[..record],
                 )?;
-                let numbers = Numbers::parse(&bytes, place.indexed);
+                let numbers = Numbers::parse(&bytes, self.indexed);
                 if !numbers.empty() {
                     each(numbers);
                 }
@@ -175,9 +123,9 @@ impl Arguments<Arc<memory::Allocation>> {
             .try_reserve_exact(len)
             .map_err(|_| Error::OutOfMemory)?;
         bytes.resize(len, 0);
-        read(&place.buffer, place.start, &mut bytes)?;
+        read(&self.buffer, self.start, &mut bytes)?;
         for i in 0..draws as usize {
-            let numbers = Numbers::parse(&bytes[i * stride..][..record], place.indexed);
+            let numbers = Numbers::parse(&bytes[i * stride..][..record], self.indexed);
             if !numbers.empty() {
                 each(numbers);
             }
@@ -192,14 +140,14 @@ mod tests {
 
     fn place(draws: u32, stride: u32, indexed: bool, counted: bool) -> Vec<Numbers> {
         let memory = |size| unsafe { memory::fixture(size).get() }.unwrap().clone();
-        let arguments = Arguments::Indirect(Box::new(Place {
+        let place = Place {
             buffer: memory(4096),
             start: 32,
             stride,
             draws,
             indexed,
             counter: counted.then(|| (memory(64), 8)),
-        }));
+        };
         let mut all = Vec::new();
         // The memory holds the number of each word, and the counter a 3.
         let read = |memory: &memory::Allocation, start: u64, out: &mut [u8]| {
@@ -212,7 +160,7 @@ mod tests {
             }
             Ok(())
         };
-        arguments.numbers(read, |n| all.push(n)).unwrap();
+        place.numbers(read, |n| all.push(n)).unwrap();
         all
     }
 

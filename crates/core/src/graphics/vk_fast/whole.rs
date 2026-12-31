@@ -82,14 +82,14 @@ pub(super) fn meshes<'a>(
 ) -> impl Iterator<Item = Option<ListDraw<'a>>> {
     let mut last: Option<&RasterState> = None;
     prepared.iter().map(move |p| {
-        let same = |&old: &&RasterState| std::ptr::eq(old, &p.state) || *old == p.state;
-        let state = last.filter(same).unwrap_or(&p.state);
+        let same = |&old: &&RasterState| std::ptr::eq(old, p.state) || old == p.state;
+        let state = last.filter(same).unwrap_or(p.state);
         last = Some(state);
         Some(ListDraw::GeneralMesh {
-            mesh: p.mesh.as_ref()?,
+            mesh: p.mesh?,
             program: p.shader,
-            uniforms: &p.uniforms,
-            texture: p.texture.as_ref(),
+            uniforms: p.uniforms,
+            texture: p.texture,
             state: state.into(),
         })
     })

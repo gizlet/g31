@@ -3,8 +3,8 @@
 use crate::preload::two_tris_cover_unit_square;
 use g31_abi::{Handle, allocate, release, vk as abi};
 use g31_compiler::graphics::{
-    PUSH_SET, Program, SamplerKind, SpirvProgram, SpirvSampler, SpirvTextureSize, VERTEX_INDEX,
-    compile_sampled_fragment, compile_uv_vertex, link, link_spirv_general,
+    PUSH_SET, Program, SamplerKind, SpirvProgram, SpirvSampler, SpirvTextureSize, SpirvUniformCopy,
+    VERTEX_INDEX, compile_sampled_fragment, compile_uv_vertex, link, link_spirv_general,
 };
 use g31_linux::ClearColor;
 use g31_linux::{
@@ -180,12 +180,20 @@ const VK_FMT_B10G11R11_UFLOAT_PACK32: u32 = 122;
 const VK_FMT_D16_UNORM: u32 = 124;
 const VK_FMT_D24_UNORM_S8_UINT: u32 = 129;
 
+/// A uniform buffer of a program.
+struct UboUse {
+    /// Its set and its binding.
+    place: (u32, u32),
+    /// Up to where the program reads it. Nothing of the push constants, which
+    /// are in the list as well.
+    bytes: usize,
+}
+
 struct VkProgram {
     inner: SpirvProgram,
-    /// Distinct `(set, binding)` UBO pairs referenced by `uniform_copies`.
-    ubos: Vec<(u32, u32)>,
-    /// Maximum end byte (`(src_word + words) * 4`) read from each UBO.
-    ubo_max_bytes: Vec<usize>,
+    ubos: Vec<UboUse>,
+    /// The words that come from push constants.
+    push: Vec<SpirvUniformCopy>,
     /// `input_mask` bitmask of active vertex input locations.
     input_mask: u32,
 }
@@ -416,50 +424,6 @@ fn direct_mesh_cache_hash(k: &DirectMeshCacheKey) -> u64 {
     );
     mix(&mut h, k.vertex_offset as u64);
     h
-}
-
-#[allow(clippy::large_enum_variant)]
-enum InlineUniforms {
-    Inline([f32; 16], u8),
-    Heap(Vec<f32>),
-}
-
-impl InlineUniforms {
-    fn zeroed(n: usize) -> Self {
-        if n <= 16 {
-            Self::Inline([0.0; 16], n as u8)
-        } else {
-            Self::Heap(vec![0.0; n])
-        }
-    }
-
-    fn truncate(&mut self, n: usize) {
-        match self {
-            Self::Inline(_, len) => *len = (*len).min(n as u8),
-            Self::Heap(v) => v.truncate(n),
-        }
-    }
-}
-
-impl std::ops::Deref for InlineUniforms {
-    type Target = [f32];
-    #[inline]
-    fn deref(&self) -> &[f32] {
-        match self {
-            Self::Inline(a, n) => &a[..usize::from(*n)],
-            Self::Heap(v) => v.as_slice(),
-        }
-    }
-}
-
-impl std::ops::DerefMut for InlineUniforms {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [f32] {
-        match self {
-            Self::Inline(a, n) => &mut a[..usize::from(*n)],
-            Self::Heap(v) => v.as_mut_slice(),
-        }
-    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -2450,94 +2414,6 @@ const _: () = assert!(abi::PUSH_SET == PUSH_SET);
 
 /// The first bytes of a uniform buffer or of the push constants. What lies
 /// behind their end stays as it is.
-fn read_bound(bound: &abi::BoundUbo, out: &mut [u8], st: &mut SessionState) -> io::Result<()> {
-    let len = out
-        .len()
-        .min(usize::try_from(bound.range).unwrap_or(usize::MAX));
-    if bound.set == PUSH_SET {
-        if len != 0 {
-            if bound.bo.is_null() {
-                return Err(refused!());
-            }
-            // SAFETY: the caller keeps `range` bytes there during submission.
-            let bytes = unsafe { std::slice::from_raw_parts(bound.bo.cast::<u8>(), len) };
-            out[..len].copy_from_slice(bytes);
-        }
-        return Ok(());
-    }
-    if bound.bo.is_null() || !bound.bo.cast::<Buffer>().is_aligned() {
-        return Err(refused!());
-    }
-    // SAFETY: caller keeps BO live during submission.
-    let bo = unsafe { &*bound.bo.cast::<Buffer>() };
-    let len = len.min(bo.size().saturating_sub(bound.offset) as usize);
-    if len != 0 {
-        st.read_uniforms(bo, bound.offset, &mut out[..len])?;
-    }
-    Ok(())
-}
-
-fn build_uniforms(
-    prog: &VkProgram,
-    ubos: &[abi::BoundUbo],
-    st: &mut SessionState,
-) -> io::Result<InlineUniforms> {
-    let n_words = prog.inner.program.uniform_words();
-    let mut words = InlineUniforms::zeroed(n_words);
-    if prog.ubos.is_empty() {
-        return Ok(words);
-    }
-    // Read each buffer once, up to the last byte that the program needs.
-    // Most programs need little enough for the stack.
-    let total: usize = prog.ubo_max_bytes.iter().sum();
-    let mut small = [0u8; 512];
-    let mut large = Vec::new();
-    let bytes = if total <= small.len() {
-        &mut small[..total]
-    } else {
-        large = std::mem::take(&mut st.scratch);
-        large.clear();
-        large.resize(total, 0);
-        &mut large[..]
-    };
-    let mut starts = [0usize; abi::MAX_UBOS];
-    let mut at = 0;
-    let mut read = Ok(());
-    for (i, (&(set, binding), &len)) in prog.ubos.iter().zip(&prog.ubo_max_bytes).enumerate() {
-        starts[i] = at;
-        read = match ubos.iter().find(|u| u.set == set && u.binding == binding) {
-            Some(bound) => read_bound(bound, &mut bytes[at..at + len], st),
-            None => Err(refused!()),
-        };
-        if read.is_err() {
-            break;
-        }
-        at += len;
-    }
-    if read.is_ok() {
-        // The copies are in the order of their buffers.
-        let mut i = 0;
-        for copy in &prog.inner.uniform_copies {
-            if prog.ubos[i] != (copy.set, copy.binding) {
-                let of = |b: &(u32, u32)| *b == (copy.set, copy.binding);
-                i = prog.ubos.iter().position(of).expect("a buffer per copy");
-            }
-            let from = starts[i] + copy.src_word as usize * 4;
-            let to = copy.dst_word as usize;
-            let len = copy.words as usize;
-            let words = words.get_mut(to..to + len).ok_or_else(|| refused!())?;
-            let (values, _) = bytes[from..from + len * 4].as_chunks::<4>();
-            for (word, &value) in words.iter_mut().zip(values) {
-                *word = f32::from_bits(u32::from_le_bytes(value));
-            }
-        }
-    }
-    if total > small.len() {
-        st.scratch = large;
-    }
-    read.map(|()| words)
-}
-
 /// The vertices of all primitives one after the other, and the largest one.
 fn read_primitives(
     draw: &abi::DrawDesc,
@@ -2731,256 +2607,6 @@ fn read_primitives(
     Ok((list, max_v))
 }
 
-struct PreparedDraw<'a> {
-    ordinal: u32,
-    desc: &'a abi::DrawDesc,
-    mesh: Option<Arc<GeneralMesh>>,
-    coverage: Option<keep::Coverage>,
-    shared: &'a Shared<'a>,
-}
-
-/// A draw while the states of those behind it are still collected.
-struct ListedDraw<'a> {
-    ordinal: u32,
-    desc: &'a abi::DrawDesc,
-    mesh: Option<Arc<GeneralMesh>>,
-    coverage: Option<keep::Coverage>,
-    /// The number of its state.
-    shared: usize,
-}
-
-impl<'a> ListedDraw<'a> {
-    fn with(self, states: &'a [Shared<'a>]) -> PreparedDraw<'a> {
-        PreparedDraw {
-            ordinal: self.ordinal,
-            desc: self.desc,
-            mesh: self.mesh,
-            coverage: self.coverage,
-            shared: &states[self.shared],
-        }
-    }
-}
-
-/// What a draw has in common with those behind it that only read other vertices.
-struct Shared<'a> {
-    prog: &'a VkProgram,
-    shader: &'a Program,
-    uniforms: InlineUniforms,
-    texture: Option<SampledImage>,
-    state: RasterState,
-    blends: [BlendMode; 8],
-    masks: [u8; 8],
-    /// Where the samples are counted.
-    counter: Option<&'a Occlusion>,
-    /// The mesh of the first of them, if the GPU reads its vertices in place.
-    base: Option<Base>,
-}
-
-struct Base {
-    mesh: Arc<GeneralMesh>,
-    /// The first vertex in the buffers of the application.
-    vertex: i64,
-}
-
-impl<'a> std::ops::Deref for PreparedDraw<'a> {
-    type Target = Shared<'a>;
-    fn deref(&self) -> &Shared<'a> {
-        self.shared
-    }
-}
-
-/// Whether two draws differ at most in which vertices and instances they have.
-fn same_state(a: &abi::DrawDesc, b: &abi::DrawDesc) -> bool {
-    let lists = |d: &abi::DrawDesc| (d.ubos, d.ubo_count, d.textures, d.texture_count);
-    let inputs = |d: &abi::DrawDesc| {
-        let counts = (d.vb_count, d.attr_count, d.topology, d.primitive_restart);
-        (counts, d.ib_bo, d.ib_offset, d.ib_end, d.index_width)
-    };
-    let raster = |d: &abi::DrawDesc| {
-        let place = (d.viewport, d.depth_range, d.scissor);
-        (place, d.cull_mode, d.front_face, d.blend_count)
-    };
-    let depth = |d: &abi::DrawDesc| {
-        let test = (d.depth_test, d.depth_write, d.depth_compare, d.stencil_test);
-        (test, d.depth_bias_enable, d.depth_bias)
-    };
-    // Compare only those entries that are in use.
-    let vbs = (a.vb_count as usize).min(abi::MAX_VERTEX_BINDINGS);
-    let attrs = (a.attr_count as usize).min(abi::MAX_VERTEX_ATTRS);
-    let blends = (a.blend_count as usize).min(abi::MAX_COLOR_ATTACHMENTS);
-    a.program == b.program
-        && lists(a) == lists(b)
-        && inputs(a) == inputs(b)
-        && a.vbs[..vbs] == b.vbs[..vbs]
-        && a.attrs[..attrs] == b.attrs[..attrs]
-        && raster(a) == raster(b)
-        && depth(a) == depth(b)
-        && a.stencil == b.stencil
-        && a.stencil_back == b.stencil_back
-        && a.blends[..blends] == b.blends[..blends]
-        && a.blend_constants == b.blend_constants
-}
-
-/// The smallest and the largest index.
-fn index_range(kind: IndexType, bytes: &[u8]) -> Option<(usize, usize)> {
-    let of = |(lo, hi): (u32, u32)| (lo as usize, hi as usize);
-    let ends = |(lo, hi): (u32, u32), v: u32| (lo.min(v), hi.max(v));
-    let start = (u32::MAX, 0);
-    match kind {
-        IndexType::U8 => {
-            let (mut lo, mut hi) = (u8::MAX, 0);
-            for &v in bytes {
-                (lo, hi) = (lo.min(v), hi.max(v));
-            }
-            Some((usize::from(lo), usize::from(hi)))
-        }
-        IndexType::U16 => {
-            let (mut lo, mut hi) = (u16::MAX, 0);
-            for &v in bytes.as_chunks::<2>().0 {
-                let v = u16::from_le_bytes(v);
-                (lo, hi) = (lo.min(v), hi.max(v));
-            }
-            Some((usize::from(lo), usize::from(hi)))
-        }
-        IndexType::U32 => {
-            let words = bytes.as_chunks::<4>().0.iter();
-            Some(of(words.fold(start, |r, &v| ends(r, u32::from_le_bytes(v)))))
-        }
-        IndexType::None => None,
-    }
-}
-
-/// Vertices of a direct mesh whose indices have this width.
-fn most_vertices(kind: IndexType) -> usize {
-    match kind {
-        IndexType::U8 => usize::from(u8::MAX) + 1,
-        IndexType::U16 => usize::from(u16::MAX),
-        IndexType::U32 | IndexType::None => 6 * g31_linux::MAX_MESH_PASS_TRIANGLES,
-    }
-}
-
-/// Which vertices and indices of the buffers of another draw a draw reads.
-#[derive(Debug, PartialEq, Eq)]
-struct Part {
-    /// Vertices from the first one of the other draw to the first one here.
-    by: i32,
-    vertices: usize,
-    /// The number of the first vertex in the indices, and where these start.
-    first: u32,
-    at: u64,
-    indices: usize,
-}
-
-/// `draw` has the state of a draw that starts at `vertex` and whose indices are
-/// of this `kind`, in a buffer of `size` bytes. `range` finds the ends of them.
-/// None if the draw takes a closer look.
-fn part_of(
-    draw: &abi::DrawDesc,
-    vertex: i64,
-    kind: IndexType,
-    size: u64,
-    range: impl FnOnce(u64, usize) -> io::Result<Option<(usize, usize)>>,
-) -> io::Result<Option<Part>> {
-    let corners = primitive_of(draw.topology).vertices();
-    if draw.instances != 1 {
-        return Ok(None);
-    }
-    let count = draw.count as usize;
-    let (vertices, start, first, at, indices) = if !draw.ib_bo.is_null() {
-        let width = kind.byte_width();
-        let count = count / corners * corners;
-        let at = draw.ib_offset + u64::from(draw.first) * width as u64;
-        let len = count * width;
-        if count == 0 || at + len as u64 > draw.ib_end.min(size) {
-            return Ok(None);
-        }
-        let Some((lo, hi)) = range(at, len)? else {
-            return Ok(None);
-        };
-        let first = lo.min((hi + 1).saturating_sub(corners));
-        let vertices = (hi - first + 1).max(corners);
-        if vertices > most_vertices(kind) || GeneralMesh::is_sparse(hi - lo + 1, count, 1) {
-            return Ok(None);
-        }
-        let start = i64::from(draw.vertex_offset) + first as i64;
-        (vertices, start, first as u32, at, count)
-    } else if matches!(draw.topology, 2 | 4 | 5) {
-        let indices = corners * (count + 1).saturating_sub(corners);
-        if count > ASSEMBLED_VERTICES {
-            return Ok(None);
-        }
-        (count, i64::from(draw.first), 0, 0, indices)
-    } else {
-        let vertices = count / corners * corners;
-        if vertices > most_vertices(IndexType::None) {
-            return Ok(None);
-        }
-        (vertices, i64::from(draw.first), 0, 0, 0)
-    };
-    if vertices == 0 || start < 0 {
-        return Ok(None);
-    }
-    // A vertex at the very end of its buffer can be shorter than the others.
-    let end = |vb: &abi::BoundVb| {
-        let bytes = (start + vertices as i64).checked_mul(vb.stride.into())?;
-        vb.offset.checked_add_signed(bytes)
-    };
-    let used = &draw.vbs[..(draw.vb_count as usize).min(abi::MAX_VERTEX_BINDINGS)];
-    if !used
-        .iter()
-        .all(|vb| end(vb).is_some_and(|end| end <= vb.end))
-    {
-        return Ok(None);
-    }
-    Ok(i32::try_from(start - vertex).ok().map(|by| Part {
-        by,
-        vertices,
-        first,
-        at,
-        indices,
-    }))
-}
-
-/// The mesh of `draw`, which has the state of the draws of `base`. None if that
-/// takes a closer look.
-fn mesh_like(
-    st: &mut SessionState,
-    base: &Base,
-    draw: &abi::DrawDesc,
-) -> io::Result<Option<Arc<GeneralMesh>>> {
-    let kind = base.mesh.index_type();
-    // SAFETY: the mesh of `base` has the same buffer with indices, if there is
-    // one, and the caller keeps it.
-    let buffer = unsafe { draw.ib_bo.cast::<Buffer>().as_ref() };
-    let size = buffer.map_or(0, Buffer::size);
-    let range = |at, len| {
-        let buffer = buffer.ok_or_else(|| refused!())?;
-        let bytes = InlineBuf::read_from(buffer, at, len, st)?;
-        Ok(index_range(kind, bytes.as_slice()))
-    };
-    let Some(part) = part_of(draw, base.vertex, kind, size, range)? else {
-        return Ok(None);
-    };
-    let Part {
-        by,
-        vertices,
-        first,
-        at,
-        indices,
-    } = part;
-    let part = g31_linux::MeshPart {
-        primitive: base.mesh.primitive(),
-        by,
-        vertices,
-        indices: (indices != 0).then_some(g31_linux::PartIndices {
-            offset: at,
-            count: indices,
-            first,
-        }),
-    };
-    Ok(GeneralMesh::shifted(&base.mesh, part).map(Arc::new))
-}
-
 fn validate_snapshot(
     draw: &abi::DrawDesc,
     snap: &MeshSnapshot,
@@ -3015,17 +2641,22 @@ fn validate_snapshot(
 }
 
 mod count;
+mod draws;
 mod keep;
 mod kernel;
 mod mark;
+mod steps;
 mod whole;
-pub(super) use count::{
-    create_vk_counter, destroy_vk_counter, read_vk_counter, submit_vk_counted_pass,
-};
+pub(super) use count::{create_vk_counter, destroy_vk_counter, read_vk_counter};
+use draws::{PreparedDraw, index_range, most_vertices, put_sizes};
 pub(super) use kernel::{
     compile_vk_kernel, destroy_vk_kernel, dispatch_vk, read_vk_buffer, vk_kernel_info,
 };
 pub(super) use mark::{destroy_vk_mark, mark_vk_session, poll_vk_mark};
+pub(super) use steps::{
+    set_vk_clear_words, submit_vk_counted_pass, submit_vk_depth_clears, submit_vk_pass,
+    submit_vk_pass_msaa4, submit_vk_steps, submit_vk_tile_resolve4,
+};
 use whole::Whole;
 
 type XyPair = [[[f32; 2]; 3]; 2];
@@ -4199,7 +3830,7 @@ impl ExpandedTris {
     /// The instance that primitive `i` belongs to, if the shader reads it.
     fn instance(&self, p: &PreparedDraw<'_>, i: usize) -> u32 {
         if p.shader.reads_instance_id() {
-            p.desc
+            p.step
                 .first_instance
                 .wrapping_add((i / self.per_instance) as u32)
         } else {
@@ -4213,7 +3844,8 @@ fn expand_draws(draws: &[PreparedDraw<'_>], owned: &[ImageWrite]) -> Vec<Expande
     draws
         .iter()
         .map(|p| {
-            expand_draw_tris(p.prog, p.desc, owned).unwrap_or_else(|e| {
+            let desc = draws::with_numbers(p.desc, p.step);
+            expand_draw_tris(p.prog, &desc, owned).unwrap_or_else(|e| {
                 report(format_args!("a draw was left out: {e}"));
                 ExpandedTris::default()
             })
@@ -4352,7 +3984,7 @@ fn try_promote_clear(first: &PreparedDraw<'_>, size: [u32; 2], color_count: usiz
     {
         return false;
     }
-    let Some(keep::Coverage::Pair(raw)) = first.coverage else {
+    let Some(keep::Coverage::Pair(raw)) = first.coverage.copied() else {
         return false;
     };
     let Some(aff) = prog.affine_pos2d() else {
@@ -4360,7 +3992,7 @@ fn try_promote_clear(first: &PreparedDraw<'_>, size: [u32; 2], color_count: usiz
     };
     if !aff
         .z
-        .eval(&first.uniforms)
+        .eval(first.uniforms)
         .is_some_and(|z| (z * aff.inv_w).abs() <= 1.)
     {
         return false;
@@ -4368,7 +4000,7 @@ fn try_promote_clear(first: &PreparedDraw<'_>, size: [u32; 2], color_count: usiz
     let mut out = [[[0.0f32; 2]; 3]; 2];
     for ti in 0..2 {
         for vi in 0..3 {
-            let Some(p) = aff.eval(raw[ti][vi], &first.uniforms) else {
+            let Some(p) = aff.eval(raw[ti][vi], first.uniforms) else {
                 return false;
             };
             out[ti][vi] = p;
@@ -4638,96 +4270,43 @@ impl VkSession {
         0
     }
 
-    fn submit(
-        &self,
-        pass: &abi::PassDesc,
-        coverage: Option<&[abi::Coverage4]>,
-        resolve: Option<&abi::ColorAttachment>,
-        clears: &[abi::DepthClear],
-        counters: &[Option<&Occlusion>],
-    ) -> i32 {
-        let result = self.submit_or_clear(pass, coverage, resolve, clears, counters);
-        // They were for this pass only.
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.clear_words = None;
-        result
-    }
-
-    fn submit_or_clear(
-        &self,
-        pass: &abi::PassDesc,
-        coverage: Option<&[abi::Coverage4]>,
-        resolve: Option<&abi::ColorAttachment>,
-        clears: &[abi::DepthClear],
-        counters: &[Option<&Occlusion>],
-    ) -> i32 {
-        let result = self.attempt(|again| {
-            submit_pass_inner(self, pass, coverage, resolve, clears, counters, again)
-        });
-        match result {
-            Ok(false) if resolve.is_some() => return g31_abi::VK_RESOLVE_LAYERED,
+    fn submit(&self, pass: &draws::Pass<'_>) -> i32 {
+        let declined = pass.resolve.is_some();
+        match self.attempt(|again| submit_pass_inner(self, pass, again)) {
+            Ok(false) if declined => return g31_abi::VK_RESOLVE_LAYERED,
             Ok(_) => return 0,
             Err(e) => {
                 self.outcome("a render pass", Err::<(), _>(e));
             }
         }
         // Later passes count on the clears at least.
-        let empty = abi::PassDesc {
-            draw_count: 0,
-            draws: std::ptr::null(),
+        let empty = draws::Pass {
+            steps: &[],
+            clears: &[],
+            resolve: None,
             ..*pass
         };
-        let samples = coverage.map(|_| &[][..]);
-        let _ = submit_pass_inner(self, &empty, samples, None, &[], &[], true);
+        let _ = submit_pass_inner(self, &empty, true);
         match self.health() {
-            0 if resolve.is_some() => g31_abi::VK_RESOLVE_LAYERED,
+            0 if declined => g31_abi::VK_RESOLVE_LAYERED,
             health => health,
         }
     }
 }
 
-/// The sizes of textures that a shader asks for.
-fn put_sizes(
-    sizes: &[SpirvTextureSize],
-    samplers: &[SpirvSampler],
-    textures: &[abi::BoundTexture],
-    uniforms: &mut [f32],
-) {
-    for size in sizes {
-        let image = |s: &SpirvSampler| (s.img_set, s.img_binding);
-        let slot = samplers
-            .iter()
-            .position(|s| image(s) == (size.img_set, size.img_binding));
-        let Some(t) = slot.and_then(|slot| textures.get(slot)) else {
-            continue;
-        };
-        let dims = match size.levels {
-            true => [t.mip_count; 3],
-            false => [t.width, t.height, t.layer_count.max(1)],
-        };
-        let to = uniforms.iter_mut().skip(size.dst_word as usize);
-        for (to, dim) in to.zip(dims).take(size.components.into()) {
-            *to = f32::from_bits(dim);
-        }
-    }
-}
-
-/// `counters` has one entry for each draw if some of them count samples, else
-/// none at all. `again` marks the second attempt after memory ran out.
-fn submit_pass_inner(
-    session: &VkSession,
-    pass: &abi::PassDesc,
-    coverage: Option<&[abi::Coverage4]>,
-    resolve: Option<&abi::ColorAttachment>,
-    clears: &[abi::DepthClear],
-    counters: &[Option<&Occlusion>],
-    again: bool,
-) -> io::Result<bool> {
+/// `again` marks the second attempt after memory ran out.
+fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) -> io::Result<bool> {
+    let &draws::Pass {
+        desc: pass,
+        coverage,
+        clears,
+        resolve,
+        ..
+    } = all;
     let depth_only = pass.color_count == 0;
     if pass.color_count as usize > abi::MAX_COLOR_ATTACHMENTS
         || (!depth_only && (pass.colors.is_null() || !pass.colors.is_aligned()))
         || (depth_only && (pass.depth.is_null() || coverage.is_some()))
-        || !pass.draws.is_aligned()
         || !pass.depth.is_aligned()
     {
         return Err(refused!());
@@ -4743,22 +4322,15 @@ fn submit_pass_inner(
     {
         return Err(refused!());
     }
-    let draws = if pass.draw_count == 0 {
-        &[][..]
-    } else {
-        if pass.draws.is_null() {
-            return Err(refused!());
-        }
-        unsafe { std::slice::from_raw_parts(pass.draws, pass.draw_count as usize) }
-    };
     let size = [pass.width, pass.height];
     let msaa = coverage.is_some();
-    let counted = !counters.is_empty();
-    if counted && (counters.len() != draws.len() || resolve.is_some()) {
+    let counted = all.counters.iter().any(Option::is_some);
+    if counted && resolve.is_some() {
         return Err(refused!());
     }
-    check_depth_clears(clears, size, pass.draw_count, d16)?;
-    if d16 && draws.iter().any(|draw| draw.stencil_test != 0) {
+    check_depth_clears(clears, size, all.steps.len() as u32, d16)?;
+    let stencils = |state: &abi::DrawDesc| state.stencil_test != 0;
+    if d16 && all.states.iter().any(stencils) {
         return Err(refused!());
     }
 
@@ -4793,11 +4365,11 @@ fn submit_pass_inner(
         if let Some(r) = resolve {
             push_h(r.bo);
         }
-        for d in draws {
-            if d.texture_count > 0 && !d.textures.is_null() {
-                let ts =
-                    unsafe { std::slice::from_raw_parts(d.textures, d.texture_count as usize) };
-                for t in ts {
+        for lists in all.lists {
+            if lists.texture_count > 0 && !lists.textures.is_null() {
+                let count = lists.texture_count as usize;
+                let textures = unsafe { std::slice::from_raw_parts(lists.textures, count) };
+                for t in textures {
                     push_h(t.bo);
                 }
             }
@@ -4838,7 +4410,7 @@ fn submit_pass_inner(
         unsafe { std::slice::from_raw_parts(pass.colors, pass.color_count as usize) }
     };
     let color_count = colors.len();
-    let clear_colors = st.clear_words.unwrap_or_else(|| {
+    let clear_colors = all.colors.unwrap_or_else(|| {
         std::array::from_fn(|i| {
             colors
                 .get(i)
@@ -4846,322 +4418,24 @@ fn submit_pass_inner(
         })
     });
     if let Some(samples) = coverage
-        && (samples.len() != draws.len() || !valid_msaa4(size, colors, depth, samples))
+        && (samples.len() != all.states.len() || !valid_msaa4(size, colors, depth, samples))
     {
         return Err(refused!());
     }
-    let mut sampled_rt_res: Vec<(u64, Handle)> = Vec::new();
-    let mut read_res: Vec<u64> = Vec::new();
-    let mut listed: Vec<ListedDraw<'_>> = Vec::with_capacity(draws.len());
-    let mut states: Vec<Shared<'_>> = Vec::with_capacity(draws.len());
-    let mut inline_clears: Vec<InlineClear> = Vec::new();
-    let mut any_zs_used = depth_only;
-    let mut any_zs_written = false;
+    let targets = draws::Targets {
+        size,
+        colors,
+        depth,
+        depth_only,
+    };
+    let mut found = draws::collect(session, &mut st, all, targets, again)?;
+    let mut inline_clears = std::mem::take(&mut found.clears);
+    let sampled_rt_res = std::mem::take(&mut found.sampled);
+    let mut read_res = std::mem::take(&mut found.read);
+    let any_zs_used = depth_only || found.tests_depth;
+    let any_zs_written = found.writes_depth;
     let whole_passes = Whole::enabled(&session.pooled_fpk);
-
-    let left_out = |e: &io::Error| report(format_args!("a draw was left out: {e}"));
-    // Do without a draw that fails, unless more memory can help.
-    macro_rules! or_without {
-        ($result:expr) => {
-            match $result {
-                Ok(value) => value,
-                Err(e) if !again && out_of_memory(&e) => return Err(e),
-                Err(e) => {
-                    left_out(&e);
-                    continue;
-                }
-            }
-        };
-    }
-    for (index, d) in draws.iter().enumerate() {
-        let sample = coverage.map(|samples| samples[index]);
-        if d.program.is_null() && d.topology == INLINE_CLEAR_TOPOLOGY {
-            let (color_idx, color, color_mask) = if d.blend_count > 0 && d.blends[0].enable != 0 {
-                let b0 = d.blends[0];
-                let color = match b0.enable {
-                    abi::CLEAR_WORDS => ClearColor::words(d.blend_constants.map(f32::to_bits)),
-                    _ => [b0.src_rgb, b0.dst_rgb, b0.op_rgb, b0.src_a].into(),
-                };
-                (Some(b0.dst_a), color, b0.mask & 0xf)
-            } else {
-                (None, ClearColor::default(), 0)
-            };
-            let clear_depth = (d.depth_write != 0).then_some(d.depth_range[0].clamp(0.0, 1.0));
-            let clear_stencil =
-                (d.stencil_test != 0).then_some((d.stencil.reference, d.stencil.write_mask));
-            if clear_depth.is_some() || clear_stencil.is_some() {
-                any_zs_used = true;
-                any_zs_written = true;
-            }
-            inline_clears.push((
-                index as u32,
-                color_idx,
-                g31_linux::RectClear {
-                    color,
-                    color_mask,
-                    scissor: Some(d.scissor),
-                    depth: clear_depth,
-                    stencil: clear_stencil,
-                    ..Default::default()
-                },
-            ));
-            continue;
-        }
-        if d.program.is_null() || !d.program.cast::<VkProgram>().is_aligned() {
-            return Err(refused!());
-        }
-        let min_verts = primitive_of(d.topology).vertices();
-        if d.instances == 0 || (d.count as usize) < min_verts || sample.is_some_and(|s| s.mask == 0)
-        {
-            continue;
-        }
-        let di = listed.len();
-        let one = color_count == 1 && colors[0].format != VK_FMT_R16G16_SFLOAT;
-        let packs = clears.is_empty()
-            && one
-            && (!msaa
-                || (inline_clears.is_empty()
-                    && colors[0].load_op != abi::LOAD_OP_LOAD
-                    && depth.is_none_or(|d| {
-                        d.load_op != abi::LOAD_OP_LOAD && d.stencil_load_op != abi::LOAD_OP_LOAD
-                    })));
-        let needs_mesh = whole_passes || packs && d.topology >= 3;
-        let counter = counters.get(index).copied().flatten();
-        let like = listed.last().filter(|last| {
-            let address = |c: Option<&Occlusion>| c.map(Occlusion::address);
-            let shared = &states[last.shared];
-            same_state(last.desc, d)
-                && address(shared.counter) == address(counter)
-                && (last.desc.first_instance == d.first_instance
-                    || !shared.shader.reads_instance_id())
-                && coverage.is_none_or(|all| all[last.ordinal as usize] == all[index])
-        });
-        if let Some(last) = like {
-            let number = last.shared;
-            let shared = &states[number];
-            let near = match &shared.base {
-                Some(base) if needs_mesh => or_without!(mesh_like(&mut st, base, d)),
-                _ => None,
-            };
-            let (mesh, coverage) = match near {
-                None if needs_mesh => {
-                    let (device, id) = (&session.device, pass.submit_id);
-                    let found = build_or_get_mesh(&mut st, device, id, shared.prog, d, false);
-                    or_without!(found).unzip()
-                }
-                mesh => (mesh, None),
-            };
-            listed.push(ListedDraw {
-                ordinal: index as u32,
-                desc: d,
-                mesh,
-                coverage: coverage.flatten(),
-                shared: number,
-            });
-            continue;
-        }
-        let prog = unsafe { &*d.program.cast::<VkProgram>() };
-        let ubos = if d.ubo_count == 0 {
-            &[][..]
-        } else {
-            unsafe { std::slice::from_raw_parts(d.ubos, d.ubo_count as usize) }
-        };
-        let mut uniforms = or_without!(build_uniforms(prog, ubos, &mut st));
-        let tex_slice = if d.texture_count == 0 {
-            &[][..]
-        } else {
-            unsafe { std::slice::from_raw_parts(d.textures, d.texture_count as usize) }
-        };
-        put_sizes(
-            &prog.inner.texture_sizes,
-            &prog.inner.samplers,
-            tex_slice,
-            &mut uniforms,
-        );
-        let (shader, sampler_map, new_len) = prog.inner.select_fragment_in_place(&mut uniforms);
-        uniforms.truncate(new_len);
-        // The last ones are there for their size only.
-        let count = prog.inner.program.sampler_count().min(tex_slice.len());
-        let tex_slice = &tex_slice[..count];
-        let texture = or_without!(resolve_draw_texture(
-            &session.device,
-            &session.budget,
-            &mut st,
-            tex_slice,
-            &mut sampled_rt_res,
-            sampler_map,
-        ));
-        for t in tex_slice {
-            if !t.bo.is_null() && samples_blocks(t) {
-                // SAFETY: caller keeps the BO live, resolving checked the handle.
-                let res = unsafe { &*t.bo.cast::<Buffer>() }.mapping().reservation;
-                if !read_res.contains(&res) {
-                    read_res.push(res);
-                }
-            }
-        }
-        let depth_test = if depth.is_some() && d.depth_test != 0 {
-            any_zs_used = true;
-            if d.depth_write != 0 {
-                any_zs_written = true;
-            }
-            Some(DepthTest {
-                compare: map_compare(d.depth_compare),
-                write: d.depth_write != 0,
-            })
-        } else {
-            None
-        };
-        let mk_stencil = |s: abi::StencilDesc| StencilTest {
-            compare: map_compare(s.compare),
-            reference: s.reference,
-            compare_mask: s.compare_mask,
-            write_mask: s.write_mask,
-            fail: map_stencil_op(s.fail),
-            depth_fail: map_stencil_op(s.depth_fail),
-            pass: map_stencil_op(s.pass),
-        };
-        let (stencil_test, stencil_back) = if depth.is_some() && d.stencil_test != 0 {
-            any_zs_used = true;
-            for s in [d.stencil, d.stencil_back] {
-                if s.write_mask != 0 && (s.fail != 0 || s.depth_fail != 0 || s.pass != 0) {
-                    any_zs_written = true;
-                }
-            }
-            let front = mk_stencil(d.stencil);
-            let back = mk_stencil(d.stencil_back);
-            (Some(front), (back != front).then_some(back))
-        } else {
-            (None, None)
-        };
-        let mut blends = [BlendMode::Replace; 8];
-        let mut masks = if depth_only { [0; 8] } else { [0xfu8; 8] };
-        if depth_only && d.blend_count != 0 {
-            return Err(refused!());
-        }
-        let bc = (d.blend_count as usize).min(8);
-        for i in 0..bc {
-            let format = colors.get(i).map_or(VK_FMT_R8G8B8A8_UNORM, |c| c.format);
-            let state = color_state(d.blends[i], d.blend_constants, format);
-            (blends[i], masks[i]) = (state.blend, state.mask);
-            // The blend unit has one constant for all targets.
-            let constants = d.blend_constants.map(|v| v.clamp(0.0, 1.0));
-            if let Some(constant) = state.blend.unit_constant()
-                && let Some(first) = blends[..i].iter().find_map(|b| b.unit_constant())
-                && first != constant
-                && let Some(a) = arithmetic(d.blends[i], constants)
-            {
-                let opaque = lacks_alpha(format);
-                blends[i] = BlendMode::Arithmetic(if opaque { a.for_opaque_target() } else { a });
-            }
-        }
-        if prog.inner.program.written_colors() == 0 {
-            masks = [0; 8];
-        }
-        let vp = [
-            d.viewport[0].round() as i32,
-            d.viewport[1].round() as i32,
-            d.viewport[2].round() as i32,
-            d.viewport[3].round() as i32,
-        ];
-        let full = [0, 0, size[0] as i32, size[1] as i32];
-        let sc = [
-            d.scissor[0].max(0),
-            d.scissor[1].max(0),
-            d.scissor[2].max(0),
-            d.scissor[3].max(0),
-        ];
-        let primitive = primitive_of(d.topology);
-        let state = RasterState {
-            primitive,
-            counter: counter.map_or(0, Occlusion::address),
-            flip_y: false,
-            front_ccw: d.front_face == 0,
-            cull_front: (d.cull_mode & 1) != 0,
-            cull_back: (d.cull_mode & 2) != 0,
-            viewport: (vp != full).then_some(vp),
-            scissor: (sc[0] > 0 || sc[1] > 0 || sc[0] + sc[2] < full[2] || sc[1] + sc[3] < full[3])
-                .then_some(sc),
-            depth_range: [
-                d.depth_range[0].clamp(0.0, 1.0),
-                d.depth_range[1].clamp(0.0, 1.0),
-            ],
-            // It is only for polygons.
-            depth_bias: (d.depth_bias_enable != 0 && d.topology >= 3).then_some(DepthBias {
-                factor: d.depth_bias[1],
-                units: d.depth_bias[0],
-            }),
-            blend: blends[0],
-            color_mask: masks[0],
-            sample_mask: sample.map_or(u16::MAX, |s| u16::from(s.mask)),
-            alpha_to_coverage: sample.is_some_and(|s| s.alpha_to_coverage != 0),
-            depth: depth_test,
-            stencil: stencil_test,
-            stencil_back,
-            first_provoking: true,
-            // The hardware counts the instances of a mesh from zero.
-            instance_id: if shader.reads_instance_id() {
-                d.first_instance
-            } else {
-                0
-            },
-            ..RasterState::default()
-        };
-        // The first draw may cover all of a picture that would be read back,
-        // or tell which part of it is drawn at all. To find that out takes a
-        // look at the vertices, which pays for a few of a flat drawing.
-        let want_xy = one
-            && !msaa
-            && d.topology >= 3
-            && di == 0
-            && colors[0].load_op == abi::LOAD_OP_LOAD
-            && d.count <= 96
-            && prog.inner.program.affine_pos2d().is_some();
-        let mesh_res = if needs_mesh {
-            or_without!(build_or_get_mesh(
-                &mut st,
-                &session.device,
-                pass.submit_id,
-                prog,
-                d,
-                want_xy
-            ))
-        } else {
-            None
-        };
-        let (mesh, coverage) = match mesh_res {
-            Some((m, xy)) => (Some(m), xy),
-            None => (None, None),
-        };
-        let direct = mesh.as_ref().filter(|m| m.is_direct() && d.instances == 1);
-        let base = direct.map(|mesh| Base {
-            mesh: mesh.clone(),
-            vertex: if d.ib_bo.is_null() {
-                i64::from(d.first)
-            } else {
-                i64::from(d.vertex_offset) + i64::from(mesh.first_index())
-            },
-        });
-        listed.push(ListedDraw {
-            ordinal: index as u32,
-            desc: d,
-            mesh,
-            coverage,
-            shared: states.len(),
-        });
-        states.push(Shared {
-            prog,
-            shader,
-            uniforms,
-            texture,
-            state,
-            blends,
-            masks,
-            counter,
-            base,
-        });
-    }
-    let prepared: Vec<_> = listed.into_iter().map(|draw| draw.with(&states)).collect();
+    let prepared = found.prepared();
     with_depth_clears(&mut inline_clears, clears);
 
     // Collect color & depth buffers and acquire/reuse `ImageWrite` leases.
@@ -5530,7 +4804,7 @@ fn submit_pass_inner(
                     size,
                     prepared
                         .iter()
-                        .map(|p| keep::draw_bounds(size, &p.state, p.shader, p.coverage)),
+                        .map(|p| keep::draw_bounds(size, p.state, p.shader, p.coverage)),
                 );
                 match try_fast_packed_draws(
                     pooled,
@@ -5877,7 +5151,7 @@ fn submit_pass_inner(
                                 occlusion: p.counter,
                                 draw: BatchDraw {
                                     program: p.shader,
-                                    uniforms: &p.uniforms,
+                                    uniforms: p.uniforms,
                                     triangle: Triangle {
                                         size,
                                         stride: c.stride,
@@ -5890,9 +5164,9 @@ fn submit_pass_inner(
                                     position_z: (pos_c >= 3).then_some(ex.z[ti]),
                                     position_w: (pos_c == 4).then_some(ex.w[ti]),
                                     instance_id: ex.instance(p, ti),
-                                    ..p.state
+                                    ..*p.state
                                 },
-                                texture: p.texture.as_ref(),
+                                texture: p.texture,
                             }));
                         }
                     }
@@ -5996,7 +5270,7 @@ fn submit_pass_inner(
                             occlusion: p.counter,
                             draw: BatchDraw {
                                 program: p.shader,
-                                uniforms: &p.uniforms,
+                                uniforms: p.uniforms,
                                 triangle: Triangle {
                                     size,
                                     stride: stride0,
@@ -6009,9 +5283,9 @@ fn submit_pass_inner(
                                 position_z: (pos_c >= 3).then_some(ex.z[ti]),
                                 position_w: (pos_c == 4).then_some(ex.w[ti]),
                                 instance_id: ex.instance(p, ti),
-                                ..p.state
+                                ..*p.state
                             },
-                            texture: p.texture.as_ref(),
+                            texture: p.texture,
                         },
                         blend: &p.blends,
                         masks: p.masks,
@@ -6840,15 +6114,18 @@ pub(super) unsafe extern "C" fn compile_vk(
     let Ok(inner) = link_spirv_general(vs, vertex, fs, fragment) else {
         return null_mut();
     };
-    let mut ubos: Vec<(u32, u32)> = Vec::new();
-    let mut ubo_max_bytes: Vec<usize> = Vec::new();
+    let mut ubos: Vec<UboUse> = Vec::new();
+    let mut push = Vec::new();
     for c in &inner.uniform_copies {
-        let end_b = (c.src_word as usize + c.words as usize) * 4;
-        if let Some(pos) = ubos.iter().position(|&sb| sb == (c.set, c.binding)) {
-            ubo_max_bytes[pos] = ubo_max_bytes[pos].max(end_b);
-        } else {
-            ubos.push((c.set, c.binding));
-            ubo_max_bytes.push(end_b);
+        let place = (c.set, c.binding);
+        let mut bytes = (c.src_word as usize + c.words as usize) * 4;
+        if c.set == PUSH_SET {
+            push.push(*c);
+            bytes = 0;
+        }
+        match ubos.iter_mut().find(|ubo| ubo.place == place) {
+            Some(ubo) => ubo.bytes = ubo.bytes.max(bytes),
+            None => ubos.push(UboUse { place, bytes }),
         }
     }
     if ubos.len() > abi::MAX_UBOS || inner.samplers.len() > abi::MAX_SAMPLERS {
@@ -6863,7 +6140,7 @@ pub(super) unsafe extern "C" fn compile_vk(
     allocate(VkProgram {
         inner,
         ubos,
-        ubo_max_bytes,
+        push,
         input_mask,
     })
     .cast()
@@ -6919,8 +6196,9 @@ pub(super) unsafe extern "C" fn program_vk_info(
     for (to, from) in info.samplers.iter_mut().zip(&p.inner.samplers) {
         *to = sampler_binding(from);
     }
-    for (i, &(set, binding)) in p.ubos.iter().enumerate() {
-        info.ubos[i] = abi::UboBinding { set, binding };
+    for (to, ubo) in info.ubos.iter_mut().zip(&p.ubos) {
+        let (set, binding) = ubo.place;
+        *to = abi::UboBinding { set, binding };
     }
     unsafe { out.write(info) };
     true
@@ -6993,118 +6271,6 @@ pub(super) unsafe extern "C" fn wait_vk_session(session: Handle) -> i32 {
     drop(st);
     s.outcome("a copy", flushed);
     s.outcome("part of a render pass", drained)
-}
-
-pub(super) unsafe extern "C" fn set_vk_clear_words(
-    session: Handle,
-    colors: *const [u32; 4],
-    count: u32,
-) {
-    if session.is_null()
-        || !session.cast::<VkSession>().is_aligned()
-        || colors.is_null()
-        || !colors.is_aligned()
-        || count as usize > abi::MAX_COLOR_ATTACHMENTS
-    {
-        return;
-    }
-    // SAFETY: the caller keeps the session and lends `count` colors.
-    let (s, colors) = unsafe {
-        let colors = std::slice::from_raw_parts(colors, count as usize);
-        (&*session.cast::<VkSession>(), colors)
-    };
-    let color = |i| colors.get(i).copied().map(ClearColor::words);
-    let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
-    st.clear_words = Some(std::array::from_fn(|i| color(i).unwrap_or_default()));
-}
-
-pub(super) unsafe extern "C" fn submit_vk_pass(session: Handle, pass: *const abi::PassDesc) -> i32 {
-    if session.is_null()
-        || !session.cast::<VkSession>().is_aligned()
-        || pass.is_null()
-        || !pass.is_aligned()
-    {
-        return -1;
-    }
-    let s = unsafe { &*session.cast::<VkSession>() };
-    let p = unsafe { &*pass };
-    s.submit(p, None, None, &[], &[])
-}
-
-pub(super) unsafe extern "C" fn submit_vk_depth_clears(
-    session: Handle,
-    pass: *const abi::PassDesc,
-    clears: *const abi::DepthClear,
-    count: u32,
-) -> i32 {
-    if session.is_null()
-        || !session.cast::<VkSession>().is_aligned()
-        || pass.is_null()
-        || !pass.is_aligned()
-        || clears.is_null()
-        || !clears.is_aligned()
-        || !(1..=abi::MAX_DEPTH_CLEARS).contains(&(count as usize))
-    {
-        return -1;
-    }
-    // SAFETY: the negotiated callback borrows the session, pass and ordered
-    // rectangle list until the synchronous submission has copied all state.
-    let (s, p, ops) = unsafe {
-        (
-            &*session.cast::<VkSession>(),
-            &*pass,
-            std::slice::from_raw_parts(clears, count as usize),
-        )
-    };
-    s.submit(p, None, None, ops, &[])
-}
-
-pub(super) unsafe extern "C" fn submit_vk_pass_msaa4(
-    session: Handle,
-    pass: *const abi::PassDesc,
-    coverage: *const abi::Coverage4,
-) -> i32 {
-    unsafe { submit_msaa4(session, pass, coverage, None) }
-}
-
-pub(super) unsafe extern "C" fn submit_vk_tile_resolve4(
-    session: Handle,
-    pass: *const abi::PassDesc,
-    coverage: *const abi::Coverage4,
-    dst: *const abi::ColorAttachment,
-) -> i32 {
-    if dst.is_null() || !dst.is_aligned() {
-        return -1;
-    }
-    // SAFETY: the gated callback borrows the resolve descriptor for this call.
-    unsafe { submit_msaa4(session, pass, coverage, Some(&*dst)) }
-}
-
-unsafe fn submit_msaa4(
-    session: Handle,
-    pass: *const abi::PassDesc,
-    coverage: *const abi::Coverage4,
-    dst: Option<&abi::ColorAttachment>,
-) -> i32 {
-    if session.is_null()
-        || !session.cast::<VkSession>().is_aligned()
-        || pass.is_null()
-        || !pass.is_aligned()
-    {
-        return -1;
-    }
-    // SAFETY: the negotiated callback borrows the pass and its parallel
-    // per-draw coverage array until it has captured all raster state.
-    let s = unsafe { &*session.cast::<VkSession>() };
-    let p = unsafe { &*pass };
-    let samples = if p.draw_count == 0 {
-        &[][..]
-    } else if coverage.is_null() || !coverage.is_aligned() {
-        return -1;
-    } else {
-        unsafe { std::slice::from_raw_parts(coverage, p.draw_count as usize) }
-    };
-    s.submit(p, Some(samples), dst, &[], &[])
 }
 
 pub(super) unsafe extern "C" fn blit_vk_image(session: Handle, blit: *const abi::BlitDesc) -> i32 {
@@ -7653,177 +6819,6 @@ mod msaa_tests {
                 ..state
             }
         ));
-    }
-}
-
-#[cfg(test)]
-mod repeat_tests {
-    use super::*;
-
-    fn draw(topology: u32, count: u32, first: u32) -> abi::DrawDesc {
-        // SAFETY: null pointers and numbers, for which zero is a value.
-        let mut draw: abi::DrawDesc = unsafe { std::mem::zeroed() };
-        (draw.count, draw.first, draw.instances) = (count, first, 1);
-        (draw.topology, draw.vb_count, draw.attr_count) = (topology, 2, 2);
-        draw.blend_count = 1;
-        // Room for 100 vertices behind an offset, and for 60 in the second one.
-        for (i, vertices) in [100, 60].into_iter().enumerate() {
-            draw.vbs[i] = abi::BoundVb {
-                binding: i as u32,
-                stride: 12,
-                offset: 48,
-                end: 48 + 12 * vertices,
-                ..draw.vbs[i]
-            };
-        }
-        draw
-    }
-    fn part(by: i32, vertices: usize, first: u32, at: u64, indices: usize) -> Option<Part> {
-        Some(Part {
-            by,
-            vertices,
-            first,
-            at,
-            indices,
-        })
-    }
-
-    #[test]
-    fn only_the_numbers_of_a_draw_may_differ() {
-        let first = draw(3, 6, 0);
-        let same = |change: &dyn Fn(&mut abi::DrawDesc)| {
-            let mut next = first;
-            change(&mut next);
-            same_state(&first, &next)
-        };
-        assert!(same(&|_| ()));
-        assert!(same(&|d| {
-            (d.count, d.first, d.vertex_offset) = (3, 9, -4);
-            (d.instances, d.first_instance) = (7, 2);
-        }));
-        // Entries that no draw uses do not matter.
-        assert!(same(&|d| {
-            d.vbs[2].stride = 4;
-            d.attrs[2].offset = 8;
-            d.blends[1].enable = 1;
-        }));
-        let other = std::ptr::dangling_mut::<u64>().cast();
-        let changes: [&dyn Fn(&mut abi::DrawDesc); 30] = [
-            &|d| d.program = other,
-            &|d| d.topology = 4,
-            &|d| d.primitive_restart ^= 1,
-            &|d| d.vb_count = 1,
-            &|d| d.vbs[0].bo = other,
-            &|d| d.vbs[0].stride = 16,
-            &|d| d.vbs[1].offset = 60,
-            &|d| d.vbs[1].end -= 1,
-            &|d| d.attr_count = 1,
-            &|d| d.attrs[1].offset = 4,
-            &|d| d.ib_bo = other,
-            &|d| d.ib_offset = 2,
-            &|d| d.ib_end = 2,
-            &|d| d.index_width = 2,
-            &|d| d.ubos = other.cast(),
-            &|d| d.ubo_count = 1,
-            &|d| d.textures = other.cast(),
-            &|d| d.texture_count = 1,
-            &|d| d.viewport[2] = 5.,
-            &|d| d.depth_range[1] = 0.5,
-            &|d| d.scissor[3] = 5,
-            &|d| d.cull_mode ^= 1,
-            &|d| d.front_face ^= 1,
-            &|d| d.blends[0].enable ^= 1,
-            &|d| d.blend_constants[1] = 0.5,
-            &|d| d.depth_test ^= 1,
-            &|d| d.depth_bias[0] = 2.,
-            &|d| d.stencil_test ^= 1,
-            &|d| d.stencil.reference ^= 1,
-            &|d| d.stencil_back.reference ^= 1,
-        ];
-        for (i, change) in changes.into_iter().enumerate() {
-            assert!(!same(change), "change {i}");
-        }
-    }
-
-    #[test]
-    fn a_repeated_draw_knows_its_vertices() {
-        let find = |draw: &abi::DrawDesc| {
-            let none = |_, _| -> io::Result<_> { panic!("there are no indices") };
-            part_of(draw, 10, IndexType::None, 0, none).unwrap()
-        };
-        // Lists end with a whole primitive.
-        assert_eq!(find(&draw(3, 8, 25)), part(15, 6, 0, 0, 0));
-        assert_eq!(find(&draw(1, 5, 0)), part(-10, 4, 0, 0, 0));
-        assert_eq!(find(&draw(0, 5, 10)), part(0, 5, 0, 0, 0));
-        // Strips and fans get their indices from the driver.
-        assert_eq!(find(&draw(4, 5, 12)), part(2, 5, 0, 0, 9));
-        assert_eq!(find(&draw(5, 6, 12)), part(2, 6, 0, 0, 12));
-        assert_eq!(find(&draw(2, 6, 12)), part(2, 6, 0, 0, 10));
-        // The second buffer has 60 vertices.
-        assert_eq!(find(&draw(3, 6, 54)), part(44, 6, 0, 0, 0));
-        assert_eq!(find(&draw(3, 6, 55)), None);
-        assert_eq!(find(&draw(3, 6, u32::MAX)), None);
-        assert_eq!(find(&draw(3, 2, 0)), None);
-        assert_eq!(find(&draw(4, 0, 0)), None);
-        for instances in [0, 2] {
-            let several = abi::DrawDesc {
-                instances,
-                ..draw(3, 6, 0)
-            };
-            assert_eq!(find(&several), None);
-        }
-    }
-
-    #[test]
-    fn a_repeated_draw_with_indices_reads_only_the_vertices_they_name() {
-        let indices: Vec<u16> = vec![20, 22, 21, 20, 23, 22, 0, 1, 2, 0, 50, 1, 5, 5, 5];
-        let bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let find = |count, first, vertex_offset, end| {
-            let draw = abi::DrawDesc {
-                vertex_offset,
-                ib_bo: std::ptr::dangling_mut::<u64>().cast(),
-                ib_offset: 0,
-                ib_end: end,
-                index_width: 2,
-                ..draw(3, count, first)
-            };
-            let kind = IndexType::U16;
-            let range = |at: u64, len: usize| {
-                let at = at as usize;
-                Ok(index_range(kind, &bytes[at..at + len]))
-            };
-            part_of(&draw, 10, kind, bytes.len() as u64, range).unwrap()
-        };
-        let end = bytes.len() as u64;
-        assert_eq!(find(6, 0, 0, end), part(10, 4, 20, 0, 6));
-        assert_eq!(find(5, 0, -20, end), part(-10, 3, 20, 0, 3));
-        assert_eq!(find(3, 6, 7, end), part(-3, 3, 0, 12, 3));
-        // A mesh has at least the vertices of one triangle.
-        assert_eq!(find(3, 12, 0, end), part(-7, 3, 3, 24, 3));
-        // In front of the buffer, behind it, and behind the indices.
-        assert_eq!(find(6, 0, -21, end), None);
-        assert_eq!(find(6, 0, 37, end), None);
-        assert!(find(6, 0, 36, end).is_some());
-        assert_eq!(find(6, 0, 0, 11), None);
-        assert_eq!(find(6, 12, 0, end), None);
-        assert_eq!(find(6, 12, 0, u64::MAX), None);
-        assert_eq!(find(2, 0, 0, end), None);
-    }
-
-    #[test]
-    fn the_ends_of_indices_of_every_width() {
-        assert_eq!(index_range(IndexType::U8, &[7, 3, 255]), Some((3, 255)));
-        let short: Vec<u8> = [700u16, 3, 65535]
-            .iter()
-            .flat_map(|i| i.to_le_bytes())
-            .collect();
-        assert_eq!(index_range(IndexType::U16, &short), Some((3, 65535)));
-        let wide: Vec<u8> = [70000u32, 9, 90000]
-            .iter()
-            .flat_map(|i| i.to_le_bytes())
-            .collect();
-        assert_eq!(index_range(IndexType::U32, &wide), Some((9, 90000)));
-        assert_eq!(index_range(IndexType::None, &[]), None);
     }
 }
 

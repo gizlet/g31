@@ -158,7 +158,7 @@ use crate::device::{general, graphics::vk_fast};
 
 pub(super) enum Work {
     Graphics(crate::device::graphics::Invocation),
-    VkPass(vk_fast::ResolvedPass),
+    VkPass(Box<vk_fast::ResolvedPass>),
     VkBlit(vk_fast::ResolvedBlit),
     VkCopy(vk_fast::ResolvedCopy),
     VkClear(vk_fast::ResolvedClear),

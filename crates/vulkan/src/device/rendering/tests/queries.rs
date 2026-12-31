@@ -2,7 +2,7 @@
 //! takes the passes. It adds the vertices of each draw to its counter, and says
 //! that the GPU is at work until the test lets it go.
 use super::*;
-use g31_abi::{Api, GraphicsVkClearWords, Handle as Token, vk as abi};
+use g31_abi::{Api, GraphicsVkSteps, Handle as Token, vk as abi};
 use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
@@ -73,41 +73,33 @@ unsafe extern "C" fn poll(
     wakers.push((wake, argument.expose_provenance()));
     0
 }
-unsafe extern "C" fn clear_to(session: Token, colors: *const [u32; 4], count: u32) {
-    // SAFETY: the driver lends that many colors.
-    let colors = unsafe { std::slice::from_raw_parts(colors, count as usize) };
-    core(session).colors.lock().unwrap().push(colors[0]);
-}
-unsafe extern "C" fn submit(session: Token, pass: *const abi::PassDesc) -> i32 {
-    let count = unsafe { (*pass).draw_count };
-    let mut passes = core(session).passes.lock().unwrap();
-    passes.push(vec![None; count as usize]);
-    0
-}
-unsafe extern "C" fn submit_counted(
-    session: Token,
-    pass: *const abi::PassDesc,
-    coverage: *const abi::Coverage4,
-    _: *const abi::DepthClear,
-    clears: u32,
-    counters: *const Token,
-) -> i32 {
-    // SAFETY: the driver passes one counter for each draw.
-    let (draws, counters) = unsafe {
-        let count = (*pass).draw_count as usize;
+unsafe extern "C" fn submit(session: Token, pass: *const abi::Steps) -> i32 {
+    // SAFETY: the driver lends a description, whose arrays have as many entries
+    // as it says.
+    let (steps, counters, colors) = unsafe {
+        let pass = &*pass;
+        assert!(pass.coverage.is_null() && pass.resolve.is_null() && pass.clear_count == 0);
+        let states = (*pass.pass).draw_count;
+        let counters = match pass.counters.is_null() {
+            true => &[][..],
+            false => items(pass.counters, states).unwrap(),
+        };
         (
-            std::slice::from_raw_parts((*pass).draws, count),
-            std::slice::from_raw_parts(counters, count),
+            items(pass.steps, pass.step_count).unwrap(),
+            counters,
+            items(pass.colors, (*pass.pass).color_count).unwrap(),
         )
     };
-    assert!(coverage.is_null() && clears == 0);
-    let number = |(draw, counter): (&abi::DrawDesc, &Token)| {
+    let number = |step: &abi::Step| {
+        let counter = counters.get(step.state as usize)?;
         let counter = unsafe { counter.cast::<Counter>().as_ref() }?;
-        counter.samples.fetch_add(draw.count.into(), SeqCst);
+        counter.samples.fetch_add(step.count.into(), SeqCst);
         Some(counter.number)
     };
-    let pass = draws.iter().zip(counters).map(number).collect();
-    core(session).passes.lock().unwrap().push(pass);
+    let core = core(session);
+    core.colors.lock().unwrap().push(colors[0]);
+    let pass = steps.iter().map(number).collect();
+    core.passes.lock().unwrap().push(pass);
     0
 }
 unsafe extern "C" fn create(session: Token) -> Token {
@@ -146,18 +138,18 @@ unsafe extern "C" fn transfer(bo: Token, at: u64, data: *mut u8, len: usize, wri
 unsafe extern "C" fn destroy(_: Token) {}
 
 extern "C" fn table() -> *const g31_abi::Graphics {
-    static TABLE: OnceLock<GraphicsVkClearWords> = OnceLock::new();
+    static TABLE: OnceLock<GraphicsVkSteps> = OnceLock::new();
     let all = TABLE.get_or_init(|| {
         // SAFETY: plain copies of the immutable table of the real core.
         let mut all = unsafe {
             let real = g31_abi::resolve(
                 g31_core::g31_get_api_v1,
-                g31_abi::GRAPHICS_VK_FEATURES | g31_abi::GRAPHICS_VK_CLEAR_WORDS,
+                g31_abi::GRAPHICS_VK_FEATURES | g31_abi::GRAPHICS_VK_STEPS,
             );
-            ptr::read((real.unwrap().graphics)().cast::<GraphicsVkClearWords>())
+            ptr::read((real.unwrap().graphics)().cast::<GraphicsVkSteps>())
         };
-        all.set_vk_clear_words = clear_to;
-        let table = &mut all.base;
+        all.submit_vk_steps = submit;
+        let table = &mut all.base.base.base;
         let marks = &mut table.base;
         marks.mark_vk_session = mark;
         marks.poll_vk_mark = poll;
@@ -166,9 +158,7 @@ extern "C" fn table() -> *const g31_abi::Graphics {
         vk.create_vk_session = session;
         vk.destroy_vk_session = destroy;
         vk.wait_vk_session = wait;
-        vk.submit_vk_pass = submit;
         table.create_vk_counter = create;
-        table.submit_vk_counted_pass = submit_counted;
         table.read_vk_counter = read;
         table.destroy_vk_counter = drop_counter;
         all

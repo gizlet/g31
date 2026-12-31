@@ -271,7 +271,7 @@ unsafe fn schedule<const INDEXED: bool>(
     // SAFETY: command recording borrows handles only for this call. The
     // sealed stream owns weak generations. No client pointer escapes.
     unsafe {
-        command::record_graphics(cmd, |stream, state, place| {
+        command::record_draw(cmd, |stream, state, place| {
             let d = cmd.get()?.device;
             let logical = d.get()?;
             if !logical.queue.backend.render.as_ref().is_some_and(|r| {

@@ -1,0 +1,755 @@
+//! A pass of a submission. It holds all objects that its draws name, and
+//! describes the pass to the core.
+use super::recorded::{Drawn, Entry, RecordedPass, RecordedState};
+use super::*;
+
+type Resolve<T> = std::result::Result<T, Error>;
+
+struct ResolvedUbo {
+    set: u32,
+    binding: u32,
+    memory: Arc<memory::Allocation>,
+    offset: u64,
+    range: u64,
+}
+
+/// What draws have besides numbers, push constants and descriptors.
+struct ResolvedState {
+    pipeline: Arc<VkPipeline>,
+    vbs: SmallList<(BindingInfo, Arc<memory::Allocation>, u64, u64), 2>,
+    index: Option<(Arc<memory::Allocation>, u64, u64, u32)>,
+    viewport: ([f32; 4], [f32; 2]),
+    scissor: [i32; 4],
+    depth_bias: Option<[f32; 2]>,
+    blend_constants: [f32; 4],
+    stencil: abi::StencilDesc,
+    stencil_back: abi::StencilDesc,
+    counter: Option<Arc<Counter>>,
+}
+
+enum ResolvedEntry {
+    Draws(Box<ResolvedState>),
+    Clear(InlineClear),
+}
+
+struct ResolvedLists {
+    ubos: SmallList<ResolvedUbo, 2>,
+    textures: SmallList<Texture, 2>,
+}
+
+pub(crate) struct ResolvedPass {
+    waits: (bool, bool),
+    tile_resolve: Option<u64>,
+    size: [u32; 2],
+    samples: vk::SampleCountFlags,
+    colors: SmallList<(Arc<image::Binding>, u32, [u32; 4]), 1>,
+    depth: Option<(Arc<image::Binding>, u32, u32, f32, u8)>,
+    depth_clears: Vec<abi::DepthClear>,
+    drawn: Arc<Drawn>,
+    states: SmallList<ResolvedEntry, 2>,
+    lists: SmallList<ResolvedLists, 2>,
+    indirect: Vec<(u32, Place<Arc<memory::Allocation>>)>,
+    queries: Vec<Step>,
+}
+
+/// The memory behind a buffer that is still there.
+fn live(binding: &Weak<memory::Backing>) -> Resolve<Arc<memory::Allocation>> {
+    let binding = binding.upgrade().filter(|b| b.memory.live());
+    Ok(binding.ok_or(Error::StaleObject)?.memory.clone())
+}
+
+impl RecordedState {
+    fn resolve(&self, counter: Option<Arc<Counter>>) -> Resolve<ResolvedState> {
+        let pipeline = self.pipeline.upgrade().ok_or(Error::StaleObject)?;
+        let mut vbs = SmallList::with_capacity(pipeline.bindings.len());
+        for &binding in &pipeline.bindings {
+            let vb = self.vbs.get(binding.binding as usize);
+            let vb = vb.and_then(Option::as_ref).ok_or(Error::StaleObject)?;
+            vbs.push((binding, live(&vb.binding)?, vb.offset, vb.end));
+        }
+        let index = match &self.index {
+            Some((buffer, start, end, width)) => Some((live(buffer)?, *start, *end, *width)),
+            None => None,
+        };
+        Ok(ResolvedState {
+            pipeline,
+            vbs,
+            index,
+            viewport: self.viewport,
+            scissor: self.scissor,
+            depth_bias: self.depth_bias,
+            blend_constants: self.blend_constants,
+            stencil: self.stencil,
+            stencil_back: self.stencil_back,
+            counter,
+        })
+    }
+}
+
+impl RecordedPass {
+    pub(crate) fn clear_count(&self) -> usize {
+        self.depth_clears.len()
+    }
+
+    pub(crate) fn attachment_accesses(&self) -> Resolve<Vec<Access>> {
+        let mut accesses =
+            Vec::with_capacity(self.colors.len() + usize::from(self.depth.is_some()));
+        let mut add = |image: Arc<image::Binding>, stage, load| {
+            let id = Arc::as_ptr(&image.backing.memory) as u64;
+            accesses.push(Access {
+                allocation: id,
+                reservation: id,
+                bytes: image.range(),
+                image: None,
+                stage,
+                mode: if load { Mode::ReadWrite } else { Mode::Write },
+                owner: Some(0),
+            });
+        };
+        for c in &self.colors {
+            add(
+                c.target.resolve()?,
+                Stage::ColorOutput,
+                c.load_op == abi::LOAD_OP_LOAD,
+            );
+        }
+        if let Some(d) = &self.depth {
+            add(
+                d.target.resolve_depth()?,
+                Stage::DepthStencil,
+                d.load_op == abi::LOAD_OP_LOAD || d.stencil_load_op == abi::LOAD_OP_LOAD,
+            );
+        }
+        Ok(accesses)
+    }
+
+    /// What a submission needs. Without `uses` the draws count nothing.
+    pub(crate) fn resolve(&self, mut uses: Option<&mut Uses>) -> Resolve<ResolvedPass> {
+        let mut colors = SmallList::with_capacity(self.colors.len());
+        for c in &self.colors {
+            colors.push((c.target.resolve()?, c.load_op, c.clear));
+        }
+        let depth = if let Some(d) = &self.depth {
+            Some((
+                d.target.resolve_depth()?,
+                d.load_op,
+                d.stencil_load_op,
+                d.clear_depth,
+                d.clear_stencil,
+            ))
+        } else {
+            None
+        };
+        if colors
+            .iter()
+            .any(|(c, ..)| c.samples != self.samples || c.size != self.size)
+            || depth
+                .as_ref()
+                .is_some_and(|(z, ..)| z.samples != self.samples || z.size != self.size)
+        {
+            return Err(Error::InvalidRange);
+        }
+        let inputs = self
+            .inputs
+            .iter()
+            .map(|entry| entry.as_ref().map(|t| t.resolve_input()).transpose())
+            .collect::<Resolve<Vec<_>>>()?;
+        let drawn = &self.drawn;
+        let mut states = SmallList::with_capacity(drawn.states.len());
+        for entry in &drawn.states {
+            states.push(match entry {
+                Entry::Clear(clear) => ResolvedEntry::Clear(*clear),
+                Entry::Draws(state) => {
+                    let counter = match (&state.query, uses.as_deref_mut()) {
+                        (Some(query), Some(uses)) => Some(uses.counter(query)?),
+                        _ => None,
+                    };
+                    let state = state.resolve(counter)?;
+                    if state.pipeline.samples != self.samples {
+                        return Err(Error::InvalidRange);
+                    }
+                    ResolvedEntry::Draws(Box::new(state))
+                }
+            });
+        }
+        // Only a draw that may have fragments has to wait for what it reads.
+        let mut draws = Vec::new();
+        if !inputs.is_empty() {
+            draws.resize(drawn.lists.len(), false);
+            let direct = drawn
+                .steps
+                .iter()
+                .filter(|s| s.count != 0 && s.instances != 0);
+            let indirect = drawn.indirect.iter();
+            let indirect = indirect.map(|(step, _)| &drawn.steps[*step as usize]);
+            for step in direct.chain(indirect) {
+                draws[step.lists as usize] = true;
+            }
+        }
+        let mut read_mask = 0;
+        let mut lists = SmallList::with_capacity(drawn.lists.len());
+        for (number, of) in drawn.lists.iter().enumerate() {
+            let Some(ResolvedEntry::Draws(state)) = states.get(of.state as usize) else {
+                // A secondary command buffer had these for draws outside of the
+                // pass.
+                lists.push(ResolvedLists {
+                    ubos: SmallList::with_capacity(0),
+                    textures: SmallList::with_capacity(0),
+                });
+                continue;
+            };
+            let p = &state.pipeline;
+            let own = &drawn.sets[of.sets.start as usize..of.sets.end as usize];
+            let bound = |i: usize| own.iter().find(|(j, _)| *j as usize == i).map(|(_, b)| b);
+            let mut sets = Sets::lock(p.sets, &p.layout, bound)?;
+            let pinfo = &p.program.info;
+            let mut ubos = SmallList::with_capacity(pinfo.ubo_count as usize);
+            for u in &pinfo.ubos[..pinfo.ubo_count as usize] {
+                if u.set == abi::PUSH_SET {
+                    continue;
+                }
+                let view = sets.buffer(u.set, u.binding, true)?;
+                ubos.push(ResolvedUbo {
+                    set: u.set,
+                    binding: u.binding,
+                    memory: view.memory,
+                    offset: view.offset,
+                    range: view.range,
+                });
+            }
+            let mut textures = SmallList::with_capacity(pinfo.sampler_count as usize);
+            for s in &pinfo.samplers[..pinfo.sampler_count as usize] {
+                textures.push(sets.texture(s, |view| {
+                    let target = inputs
+                        .get(s.smp_binding as usize)
+                        .and_then(Option::as_ref)
+                        .ok_or(Error::StaleObject)?;
+                    let image = view
+                        .input_attachment(p.device)
+                        .map_err(|_| Error::StaleObject)?;
+                    if !Arc::ptr_eq(&image, target) {
+                        return Err(Error::InvalidRange);
+                    }
+                    if draws[number] {
+                        read_mask |= 1 << s.smp_binding;
+                    }
+                    Ok(image)
+                })?);
+            }
+            drop(sets);
+            lists.push(ResolvedLists { ubos, textures });
+        }
+        let mut indirect = Vec::with_capacity(drawn.indirect.len());
+        for (step, place) in &drawn.indirect {
+            indirect.push((*step, place.resolve()?));
+        }
+        let mut queries = Vec::new();
+        for query in &self.queries {
+            match uses.as_deref_mut() {
+                Some(uses) => queries.push(uses.end(query)?),
+                None if query.live() => (),
+                None => return Err(Error::StaleObject),
+            }
+        }
+        Ok(ResolvedPass {
+            waits: self.slot.waits(read_mask),
+            tile_resolve: self.colors.first().and_then(|c| c.tile_resolve),
+            size: self.size,
+            samples: self.samples,
+            colors,
+            depth,
+            depth_clears: self.depth_clears.clone(),
+            drawn: drawn.clone(),
+            states,
+            lists,
+            indirect,
+            queries,
+        })
+    }
+}
+
+impl ResolvedPass {
+    pub(crate) fn draw_count(&self) -> usize {
+        let more = self.indirect.iter().map(|(_, place)| place.draws as usize);
+        self.drawn.steps.len() - self.indirect.len() + more.sum::<usize>()
+    }
+
+    pub(crate) fn is_indirect(&self) -> bool {
+        !self.indirect.is_empty()
+    }
+
+    /// The draws and clears of the pass, and the clears of its depth. Those of
+    /// indirect draws are read here.
+    #[allow(clippy::type_complexity)]
+    fn steps(
+        &self,
+        read: impl Fn(&memory::Allocation, u64, &mut [u8]) -> Resolve<()>,
+    ) -> Resolve<(Cow<'_, [abi::Step]>, Cow<'_, [abi::DepthClear]>)> {
+        let recorded = &self.drawn.steps;
+        if self.indirect.is_empty() {
+            return Ok((
+                Cow::Borrowed(recorded),
+                Cow::Borrowed(self.depth_clears.as_slice()),
+            ));
+        }
+        let mut steps = Vec::with_capacity(self.draw_count());
+        // The clears refer to what has been recorded. An indirect draw can stand
+        // for any number of draws.
+        let mut clears = self.depth_clears.clone();
+        let mut next = clears.iter_mut().peekable();
+        let mut indirect = self.indirect.iter().peekable();
+        for (place, step) in (0..).zip(recorded) {
+            while let Some(clear) = next.next_if(|c| c.before_draw <= place) {
+                clear.before_draw = steps.len() as u32;
+            }
+            match indirect.next_if(|(step, _)| *step == place) {
+                Some((_, place)) => place.numbers(&read, |n| steps.push(n.of(*step)))?,
+                None => steps.push(*step),
+            }
+        }
+        for clear in next {
+            clear.before_draw = steps.len() as u32;
+        }
+        Ok((Cow::Owned(steps), Cow::Owned(clears)))
+    }
+
+    #[cfg(test)]
+    pub(in crate::device) fn depth_clears(&self) -> &[abi::DepthClear] {
+        &self.depth_clears
+    }
+
+    /// Where the colors go, and their size.
+    #[cfg(test)]
+    pub(in crate::device) fn targets(&self) -> Vec<(u64, [u32; 2])> {
+        let target = |(image, ..): &(Arc<image::Binding>, _, _)| (image.backing.offset, image.size);
+        self.colors.iter().map(target).collect()
+    }
+
+    /// The numbers of the state, the lists and the push constants of each draw.
+    #[cfg(test)]
+    pub(in crate::device) fn parts(&self) -> Vec<[u32; 3]> {
+        let (steps, _) = self.steps(memory::Allocation::read).unwrap();
+        let parts = |step: &abi::Step| [step.state, step.lists, step.push];
+        steps.iter().map(parts).collect()
+    }
+
+    #[cfg(test)]
+    fn draws(&self) -> impl Iterator<Item = &ResolvedState> {
+        self.states.iter().filter_map(|entry| match entry {
+            ResolvedEntry::Draws(state) => Some(&**state),
+            ResolvedEntry::Clear(_) => None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(in crate::device) fn draw_rectangles(&self) -> Vec<([f32; 4], [i32; 4])> {
+        self.draws()
+            .map(|state| (state.viewport.0, state.scissor))
+            .collect()
+    }
+
+    /// Where the images start that the draws read.
+    #[cfg(test)]
+    pub(in crate::device) fn read_offsets(&self) -> Vec<u64> {
+        let textures = self.lists.iter().flat_map(|lists| lists.textures.iter());
+        textures
+            .map(|t| t.describe().unwrap().mip_offsets[0])
+            .collect()
+    }
+
+    /// All memory that the draws read.
+    fn memories(&self) -> impl Iterator<Item = &Arc<memory::Allocation>> {
+        let states = self.states.iter().filter_map(|entry| match entry {
+            ResolvedEntry::Draws(state) => Some(state),
+            ResolvedEntry::Clear(_) => None,
+        });
+        let vertices = states.flat_map(|state| {
+            let indices = state.index.iter().map(|(memory, ..)| memory);
+            state
+                .vbs
+                .iter()
+                .map(|(_, memory, ..)| memory)
+                .chain(indices)
+        });
+        let lists = self.lists.iter().flat_map(|lists| {
+            let textures = lists.textures.iter().map(|t| t.memory());
+            lists.ubos.iter().map(|u| &u.memory).chain(textures)
+        });
+        let numbers = self.indirect.iter().flat_map(|(_, place)| {
+            let counter = place.counter.iter().map(|(memory, _)| memory);
+            std::iter::once(&place.buffer).chain(counter)
+        });
+        vertices.chain(lists).chain(numbers)
+    }
+
+    pub(crate) fn belongs_to(&self, render: &Arc<Render>) -> bool {
+        let ok =
+            |m: &Arc<memory::Allocation>| m.render.as_ref().is_some_and(|r| Arc::ptr_eq(r, render));
+        self.colors.iter().all(|(c, _, _)| ok(&c.backing.memory))
+            && self
+                .depth
+                .as_ref()
+                .is_none_or(|(z, ..)| ok(&z.backing.memory))
+            && self.memories().all(ok)
+    }
+
+    pub(in crate::device) fn tile_destination<'a>(
+        &self,
+        next: &'a Invocation,
+    ) -> Option<&'a image::Binding> {
+        let uid = self.tile_resolve?;
+        if self.colors.len() != 1 {
+            return None;
+        }
+        let (src, ..) = self.colors.first()?;
+        let dst = &next.target;
+        let aliases = |memory: &Arc<memory::Allocation>| Arc::ptr_eq(memory, &dst.backing.memory);
+        // The core has to know that there is something to resolve.
+        let plain = |entry: &ResolvedEntry| match entry {
+            ResolvedEntry::Draws(state) => state.counter.is_none(),
+            ResolvedEntry::Clear(_) => false,
+        };
+        if self.drawn.steps.is_empty()
+            || self.is_indirect()
+            || !self.states.iter().all(plain)
+            || next.region.is_some()
+            || dst.uid != uid
+            || !Arc::ptr_eq(next.resolve_src.as_ref()?, src)
+            || !resolve_fits(src, dst, None)
+            || aliases(&src.backing.memory)
+            || self
+                .depth
+                .as_ref()
+                .is_some_and(|(z, ..)| aliases(&z.backing.memory))
+            || self.memories().any(aliases)
+        {
+            return None;
+        }
+        Some(dst)
+    }
+
+    /// True only on an acknowledged single-job write to the adjacent resolve.
+    pub(crate) fn execute(
+        &self,
+        session: &Session,
+        submit_id: u64,
+        next: Option<&Invocation>,
+    ) -> Resolve<bool> {
+        let dst = next.and_then(|r| self.tile_destination(r));
+        if self.waits.0 {
+            session.wait()?;
+        }
+        let (steps, clears) = self.steps(|memory, at, out| session.read(memory, at, out))?;
+        let resolved =
+            self.describe(&steps, &clears, submit_id, dst, |pass| session.submit(pass))?;
+        for query in &self.queries {
+            query.run()?;
+        }
+        if self.waits.1 {
+            session.wait()?;
+        }
+        if let Some((img, ..)) = &self.depth {
+            img.written();
+        }
+        for (img, _, _) in &self.colors {
+            img.written();
+        }
+        if resolved {
+            dst.ok_or(Error::DeviceLost)?.written();
+        }
+        Ok(resolved)
+    }
+
+    /// The pass with a whole description for each draw.
+    #[cfg(test)]
+    pub(in crate::device) fn with_pass_desc<T>(
+        &self,
+        submit_id: u64,
+        submit: impl FnOnce(&abi::PassDesc, Option<&[abi::Coverage4]>) -> Resolve<T>,
+    ) -> Resolve<T> {
+        let (steps, clears) = self.steps(memory::Allocation::read)?;
+        self.describe(&steps, &clears, submit_id, None, |pass| {
+            // SAFETY: the arrays that `describe` has made for this call.
+            let (desc, states, lists) = unsafe {
+                let desc = *pass.pass;
+                (
+                    desc,
+                    items(desc.draws, desc.draw_count).unwrap(),
+                    items(pass.lists, pass.list_count).unwrap(),
+                )
+            };
+            let coverage: Option<Vec<_>> = (!pass.coverage.is_null()).then(|| {
+                let of = |step: &abi::Step| unsafe { *pass.coverage.add(step.state as usize) };
+                steps.iter().map(of).collect()
+            });
+            let draw = |step: &abi::Step| {
+                let state = states[step.state as usize];
+                let own = lists.get(step.lists as usize);
+                let own = own.filter(|_| !state.program.is_null());
+                abi::DrawDesc {
+                    ubos: own.map_or(ptr::null(), |l| l.ubos),
+                    ubo_count: own.map_or(0, |l| l.ubo_count),
+                    textures: own.map_or(ptr::null(), |l| l.textures),
+                    texture_count: own.map_or(0, |l| l.texture_count),
+                    count: step.count,
+                    instances: step.instances,
+                    first: step.first,
+                    vertex_offset: step.vertex_offset,
+                    first_instance: step.first_instance,
+                    ..state
+                }
+            };
+            let draws: Vec<_> = steps.iter().map(draw).collect();
+            let whole = abi::PassDesc {
+                draws: draws.as_ptr(),
+                draw_count: draws.len() as u32,
+                ..desc
+            };
+            submit(&whole, coverage.as_deref())
+        })
+    }
+
+    /// All arrays live until `submit` returns.
+    fn describe<T>(
+        &self,
+        steps: &[abi::Step],
+        clears: &[abi::DepthClear],
+        submit_id: u64,
+        resolve: Option<&image::Binding>,
+        submit: impl FnOnce(&abi::Steps) -> Resolve<T>,
+    ) -> Resolve<T> {
+        let mut colors: InlineVec<abi::ColorAttachment, 2> = InlineVec::with_cap(self.colors.len());
+        let mut words: InlineVec<[u32; 4], 2> = InlineVec::with_cap(self.colors.len());
+        for (img, load_op, clear) in self.colors.iter() {
+            colors.push(color_attachment(img, *load_op, *clear));
+            words.push(*clear);
+        }
+        let depth = match &self.depth {
+            Some((image, load, stencil_load, clear, stencil)) => {
+                // Partial passes request LOAD on every bound aspect. D16 has
+                // no stencil aspect, including when a later subpass resumes it.
+                let (format, stencil_load_op, clear_stencil) = match image.format {
+                    vk::Format::D16_UNORM
+                        if image.samples == vk::SampleCountFlags::TYPE_1 && !image.afbc =>
+                    {
+                        (abi::DEPTH_D16, abi::LOAD_OP_DONT_CARE, 0)
+                    }
+                    vk::Format::D24_UNORM_S8_UINT => (abi::DEPTH_D24S8, *stencil_load, *stencil),
+                    _ => return Err(Error::InvalidRange),
+                };
+                Some(abi::DepthAttachment {
+                    bo: image.backing.memory.bo,
+                    offset: image.backing.offset,
+                    stride: image.stride as u32,
+                    load_op: *load,
+                    stencil_load_op,
+                    clear_depth: *clear,
+                    clear_stencil,
+                    format,
+                    reserved: [0; 2],
+                })
+            }
+            None => None,
+        };
+        let count = |of: fn(&ResolvedLists) -> usize| self.lists.iter().map(of).sum();
+        let mut ubos: InlineVec<abi::BoundUbo, 8> = InlineVec::with_cap(count(|l| l.ubos.len()));
+        let mut textures: InlineVec<abi::BoundTexture, 8> =
+            InlineVec::with_cap(count(|l| l.textures.len()));
+        for lists in self.lists.iter() {
+            for ubo in lists.ubos.iter() {
+                ubos.push(abi::BoundUbo {
+                    set: ubo.set,
+                    binding: ubo.binding,
+                    bo: ubo.memory.bo,
+                    offset: ubo.offset,
+                    range: ubo.range,
+                });
+            }
+            for texture in lists.textures.iter() {
+                textures.push(texture.describe()?);
+            }
+        }
+        let mut lists: InlineVec<abi::Lists, 4> = InlineVec::with_cap(self.lists.len());
+        let mut at = [0, 0];
+        for own in self.lists.iter() {
+            let [from, first] = at;
+            at = [from + own.ubos.len(), first + own.textures.len()];
+            lists.push(abi::Lists {
+                ubos: ubos.as_slice()[from..at[0]].as_ptr(),
+                textures: textures.as_slice()[first..at[1]].as_ptr(),
+                ubo_count: own.ubos.len() as u32,
+                texture_count: own.textures.len() as u32,
+            });
+        }
+        let mut states: InlineVec<abi::DrawDesc, 4> = InlineVec::with_cap(self.states.len());
+        for entry in self.states.iter() {
+            states.push(match entry {
+                ResolvedEntry::Clear(clear) => clear.describe(),
+                ResolvedEntry::Draws(state) => state.describe(),
+            });
+        }
+        let several = self.samples == vk::SampleCountFlags::TYPE_4;
+        let coverage: Vec<abi::Coverage4> = match several {
+            false => Vec::new(),
+            true => {
+                let whole = abi::Coverage4 {
+                    mask: 0xf,
+                    alpha_to_coverage: 0,
+                };
+                let of = |entry: &ResolvedEntry| match entry {
+                    ResolvedEntry::Draws(state) => state.pipeline.coverage,
+                    ResolvedEntry::Clear(_) => whole,
+                };
+                self.states.iter().map(of).collect()
+            }
+        };
+        let counter = |entry: &ResolvedEntry| match entry {
+            ResolvedEntry::Draws(state) => state.counter.as_ref().map(|c| c.raw),
+            ResolvedEntry::Clear(_) => None,
+        };
+        let counters: Vec<Token> = match self.states.iter().any(|e| counter(e).is_some()) {
+            true => {
+                let raw = |entry| counter(entry).unwrap_or(ptr::null_mut());
+                self.states.iter().map(raw).collect()
+            }
+            false => Vec::new(),
+        };
+        let resolve = resolve.map(|image| {
+            let kept = abi::LOAD_OP_DONT_CARE;
+            color_attachment(image, kept, [0; 4])
+        });
+        let pass = abi::PassDesc {
+            submit_id,
+            width: self.size[0],
+            height: self.size[1],
+            color_count: colors.len() as u32,
+            draw_count: states.len() as u32,
+            colors: start(colors.as_slice()),
+            depth: depth.as_ref().map_or(ptr::null(), ptr::from_ref),
+            draws: start(states.as_slice()),
+        };
+        submit(&abi::Steps {
+            pass: &pass,
+            steps: start(steps),
+            lists: start(lists.as_slice()),
+            push: start(&self.drawn.push),
+            step_count: steps.len() as u32,
+            list_count: lists.len() as u32,
+            push_bytes: self.drawn.push.len() as u32,
+            clear_count: clears.len() as u32,
+            // An empty pass has several samples as well.
+            coverage: match several {
+                true => coverage.as_ptr(),
+                false => ptr::null(),
+            },
+            counters: start(&counters),
+            clears: start(clears),
+            colors: start(words.as_slice()),
+            resolve: resolve.as_ref().map_or(ptr::null(), ptr::from_ref),
+        })
+    }
+}
+
+/// Where the items are, null if there is none.
+fn start<T>(items: &[T]) -> *const T {
+    match items.is_empty() {
+        true => ptr::null(),
+        false => items.as_ptr(),
+    }
+}
+
+fn color_attachment(image: &image::Binding, load_op: u32, clear: [u32; 4]) -> abi::ColorAttachment {
+    abi::ColorAttachment {
+        bo: image.backing.memory.bo,
+        offset: image.backing.offset,
+        width: image.size[0],
+        height: image.size[1],
+        stride: image.stride as u32,
+        format: image.format.as_raw() as u32,
+        load_op,
+        clear_rgba: clear_bytes(clear),
+        image_uid: image.uid,
+    }
+}
+
+impl InlineClear {
+    /// The core takes a clear between draws as a state without a program.
+    fn describe(&self) -> abi::DrawDesc {
+        let mut desc = abi::DrawDesc {
+            topology: INLINE_CLEAR_TOPOLOGY,
+            depth_range: [self.depth.unwrap_or(1.0), 1.0],
+            depth_write: u32::from(self.depth.is_some()),
+            scissor: self.rect.map(|v| v as i32),
+            stencil_test: u32::from(self.stencil.is_some()),
+            stencil: abi::StencilDesc {
+                reference: self.stencil.unwrap_or(0),
+                write_mask: 0xff,
+                ..abi::StencilDesc::default()
+            },
+            ..abi::DrawDesc::default()
+        };
+        if let Some((slot, words)) = self.color {
+            let [r, g, b, a] = clear_bytes(words);
+            desc.blend_count = 1;
+            desc.blends[0] = abi::BlendDesc {
+                enable: abi::CLEAR_WORDS,
+                src_rgb: r,
+                dst_rgb: g,
+                op_rgb: b,
+                src_a: a,
+                dst_a: slot as u8,
+                op_a: 0,
+                mask: 0xf,
+            };
+            desc.blend_constants = words.map(f32::from_bits);
+        }
+        desc
+    }
+}
+
+impl ResolvedState {
+    fn describe(&self) -> abi::DrawDesc {
+        let p = &self.pipeline;
+        let mut desc = abi::DrawDesc {
+            program: p.program.raw,
+            vb_count: self.vbs.len() as u32,
+            attr_count: p.attrs.len() as u32,
+            topology: p.topology,
+            primitive_restart: u32::from(p.primitive_restart),
+            viewport: self.viewport.0,
+            depth_range: self.viewport.1,
+            scissor: self.scissor,
+            cull_mode: p.cull_mode,
+            front_face: p.front_face,
+            depth_test: u32::from(p.depth_test),
+            depth_write: u32::from(p.depth_write),
+            depth_compare: p.depth_compare,
+            depth_bias_enable: u32::from(self.depth_bias.is_some()),
+            depth_bias: self.depth_bias.unwrap_or_default(),
+            stencil_test: u32::from(p.stencil_test),
+            stencil: self.stencil,
+            stencil_back: self.stencil_back,
+            blend_count: p.blends.len() as u32,
+            blend_constants: self.blend_constants,
+            ..abi::DrawDesc::default()
+        };
+        for (to, (binding, memory, offset, end)) in desc.vbs.iter_mut().zip(self.vbs.iter()) {
+            *to = abi::BoundVb {
+                binding: binding.binding,
+                stride: binding.stride,
+                rate: binding.rate,
+                divisor: binding.divisor,
+                bo: memory.bo,
+                offset: *offset,
+                end: *end,
+            };
+        }
+        desc.attrs[..p.attrs.len()].copy_from_slice(&p.attrs);
+        desc.blends[..p.blends.len()].copy_from_slice(&p.blends);
+        if let Some((memory, start, end, width)) = &self.index {
+            desc.ib_bo = memory.bo;
+            (desc.ib_offset, desc.ib_end, desc.index_width) = (*start, *end, *width);
+        }
+        desc
+    }
+}

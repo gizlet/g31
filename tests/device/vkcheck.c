@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
@@ -3481,6 +3482,7 @@ static void lanes(int small) {
 }
 
 #include "compute_vk.h"
+#include "draws_vk.h"
 
 // The limits that Vulkan 1.0 asks of every device. Optional features that the
 // device does not have need no limit.
@@ -3589,6 +3591,7 @@ int main(int argc, char **argv) {
     add(lanes, 0, "lanes");
     add(lanes, 1, "lanes-small");
     add_compute();
+    add_draws();
     add(many_indirect, 65, "indirect-65");
     add(many_indirect, 1500, "indirect-1500");
     add(many_indirect, 12000, "indirect-12000");

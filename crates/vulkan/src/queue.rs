@@ -350,7 +350,8 @@ impl Batch {
                     }
                 }
                 Op::VkPass(pass) => {
-                    self.work.push(Work::VkPass(pass.resolve(Some(&mut uses))?));
+                    let pass = Box::new(pass.resolve(Some(&mut uses))?);
+                    self.work.push(Work::VkPass(pass));
                 }
                 Op::VkBlit(blit) => {
                     let resolved = blit.resolve()?;
@@ -805,7 +806,7 @@ pub(crate) fn inspect_addresses(buffer: &Arc<Buffer>) -> Result<Vec<address::Inv
 #[cfg(test)]
 pub(crate) fn inspect_vk_passes(buffer: &Arc<Buffer>) -> Result<Vec<vk_fast::ResolvedPass>> {
     inspect_work(buffer, |work| match work {
-        Work::VkPass(pass) => Some(pass),
+        Work::VkPass(pass) => Some(*pass),
         _ => None,
     })
 }
@@ -814,7 +815,7 @@ pub(crate) fn inspect_vk_passes(buffer: &Arc<Buffer>) -> Result<Vec<vk_fast::Res
 #[cfg(test)]
 pub(crate) fn find_vk_passes(buffer: &Arc<Buffer>) -> Result<Vec<vk_fast::ResolvedPass>> {
     let pass = |work| match work {
-        Work::VkPass(pass) => Some(pass),
+        Work::VkPass(pass) => Some(*pass),
         _ => None,
     };
     Ok((inspect_work(buffer, Some)?.into_iter().filter_map(pass)).collect())
@@ -850,7 +851,7 @@ pub(crate) fn inspect_vk_readback(
         .work
         .into_iter()
         .map(|w| match w {
-            Work::VkPass(pass) => Ok(pass),
+            Work::VkPass(pass) => Ok(*pass),
             _ => Err(Error::InvalidSync),
         })
         .collect::<Result<_>>()?;
@@ -876,7 +877,7 @@ pub(crate) fn inspect_msaa_resolve(
     batch.collect(buffer)?;
     let mut work = batch.work.into_iter();
     match (work.next(), work.next(), work.next()) {
-        (Some(Work::VkPass(pass)), Some(Work::Graphics(resolve)), None) => Ok((pass, resolve)),
+        (Some(Work::VkPass(pass)), Some(Work::Graphics(resolve)), None) => Ok((*pass, resolve)),
         _ => Err(Error::InvalidSync),
     }
 }
