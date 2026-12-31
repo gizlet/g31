@@ -3834,10 +3834,16 @@ impl Device {
     ) -> io::Result<super::Submitted> {
         if let Some(z) = depth.filter(|z| z.format == crate::DepthFormat::D16) {
             let first = draws.first().ok_or(invalid("empty D16 batch"))?;
-            super::pass::d16::validate(self, z, first.draw.triangle.size, plan.mode)?;
+            let Triangle { size, stride, .. } = first.draw.triangle;
+            super::pass::d16::validate(self, z, size, plan.mode)?;
+            let color = crate::ColorAttachment {
+                buffer: dst,
+                size,
+                stride,
+                bgra: false,
+            };
             if !plan.store_zs
-                || z.buffer.shares_image(dst)
-                || z.buffer.handle() == dst.handle()
+                || !z.disjoint_from_color(color, plan.output_offset)?
                 || !draws.iter().all(super::pass::d16::valid_draw)
             {
                 return Err(invalid("invalid D16 writeback or stencil operation"));

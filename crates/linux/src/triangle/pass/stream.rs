@@ -278,8 +278,7 @@ impl Target<'_> {
             self.dst.validate(self.device, offset)?;
             if let Some(z) = self.depth.filter(|z| z.format == crate::DepthFormat::D16) {
                 super::d16::validate(self.device, z, self.dst.size, self.mode)?;
-                if z.buffer.shares_image(self.dst.buffer)
-                    || z.buffer.handle() == self.dst.buffer.handle()
+                if !z.disjoint_from_color(self.dst, offset)?
                     || ops.iter().any(|op| match op {
                         RenderOp::Draw(draw) => !super::d16::valid_draw(draw),
                         RenderOp::Clear(clear) => clear.stencil.is_some(),

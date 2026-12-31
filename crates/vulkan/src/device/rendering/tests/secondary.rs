@@ -124,11 +124,12 @@ fn a_pass_takes_what_secondary_command_buffers_have_recorded() {
     all.extend(one);
     assert_eq!(numbers(&draws), all);
 
-    // The area of the pass limits them.
+    // The area of the pass limits them, and is cleared before all of them.
     t.pass_of(&[a, b], PART).unwrap();
     let draws = t.draws().unwrap();
-    let all = [Some((0, part)), None, Some((6, part)), Some((9, part))];
-    assert_eq!(numbers(&draws), all);
+    let own = [Some((0, part)), None, Some((6, part)), Some((9, part))];
+    assert_eq!(numbers(&draws)[0], None);
+    assert_eq!(numbers(&draws)[1..], own);
 
     // What has been recorded again is not what the pass has taken.
     t.part(b, CONTINUE, || t.draw_in(b, 12, AREA));
