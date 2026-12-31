@@ -928,34 +928,57 @@ fn random_programs_compute_what_their_syntax_tree_says() {
     assert!(more.is_some() || refused.is_empty());
 }
 
-/// The same programs for Vulkan. `G31_GLSLANG` names a program that makes
-/// SPIR-V of GLSL as glslang does, and nothing happens without it.
-#[test]
-fn random_programs_survive_the_way_through_spirv() {
-    let Some(compiler) = std::env::var_os("G31_GLSLANG") else {
-        return;
-    };
-    let number = |name| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
-    let first = number("G31_PROGRAMS_FROM").unwrap_or(0);
-    let folder = std::env::temp_dir().join(format!("g31-spirv-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
-    let module = |name: &str, source: &str, options: &[&str]| -> Vec<u32> {
-        let [from, to] = [name.to_owned(), format!("{name}.spv")].map(|n| folder.join(n));
+/// Makes SPIR-V as glslang does. `G31_GLSLANG` names the program for this.
+struct Assembler {
+    program: std::ffi::OsString,
+    folder: std::path::PathBuf,
+}
+
+impl Assembler {
+    fn new() -> Option<Self> {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let program = std::env::var_os("G31_GLSLANG")?;
+        let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let folder = format!("g31-spirv-{}-{number}", std::process::id());
+        let folder = std::env::temp_dir().join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        Some(Self { program, folder })
+    }
+
+    /// The end of the name says what kind of shader it is.
+    fn module(&self, name: &str, source: &str, options: &[&str]) -> Vec<u32> {
+        let [from, to] = [name.to_owned(), format!("{name}.spv")].map(|n| self.folder.join(n));
         std::fs::write(&from, source).unwrap();
-        let mut run = std::process::Command::new(&compiler);
+        let mut run = std::process::Command::new(&self.program);
         let run = run.args(["-V", "--quiet"]).args(options);
         let run = run.arg("-o").arg(&to).arg(&from).output().unwrap();
         assert!(run.status.success(), "{run:?}\n{source}");
         let bytes = std::fs::read(&to).unwrap();
         let words = bytes.as_chunks::<4>().0.iter();
         words.map(|b| u32::from_le_bytes(*b)).collect()
+    }
+}
+
+impl Drop for Assembler {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// The module as it is written, and after two optimizers have moved its blocks.
+const FORMS: [&[&str]; 3] = [&[], &["-Os"], &["-O"]];
+
+/// The same programs for Vulkan. Nothing happens without an assembler.
+#[test]
+fn random_programs_survive_the_way_through_spirv() {
+    let Some(assembler) = Assembler::new() else {
+        return;
     };
-    let vertex = module(
-        "partner.vert",
-        "#version 450\nlayout(location = 0) in vec2 p;
-         void main() { gl_Position = vec4(p, 0.0, 1.0); }",
-        &[],
-    );
+    let number = |name| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    let first = number("G31_PROGRAMS_FROM").unwrap_or(0);
+    let vertex = "#version 450\nlayout(location = 0) in vec2 p;
+         void main() { gl_Position = vec4(p, 0.0, 1.0); }";
+    let vertex = assembler.module("partner.vert", vertex, &[]);
     let mut refused = Vec::new();
     for seed in first..first + number("G31_PROGRAMS").unwrap_or(400) {
         let program = programs::Program::new(Stage::Fragment, true, &mut programs::Random(seed));
@@ -965,9 +988,8 @@ fn random_programs_survive_the_way_through_spirv() {
             "#version 450\nlayout(location = 0) out vec4 color;
 layout(set = 0, binding = 0) uniform sampler2D tex;\n{body}"
         );
-        // As it is written, and after the optimizer has moved the blocks.
-        for options in [&[][..], &["-Os"], &["-O"]] {
-            let fragment = module("program.frag", &source, options);
+        for options in FORMS {
+            let fragment = assembler.module("program.frag", &source, options);
             let linked = super::super::link_spirv_general(&vertex, "main", &fragment, "main");
             let checked = linked.and_then(|linked| {
                 let source = [&linked.vertex_glsl[..], &linked.fragment_glsl];
@@ -988,6 +1010,5 @@ layout(set = 0, binding = 0) uniform sampler2D tex;\n{body}"
             }
         }
     }
-    std::fs::remove_dir_all(&folder).unwrap();
     eprintln!("{} refused: {refused:?}", refused.len());
 }

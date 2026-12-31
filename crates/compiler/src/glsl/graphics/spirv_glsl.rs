@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 mod flow;
 mod live;
+mod memory;
 mod variants;
+pub use memory::SpirvBuffer;
 
 /// Location of the input that wants the number of the vertex, as a float. No
 /// application can use it. It also stands in for the inputs of a shader that
@@ -61,6 +63,21 @@ pub struct SpirvTextureSize {
     pub levels: bool,
 }
 
+/// A compute shader of Vulkan, and where what it uses comes from.
+#[derive(Debug)]
+pub struct SpirvKernel {
+    pub program: Program,
+    /// As in `SpirvProgram`.
+    pub samplers: Vec<SpirvSampler>,
+    /// Only from the push constants.
+    pub uniform_copies: Vec<SpirvUniformCopy>,
+    pub texture_sizes: Vec<SpirvTextureSize>,
+    /// The buffers of `Kernel::buffers`, in the same order.
+    pub buffers: Vec<SpirvBuffer>,
+    /// The text of the translator, in tests and debug builds.
+    pub glsl: String,
+}
+
 /// Linked Vulkan graphics program + reflected descriptor bindings.
 #[derive(Debug)]
 pub struct SpirvProgram {
@@ -94,13 +111,24 @@ enum Ty {
     Scalar(ScalarTy),
     Vec(u32, u32), // (elem_ty_id, count)
     Mat(u32, u32), // (col_ty_id, cols)
-    Image { dim: u32, arrayed: bool, ms: bool },
+    Image {
+        dim: u32,
+        arrayed: bool,
+        ms: bool,
+    },
     Subpass,
     Sampler,
     SampledImage(u32),
-    Array { elem: u32, len: u32 },
+    Array {
+        elem: u32,
+        len: u32,
+    },
+    /// An array as long as its buffer.
+    Open(u32),
     Struct(Vec<u32>),
-    Pointer { pointee: u32 },
+    Pointer {
+        pointee: u32,
+    },
     Func,
 }
 
@@ -185,6 +213,8 @@ struct Decs {
     /// The medium precision is enough.
     relaxed: bool,
     block: bool,
+    /// A block that shaders can change, in the way of SPIR-V 1.0.
+    buffer: bool,
     array_stride: Option<u32>,
     member_offset: HashMap<u32, u32>,
     member_builtin: HashMap<u32, u32>,
@@ -196,6 +226,8 @@ struct SpvModule {
     stage: Stage,
     glsl450: Option<u32>,
     entry_id: u32,
+    /// Threads of a workgroup along each axis.
+    local_size: Option<[u32; 3]>,
     depth_unchanged_entries: HashSet<u32>,
     types: HashMap<u32, Ty>,
     consts: HashMap<u32, (u32, ConstVal)>, // id -> (ty_id, val)
@@ -315,6 +347,7 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
         stage,
         glsl450: None,
         entry_id: 0,
+        local_size: None,
         depth_unchanged_entries: HashSet::new(),
         types: HashMap::new(),
         consts: HashMap::new(),
@@ -326,6 +359,8 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
     };
     let mut cur_fn: Option<Function> = None;
     let mut cur_blk: Option<Block> = None;
+    // The size of a workgroup can be constants that come later.
+    let mut size_ids = HashMap::new();
     let mut i = 5usize;
     while i < words.len() {
         let head = words[i];
@@ -351,10 +386,18 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                 }
             }
             16 if a.len() >= 2 => {
-                // OpExecutionMode: DepthUnchanged = 16
-                if a[1] == 16 {
-                    m.depth_unchanged_entries.insert(a[0]);
+                // OpExecutionMode: DepthUnchanged = 16, LocalSize = 17
+                match (a[1], a) {
+                    (16, _) => {
+                        m.depth_unchanged_entries.insert(a[0]);
+                    }
+                    (17, &[id, _, x, y, z]) if id == m.entry_id => m.local_size = Some([x, y, z]),
+                    _ => {}
                 }
+            }
+            331 if a.len() == 5 && a[1] == 38 => {
+                // OpExecutionModeId: LocalSizeId
+                size_ids.insert(a[0], [a[2], a[3], a[4]]);
             }
             71 if a.len() >= 2 => {
                 // OpDecorate
@@ -362,6 +405,7 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                 match a[1] {
                     0 => d.relaxed = true,
                     2 => d.block = true,
+                    3 => d.buffer = true,
                     6 if a.len() >= 3 => d.array_stride = Some(a[2]),
                     11 if a.len() >= 3 => d.builtin = Some(a[2]),
                     14 => d.flat = true,
@@ -446,6 +490,9 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                     _ => return Err(error(i, "non-constant SPIR-V array length")),
                 };
                 m.types.insert(a[0], Ty::Array { elem: a[1], len });
+            }
+            29 if a.len() == 2 => {
+                m.types.insert(a[0], Ty::Open(a[1]));
             }
             30 if !a.is_empty() => {
                 m.types.insert(a[0], Ty::Struct(a[1..].to_vec()));
@@ -623,6 +670,15 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
     }
     if m.entry_id == 0 || !m.funcs.contains_key(&m.entry_id) {
         return Err(error(1, "SPIR-V entry point not found"));
+    }
+    if let Some(ids) = size_ids.get(&m.entry_id) {
+        let [x, y, z] = ids.map(|id| m.const_u32(id));
+        m.local_size = x.zip(y).zip(z).map(|((x, y), z)| [x, y, z]);
+    }
+    // A constant with the builtin WorkgroupSize counts more than the mode.
+    let named = m.decs.iter().find(|(_, d)| d.builtin == Some(25));
+    if let Some(size) = named.and_then(|(&id, _)| m.const_lanes(id)) {
+        m.local_size = size.try_into().ok();
     }
     Ok(m)
 }
@@ -871,7 +927,12 @@ impl SpvModule {
                 }
                 Ok(name)
             }
-            Some(Ty::Array { .. }) => Err(error(1, "array type requires declarator")),
+            Some(Ty::Array { elem, len }) => {
+                if let Some(Ty::Array { .. }) = self.types.get(elem) {
+                    return Err(error(1, "unsupported array of arrays"));
+                }
+                Ok(format!("{}[{len}]", self.glsl_type(*elem, structs)?))
+            }
             _ => Err(error(1, "unsupported SPIR-V type in GLSL")),
         }
     }
@@ -1122,6 +1183,7 @@ enum Addr {
         binding: u32,
     },
     PerVertex(u32),
+    Memory(memory::Place),
 }
 
 #[derive(Clone, Debug)]
@@ -1208,6 +1270,18 @@ impl<'a> ImageOperands<'a> {
     }
 }
 
+/// The text of a shader without the line that has its version, and what it
+/// uses.
+struct Text {
+    source: String,
+    samplers: Vec<SpirvSampler>,
+    /// The images whose size or number of levels it reads.
+    sized: BTreeMap<(u32, u32), SamplerKind>,
+    /// Location, components and whether they are integers.
+    inputs: Vec<(u32, u8, bool)>,
+    buffers: Vec<SpirvBuffer>,
+}
+
 struct Emitter<'a> {
     m: &'a SpvModule,
     structs: StructDecls,
@@ -1222,6 +1296,7 @@ struct Emitter<'a> {
     next_id: u32,
     /// How many blocks the text has.
     blocks: usize,
+    memory: memory::Memory,
     body: String,
     local_decls: String,
 }
@@ -1255,8 +1330,9 @@ impl<'a> Emitter<'a> {
         // Scan all functions to detect dynamic indexing into each UBO.
         let mut ubo_dynamic: HashSet<u32> = HashSet::new();
         for g in &m.globals {
-            // Uniform buffers and push constants.
-            if matches!(g.sc, 2 | 9) {
+            // Uniform buffers and push constants. Compute shaders find the
+            // former in memory.
+            if g.sc == 9 || g.sc == 2 && m.stage != Stage::Compute {
                 let d = m.dec(g.id).cloned().unwrap_or_default();
                 let (set, binding) = if g.sc == 9 {
                     (PUSH_SET, 0)
@@ -1341,6 +1417,7 @@ impl<'a> Emitter<'a> {
             next_tmp: 0,
             next_id: m.next_id,
             blocks: 0,
+            memory: memory::Memory::default(),
             body: String::new(),
             local_decls: String::new(),
         })
@@ -1606,6 +1683,9 @@ impl<'a> Emitter<'a> {
         }
         if let Some(&gi) = self.m.global_by_id.get(&id) {
             let g = &self.m.globals[gi];
+            if let Some(place) = self.memory_of(g)? {
+                return Ok(Val::Addr(Addr::Memory(place)));
+            }
             let d = self.m.dec(g.id).cloned().unwrap_or_default();
             return Ok(Val::Addr(match g.sc {
                 0 => match self.m.types.get(&g.pointee) {
@@ -1645,6 +1725,16 @@ impl<'a> Emitter<'a> {
                             42 => "gl_VertexID".into(),
                             43 if unsigned => "uint(gl_InstanceID)".into(),
                             43 => "gl_InstanceID".into(),
+                            24 | 26..=29 if self.m.stage == Stage::Compute => {
+                                let name = match bi {
+                                    24 => "gl_NumWorkGroups",
+                                    26 => "gl_WorkGroupID",
+                                    27 => "gl_LocalInvocationID",
+                                    28 => "gl_GlobalInvocationID",
+                                    _ => "gl_LocalInvocationIndex",
+                                };
+                                self.to_integers(name.into(), false, g.pointee)
+                            }
                             _ => return Err(error(1, "unsupported input BuiltIn")),
                         };
                         Addr::Expr(name, g.pointee)
@@ -2005,6 +2095,13 @@ impl<'a> Emitter<'a> {
                                 Val::Expr(t, ty_id)
                             }
                         }
+                        Val::Addr(Addr::Memory(place)) => {
+                            let value = self.load_memory(&place)?;
+                            let t = self.fresh_tmp("t");
+                            let decl = self.m.glsl_var_decl(ty_id, &t, &mut self.structs)?;
+                            let _ = writeln!(self.body, "{indent}{decl} = {value};");
+                            Val::Expr(t, ty_id)
+                        }
                         Val::Addr(Addr::Input(input)) => Val::Input(input),
                         Val::Addr(Addr::ImageVar { set, binding, kind }) => {
                             Val::Image { set, binding, kind }
@@ -2039,10 +2136,10 @@ impl<'a> Emitter<'a> {
                 }
                 63 if w.len() >= 2 => {
                     // OpCopyMemory: a load and a store
-                    let Val::Addr(Addr::Expr(_, ty) | Addr::Ubo { pointee_ty: ty, .. }) =
-                        self.resolve_val(w[1], &ctx.env)?
-                    else {
-                        return Err(error(1, "unsupported OpCopyMemory pointer"));
+                    let ty = match self.resolve_val(w[1], &ctx.env)? {
+                        Val::Addr(Addr::Expr(_, ty) | Addr::Ubo { pointee_ty: ty, .. }) => ty,
+                        Val::Addr(Addr::Memory(place)) => place.ty,
+                        _ => return Err(error(1, "unsupported OpCopyMemory pointer")),
                     };
                     let copy = self.fresh_id();
                     let insn = |op, words| Insn { op, words };
@@ -2071,6 +2168,9 @@ impl<'a> Emitter<'a> {
                     };
                     for &idx_id in idxs {
                         addr = match addr {
+                            Addr::Memory(place) => {
+                                Addr::Memory(self.step_into(&place, idx_id, &ctx.env)?)
+                            }
                             Addr::PerVertex(st_ty) => {
                                 let fi = self
                                     .m
@@ -2305,6 +2405,20 @@ impl<'a> Emitter<'a> {
                         };
                     self.emit_call(callee, args, &ctx.env, ret_slot, indent)?;
                 }
+                68 if w.len() == 4 => {
+                    // OpArrayLength
+                    let Val::Addr(Addr::Memory(block)) = self.resolve_val(w[2], &ctx.env)? else {
+                        return Err(error(1, "OpArrayLength needs a block"));
+                    };
+                    let length = self.array_length(&block, w[3])?;
+                    let length = self.to_integers(length, false, w[0]);
+                    let ty = self.m.glsl_type(w[0], &mut self.structs)?;
+                    let t = self.fresh_tmp("t");
+                    let _ = writeln!(self.body, "{indent}{ty} {t} = {length};");
+                    ctx.env.insert(w[1], Val::Expr(t, w[0]));
+                }
+                224 | 225 => self.emit_barrier(ins, indent)?,
+                227..=242 if w.len() >= 4 => self.emit_atomic(ins, ctx, indent)?,
                 86 if w.len() == 4 => {
                     // OpSampledImage
                     let img = self.resolve_val(w[2], &ctx.env)?;
@@ -2647,6 +2761,7 @@ impl<'a> Emitter<'a> {
             Val::Addr(Addr::Expr(name, _)) => {
                 let _ = writeln!(self.body, "{indent}{name} = {value};");
             }
+            Val::Addr(Addr::Memory(place)) => self.store_memory(&place, value, indent)?,
             Val::Addr(Addr::NonSquareDynCol {
                 base,
                 cols,
@@ -3653,16 +3768,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// The shader without the line that has its version.
-    #[allow(clippy::type_complexity)]
-    fn finish(
-        mut self,
-    ) -> Result<(
-        String,
-        Vec<SpirvSampler>,
-        BTreeMap<(u32, u32), SamplerKind>,
-        Vec<(u32, u8, bool)>,
-    )> {
+    fn finish(mut self) -> Result<Text> {
         // Initialize all Private globals as `main()` locals.
         let mut priv_decls = String::new();
         for g in &self.m.globals {
@@ -3700,6 +3806,20 @@ impl<'a> Emitter<'a> {
             out.push_str("#extension GL_EXT_blend_func_extended : require\n");
         }
         out.push_str("precision highp float;\nprecision highp int;\n");
+        let local_size = match self.m.stage {
+            Stage::Compute => {
+                let missing = "SPIR-V module without the size of a workgroup";
+                self.m.local_size.ok_or_else(|| error(1, missing))?
+            }
+            _ => [1; 3],
+        };
+        if self.m.stage == Stage::Compute {
+            let [x, y, z] = local_size;
+            let _ = writeln!(
+                out,
+                "layout(local_size_x = {x}, local_size_y = {y}, local_size_z = {z}) in;"
+            );
+        }
         for s in self.structs.mat_structs.values() {
             out.push_str(s);
         }
@@ -3713,6 +3833,7 @@ impl<'a> Emitter<'a> {
         for &(set, binding) in self.tex_levels.keys() {
             let _ = writeln!(out, "uniform uint _tl{set}_{binding};");
         }
+        self.declare_memory(&mut out);
         // Emit UBO declarations.
         for plan in self.ubo_plans.values() {
             if plan.use_push {
@@ -3793,6 +3914,7 @@ impl<'a> Emitter<'a> {
         if self.m.stage == Stage::Vertex {
             out.push_str("    vec4 _pos = vec4(0.0, 0.0, 0.0, 1.0);\n");
         }
+        self.clear_memory(local_size.iter().product(), &mut out);
         out.push_str(&priv_decls);
         out.push_str(&self.local_decls);
         out.push_str(&self.body);
@@ -3803,7 +3925,13 @@ impl<'a> Emitter<'a> {
         inputs.sort_by_key(|&(loc, _, _)| loc);
         let mut sized = self.tex_sizes;
         sized.extend(self.tex_levels);
-        Ok((out, self.samplers, sized, inputs))
+        Ok(Text {
+            source: out,
+            samplers: self.samplers,
+            sized,
+            inputs,
+            buffers: self.memory.buffers,
+        })
     }
 }
 
@@ -3918,34 +4046,9 @@ fn cmp_sym(op: u16) -> Option<&'static str> {
     })
 }
 
-/// Compile and link a general Vulkan SPIR-V 1.0+ vertex/fragment pair through
-/// the general GLSL ES 3.00 optimizing compiler and Bifrost v7 scheduler.
-pub fn link_spirv_general(
-    vertex: &[u32],
-    vertex_entry: &str,
-    fragment: &[u32],
-    fragment_entry: &str,
-) -> Result<SpirvProgram> {
-    let vm = parse_spv(Stage::Vertex, vertex, vertex_entry)?;
-    let fm = parse_spv(Stage::Fragment, fragment, fragment_entry)?;
-    let mut vertex = Emitter::new(&vm)?;
-    let mut fragment = Emitter::new(&fm)?;
-    vertex.share_blocks(&mut fragment);
-    let (vs_glsl, mut declared, mut sized, raw_inputs) = vertex.finish()?;
-    let (fs_glsl, fs_samplers, fs_sized, _) = fragment.finish()?;
-    declared.extend(fs_samplers);
-    sized.extend(fs_sized);
-    // The last version has all functions that the translation uses.
-    let [vs_glsl, fs_glsl] = [vs_glsl, fs_glsl].map(|s| format!("#version 320 es\n{s}"));
-
-    let mut vs = super::general::compile_translated(Stage::Vertex, &vs_glsl)?;
-    let mut fs = super::general::compile_translated(Stage::Fragment, &fs_glsl)?;
-    vs.enable_fast_opt();
-    fs.enable_fast_opt();
-
-    // Link with all 8 MRT slots enabled so `layout(location = k)` outputs bind cleanly.
-    let program = emit::link_with_indexed_targets(&vs, &fs, 0, &[], 0xff)?;
-
+/// Where the words of the uniforms come from, and which of them have sizes of
+/// textures.
+fn uniforms_of(program: &Program) -> (Vec<SpirvUniformCopy>, Vec<SpirvTextureSize>) {
     // Build uniform copy table from reflected push uniforms (`_u{s}_{b}_{slot}`)
     // and `std140` uniform block declarations (`_U{s}_{b}`).
     let mut copies: Vec<SpirvUniformCopy> = Vec::new();
@@ -4027,7 +4130,17 @@ pub fn link_spirv_general(
             coalesced.push(c);
         }
     }
+    (coalesced, texture_sizes)
+}
 
+/// The images and samplers of a program in the order of its units, and behind
+/// them the images of which it reads only the size.
+fn samplers_of(
+    program: &Program,
+    declared: Vec<SpirvSampler>,
+    sized: &BTreeMap<(u32, u32), SamplerKind>,
+    texture_sizes: &[SpirvTextureSize],
+) -> Result<Vec<SpirvSampler>> {
     // Order samplers to match `Program::sampler_at(slot)`.
     let mut ordered_samplers = Vec::with_capacity(program.sampler_count());
     for slot in 0..program.sampler_count() {
@@ -4042,7 +4155,7 @@ pub fn link_spirv_general(
         ordered_samplers.push(found);
     }
     // The size of an image that no lookup reads comes with its view as well.
-    for size in &texture_sizes {
+    for size in texture_sizes {
         let place = (size.img_set, size.img_binding);
         let same = |s: &SpirvSampler| (s.img_set, s.img_binding) == place;
         if !ordered_samplers.iter().any(same)
@@ -4061,6 +4174,63 @@ pub fn link_spirv_general(
             });
         }
     }
+    Ok(ordered_samplers)
+}
+
+/// Compile a compute shader of Vulkan.
+pub fn link_spirv_compute(words: &[u32], entry: &str) -> Result<SpirvKernel> {
+    let module = parse_spv(Stage::Compute, words, entry)?;
+    let text = Emitter::new(&module)?.finish()?;
+    let source = format!("#version 320 es\n{}", text.source);
+    let mut shader = super::general::compile_translated(Stage::Compute, &source)?;
+    shader.enable_fast_opt();
+    let program = emit::link_compute(&shader)?;
+    let (uniform_copies, texture_sizes) = uniforms_of(&program);
+    let samplers = samplers_of(&program, text.samplers, &text.sized, &texture_sizes)?;
+    Ok(SpirvKernel {
+        program,
+        samplers,
+        uniform_copies,
+        texture_sizes,
+        buffers: text.buffers,
+        glsl: match cfg!(any(test, debug_assertions)) {
+            true => source,
+            false => String::new(),
+        },
+    })
+}
+
+/// Compile and link a general Vulkan SPIR-V 1.0+ vertex/fragment pair through
+/// the general GLSL ES 3.00 optimizing compiler and Bifrost v7 scheduler.
+pub fn link_spirv_general(
+    vertex: &[u32],
+    vertex_entry: &str,
+    fragment: &[u32],
+    fragment_entry: &str,
+) -> Result<SpirvProgram> {
+    let vm = parse_spv(Stage::Vertex, vertex, vertex_entry)?;
+    let fm = parse_spv(Stage::Fragment, fragment, fragment_entry)?;
+    let mut vertex = Emitter::new(&vm)?;
+    let mut fragment = Emitter::new(&fm)?;
+    vertex.share_blocks(&mut fragment);
+    let mut vertex = vertex.finish()?;
+    let fragment = fragment.finish()?;
+    vertex.samplers.extend(fragment.samplers);
+    vertex.sized.extend(fragment.sized);
+    let raw_inputs = vertex.inputs;
+    // The last version has all functions that the translation uses.
+    let [vs_glsl, fs_glsl] =
+        [vertex.source, fragment.source].map(|s| format!("#version 320 es\n{s}"));
+
+    let mut vs = super::general::compile_translated(Stage::Vertex, &vs_glsl)?;
+    let mut fs = super::general::compile_translated(Stage::Fragment, &fs_glsl)?;
+    vs.enable_fast_opt();
+    fs.enable_fast_opt();
+
+    // Link with all 8 MRT slots enabled so `layout(location = k)` outputs bind cleanly.
+    let program = emit::link_with_indexed_targets(&vs, &fs, 0, &[], 0xff)?;
+    let (coalesced, texture_sizes) = uniforms_of(&program);
+    let ordered_samplers = samplers_of(&program, vertex.samplers, &vertex.sized, &texture_sizes)?;
 
     // Map vertex inputs `(location, comps, is_int)` to hardware stream indices.
     let mut inputs = Vec::new();

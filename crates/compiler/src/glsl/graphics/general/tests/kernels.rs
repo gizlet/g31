@@ -72,7 +72,28 @@ impl Scene {
 /// `tight`, there are only so many registers at first.
 fn dispatch(source: &str, scene: &Scene, tight: &[usize]) -> Result<Vec<Vec<u32>>> {
     let shader = compile_general_shader(Stage::Compute, source)?;
-    let optimized = opt::optimize(&shader);
+    run_shader(&shader, source, scene, tight)
+}
+
+/// The same for a module. The binding of a block is the number of its buffer.
+fn dispatch_module(words: &[u32], scene: &Scene, tight: &[usize]) -> Result<Vec<Vec<u32>>> {
+    let kernel = crate::graphics::link_spirv_compute(words, "main")?;
+    let blocks = kernel.buffers.iter().map(|b| b.binding as usize).collect();
+    let scene = Scene {
+        blocks,
+        ..scene.clone()
+    };
+    let shader = compile_translated(Stage::Compute, &kernel.glsl)?;
+    run_shader(&shader, &kernel.glsl, &scene, tight)
+}
+
+fn run_shader(
+    shader: &Shader<'_>,
+    source: &str,
+    scene: &Scene,
+    tight: &[usize],
+) -> Result<Vec<Vec<u32>>> {
+    let optimized = opt::optimize(shader);
     let size = shader.compute.local_size.unwrap();
     let mut env = Env::default();
     for u in &shader.general_uniforms {
@@ -93,7 +114,7 @@ fn dispatch(source: &str, scene: &Scene, tight: &[usize]) -> Result<Vec<Vec<u32>
     };
     let shared = shader.compute.shared_bytes;
     let expected = scene.run(size, shared, |t| {
-        interp::run(&shader, &env(t));
+        interp::run(shader, &env(t));
     });
     if let Some(optimized) = &optimized {
         let found = scene.run(size, shared, |t| {
@@ -104,7 +125,7 @@ fn dispatch(source: &str, scene: &Scene, tight: &[usize]) -> Result<Vec<Vec<u32>
     for &tight in tight {
         emit::VERSIONS.take();
         emit::TIGHT.set(tight);
-        let program = emit::link_compute(&shader);
+        let program = emit::link_compute(shader);
         emit::TIGHT.set(0);
         let program = program?;
         let kernel = program.kernel().unwrap();
@@ -671,6 +692,7 @@ fn random_kernels_do_what_their_syntax_tree_says() {
     let number = |name| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
     let first = number("G31_KERNELS_FROM").unwrap_or(0);
     let count = number("G31_KERNELS").unwrap_or(200);
+    let assembler = Assembler::new();
     let mut refused = Vec::new();
     for seed in first..first + count {
         let mut maker = Maker {
@@ -727,7 +749,16 @@ void main() {{
         };
         match dispatch(&source, &scene, &[0, 8, 12]) {
             Ok(found) => assert_eq!(found[0], expected, "seed {seed}\n{source}"),
-            Err(e) => refused.push((seed, e)),
+            Err(e) => refused.push((seed, "", e)),
+        }
+        for options in FORMS {
+            let Some(assembler) = &assembler else { break };
+            let module = assembler.module("kernel.comp", &source, options);
+            let option = options.first().copied().unwrap_or("-V");
+            match dispatch_module(&module, &scene, &[0, 8, 12]) {
+                Ok(found) => assert_eq!(found[0], expected, "seed {seed} {option}\n{source}"),
+                Err(e) => refused.push((seed, option, e)),
+            }
         }
     }
     eprintln!("{} of {count} kernels refused: {refused:?}", refused.len());

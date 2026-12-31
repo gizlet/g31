@@ -20,6 +20,7 @@ mod spirv;
 mod spirv_glsl;
 mod targets;
 mod terms;
+pub use blocks::{STAGE_BUFFERS, TRANSLATED_BUFFERS};
 pub use emit::{
     AlphaTest, Attribute, DrawParameters, DriverWord, FeedbackOutput, FeedbackProgram,
     FeedbackVarying, Kernel, PolygonProgram, Program, Uniform, UniformGuard, VsSpecUniform,
@@ -34,8 +35,8 @@ pub use general::{
 pub use separate::{link_alone, stage_and_name};
 pub use spirv::{link_spirv, link_spirv_with_draw_parameters};
 pub use spirv_glsl::{
-    PUSH_SET, SpirvProgram, SpirvSampler, SpirvTextureSize, SpirvUniformCopy, VERTEX_INDEX,
-    link_spirv_general,
+    PUSH_SET, SpirvBuffer, SpirvKernel, SpirvProgram, SpirvSampler, SpirvTextureSize,
+    SpirvUniformCopy, VERTEX_INDEX, link_spirv_compute, link_spirv_general,
 };
 use targets::{Builtin, Outputs};
 

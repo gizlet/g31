@@ -862,7 +862,7 @@ fn inv_cmp_sym(op: u16) -> Option<&'static str> {
 /// The type, the name with its dimensions, and the rest of a declaration.
 fn declaration(line: &str) -> Option<(&str, &str, &str)> {
     let (ty, rest) = line.split_once(' ')?;
-    let name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '[' | ']');
     if !rest.starts_with('_') || !ty.chars().all(name) {
         return None;
     }

@@ -17,6 +17,8 @@ const BLOCK_BYTES: u32 = 16384;
 const STAGE_BLOCKS: u32 = 12;
 /// Buffers that a stage can change.
 pub const STAGE_BUFFERS: u32 = 16;
+/// The same for a compute shader of Vulkan, with its uniform buffers.
+pub const TRANSLATED_BUFFERS: u32 = 32;
 const DEPTH: u8 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +119,7 @@ pub struct Declarations {
     structures: Vec<(String, Variants)>,
     definitions: Vec<Definition>,
     storage: Vec<Storage>,
+    pub(super) most_storage: u32,
     storage_defaults: Qualifiers,
     blocks: u32,
     words: Vec<Word>,
@@ -296,6 +299,7 @@ impl Declarations {
             structures: Vec::new(),
             definitions: Vec::new(),
             storage: Vec::new(),
+            most_storage: STAGE_BUFFERS,
             storage_defaults: Qualifiers::default(),
             blocks: 0,
             words: Vec::new(),
