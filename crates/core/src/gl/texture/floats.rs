@@ -128,6 +128,8 @@ impl Floats {
         match (self.kind, self.channels) {
             (Kind::Half, 1) => F::R16Float,
             (Kind::Half, 2) => F::Rg16Float,
+            // Passes leave any number as the alpha of these.
+            (Kind::Half, 3) => F::Rgbx16Float,
             (Kind::Half, _) => F::Rgba16Float,
             (Kind::Single, 1) => F::R32Float,
             (Kind::Single, 2) => F::Rg32Float,
@@ -381,6 +383,9 @@ mod tests {
         for internal in ALL {
             let format = Floats::of(internal).unwrap();
             assert_eq!(super::super::native_bpp(internal), Some(format.bytes()));
+            if let Some(raw) = raw_target(internal) {
+                assert_eq!(raw.texture(), format.texture(), "{internal:#x}");
+            }
             assert_eq!(format.texture().block_bytes() as usize, format.bytes());
             let color = match format.signed() {
                 true => [1.0, -1.0, 9.0 / 127.0, -100.0 / 127.0],

@@ -400,11 +400,9 @@ fn only_on_host(internal: u32) -> bool {
 }
 /// Whether a level of this format can get its mipmaps from a command. ES asks
 /// for one that is filtered and that some framebuffer takes. All floats are
-/// filtered with GL_OES_texture_float_linear. With
-/// GL_EXT_color_buffer_half_float, some framebuffer takes RGB16F.
+/// filtered with GL_OES_texture_float_linear.
 fn makes_mipmaps(client: Client, internal: u32) -> bool {
-    let unfit = only_on_host(internal) && internal != RGB16F;
-    converts(internal) && !(client == Client::Es && unfit)
+    converts(internal) && !(client == Client::Es && only_on_host(internal))
 }
 pub(super) fn native_bpp(internal: u32) -> Option<usize> {
     match internal {

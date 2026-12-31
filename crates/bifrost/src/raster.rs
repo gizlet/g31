@@ -655,6 +655,8 @@ pub enum RawFormat {
     R8Snorm,
     Rg8Snorm,
     Rgba8Snorm,
+    /// With memory for an alpha that nobody reads.
+    Rgbx16Float,
 }
 
 /// What a target holds that the blend unit can store, but neither blend nor
@@ -682,7 +684,7 @@ impl RawColors {
 }
 
 impl RawFormat {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::R8Uint,
         Self::R8Sint,
         Self::Rg8Uint,
@@ -710,6 +712,7 @@ impl RawFormat {
         Self::R8Snorm,
         Self::Rg8Snorm,
         Self::Rgba8Snorm,
+        Self::Rgbx16Float,
     ];
 
     /// The number of its channels, and how a texture has them.
@@ -743,6 +746,7 @@ impl RawFormat {
             Self::R8Snorm => (1, Pixel::R8Snorm),
             Self::Rg8Snorm => (2, Pixel::Rg8Snorm),
             Self::Rgba8Snorm => (4, Pixel::Rgba8Snorm),
+            Self::Rgbx16Float => (3, Pixel::Rgbx16Float),
         }
     }
     pub const fn channels(self) -> u8 {
@@ -770,6 +774,7 @@ impl RawFormat {
         match self {
             Self::Rgb10A2Uint => [10, 10, 10, 2],
             Self::R11fG11fB10f => [11, 11, 10, 0],
+            Self::Rgbx16Float => [16; 4],
             _ => [(8 * self.bytes() / self.channels() as u32) as u8; 4],
         }
     }

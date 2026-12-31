@@ -19,7 +19,7 @@ static const struct floats float_formats[] = {
     {"rgb32f", GL_RGB32F, GL_RGB, GL_FLOAT, 3, 23, 1},
     {"rgb9e5", GL_RGB9_E5, GL_RGB, GL_UNSIGNED_INT_5_9_9_9_REV, 3, 8, 0},
 };
-enum { FLOATS = sizeof float_formats / sizeof *float_formats, FLOAT_TARGETS = 7, RGBA32F_TARGET = 5 };
+enum { FLOATS = sizeof float_formats / sizeof *float_formats, FLOAT_TARGETS = 8, RGBA32F_TARGET = 5 };
 #define ONE_BITS 0x3f800000u
 
 static float as_float(uint32_t bits) {

@@ -1664,12 +1664,13 @@ three half floats get a fourth one, because the texture unit has no format with
 three. RGB9_E5 is a texture as well. The texture unit filters all of them, so the
 driver offers `GL_OES_texture_float_linear`.
 
-R16F, R11F_G11F_B10F and the formats with one, two or four floats of 32 bits are
-targets with [raw tiles](#textures-of-integers), as integers are. RG16F and RGBA16F
-have formats of their own. A program returns half floats by default, which would
-lose bits of a target with floats of 32 bits. A draw into one therefore uses the
-variant of its program that has 32 bits in its registers, the same as for blend
-programs. Blending works in all of these formats.
+R16F, RGB16F, R11F_G11F_B10F and the formats with one, two or four floats of 32 bits
+are targets with [raw tiles](#textures-of-integers), as integers are. A texel of
+RGB16F has room for an alpha that reads as one. RG16F and RGBA16F have formats of
+their own. A program returns half floats by default, which would lose bits of a
+target with floats of 32 bits. A draw into one therefore uses the variant of its
+program that has 32 bits in its registers, the same as for blend programs. Blending
+works in all of these formats.
 
 The formats with one, two or four signed bytes for numbers from −1 to 1, such as
 RGBA8_SNORM, are treated like floats: the same table converts them, and

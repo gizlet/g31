@@ -2,8 +2,8 @@
 //! them. The GPU knows no texels of three numbers with 8 or 16 bits, so those
 //! get a fourth one, which is one.
 use super::{
-    BYTE, INT, R8_SNORM, R11F_G11F_B10F, R16F, R32F, R32I, R32UI, RG8_SNORM, RG32F, RGBA8_SNORM,
-    RGBA32F, U8, U16, UINT, UNSIGNED_INT_2_10_10_10_REV,
+    BYTE, INT, R8_SNORM, R11F_G11F_B10F, R16F, R32F, R32I, R32UI, RG8_SNORM, RG32F, RGB16F,
+    RGBA8_SNORM, RGBA32F, U8, U16, UINT, UNSIGNED_INT_2_10_10_10_REV,
 };
 use g31_linux::{RawFormat, TexelClass, TexelFormat, TextureFormat};
 
@@ -193,8 +193,9 @@ impl Integers {
 
 /// Formats that a tile holds as they are in memory, besides RG16F and RGBA16F,
 /// and what the GPU calls them.
-const TARGETS: [(u32, RawFormat); 27] = [
+const TARGETS: [(u32, RawFormat); 28] = [
     (R16F, RawFormat::R16Float),
+    (RGB16F, RawFormat::Rgbx16Float),
     (R11F_G11F_B10F, RawFormat::R11fG11fB10f),
     (R32F, RawFormat::R32Float),
     (RG32F, RawFormat::Rg32Float),
