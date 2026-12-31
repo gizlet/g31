@@ -621,6 +621,9 @@ impl<'a> Reader<'a> {
     /// upper three bits of the first coordinate, which are the same for all
     /// numbers from 0 to 1 that matter. For steps of the direction there are
     /// those of the position.
+    ///
+    /// Both coordinates have to stay between 0 and 1. The unit never answers for
+    /// some that rounding brings just below 0 at an edge, and the GPU hangs.
     fn cube_position(
         &mut self,
         direction: [usize; 3],
@@ -713,8 +716,13 @@ impl<'a> Reader<'a> {
                 *out = push(Expr::FMul(moved, scale))?;
             }
         }
-        let s = push(Expr::Fma(s, scale, half))?;
-        let t = push(Expr::Fma(t, scale, half))?;
+        let one = push(float(1.0))?;
+        let mut on_side = |at: usize| {
+            let at = push(Expr::Fma(at, scale, half))?;
+            let at = push(Expr::FMax(at, zero))?;
+            push(Expr::FMin(at, one))
+        };
+        let [s, t] = [on_side(s)?, on_side(t)?];
         let mask = push(Expr::Literal(Type::U32, u32::MAX >> 3))?;
         let low = push(Expr::Bitwise(Bitwise::And, s, mask))?;
         let packed = push(Expr::Bitwise(Bitwise::Or, low, face))?;

@@ -858,6 +858,47 @@ fn lookup_functions_of_all_versions_have_their_meaning() {
     assert!(!depth.cube && depth.reference.is_some() && depth.layer.is_some());
 }
 
+/// The GPU hangs at places that are only just outside.
+#[test]
+fn directions_to_an_edge_of_a_cube_stay_on_its_side() {
+    let source = "#version 300 es
+        precision highp float;
+        uniform samplerCube c; uniform vec3 d; out vec4 color;
+        void main() { color = texture(c, d); }";
+    let mut directions = Vec::new();
+    for i in 1..200u32 {
+        let a = i as f32 / 17.0;
+        for signs in 0..8u32 {
+            let sign = |k: u32| if signs >> k & 1 == 0 { a } else { -a };
+            directions.push([sign(0), sign(1), sign(2)]);
+            directions.push([sign(0), sign(1), 0.3 * sign(2)]);
+        }
+    }
+    directions.extend([[0.0; 3], [f32::NAN; 3], [f32::INFINITY, 1.0, 1.0]]);
+    let envs: Vec<_> = directions
+        .iter()
+        .map(|d| {
+            let mut env = Env::default();
+            env.named.insert("d", d.map(f32::to_bits).to_vec());
+            env
+        })
+        .collect();
+    let found = outputs(Stage::Fragment, source, &envs);
+    for (d, found) in directions.iter().zip(found) {
+        let [side, x, y, _] = found.unwrap()[..] else {
+            panic!("one color")
+        };
+        let [side, x, y] = [side, x, y].map(f32::to_bits);
+        // The first one of equal axes.
+        if d.iter().all(|v| v.is_finite()) && d[0] != 0.0 {
+            assert_eq!(side, u32::from(d[0] < 0.0), "{d:?}");
+            let last = interp::TEXELS as u32 - 1;
+            assert_eq!(y, if d[1] > 0.0 { 0 } else { last }, "{d:?}");
+            assert!(x <= last);
+        }
+    }
+}
+
 #[test]
 fn gathers_take_one_component_of_four_texels() {
     use lookups::{Access, ArrayLod, LookupKind, Task};
