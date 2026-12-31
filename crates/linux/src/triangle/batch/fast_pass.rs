@@ -986,7 +986,8 @@ impl RecordPass {
         if program.is_general() {
             let streams = program.interpolator_count();
             if streams > 0 {
-                triangle::bind_general_streams_in_place(rec, geometry, streams)
+                let words = program.flat_mask();
+                triangle::bind_general_streams_in_place(rec, geometry, streams, words)
                     .map_err(io::Error::other)?;
             }
             if program.may_discard() {

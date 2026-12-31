@@ -5552,6 +5552,57 @@ static void uniforms(int kind) {
     check(&t, "from the uniforms");
 }
 
+// ------------------------------------------- integers between the stages
+
+// Each vertex is a pixel and has a word of its own. As a float, many of them
+// would be no number, which a conversion changes.
+enum { W_UINT, W_IVEC3, W_BESIDE, W_MOST, W_KINDS };
+static const char *const word_kinds[] = {"uint", "ivec3", "beside-smooth", "most"};
+#define WORDS "uint word(uint n) { return (n & 1u) << 31 | 0x7f800000u + (n >> 1) * 8191u; }\n"
+static uint32_t word_of(uint32_t n) { return (n & 1) << 31 | (0x7f800000 + (n >> 1) * 8191); }
+static void flat_words(int kind) {
+    static struct target t;
+    static unsigned char got[H * W][4];
+    static const char *const outputs[W_KINDS] = {
+        "%s uint a;\n",
+        "%s ivec3 a;\n",
+        "%s uvec2 a;\n#ifdef VERTEX\nout vec4 b;\n#else\nin vec4 b;\n#endif\n",
+        "%s uvec4 a[16];\n",
+    }, *const writes[W_KINDS] = {
+        "a = w;",
+        "a = ivec3(w, ~w, w * 3u);",
+        "a = uvec2(w, ~w); b = vec4(0.5);",
+        "for (uint i = 0u; i < 16u; i++) a[i] = uvec4(w, ~w, w ^ i, w + i);",
+    }, *const reads[W_KINDS] = {
+        "r = a;",
+        "r = uint(a.x); if (a.y != ~a.x || a.z != a.x * 3) r = 0u;",
+        "r = a.x; if (a.y != ~a.x || distance(b, vec4(0.5)) > 0.01) r = 0u;",
+        "r = a[15].x; for (uint i = 0u; i < 16u; i++) if (a[i] != uvec4(r, ~r, r ^ i, r + i)) r = i;",
+    };
+    char between[2][300], vs[1200], fs[1200];
+    snprintf(between[0], sizeof *between, outputs[kind], "flat out");
+    snprintf(between[1], sizeof *between, outputs[kind], "flat in");
+    snprintf(vs, sizeof vs, "#version 300 es\n#define VERTEX\n%s" WORDS "void main() { uint n = uint(gl_VertexID), w = word(n); %s\n"
+             "  gl_PointSize = 1.0; gl_Position = vec4((vec2(n & 63u, n >> 6) + 0.5) / 32.0 - 1.0, 0.0, 1.0); }\n", between[0], writes[kind]);
+    snprintf(fs, sizeof fs, "#version 300 es\nprecision highp float;\nprecision highp int;\n%sout vec4 o;\nvoid main() { uint r; %s\n"
+             "  o = vec4(r & 255u, r >> 8 & 255u, r >> 16 & 255u, r >> 24) / 255.0; }\n", between[1], reads[kind]);
+    GLuint p = program(vs, fs);
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    glUseProgram(p);
+    glDisableVertexAttribArray(0);
+    glDrawArrays(GL_POINTS, 0, W * H);
+    glEnableVertexAttribArray(0);
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    no_error("drawing the points");
+    int wrong = 0;
+    for (uint32_t n = 0; n < W * H; n++) {
+        uint32_t found = 0, right = word_of(n);
+        for (int i = 0; i < 4; i++) found |= (uint32_t)got[n][i] << 8 * i;
+        if (found != right && !wrong++) fail("pixel %u got %#x instead of %#x", n, found, right);
+    }
+}
+
 static void facing(int how) { // which side of a triangle is seen, and where in a point a pixel is
     static struct target t;
     int dot = how == 2;
@@ -6458,6 +6509,7 @@ int main(int argc, char **argv) {
         add(visible, i, "samples-%s%s%s", i & 4 ? "window" : "fbo", i & 1 ? "-polled" : "", i & 2 ? "-large" : "");
     for (int i = 0; i < 4; i++) add(sparse, i, "sparse%s%s", i & 1 ? "-instances" : "", i & 2 ? "-changed" : "");
     for (int i = 0; i < KINDS; i++) add(uniforms, i, "uniforms-%s", kinds[i]);
+    for (int i = 0; i < W_KINDS; i++) add(flat_words, i, "words-%s", word_kinds[i]);
     add(facing, 0, "sides");
     add(facing, 1, "sides-clockwise");
     add(facing, 2, "sides-point");

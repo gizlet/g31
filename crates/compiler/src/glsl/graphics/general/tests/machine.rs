@@ -315,10 +315,13 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
                 let [scale, offset] = [0, 1].map(|k| f(push[2 * usize::from(axis) + k]));
                 m.set(axis, f(m.get(axis)).mul_add(scale, offset).to_bits());
             }
-            Op::VaryingAddress(_) | Op::VaryingAddressOf(_) => {
+            Op::VaryingAddress(_)
+            | Op::VaryingAddressOf(_)
+            | Op::WordsAddress(_)
+            | Op::WordsAddressOf(_) => {
                 slot = match op {
-                    Op::VaryingAddress(to) => to,
-                    Op::VaryingAddressOf(r) => m.get(r) as u8,
+                    Op::VaryingAddress(to) | Op::WordsAddress(to) => to,
+                    Op::VaryingAddressOf(r) | Op::WordsAddressOf(r) => m.get(r) as u8,
                     _ => unreachable!(),
                 };
                 for (r, word) in m.regs.iter_mut().enumerate().take(7).skip(4) {

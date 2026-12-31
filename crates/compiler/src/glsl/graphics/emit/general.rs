@@ -2646,16 +2646,24 @@ impl<'a> GenEmitter<'a> {
         Ok(())
     }
 
-    /// Get where a vertex shader stores this output, in r4 to r6.
-    fn varying_address(&mut self, slot: usize) -> Result<()> {
+    /// Get where a vertex shader stores this output, in r4 to r6. It has words
+    /// that stay as they are, or floats.
+    fn varying_address(&mut self, slot: usize, words: bool) -> Result<()> {
         if slot < 16 {
-            return self.emit(Op::VaryingAddress(slot as u8));
+            let slot = slot as u8;
+            return self.emit(match words {
+                true => Op::WordsAddress(slot),
+                false => Op::VaryingAddress(slot),
+            });
         }
         self.emit(Op::Literal {
             dst: 4,
             bits: slot as u32,
         })?;
-        self.emit(Op::VaryingAddressOf(4))
+        self.emit(match words {
+            true => Op::WordsAddressOf(4),
+            false => Op::VaryingAddressOf(4),
+        })
     }
 
     /// A lookup with any operands. They have to be in this order in front of
@@ -5503,7 +5511,7 @@ fn build_general_stage(
                 // Export all packed varyings into slots 1..=streams
                 for (i, pv) in packed_vs_varyings.iter().enumerate() {
                     emitter.place_outputs(&pv.lanes, true, 0x7f, 1)?;
-                    emitter.varying_address(i + 1)?;
+                    emitter.varying_address(i + 1, pv.interpolation == Interpolation::Flat)?;
                     emitter.emit(Op::StoreVarying)?;
                 }
                 if let Some(ps) = shader.point_size {
@@ -5516,7 +5524,7 @@ fn build_general_stage(
                         })?;
                         emitter.emit(Op::Arithmetic { dst: 0, op })?;
                     }
-                    emitter.varying_address(1 + packed_vs_varyings.len())?;
+                    emitter.varying_address(1 + packed_vs_varyings.len(), false)?;
                     emitter.emit(Op::StoreVaryingN(1))?;
                 }
                 // Export gl_Position into slot 0 (use inline literals for perspective bounds
@@ -6168,7 +6176,9 @@ fn build_general_idvs(
         let mut var_ok = true;
         for (i, pv) in packed_vs_varyings.iter().enumerate() {
             if var_em.place_outputs(&pv.lanes, true, 0x7f, 1).is_err()
-                || var_em.varying_address(i + 1).is_err()
+                || var_em
+                    .varying_address(i + 1, pv.interpolation == Interpolation::Flat)
+                    .is_err()
                 || var_em.emit(Op::StoreVarying).is_err()
             {
                 var_ok = false;

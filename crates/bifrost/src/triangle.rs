@@ -174,10 +174,12 @@ pub fn bind_smooth_streams_in_place(
     bind_streams_in_place(b, gpu, streams, VARYING_BUFFERS)
 }
 
+/// The bits of `words` name the streams that have 32-bit words, no floats.
 pub fn bind_general_streams_in_place(
     b: &mut [u8; GEOMETRY_BYTES],
     gpu: u64,
     streams: usize,
+    words: u16,
 ) -> Result<(), Error> {
     if !(1..=6).contains(&streams) {
         return Err(Error::InvalidTarget);
@@ -187,7 +189,16 @@ pub fn bind_general_streams_in_place(
     } else {
         VARYING_BUFFERS
     };
-    bind_streams_in_place(b, gpu, streams, table)
+    bind_streams_in_place(b, gpu, streams, table)?;
+    for slot in (0..streams).filter(|i| words >> i & 1 != 0).map(|i| i + 1) {
+        word(b, OUTPUT + 8 * slot, output_format(true) | slot as u32);
+    }
+    Ok(())
+}
+
+/// The format of a varying in its descriptor: four words or floats.
+pub const fn output_format(words: bool) -> u32 {
+    (if words { 157 } else { 191 }) << 22
 }
 
 pub fn apply_discard_in_place(b: &mut [u8; GEOMETRY_BYTES]) {
@@ -228,7 +239,7 @@ fn bind_streams_in_place(
     for i in 0..streams {
         let slot = i + 1;
         let base = table + slot * 16;
-        word(b, OUTPUT + 8 * slot, (191 << 22) | slot as u32);
+        word(b, OUTPUT + 8 * slot, output_format(false) | slot as u32);
         word(b, OUTPUT + 8 * slot + 4, 0);
         let data_off = if streams <= 3 {
             VARYING_DATA + 64 * i
@@ -259,7 +270,7 @@ impl<C> Jobs<C> {
     /// General smooth vertex outputs (`1..=3` vec4 streams). Three streams use
     /// `CLIP_BUFFERS` (disjoint from `EXTENDED_VERTICES` for <= 3 attributes).
     pub fn bind_general_streams(&mut self, gpu: u64, streams: usize) -> Result<(), Error> {
-        bind_general_streams_in_place(&mut self.geometry, gpu, streams)
+        bind_general_streams_in_place(&mut self.geometry, gpu, streams, 0)
     }
 
     /// Up to two additional f32 vec4 streams carry eight user clip

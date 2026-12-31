@@ -571,7 +571,8 @@ pub enum GraphicsOp {
     InterpolateClip(u8),
     /// Load a four-lane f32 varying from the primitive's provoking vertex.
     InterpolateFlat(u8),
-    /// Load a smooth or flat vec4 varying `slot` (0..3) into `r[dst_base..dst_base+4]`.
+    /// Load a smooth vec4 varying `slot` (0..3) into `r[dst_base..dst_base+4]`,
+    /// or a flat one as its descriptor says, which has words or floats.
     /// Only encoded by `general::encode`.
     InterpolateInto {
         slot: u8,
@@ -726,6 +727,13 @@ pub enum GraphicsOp {
     /// The same for the output whose number is in a register, for those from
     /// 16 on. Only encoded by `general::encode`.
     VaryingAddressOf(u8),
+    /// The address of an output with words of 32 bits, which its descriptor
+    /// says. `VaryingAddress` is for floats, and storing them would change
+    /// integers that look like a number that is none. Only encoded by
+    /// `general::encode`.
+    WordsAddress(u8),
+    /// The same for the output whose number is in a register.
+    WordsAddressOf(u8),
     StoreVarying,
     /// ST_CVT of one to four f32 components from r0 onwards. The
     /// paired LEA_ATTR_IMM returns its address and conversion in r4..6.
@@ -832,7 +840,9 @@ impl GraphicsOp {
             | Self::AttributeInto { .. }
             | Self::AttributeIntoTyped { .. }
             | Self::VaryingAddress(_)
-            | Self::VaryingAddressOf(_) => 2,
+            | Self::VaryingAddressOf(_)
+            | Self::WordsAddress(_)
+            | Self::WordsAddressOf(_) => 2,
             Self::TexelAddress => 2,
             Self::TexelLoad | Self::LoadUniform { .. } => 5,
             Self::LoadTile { .. } => 10,
@@ -953,6 +963,8 @@ impl GraphicsOp {
             | BranchIfZero { .. }
             | BranchIfAll { .. }
             | VaryingAddressOf(_)
+            | WordsAddress(_)
+            | WordsAddressOf(_)
             | Jump { .. } => {
                 return Err(Error::InvalidJob);
             }

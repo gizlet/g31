@@ -1525,7 +1525,8 @@ impl<'a> Plan<'a> {
             if program.is_general() {
                 let streams = program.interpolator_count();
                 if streams > 0 {
-                    triangle::bind_general_streams_in_place(geom, geometry, streams)
+                    let words = program.flat_mask();
+                    triangle::bind_general_streams_in_place(geom, geometry, streams, words)
                         .map_err(io::Error::other)?;
                 }
                 if program.may_discard() {
@@ -3107,7 +3108,8 @@ impl<'a> Plan<'a> {
             if program.is_general() {
                 let streams = program.interpolator_count();
                 if streams > 0 {
-                    triangle::bind_general_streams_in_place(geom, geometry, streams)
+                    let words = program.flat_mask();
+                    triangle::bind_general_streams_in_place(geom, geometry, streams, words)
                         .map_err(io::Error::other)?;
                 }
                 if program.may_discard() {
