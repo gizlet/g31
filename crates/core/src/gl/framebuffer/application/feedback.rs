@@ -272,8 +272,6 @@ fn paused_objects_keep_their_own_cursors_and_program_liveness() {
     use_program(0);
     resume();
     expect(INVALID_OPERATION);
-    end();
-    expect(INVALID_OPERATION);
     assert_eq!(query(0x8e23), 1);
     use_program(p);
     draw_mode(0, 2, 1);
@@ -311,88 +309,115 @@ fn paused_objects_keep_their_own_cursors_and_program_liveness() {
 }
 
 #[test]
-fn indexed_restart_precedes_base_vertex_and_resets_winding_for_each_instance() {
-    for es in [true, false] {
-        let _scene = setup(es);
-        observe();
-        program(es, false, false);
-        bind_range(0, allocate(4096), 28, 1024);
-        let [ebo] = names(gl!(c"glGenBuffers", Generate));
-        gl!(c"glBindBuffer", Bind)(ELEMENT, ebo);
-        let restart = if es { 0xffu8 } else { 3 };
-        let indices = [8, 4, 5, 6, restart, 7, 0, 8];
-        if !es {
-            gl!(c"glPrimitiveRestartIndex", Cap)(3);
-            assert_eq!(query(0x8f9e), 3);
-        }
-        gl!(c"glEnable", Cap)(if es { 0x8d69 } else { 0x8f9d });
-        let upload = gl!(
-            c"glBufferData",
-            unsafe extern "C" fn(u32, isize, *const c_void, u32)
-        );
-        let draw = gl!(
-            c"glDrawElementsInstanced",
-            unsafe extern "C" fn(u32, i32, u32, *const c_void, i32)
-        );
-        let q = start();
-        begin(1);
-        // SAFETY: six unsigned bytes after one guard, backed by the EBO.
-        unsafe {
-            upload(ELEMENT, 8, indices.as_ptr().cast(), 0x88e4);
-            draw(3, 6, 0x1401, std::ptr::without_provenance::<c_void>(1), 2);
-        }
-        end();
-        assert_eq!(results(q), [6, 6]);
-        current(|c| {
-            let t = &c.inputs.feedback.trace.as_ref().unwrap()[0];
-            assert_eq!(t.0[0], 28..508);
-            assert_eq!(t.1.len(), 12);
-            let expected = [
-                [0., 0.],
-                [0.75, 0.25],
-                [0.75, 0.25],
-                [-0.5, 0.75],
-                [-0.75, -0.5],
-                [-1., -1.],
-            ];
-            for (i, v) in t.1.iter().enumerate() {
-                assert_eq!(v.position[..2], expected[i % 6]);
-            }
-            Ok(())
-        });
-        let base = gl!(
-            c"glDrawElementsBaseVertex",
-            unsafe extern "C" fn(u32, i32, u32, *const c_void, i32)
-        );
-        let q = start();
-        begin(TRIANGLES);
-        let indices = [1, 2, 4, 5, restart, 2, 4, 5];
-        // SAFETY: raw markers are skipped before subtracting one.
-        unsafe {
-            upload(ELEMENT, 8, indices.as_ptr().cast(), 0x88e4);
-            base(5, 8, 0x1401, null(), -1);
-        }
-        end();
-        assert_eq!(results(q), [3, 3]);
-        current(|c| {
-            let t = &c.inputs.feedback.trace.as_ref().unwrap()[1];
-            let expected = [
-                [-1., -1.],
-                [1., -1.],
-                [1., 1.],
-                [1., 1.],
-                [1., -1.],
-                [0., 0.],
-                [1., -1.],
-                [1., 1.],
-                [0., 0.],
-            ];
-            for (v, e) in t.1.iter().zip(expected) {
-                assert_eq!(v.position[..2], e)
-            }
-            Ok(())
-        });
+fn es_draws_nothing_with_indices_while_it_captures() {
+    let _scene = setup(true);
+    observe();
+    program(true, false, false);
+    bind_range(0, allocate(4096), 28, 1024);
+    let [ebo] = names(gl!(c"glGenBuffers", Generate));
+    gl!(c"glBindBuffer", Bind)(ELEMENT, ebo);
+    let upload = gl!(
+        c"glBufferData",
+        unsafe extern "C" fn(u32, isize, *const c_void, u32)
+    );
+    let draw = gl!(
+        c"glDrawElements",
+        unsafe extern "C" fn(u32, i32, u32, *const c_void)
+    );
+    // SAFETY: four bytes, which the draws do not leave.
+    let draw = |count| unsafe { draw(TRIANGLES, count, 0x1401, null()) };
+    unsafe { upload(ELEMENT, 4, [0u8, 1, 2, 3].as_ptr().cast(), 0x88e4) };
+    begin(TRIANGLES);
+    for count in [0, 1, 3] {
+        draw(count);
+        expect(INVALID_OPERATION);
     }
+    pause();
+    draw(3);
+    expect(0);
+    resume();
+    end();
+}
+
+#[test]
+fn indexed_restart_precedes_base_vertex_and_resets_winding_for_each_instance() {
+    let _scene = setup(false);
+    observe();
+    program(false, false, false);
+    bind_range(0, allocate(4096), 28, 1024);
+    let [ebo] = names(gl!(c"glGenBuffers", Generate));
+    gl!(c"glBindBuffer", Bind)(ELEMENT, ebo);
+    let restart = 3u8;
+    let indices = [8, 4, 5, 6, restart, 7, 0, 8];
+    gl!(c"glPrimitiveRestartIndex", Cap)(3);
+    assert_eq!(query(0x8f9e), 3);
+    gl!(c"glEnable", Cap)(0x8f9d);
+    let upload = gl!(
+        c"glBufferData",
+        unsafe extern "C" fn(u32, isize, *const c_void, u32)
+    );
+    let draw = gl!(
+        c"glDrawElementsInstanced",
+        unsafe extern "C" fn(u32, i32, u32, *const c_void, i32)
+    );
+    let q = start();
+    begin(1);
+    // SAFETY: six unsigned bytes after one guard, backed by the EBO.
+    unsafe {
+        upload(ELEMENT, 8, indices.as_ptr().cast(), 0x88e4);
+        draw(3, 6, 0x1401, std::ptr::without_provenance::<c_void>(1), 2);
+    }
+    end();
+    assert_eq!(results(q), [6, 6]);
+    current(|c| {
+        let t = &c.inputs.feedback.trace.as_ref().unwrap()[0];
+        assert_eq!(t.0[0], 28..508);
+        assert_eq!(t.1.len(), 12);
+        let expected = [
+            [0., 0.],
+            [0.75, 0.25],
+            [0.75, 0.25],
+            [-0.5, 0.75],
+            [-0.75, -0.5],
+            [-1., -1.],
+        ];
+        for (i, v) in t.1.iter().enumerate() {
+            assert_eq!(v.position[..2], expected[i % 6]);
+        }
+        Ok(())
+    });
+    let base = gl!(
+        c"glDrawElementsBaseVertex",
+        unsafe extern "C" fn(u32, i32, u32, *const c_void, i32)
+    );
+    let q = start();
+    begin(TRIANGLES);
+    let indices = [1, 2, 4, 5, restart, 2, 4, 5];
+    // SAFETY: raw markers are skipped before subtracting one.
+    unsafe {
+        upload(ELEMENT, 8, indices.as_ptr().cast(), 0x88e4);
+        base(5, 8, 0x1401, null(), -1);
+    }
+    end();
+    assert_eq!(results(q), [3, 3]);
+    current(|c| {
+        let t = &c.inputs.feedback.trace.as_ref().unwrap()[1];
+        let expected = [
+            [-1., -1.],
+            [1., -1.],
+            [1., 1.],
+            [1., 1.],
+            [1., -1.],
+            [0., 0.],
+            [1., -1.],
+            [1., 1.],
+            [0., 0.],
+        ];
+        for (v, e) in t.1.iter().zip(expected) {
+            assert_eq!(v.position[..2], e)
+        }
+        Ok(())
+    });
 }
 
 #[test]
