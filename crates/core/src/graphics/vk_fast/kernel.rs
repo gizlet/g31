@@ -3,13 +3,14 @@
 //! one after the other, so only the CPU has to wait for what they change.
 use super::*;
 use g31_compiler::graphics::{
-    DriverWord, MAX_LOCAL, MAX_SHARED, MAX_THREADS, STAGE_BUFFERS, SpirvKernel, TRANSLATED_BUFFERS,
-    link_spirv_compute,
+    DriverWord, MAX_GROUPS, MAX_LOCAL, MAX_SHARED, MAX_THREADS, STAGE_BUFFERS, SpirvKernel,
+    TRANSLATED_BUFFERS, link_spirv_compute,
 };
 
 const _: () = assert!(TRANSLATED_BUFFERS as usize <= abi::MAX_KERNEL_BUFFERS);
 const _: () = {
     assert!(STAGE_BUFFERS == abi::MAX_STAGE_BUFFERS);
+    assert!(MAX_GROUPS == abi::MAX_KERNEL_GROUPS);
     assert!(MAX_THREADS == abi::MAX_KERNEL_THREADS);
     assert!(MAX_SHARED == abi::MAX_KERNEL_SHARED);
     let (ours, theirs) = (MAX_LOCAL, abi::MAX_KERNEL_LOCAL);

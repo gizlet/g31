@@ -35,7 +35,7 @@ pub(super) use exchange::Exchange;
 pub use images::{IMAGE, Image, ImageFormat, ImageShape, ImageWord, MAX_IMAGES};
 pub(super) use loops::Tried;
 pub(super) use memory::{Compute, GENERAL_THREAD_BASE};
-pub use memory::{MAX_LOCAL, MAX_SHARED, MAX_THREADS, STORAGE, WORKGROUPS};
+pub use memory::{MAX_GROUPS, MAX_LOCAL, MAX_SHARED, MAX_THREADS, STORAGE, WORKGROUPS};
 pub(super) use outputs::OutputVariable;
 use places::{Subscript, Swizzle, Target, assigns, path_end, split};
 #[cfg(test)]
