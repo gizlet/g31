@@ -110,6 +110,8 @@ static VK_STEPS: g31_abi::GraphicsVkSteps = g31_abi::GraphicsVkSteps {
     mix_vk_image: vk_fast::mix_vk_image,
     own_vk_jobs,
     collect_vk_passes: vk_fast::collect_vk_passes,
+    compressed_depths: vk_fast::compressed_depths,
+    mark_compressed_depths: vk_fast::mark_compressed_depths,
     has_cached_memory,
     create_cached,
     sync_cached,

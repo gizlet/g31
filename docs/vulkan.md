@@ -1132,6 +1132,11 @@ in another format for example, the GPU
 [takes it apart](../crates/core/src/graphics/vk_fast.rs) behind all commands that
 have used it so far (`image_to_rows`).
 
+Depths in `D16_UNORM` and `D32_SFLOAT` are compressed as well if an image is only drawn
+to and looked up, as a shadow map is (`mark_compressed_depths`). Copies need the rows of
+all others. `vkcheck shadow-` draws to all and to a part of such an image and looks at
+every texel.
+
 A sampler can take its coordinates in texels, look up to 16 times along the longer
 side of a pixel, and mirror a texture once. `vkcheck sampler-` tests these three.
 

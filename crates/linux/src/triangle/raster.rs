@@ -215,6 +215,14 @@ impl DepthFormat {
     pub const fn is_float(self) -> bool {
         matches!(self, Self::D32F | Self::D32FS8)
     }
+    /// Whether an image can lie like that. Texels of eight bytes cannot be compressed.
+    pub(super) fn takes(self, layout: crate::StorageLayout) -> bool {
+        match layout {
+            crate::StorageLayout::Linear => true,
+            crate::StorageLayout::AfbcDepth => self != Self::D32FS8,
+            _ => self == Self::D24S8,
+        }
+    }
     /// How a texture reads the depth, which is red.
     pub const fn fourcc(self) -> u32 {
         u32::from_le_bytes(match self {
@@ -340,22 +348,14 @@ pub(super) fn encode_color_frame_bytes_format(
 
 impl DepthInfo {
     pub fn attachment(self) -> io::Result<(Surface, Depth)> {
+        if !self.format.takes(self.layout) || self.stencil != 0 && !self.format.has_stencil() {
+            return Err(invalid("invalid depth surface, stencil or samples"));
+        }
         let depth = match self.format {
             DepthFormat::D24S8 => Depth::D24S8(self.depth, self.stencil),
-            DepthFormat::D16
-                if self.layout == crate::StorageLayout::Linear && self.stencil == 0 =>
-            {
-                Depth::D16(self.depth)
-            }
-            DepthFormat::D32F
-                if self.layout == crate::StorageLayout::Linear && self.stencil == 0 =>
-            {
-                Depth::D32(self.depth)
-            }
-            DepthFormat::D32FS8 if self.layout == crate::StorageLayout::Linear => {
-                Depth::D32S8(self.depth, self.stencil)
-            }
-            _ => return Err(invalid("invalid depth surface, stencil or samples")),
+            DepthFormat::D16 => Depth::D16(self.depth),
+            DepthFormat::D32F => Depth::D32(self.depth),
+            DepthFormat::D32FS8 => Depth::D32S8(self.depth, self.stencil),
         };
         Ok((self.surface()?, depth))
     }

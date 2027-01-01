@@ -252,7 +252,7 @@ fn check<'a>(
     let offset = u32::try_from(at).map_err(io::Error::other)?;
     target.validate_texels(device, offset, bytes_per_pixel)?;
     let plane_bytes = if target.buffer.is_afbc() {
-        g31_bifrost::afbc_tiled_layout(target.size, 4)
+        g31_bifrost::afbc_tiled_layout(target.size, bytes_per_pixel)
             .map_err(io::Error::other)?
             .total_bytes
     } else {
