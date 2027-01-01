@@ -154,6 +154,8 @@ pub enum Format {
     R16Float,
     Rg16Float,
     Rgba16Float,
+    /// As much memory as with alpha, which reads as one.
+    Rgbx16Float,
     R32Float,
     Rg32Float,
     Rgb32Float,
@@ -185,7 +187,7 @@ impl Format {
             | Self::R16Snorm
             | Self::R16Float
             | Self::Z16 => 2,
-            Self::Rgba16Float | Self::Rg32Float => 8,
+            Self::Rgba16Float | Self::Rgbx16Float | Self::Rg32Float => 8,
             Self::Rgb32Float => 12,
             Self::Rgba32Float => 16,
             Self::Texel(format) => format.stride(),
@@ -276,6 +278,7 @@ impl Format {
             Self::R16Float => (199, 16),
             Self::Rg16Float => (207, 16),
             Self::Rgba16Float => (223, 0),
+            Self::Rgbx16Float => (223, 16),
             Self::R32Float => (167, 16),
             Self::Rg32Float => (175, 16),
             Self::Rgb32Float => (183, 16),
@@ -303,6 +306,7 @@ impl Format {
             | Self::R16Float
             | Self::Rg16Float
             | Self::Rgba16Float
+            | Self::Rgbx16Float
             | Self::R32Float
             | Self::Rg32Float
             | Self::Rgb32Float
@@ -330,6 +334,7 @@ mod tests {
             (Format::R16Float, 2, 199, 16),
             (Format::Rg16Float, 4, 207, 16),
             (Format::Rgba16Float, 8, 223, 0),
+            (Format::Rgbx16Float, 8, 223, 16),
             (Format::R32Float, 4, 167, 16),
             (Format::Rg32Float, 8, 175, 16),
             (Format::Rgb32Float, 12, 183, 16),

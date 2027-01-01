@@ -40,8 +40,13 @@ pub(super) struct Packed {
 
 impl Packed {
     /// Give each varying of `fragment` the value from `vertex`. `used` has the
-    /// number of lanes that matter.
-    pub fn new(vertex: &Shader<'_>, fragment: &Shader<'_>, used: &[u8]) -> Result<Self> {
+    /// number of lanes that matter. `whole` keeps all bits of all of them.
+    pub fn new(
+        vertex: &Shader<'_>,
+        fragment: &Shader<'_>,
+        used: &[u8],
+        whole: bool,
+    ) -> Result<Self> {
         let places_of_texels = places_of_texels(fragment);
         let mut passed = Vec::new();
         for (index, input) in fragment.general_varyings_in.iter().enumerate() {
@@ -73,7 +78,7 @@ impl Packed {
             passed.push(Passed {
                 index,
                 flat,
-                coarse: input.coarse && !flat && !places_of_texels[index],
+                coarse: input.coarse && !whole && !flat && !places_of_texels[index],
                 lanes: value.idx[..value.len.min(usize::from(used[index]))].to_vec(),
             });
         }

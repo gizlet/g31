@@ -7212,7 +7212,9 @@ pub(super) fn link_general(
     } = inputs_of(fragment, &fs_live);
 
     // Several short varyings can share a vector, as a vec3 and a float do.
-    let varyings = varyings::Packed::new(vertex, fragment, &fs_var_used)?;
+    // Draws have the numbers that transform feedback captures, so that they look
+    // the same with it and without it.
+    let varyings = varyings::Packed::new(vertex, fragment, &fs_var_used, capture.is_some())?;
     let packed_vs_varyings = &varyings.vectors[..];
     let mut fs_var_slot_flat = [false; MAX_VARYINGS];
     let mut flat_mask: u16 = 0;

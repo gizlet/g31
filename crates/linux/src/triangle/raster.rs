@@ -820,6 +820,7 @@ impl TextureInfo {
                             | Format::R16Float
                             | Format::Rg16Float
                             | Format::Rgba16Float
+                            | Format::Rgbx16Float
                             | Format::R32Float
                             | Format::Rg32Float
                             | Format::Rgba32Float

@@ -130,6 +130,7 @@ static const struct format formats[] = {
     {"r32f", GL_R32F, GL_RED, GL_FLOAT, 1, 1, 0, 2},
     {"rgba32f", GL_RGBA32F, GL_RGBA, GL_FLOAT, 4, 1, 0, 2},
     {"r11g11b10f", GL_R11F_G11F_B10F, GL_RGB, GL_FLOAT, 3, 3, 0, 2},
+    {"rgb16f", GL_RGB16F, GL_RGB, GL_FLOAT, 3, 1, 0, 2},
 };
 enum { FORMATS = sizeof formats / sizeof *formats, RGBA8 = 0, SRGB = 7, RG16F = 10, RGBA16F = 11 };
 
