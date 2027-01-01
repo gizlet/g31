@@ -14,7 +14,7 @@ struct Budget {
     next: usize,
     mode: SampleMode,
 }
-const _: () = assert!(MAX_BATCH_DRAWS >= 2 * (4 * 9 + 8));
+const _: () = assert!(MAX_BATCH_DRAWS >= 2 * (4 * (8 + depths::MOST) + 8));
 
 // Each JS1 patch handles 64 consecutive compacted GS primitives. Bound
 // the number of commands without merging across changes to any of the
@@ -364,15 +364,17 @@ impl<'a> Pass<'a> {
             if !(0.0..=1.0).contains(&z.clear_depth) {
                 return Err(invalid("invalid MRT depth clear"));
             }
-            if z.format == crate::DepthFormat::D16 {
-                d16::validate(device, z, size, mode)?;
+            if z.format != crate::DepthFormat::D24S8 {
+                depths::validate(device, z, size, mode)?;
                 if ops.iter().any(|op| match op {
                     MrtOp::Draw { draw, .. } | MrtOp::Expanded { draw, .. } => {
-                        !d16::valid_draw(draw)
+                        !depths::valid_draw(z.format, draw)
                     }
-                    MrtOp::Clear { clear, .. } => clear.stencil.is_some(),
+                    MrtOp::Clear { clear, .. } => {
+                        clear.stencil.is_some() && !z.format.has_stencil()
+                    }
                 }) {
-                    return Err(invalid("invalid MRT D16 depth or stencil operation"));
+                    return Err(invalid("invalid MRT depth or stencil operation"));
                 }
             }
             let plane = ColorAttachment {
@@ -396,7 +398,9 @@ impl<'a> Pass<'a> {
             mode,
             depth: depth.is_some(),
             first: 2 * seeds,
-            next: 2 * n * (active.count_ones() as usize + usize::from(depth.is_some())),
+            next: 2
+                * n
+                * (active.count_ones() as usize + depth.map_or(0, |z| depths::loads(z.format))),
         };
         let mut pass = Self {
             colors,

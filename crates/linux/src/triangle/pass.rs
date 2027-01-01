@@ -2,8 +2,9 @@
 //! implemented by drawing a sampled full-screen quad before user geometry.
 //! A same-image load snapshots through a separate GPU BO first, so no pass
 //! ever samples its own writeback target.
-pub(super) mod d16;
+pub(super) mod depths;
 pub(super) mod msaa;
+pub use depths::DepthLoad;
 pub use msaa::ResolveRegion;
 mod probe;
 #[cfg(test)]
@@ -95,9 +96,9 @@ pub(super) fn plane_bytes(size: [u32; 2], stride: u32, cpp: u32) -> io::Result<u
 
 impl DepthStencil<'_> {
     pub(super) fn fits(self, size: [u32; 2]) -> io::Result<bool> {
-        if self.format == crate::DepthFormat::D16
+        if self.format != crate::DepthFormat::D24S8
             && (self.buffer.storage_layout() != crate::StorageLayout::Linear
-                || self.clear_stencil != 0)
+                || self.clear_stencil != 0 && !self.format.has_stencil())
         {
             return Ok(false);
         }
@@ -534,6 +535,20 @@ impl Device {
         let buffer = self.allocate(bytes, MemoryKind::Data)?;
         buffer.set_target_format(format);
         Ok((buffer, stride))
+    }
+
+    /// Allocate rows for the depths of a format, with a plane for each of `samples`.
+    pub fn allocate_depth(
+        &self,
+        size: [u32; 2],
+        format: crate::DepthFormat,
+        samples: u32,
+    ) -> io::Result<(Buffer, u32)> {
+        let (bytes, stride) = color_layout_bpp(size, format.bytes())?;
+        let bytes = bytes
+            .checked_mul(samples.max(1))
+            .ok_or(invalid("depths exceed the GPU address space"))?;
+        Ok((self.allocate(bytes, MemoryKind::Data)?, stride))
     }
 
     /// Allocate a private single-sample 32-bit plane backed by Bifrost v7 AFBC Tiled storage.
@@ -1207,32 +1222,28 @@ impl Device {
         owned_writes: &[crate::ImageWrite],
     ) -> io::Result<Fence> {
         dst.validate(self, offset)?;
-        if depth.format == crate::DepthFormat::D16 {
+        if depth.format != crate::DepthFormat::D24S8 {
+            let quads = 2 * depths::loads(depth.format);
             if !depth.disjoint_from_color(dst, offset)?
                 || pass_count(ops, !matches!(load, ColorLoad::Clear(_)), true)?
-                    > MAX_BATCH_DRAWS - 2
+                    > MAX_BATCH_DRAWS - quads
             {
                 return Err(invalid(
-                    "overlapping depth or insufficient D16 restore job space",
+                    "overlapping depth or insufficient restore job space",
                 ));
             }
             let mut restored = Vec::new();
             restored
-                .try_reserve_exact(ops.len() + 2)
+                .try_reserve_exact(ops.len() + quads)
                 .map_err(io::Error::other)?;
             let waits = [inputs, fs_waits].concat();
-            let (shader, image, ready) = d16::restore(self, depth, dst.size, &waits)?;
-            restored.extend(
-                quad(
-                    dst,
-                    ClearColor::default(),
-                    shader,
-                    &[],
-                    Some(&image),
-                    RasterState::depth_only_restore(),
-                )
-                .map(RenderOp::Draw),
-            );
+            let (loads, ready) = depths::restore(self, depth, dst.size, &waits)?;
+            for load in &loads {
+                let clear = ClearColor::default();
+                let image = Some(&load.image);
+                let draws = quad(dst, clear, load.program, &[], image, load.state);
+                restored.extend(draws.map(RenderOp::Draw));
+            }
             restored.extend_from_slice(ops);
             return self.render_pass_at_chained(
                 dst,

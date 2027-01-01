@@ -180,12 +180,12 @@ impl<'a> Side<'a> {
         if p.size != info.size || p.samples != info.samples {
             return Err(INVALID_FRAMEBUFFER);
         }
-        if zs {
+        if !zs {
+            info.check_color(p.format)?;
+        } else if !p.has_float_depths() {
             // D24S8 uses little-endian Z24 in RGB and stencil in A. The
             // pass restore already uses this lossless raw-byte view.
             p.format = u32::from_le_bytes(*b"AB24");
-        } else {
-            info.check_color(p.format)?;
         }
         Ok(p)
     }

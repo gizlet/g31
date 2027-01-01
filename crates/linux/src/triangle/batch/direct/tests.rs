@@ -1902,7 +1902,7 @@ fn draws_that_need_a_stencil_do_not_go_where_there_is_none() {
         opts: Default::default(),
     };
     let restore = packed::depth_restore_program().unwrap();
-    let restore16 = crate::triangle::pass::d16::program().unwrap();
+    let restore16 = &crate::triangle::pass::depths::compile(None, true).unwrap();
     assert!(restore.restores_depth() && !restore16.restores_depth());
     assert!(restore16.writes_depth());
     let (both, depth) = (
@@ -1912,6 +1912,7 @@ fn draws_that_need_a_stencil_do_not_go_where_there_is_none() {
     for (format, stride, stencil) in [
         (DepthFormat::D24S8, 1024, true),
         (DepthFormat::D16, 512, false),
+        (DepthFormat::D32F, 1024, false),
     ] {
         let frame = Frame::one(&device, &target(format, stride)).unwrap();
         assert_eq!(frame.check(restore, &both, false).is_ok(), stencil);

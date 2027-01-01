@@ -81,7 +81,7 @@ pub use triangle::input::{
 pub use triangle::mrt::{MrtColor, MrtOp};
 pub use triangle::occlusion::Occlusion;
 pub use triangle::pass::{
-    ColorAttachment, ColorLoad, RectClear, RenderOp, ResolveRegion, StreamCursor,
+    ColorAttachment, ColorLoad, DepthLoad, RectClear, RenderOp, ResolveRegion, StreamCursor,
 };
 pub use triangle::polygon::Expanded;
 pub use triangle::raster::{

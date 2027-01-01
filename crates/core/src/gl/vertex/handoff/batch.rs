@@ -33,6 +33,12 @@ pub(in crate::gl::vertex) struct OpenBatches {
     history: Cell<Option<History>>,
 }
 
+/// What a clear leaves in the depths and in the stencil.
+fn zs_values(clear: RectClear) -> (f32, u8) {
+    let stencil = clear.stencil.map_or(0, |(value, _)| value);
+    (clear.depth.unwrap_or(1.0), stencil)
+}
+
 struct MeshLane {
     target: Target,
     device: Device,
@@ -51,14 +57,8 @@ impl MeshLane {
     fn submit(self) -> Result<Pass> {
         let target = stream::color(&self.color);
         let first = self.frames[0].0;
-        let ds = self.depth.as_ref().map(|p| DepthStencil {
-            format: g31_linux::DepthFormat::D24S8,
-            offset: 0,
-            buffer: &p.buffer,
-            stride: p.stride,
-            clear_depth: first.depth.unwrap_or(1.0),
-            clear_stencil: first.stencil.map_or(0, |(v, _)| v),
-        });
+        let clear = zs_values(first);
+        let ds = self.depth.as_ref().map(|p| p.as_depth(clear));
         let fs_wait = self.fs_wait.as_ref();
         let fence = if self.frames.len() == 1 {
             match self
@@ -661,14 +661,8 @@ impl Batch {
     }
 
     fn zbuffer(&self) -> Option<DepthStencil<'_>> {
-        self.depth.as_ref().map(|p| DepthStencil {
-            format: g31_linux::DepthFormat::D24S8,
-            offset: 0,
-            buffer: &p.buffer,
-            stride: p.stride,
-            clear_depth: self.first.depth.unwrap_or(1.0),
-            clear_stencil: self.first.stencil.map_or(0, |(value, _)| value),
-        })
+        let clear = zs_values(self.first);
+        self.depth.as_ref().map(|p| p.as_depth(clear))
     }
 
     fn encode(&self) -> std::io::Result<Fence> {

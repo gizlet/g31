@@ -101,11 +101,8 @@ impl Stack {
             let support = device.info().block_support(spec.format, spec.srgb);
             return blocks::gpu::select(spec, sampler, support).map(Some);
         }
-        if is_depth_format(first.internal) {
-            return Ok(Some(match self.stencil {
-                true => stencil::FORMAT,
-                false => TextureFormat::Z24X8,
-            }));
+        if let Some(depths) = Depths::of(first.internal) {
+            return Ok(Some(depths.texture(self.stencil)));
         }
         let tiled = tileable(first.internal)
             && !matches!(self.layers, Layers::Volume(_))
@@ -483,8 +480,8 @@ impl Texture {
         let mut params = sampling.params()?;
         params.swizzle = self.params.swizzle;
         params.border = stack.images[0].border(params.border);
-        if stack.stencil {
-            params.swizzle = stencil::channels(params.swizzle);
+        if let Some(depths) = Depths::of(stack.images[0].internal) {
+            params.swizzle = depths.channels(stack.stencil, params.swizzle);
         }
         let mut sampler = sampling.sampler(mip && stack.levels > 1);
         match target {

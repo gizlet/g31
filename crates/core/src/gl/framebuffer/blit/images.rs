@@ -120,19 +120,12 @@ impl Area {
     }
 }
 
-fn is_depth(format: u32) -> bool {
-    matches!(
-        format,
-        D24S8 | DEPTH16 | DEPTH24 | DEPTH32F | D32FS8 | STENCIL8
-    )
-}
-
 /// What a copy by the GPU keeps. Two formats with eight bits in each channel have the
 /// same values if they have the same bits.
 fn kept(src: u32, dst: u32) -> Keep {
     let bytes = |format| matches!(format, RGB8 | texture::SRGB8 | RGBA8 | SRGB8_ALPHA8);
     match src {
-        _ if is_depth(src) => Keep::Depth,
+        _ if is_depth_renderbuffer(src) => Keep::Depth,
         _ if src == dst || bytes(src) && bytes(dst) => Keep::Values,
         _ => Keep::Bits,
     }
@@ -275,7 +268,7 @@ fn copy_images(c: &mut Binding, src: Place, dst: Place, [w, h, count]: [i32; 3])
     }
     let layered = |place: Place| !matches!(place.target, RBO | TEXTURE_2D);
     let layered = layered(src) || layered(dst);
-    let depth = is_depth(from.format);
+    let depth = is_depth_renderbuffer(from.format);
     for (image, target) in from.images.iter().zip(&to.images) {
         let on_host = image.is_on_host() && target.is_on_host();
         // Copies between two textures with RGBA8 can stand between draws.

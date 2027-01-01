@@ -7716,6 +7716,7 @@ static void drawn_in_parts(int arg) {
 #include "layers_gl.h"
 #include "stencil_gl.h"
 #include "copies_gl.h"
+#include "depths_gl.h"
 
 // ---------------------------------------------------------------------- main
 
@@ -7920,6 +7921,7 @@ int main(int argc, char **argv) {
     add_layers();
     add_stencils();
     add_copies();
+    add_depths();
     add(facing, 0, "sides");
     add(facing, 1, "sides-clockwise");
     add(facing, 2, "sides-point");

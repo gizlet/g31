@@ -546,49 +546,70 @@ fn layered_d24s8_restore_and_color_survive_the_same_pass() {
 }
 
 #[test]
-fn d16_single_plane_load_and_store_cover_exact_suballocations() {
-    use crate::{DepthFormat, StorageLayout, triangle::pass::d16};
-    for fast in [false, true] {
-        let shader = d16::compile(fast).unwrap();
+fn unpacked_depths_load_and_store_cover_exact_suballocations() {
+    use crate::{DepthFormat, StorageLayout, triangle::pass::depths};
+    let formats = [
+        (DepthFormat::D16, Format::Z16, 128, 0x24_0000, 0x421),
+        (DepthFormat::D32F, Format::R32Float, 256, 0x26_0000, 0x42e),
+        (
+            DepthFormat::D32FS8,
+            Format::Rg32Float,
+            512,
+            0x26_0063,
+            0x42f,
+        ),
+    ];
+    let both = [false, true].into_iter();
+    for (fast, (depth, texels, stride, flags, code)) in
+        both.flat_map(|fast| formats.map(|format| (fast, format)))
+    {
+        let stencil = if depth.has_stencil() { 99 } else { 0 };
+        let bytes = u64::from(stride) * 64;
+        let shader = depths::compile(None, fast).unwrap();
         let draws = sampled::quad(&shader);
         let mut plan = Plan::new(&draws).unwrap();
         plan.output_offset = OFFSET;
         let z = DepthInfo {
-            format: DepthFormat::D16,
-            mapping: mapping(6, 192 + 128 * 64),
+            format: depth,
+            mapping: mapping(6, 192 + bytes),
             offset: 192,
-            stride: 128,
+            stride,
             depth: 0.625,
-            stencil: 0,
+            stencil,
             layout: StorageLayout::Linear,
         };
         plan.depth = Some(z);
         let mut snapshot = view(0, false);
         let source = Plane {
-            mapping: mapping(8, 128 * 64),
+            mapping: mapping(8, bytes),
             depth_pair: false,
             layout: StorageLayout::Linear,
-            stride: 128,
+            stride,
             offset: 0,
-            format: Format::Z16,
+            format: texels,
         };
         snapshot.source = TextureSource::Plane(source);
         let header = snapshot.descriptor().unwrap();
         assert_eq!(ptr(&header, 64), source.mapping.gpu_va);
-        assert_eq!(word(&header, 72), 128);
+        assert_eq!(word(&header, 72), stride);
         plan.textures.fill(Some(snapshot));
-        plan.states.fill(RasterState::depth_only_restore());
+        plan.states.fill(match depth.has_stencil() {
+            true => RasterState::depth_restore(),
+            false => RasterState::depth_only_restore(),
+        });
         let mut maps = mappings(1);
         maps[2].size = plan.code_bytes.max(4096).next_power_of_two() as u64;
         let mut image = plan.encode(BASE, 0x809).unwrap();
-        assert_eq!(word(&image.fragment, 112), 0x24_0000);
+        assert_eq!(word(&image.fragment, 112), flags);
         assert_eq!(word(&image.fragment, 116), z.depth.to_bits());
-        assert_eq!(word(&image.fragment, 204), 0x421);
+        assert_eq!(word(&image.fragment, 204), code);
         assert_eq!(ptr(&image.fragment, 208), z.mapping.gpu_va + 192);
-        assert_eq!(ptr(&image.fragment, 216), ((128 * 64) << 32) | 128);
+        assert_eq!(ptr(&image.fragment, 216), (bytes << 32) | u64::from(stride));
         assert_eq!(ptr(&image.fragment, 288), BASE.target + u64::from(OFFSET));
-        for g in &image.draws {
-            assert_eq!(word(g, 520), 0x10001);
+        if !depth.has_stencil() {
+            for g in &image.draws {
+                assert_eq!(word(g, 520), 0x10001);
+            }
         }
         let (space, vt, fs) = plan.graph(&image, maps).unwrap();
         for job in [space.check(&vt).unwrap(), space.check(&fs).unwrap()] {
@@ -609,11 +630,25 @@ fn d16_single_plane_load_and_store_cover_exact_suballocations() {
                 ..z
             },
             DepthInfo {
-                format: DepthFormat::D24S8,
+                format: match depth {
+                    DepthFormat::D16 => DepthFormat::D24S8,
+                    _ => DepthFormat::D16,
+                },
+                stencil: 1,
                 ..z
             },
-            DepthInfo { stride: 64, ..z },
-            DepthInfo { stencil: 1, ..z },
+            DepthInfo {
+                stride: stride / 2,
+                ..z
+            },
+            DepthInfo {
+                format: match depth.has_stencil() {
+                    true => DepthFormat::D32F,
+                    false => depth,
+                },
+                stencil: 1,
+                ..z
+            },
             DepthInfo {
                 layout: StorageLayout::UTiled,
                 ..z
@@ -629,6 +664,9 @@ fn d16_single_plane_load_and_store_cover_exact_suballocations() {
         }
         plan.depth = Some(z);
         for mode in [SampleMode::Layered4, SampleMode::Resolve4] {
+            if depth != DepthFormat::D16 {
+                continue;
+            }
             plan.mode = mode;
             assert!(plan.encode(BASE, 0x809).is_err());
             assert!(!valid(&plan, &image, maps));

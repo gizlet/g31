@@ -120,6 +120,41 @@ impl Loads<'_> {
     }
 }
 
+impl Loads<'_> {
+    /// Bring depths besides the packed ones back from a copy, plane by plane.
+    fn restore_depth(&mut self, depth: DepthStencil<'_>, size: [u32; 2]) -> io::Result<()> {
+        let planes = self.mode.color_planes();
+        let step = pass::plane_bytes(size, depth.stride, depth.format.bytes())?;
+        for plane in 0..planes {
+            let parent;
+            let waits = if let Some(ready) = &self.previous {
+                parent = [ready];
+                &parent[..]
+            } else {
+                self.inputs
+            };
+            let depth = DepthStencil {
+                offset: depth.offset + plane * step,
+                ..depth
+            };
+            let (all, ready) = depths::restore(self.device, depth, size, waits)?;
+            self.previous = Some(ready);
+            for load in all {
+                let mut raster = load.state;
+                if planes == 4 {
+                    raster.sample_mask = 1 << plane;
+                }
+                self.seeds.push(Seed {
+                    program: load.program,
+                    image: load.image,
+                    raster,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Pass<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn submit(
@@ -142,7 +177,7 @@ impl Pass<'_> {
             || (restore
                 && self
                     .depth
-                    .is_some_and(|z| z.format == crate::DepthFormat::D16));
+                    .is_some_and(|z| z.format != crate::DepthFormat::D24S8));
         let resolved_snap;
         let mut snap_inputs = Vec::new();
         let mut active_wait_fn = fs_wait_fn;
@@ -168,7 +203,7 @@ impl Pass<'_> {
         };
         loads
             .seeds
-            .try_reserve_exact(36)
+            .try_reserve_exact(4 * (8 + depths::MOST))
             .map_err(io::Error::other)?;
         let mut extra = Vec::new();
         extra.try_reserve_exact(7).map_err(io::Error::other)?;
@@ -212,21 +247,8 @@ impl Pass<'_> {
         }
         if restore {
             let z = self.depth.ok_or(invalid("missing MRT depth attachment"))?;
-            if z.format == crate::DepthFormat::D16 {
-                let parent;
-                let waits = if let Some(ready) = &loads.previous {
-                    parent = [ready];
-                    &parent[..]
-                } else {
-                    loads.inputs
-                };
-                let (program, image, ready) = d16::restore(d, z, dst.size, waits)?;
-                loads.previous = Some(ready);
-                loads.seeds.push(Seed {
-                    program,
-                    image,
-                    raster: RasterState::depth_only_restore(),
-                });
+            if z.format != crate::DepthFormat::D24S8 {
+                loads.restore_depth(z, dst.size)?;
             } else {
                 loads.restore(
                     None,

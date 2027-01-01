@@ -212,7 +212,7 @@ impl Definition {
         }
         let is_half = half_float_bpp(internal).is_some();
         let is_ext = is_extended_format(internal);
-        let is_depth = depth_type_matches(internal, format, ty);
+        let is_depth = depths::takes(internal, format, ty);
         // Raw formats have their own table.
         if !is_ext && !is_depth && is_half != matches!(ty, HALF_FLOAT | FLOAT) {
             return Err(INVALID_OPERATION);
@@ -268,8 +268,8 @@ impl Definition {
     ) {
         // SAFETY: the caller provides the rows.
         unsafe {
-            if self.depth {
-                rows.copy_depth(source, size, ty, out, [0; 2], size[0]);
+            if let Some(depths) = Depths::of(self.internal) {
+                rows.copy_depth(source, size, ty, depths, out);
             } else {
                 rows.copy(
                     source,
@@ -434,27 +434,17 @@ pub(super) unsafe extern "C" fn image(
             }
         }
         let mut bytes = new_level(c, &budget, size, internal)?;
-        if is_depth {
-            if !src.is_null() {
-                bytes.written = true;
-                if vertex::has_unpack(c) {
-                    return Err(INVALID_OPERATION);
+        if let Some(depths) = Depths::of(internal) {
+            let rows = c.textures.unpack.depth_rows(size, format, ty)?;
+            vertex::unpack(c, src.expose_provenance(), rows.span, |source| {
+                if !source.is_null() {
+                    bytes.written = true;
+                    // SAFETY: the helper checks a bound unpack buffer, otherwise
+                    // the application supplies the validated row layout.
+                    unsafe { rows.copy_depth(source, size, ty, depths, &mut bytes.bytes) };
                 }
-                let src_bpp = depth_src_bpp(ty).ok_or(INVALID_OPERATION)?;
-                let [uw, uh] = size.map(|n| n as usize);
-                let pitch = (uw * src_bpp).next_multiple_of(c.textures.unpack.alignment);
-                let total = pitch.checked_mul(uh).ok_or(INVALID_VALUE)?;
-                // SAFETY: caller supplied a depth/depth-stencil upload buffer matching `(w, h, ty)`.
-                let raw = unsafe { std::slice::from_raw_parts(src.cast::<u8>(), total) };
-                for y in 0..uh {
-                    for x in 0..uw {
-                        let s = &raw[y * pitch + x * src_bpp..];
-                        let d = (y * uw + x) * 4;
-                        let packed = pack_depth(ty, s);
-                        bytes.bytes[d..d + 4].copy_from_slice(&packed.to_le_bytes());
-                    }
-                }
-            }
+                Ok(())
+            })?;
         } else {
             let signed = rgtc.is_some() && ty == 0x1400;
             let unpack = c.textures.unpack;
@@ -601,8 +591,7 @@ pub(super) unsafe extern "C" fn sub(
 }
 
 /// TexSubImage of a depth or depth-stencil level. The client rows are
-/// converted exactly as TexImage converts them (Z24X8 words) and the level
-/// counts as written. Host storage is patched in place; a level that
+/// converted exactly as TexImage converts them and the level counts as written. Host storage is patched in place; a level that
 /// already became a GPU depth plane is patched in that plane, or replaced
 /// by a linear one when the plane is AFBC or still referenced by a draw.
 #[allow(clippy::too_many_arguments)]
@@ -616,10 +605,10 @@ pub(super) fn depth_sub(
     ty: u32,
     src: *const c_void,
 ) -> Result<()> {
-    {
+    let internal = {
         let tex = lock(slot);
         let old = tex.at(level as usize).ok_or(INVALID_OPERATION)?;
-        if !is_depth_format(old.internal) || !depth_type_matches(old.internal, rows.format, ty) {
+        if !depths::takes(old.internal, rows.format, ty) {
             return Err(INVALID_OPERATION);
         }
         if (0..2).any(|i| {
@@ -629,22 +618,26 @@ pub(super) fn depth_sub(
         }) {
             return Err(INVALID_VALUE);
         }
-    }
+        old.internal
+    };
     if size.contains(&0) {
         return Ok(());
     }
+    let depths = Depths::of(internal).ok_or(INVALID_OPERATION)?;
     framebuffer::before_update(c, slot, level)?;
     let budget = lock(&c.objects).textures.budget.clone();
-    let mut data = Pixels::new(&budget, size)?;
+    let mut data = Pixels::level(&budget, size, internal)?;
     vertex::unpack(c, src.expose_provenance(), rows.span, |source| {
         if source.is_null() {
             return Err(INVALID_VALUE);
         }
         // SAFETY: the helper checks a bound unpack buffer, otherwise the
         // application supplies the validated depth row layout.
-        unsafe { rows.copy_depth(source, size, ty, &mut data.bytes, [0; 2], size[0]) };
+        unsafe { rows.copy_depth(source, size, ty, depths, &mut data.bytes) };
         Ok(())
     })?;
+    let bytes = depths.bytes();
+    let row = bytes * size[0] as usize;
     let mut tex = lock(slot);
     let old = tex
         .at_mut_for_slot(level, Arc::as_ptr(slot) as usize)?
@@ -665,10 +658,9 @@ pub(super) fn depth_sub(
             return Err(INVALID_OPERATION);
         };
         store.written = true;
-        let w = 4 * size[0] as usize;
-        for y in 0..size[1] as usize {
-            let to = 4 * ((at[1] as usize + y) * full[0] as usize + at[0] as usize);
-            store.bytes[to..to + w].copy_from_slice(&data.bytes[y * w..(y + 1) * w]);
+        for (y, from) in data.bytes.chunks_exact(row).enumerate() {
+            let to = bytes * ((at[1] as usize + y) * full[0] as usize + at[0] as usize);
+            store.bytes[to..to + row].copy_from_slice(from);
         }
         tex.touch();
         return Ok(());
@@ -690,17 +682,18 @@ pub(super) fn depth_sub(
             p.initialized.set_stencil_dirty(true);
         }
     };
-    let fill = |p: &Plane, value: u32| {
-        let row = value.to_le_bytes().repeat(full[0] as usize);
-        let all = row.repeat(full[1] as usize);
+    let all = || vec![0; bytes * full[0] as usize * full[1] as usize];
+    let fill = |p: &Plane, clear: (f32, u8)| {
+        let mut all = all();
+        depths.fill(clear, &mut all);
         p.write_linear_rect([0, 0], full, &all)
     };
     // The slot and the local pin are the only references: no draw holds
     // this generation, so the CPU may write the linear plane directly.
     if !plane.buffer.is_afbc() && Arc::strong_count(&previous) == 2 && plane.buffer.is_image_idle()
     {
-        if partial && let Some((d, s)) = uniform {
-            fill(&plane, super::packed_depth_clear(d, s))?;
+        if partial && let Some(clear) = uniform {
+            fill(&plane, clear)?;
         }
         plane.write_linear_rect(at, size, &data.bytes)?;
         publish(&plane);
@@ -709,25 +702,23 @@ pub(super) fn depth_sub(
     }
     drop(tex);
     let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
-    let mut replacement = Plane::storage_linear(device, full)?;
-    replacement.format = framebuffer::Z24X8_FOURCC;
+    let replacement = Plane::depths(device, full, 0, depths, true)?;
     if partial {
         if plane.initialized.is_materialized() {
             // Every producer has completed (before_update joined them). A
             // compressed depth plane is decoded by a raw RGBA8 copy, which
             // reproduces its Z24X8 words exactly.
             let source = plane.linear_view()?;
-            let mut all = vec![0u8; 4 * full[0] as usize * full[1] as usize];
-            let w = 4 * full[0] as usize;
-            for (y, row) in all.chunks_exact_mut(w).enumerate() {
+            let mut all = all();
+            for (y, row) in all.chunks_exact_mut(bytes * full[0] as usize).enumerate() {
                 source.read_linear(
                     u64::from(source.offset) + y as u64 * u64::from(source.stride),
                     row,
                 )?;
             }
             replacement.write_linear_rect([0, 0], full, &all)?;
-        } else if let Some((d, s)) = uniform {
-            fill(&replacement, super::packed_depth_clear(d, s))?;
+        } else if let Some(clear) = uniform {
+            fill(&replacement, clear)?;
         }
     }
     replacement.write_linear_rect(at, size, &data.bytes)?;

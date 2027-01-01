@@ -4175,6 +4175,7 @@ fn try_submit_bound(
         dst.opaque() && (cfg!(any(test, debug_assertions)) || c.inputs.any(Fact::Blended));
     let multi = count > 1
         || dst.raw()
+        || depth.is_some_and(super::framebuffer::Plane::has_float_depths)
         || opaque_needs_mrt
         || !c.inputs.barriers.is_empty()
         || c.inputs.any(Fact::Apart);
@@ -4260,14 +4261,7 @@ fn try_submit_bound(
     let ds = if elide_zs {
         None
     } else {
-        plane.map(|p| g31_linux::DepthStencil {
-            format: g31_linux::DepthFormat::D24S8,
-            offset: 0,
-            buffer: &p.buffer,
-            stride: p.stride,
-            clear_depth,
-            clear_stencil,
-        })
+        plane.map(|p| p.as_depth((clear_depth, clear_stencil)))
     };
     let depth_publish = if elide_reset_zs {
         super::framebuffer::DepthPublish::UniformClear(clear_depth, clear_stencil)
@@ -4725,7 +4719,6 @@ fn try_submit_bound(
     let packed_device = pooled.as_ref().unwrap_or(device);
     let list_ds = if restore_zs {
         ds.map(|d| g31_linux::DepthStencil {
-            format: g31_linux::DepthFormat::D24S8,
             clear_depth: 1.0,
             clear_stencil: 0,
             ..d

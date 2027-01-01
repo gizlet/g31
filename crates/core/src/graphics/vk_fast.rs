@@ -9,13 +9,14 @@ use g31_compiler::graphics::{
 use g31_linux::ClearColor;
 use g31_linux::{
     Arithmetic, BatchDraw, BatchPool, BlendMode, Buffer, Channel, ColorAttachment, ColorLoad,
-    ColorState, Compare, DepthBias, DepthFormat, DepthStencil, DepthTest, Device, DrawState,
-    DrawTarget, DrawTargets, Equation, Factor, Fence, Filter, GeneralMesh, ImageWrite, IndexType,
-    Layers, ListDraw, ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MemoryKind,
-    MrtColor, MrtOp, Occlusion, PassOp, PreparedLists, Primitive, RasterDraw, RasterState,
-    RectClear, RenderOp, SampledImage, Sampler, SamplerParams, Status, StencilOp, StencilTest,
-    StorageLayout, Texels, TextureCharge, TextureFormat, Triangle, TriangleArrays, Wrap,
-    afbc_tiled_layout, clear_quad_program, color_preload_program, report, utiled_texture_bytes,
+    ColorState, Compare, DepthBias, DepthFormat, DepthLoad, DepthStencil, DepthTest, Device,
+    DrawState, DrawTarget, DrawTargets, Equation, Factor, Fence, Filter, GeneralMesh, ImageWrite,
+    IndexType, Layers, ListDraw, ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS,
+    MemoryKind, MrtColor, MrtOp, Occlusion, PassOp, PreparedLists, Primitive, RasterDraw,
+    RasterState, RectClear, RenderOp, SampledImage, Sampler, SamplerParams, Status, StencilOp,
+    StencilTest, StorageLayout, Texels, TextureCharge, TextureFormat, Triangle, TriangleArrays,
+    Wrap, afbc_tiled_layout, clear_quad_program, color_preload_program, report,
+    utiled_texture_bytes,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -5598,7 +5599,7 @@ fn submit_pass_inner(
                 let preload_prog = color_preload_program().ok();
                 let clear_prog = clear_quad_program().ok();
                 let mut prior_view: Option<SampledImage> = None;
-                let mut depth_load: Option<(&Program, SampledImage, RasterState)> = None;
+                let mut depth_loads: Vec<DepthLoad> = Vec::new();
                 let can_pack = (!matches!(load, ColorLoad::Keep) || preload_prog.is_some())
                     && (inline_clears.is_empty() || clear_prog.is_some());
                 if can_pack {
@@ -5637,13 +5638,14 @@ fn submit_pass_inner(
                                 prior_view = target.load_view(&session.device, c_off_u32).ok();
                             }
                             if chunk_restore
-                                && depth_load.is_none()
+                                && depth_loads.is_empty()
                                 && let Some(d_att) = ds.as_ref()
+                                && let Ok(loads) = session.device.depth_loads(d_att, size)
                             {
-                                depth_load = session.device.depth_load(d_att, size).ok();
+                                depth_loads = loads;
                             }
                             if (chunk_keep && (prior_view.is_none() || preload_prog.is_none()))
-                                || (chunk_restore && depth_load.is_none())
+                                || (chunk_restore && depth_loads.is_empty())
                             {
                                 all_ok = false;
                                 break;
@@ -5656,7 +5658,11 @@ fn submit_pass_inner(
                                     _ => ClearColor::default(),
                                 }
                             };
-                            let overhead = usize::from(chunk_keep) + usize::from(chunk_restore);
+                            let restores: &[DepthLoad] = match chunk_restore {
+                                true => &depth_loads,
+                                false => &[],
+                            };
+                            let overhead = usize::from(chunk_keep) + restores.len();
                             let limit = if in_one_piece {
                                 whole::MAX_DRAWS
                             } else {
@@ -5699,9 +5705,9 @@ fn submit_pass_inner(
                                     state,
                                 ));
                             }
-                            if chunk_restore && let Some((program, view, state)) = &depth_load {
-                                list_draws.push(whole::cover(program, &[], Some(view), state));
-                            }
+                            list_draws.extend(restores.iter().map(|load| {
+                                whole::cover(load.program, &[], Some(&load.image), load.state)
+                            }));
                             let mut local_ic = ic_cursor;
                             let clear = |i: usize| {
                                 let (_, color, state) = &clear_ops[i];

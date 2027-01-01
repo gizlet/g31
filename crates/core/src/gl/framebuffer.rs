@@ -26,6 +26,7 @@ use std::{
     ptr::null,
     sync::{Arc, Mutex},
 };
+use texture::Depths;
 const INVALID_ENUM: u32 = 0x500;
 const INVALID_FRAMEBUFFER: u32 = 0x506;
 const FBO: u32 = 0x8d40;
@@ -63,6 +64,13 @@ fn is_color_renderbuffer(format: u32) -> bool {
             | texture::RG16F
             | texture::RGBA16F
     ) || texture::raw_target(format).is_some()
+}
+/// Whether a renderbuffer can have depths, stencils or both in this format.
+fn is_depth_renderbuffer(format: u32) -> bool {
+    matches!(
+        format,
+        D24S8 | DEPTH16 | DEPTH24 | DEPTH32F | D32FS8 | STENCIL8
+    )
 }
 fn is_opaque_renderbuffer(format: u32) -> bool {
     matches!(format, RGB8 | RGB565)
@@ -547,12 +555,38 @@ impl Plane {
     fn storage(device: &Device, size: [u32; 2], samples: u32) -> Result<Self> {
         Self::storage_for_format(device, size, samples, true)
     }
+    /// Memory for the depths of a texture or a renderbuffer. The CPU can write
+    /// it if it is `linear`, but then it is never compressed.
+    pub(super) fn depths(
+        device: &Device,
+        size: [u32; 2],
+        samples: u32,
+        depths: Depths,
+        linear: bool,
+    ) -> Result<Self> {
+        let mut plane = match depths {
+            Depths::Packed if linear && samples == 0 => Self::storage_linear(device, size)?,
+            Depths::Packed => Self::storage_for_format(device, size, samples, false)?,
+            // The GPU has no compressed form of floats.
+            Depths::Float | Depths::FloatStencil => {
+                let (buffer, stride) = device
+                    .allocate_depth(size, depths.target(), samples)
+                    .map_err(|_| OUT_OF_MEMORY)?;
+                Self::owned(size, samples, buffer, stride)
+            }
+        };
+        plane.format = depths.fourcc();
+        Ok(plane)
+    }
     pub(super) fn storage_for_gl_format(
         device: &Device,
         size: [u32; 2],
         samples: u32,
         gl_format: u32,
     ) -> Result<Self> {
+        if let Some(depths) = Depths::of(gl_format) {
+            return Self::depths(device, size, samples, depths, false);
+        }
         let target_fmt = target_format_for_gl(gl_format);
         if target_fmt == g31_linux::TargetFormat::Rgba8 {
             let mut plane =
@@ -829,7 +863,31 @@ impl Plane {
             R8_FOURCC => 1,
             RG8_FOURCC | RGB565_FOURCC | RGBA4_FOURCC => 2,
             RGBA16F_FOURCC => 8,
-            _ => g31_linux::raw_of_fourcc(self.format).map_or(4, |raw| raw.bytes() as usize),
+            _ => match g31_linux::raw_of_fourcc(self.format) {
+                Some(raw) => raw.bytes() as usize,
+                None => Depths::of_plane(self.format).bytes(),
+            },
+        }
+    }
+    /// Whether these are depths that only the path for several targets knows.
+    pub fn has_float_depths(&self) -> bool {
+        Depths::of_plane(self.format) != Depths::Packed
+    }
+    /// The plane as what a pass has for its depths, with what a clear leaves.
+    pub fn as_depth(&self, (clear_depth, clear_stencil): (f32, u8)) -> g31_linux::DepthStencil<'_> {
+        let format = Depths::of_plane(self.format).target();
+        let clear_stencil = if format.has_stencil() {
+            clear_stencil
+        } else {
+            0
+        };
+        g31_linux::DepthStencil {
+            format,
+            offset: self.offset,
+            buffer: &self.buffer,
+            stride: self.stride,
+            clear_depth,
+            clear_stencil,
         }
     }
     pub fn read_linear(&self, at: u64, row: &mut [u8]) -> Result<()> {
@@ -1021,7 +1079,7 @@ impl Multisampled {
         })))
     }
     pub fn takes(format: u32) -> bool {
-        is_color_renderbuffer(format) || matches!(format, D24S8 | DEPTH24)
+        is_color_renderbuffer(format) || is_depth_renderbuffer(format) && format != STENCIL8
     }
     pub fn define(
         &self,
@@ -2255,10 +2313,7 @@ extern "C" fn renderbuffer_ms(target: u32, requested: i32, format: u32, w: i32, 
             kept if kept != format => RGBA8,
             _ => format,
         };
-        if target != RBO
-            || !(is_color_renderbuffer(format)
-                || matches!(format, D24S8 | DEPTH24 | DEPTH16 | STENCIL8))
-        {
+        if target != RBO || !(is_color_renderbuffer(format) || is_depth_renderbuffer(format)) {
             return Err(INVALID_ENUM);
         }
         if c.legacy.in_begin() {
@@ -2279,7 +2334,10 @@ extern "C" fn renderbuffer_ms(target: u32, requested: i32, format: u32, w: i32, 
         let samples = if requested == 0 { 0 } else { 4 };
         // Reject a 4 GiB span before replacing the previous definition.
         // The kernel's BO size field and all sample-plane offsets are u32.
-        let bpp = target_format_for_gl(format).bytes_per_pixel();
+        let bpp = match Depths::of(format) {
+            Some(depths) => depths.bytes() as u32,
+            None => target_format_for_gl(format).bytes_per_pixel(),
+        };
         let pitch = size[0]
             .checked_mul(bpp)
             .and_then(|n| n.checked_next_multiple_of(64))

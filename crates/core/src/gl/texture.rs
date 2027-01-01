@@ -4,11 +4,13 @@
 mod blocks;
 mod buffer;
 mod convert;
+mod depths;
 mod floats;
 pub(super) mod image;
 mod integers;
 mod layers;
 pub(super) use buffer::{TexelCache, capture_texels, texel_extent};
+pub(super) use depths::{Depths, canonical_depth_format, is_depth_format};
 pub(super) use floats::Floats;
 #[cfg(test)]
 use floats::f16_to_f32;
@@ -186,7 +188,7 @@ impl Pixels {
     fn level(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Self> {
         let len = (size[0] as usize)
             .checked_mul(size[1] as usize)
-            .and_then(|v| v.checked_mul(native_bpp(internal).unwrap_or(4)))
+            .and_then(|v| v.checked_mul(host_bpp(internal)))
             .ok_or(OUT_OF_MEMORY)?;
         Self::allocate(budget, len)
     }
@@ -301,7 +303,7 @@ impl Level {
             && half_float_bpp(self.internal) == half_float_bpp(other.internal)
             && is_extended_format(self.internal) == is_extended_format(other.internal)
             && (!is_extended_format(self.internal) || self.internal == other.internal)
-            && is_depth_format(self.internal) == is_depth_format(other.internal)
+            && Depths::of(self.internal) == Depths::of(other.internal)
             && self.srgb() == other.srgb()
             && self.block() == other.block()
     }
@@ -413,32 +415,21 @@ pub(super) fn native_bpp(internal: u32) -> Option<usize> {
         },
     }
 }
+/// Bytes of a texel in the memory of the CPU.
+fn host_bpp(internal: u32) -> usize {
+    let depths = Depths::of(internal).map(Depths::bytes);
+    depths.or(native_bpp(internal)).unwrap_or(4)
+}
 /// How the GPU samples the texels of a host level.
 fn host_format(internal: u32) -> g31_linux::TextureFormat {
     use g31_linux::TextureFormat as F;
     match internal {
         RGB10_A2 => F::Rgb10A2Unorm,
-        _ if is_depth_format(internal) => F::Z24X8,
-        _ => match Floats::of(internal) {
-            Some(floats) => floats.texture(),
-            None => Integers::of(internal).map_or(F::Rgba8, |i| i.texture),
+        _ => match (Depths::of(internal), Floats::of(internal)) {
+            (Some(depths), _) => depths.texture(false),
+            (_, Some(floats)) => floats.texture(),
+            _ => Integers::of(internal).map_or(F::Rgba8, |i| i.texture),
         },
-    }
-}
-pub(super) fn is_depth_format(internal: u32) -> bool {
-    matches!(
-        internal,
-        DEPTH_COMPONENT | DEPTH16 | DEPTH24 | DEPTH32F | DEPTH_STENCIL | D24S8 | D32FS8
-    )
-}
-pub(super) fn canonical_depth_format(internal: u32) -> u32 {
-    match internal {
-        DEPTH_COMPONENT | DEPTH24 => DEPTH24,
-        DEPTH16 => DEPTH16,
-        DEPTH32F => DEPTH32F,
-        DEPTH_STENCIL | D24S8 => D24S8,
-        D32FS8 => D32FS8,
-        other => other,
     }
 }
 fn legacy_color(format: u32) -> bool {
@@ -822,7 +813,7 @@ impl Sample {
                 blocks::gpu::select(spec, self.sampler, caps)
             })
             .transpose()?;
-        let key = format.or(self.stencil.then_some(stencil::FORMAT));
+        let key = format.or(self.stencil.then(|| self.depth_format()));
         let page = device.info().page_size;
         // The recording already owns its levels. Only this generation's
         // descriptor cache is locked here. No texture name or shared GL
@@ -1054,7 +1045,7 @@ impl Sample {
                     p.offset,
                     level.size,
                     p.stride,
-                    super::framebuffer::Z24X8_FOURCC,
+                    self.depths().fourcc(),
                     self.sampler,
                 )?,
             Source::Rendered(p) => device.sample_linear_with_sampler(
@@ -1449,8 +1440,8 @@ impl Texture {
         let mut params = sampling.params()?;
         params.swizzle = self.params.swizzle;
         params.border = base.border(params.border);
-        if stencil {
-            params.swizzle = stencil::channels(params.swizzle);
+        if let Some(depths) = Depths::of(base.internal) {
+            params.swizzle = depths.channels(stencil, params.swizzle);
         }
         let external = matches!(base.source, Source::External(_));
         let level = chain
@@ -1504,12 +1495,11 @@ fn in_host_memory(image: &Arc<Level>, budget: &Arc<AtomicUsize>) -> Result<Arc<L
         Source::External(external) => Plane::imported(external)?,
     };
     // Passes may only have remembered what they cleared a level to.
-    if is_depth_format(image.internal)
+    if let Some(depths) = Depths::of(image.internal)
         && let Some((d, s)) = plane.initialized.uniform_clear()
     {
         let mut pixels = Pixels::level(budget, plane.size, image.internal)?;
-        let word = packed_depth_clear(d, s).to_le_bytes();
-        pixels.bytes.as_chunks_mut::<4>().0.fill(word);
+        depths.fill((d, s), &mut pixels.bytes);
         return Ok(Arc::new(Level::new(
             image.size,
             image.internal,
@@ -1846,9 +1836,8 @@ pub(super) fn depth_state(slot: &Slot, level: i32) -> Option<Arc<super::framebuf
 pub(super) fn depth_target(slot: &Slot, level: i32, device: &Device) -> Result<Plane> {
     let mut tex = lock(slot);
     let old = tex.at(level as usize).cloned().ok_or(INVALID_OPERATION)?;
-    if !is_depth_format(old.internal) || old.size.contains(&0) {
-        return Err(INVALID_OPERATION);
-    }
+    let depths = Depths::of(old.internal).filter(|_| !old.size.contains(&0));
+    let depths = depths.ok_or(INVALID_OPERATION)?;
     let plane = match &old.source {
         Source::Rendered(plane) => {
             let plane = plane.local(device)?;
@@ -1860,12 +1849,7 @@ pub(super) fn depth_target(slot: &Slot, level: i32, device: &Device) -> Result<P
             // attachment. They can only be uploaded into a linear plane, so
             // only such textures give up AFBC; empty ones keep it.
             let seeded = store.written;
-            let mut plane = if seeded {
-                Plane::storage_linear(device, old.size)?
-            } else {
-                Plane::storage_for_format(device, old.size, 0, false)?
-            };
-            plane.format = super::framebuffer::Z24X8_FOURCC;
+            let plane = Plane::depths(device, old.size, 0, depths, seeded)?;
             if seeded {
                 debug_assert!(!plane.buffer.is_afbc());
                 plane.write_linear_rect([0, 0], old.size, &store.bytes)?;
@@ -2103,82 +2087,7 @@ struct Rows {
     /// The raw format of the level that these rows are for.
     raw: Option<u32>,
 }
-/// Client depth/depth-stencil formats accepted for a sized or unsized depth
-/// image, as for TexImage. Both TexImage and TexSubImage use this table.
-pub(super) fn depth_type_matches(internal: u32, format: u32, ty: u32) -> bool {
-    matches!(
-        (internal, format, ty),
-        (DEPTH_COMPONENT | DEPTH16, DEPTH_COMPONENT, U16 | UINT)
-            | (DEPTH24, DEPTH_COMPONENT, UINT)
-            | (DEPTH32F, DEPTH_COMPONENT, FLOAT)
-            | (DEPTH_STENCIL | D24S8, DEPTH_STENCIL, UNSIGNED_INT_24_8)
-            | (D32FS8, DEPTH_STENCIL, FLOAT_32_UNSIGNED_INT_24_8_REV)
-    )
-}
-
-/// Bytes per client texel of a depth/depth-stencil upload type.
-pub(super) fn depth_src_bpp(ty: u32) -> Option<usize> {
-    match ty {
-        U16 => Some(2),
-        UINT | FLOAT | UNSIGNED_INT_24_8 => Some(4),
-        FLOAT_32_UNSIGNED_INT_24_8_REV => Some(8),
-        _ => None,
-    }
-}
-
-/// One client texel to the host Z24X8 word: Z24 in the low 24 bits and
-/// stencil (0 without one) in the top byte. `s` holds `depth_src_bpp(ty)`
-/// bytes.
-pub(super) fn pack_depth(ty: u32, s: &[u8]) -> u32 {
-    match ty {
-        U16 => {
-            let v = u32::from(u16::from_le_bytes([s[0], s[1]]));
-            (v << 8) | (v >> 8)
-        }
-        UINT => u32::from_le_bytes([s[0], s[1], s[2], s[3]]) >> 8,
-        UNSIGNED_INT_24_8 => {
-            let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
-            (v >> 8) | ((v & 0xff) << 24)
-        }
-        FLOAT | FLOAT_32_UNSIGNED_INT_24_8_REV => {
-            let f = f32::from_le_bytes([s[0], s[1], s[2], s[3]]).clamp(0.0, 1.0);
-            let z24 = (f * 16_777_215.0).round() as u32;
-            let st = if ty == FLOAT_32_UNSIGNED_INT_24_8_REV {
-                u32::from(s[4])
-            } else {
-                0
-            };
-            (z24 & 0x00ff_ffff) | (st << 24)
-        }
-        _ => 0,
-    }
-}
-
-/// The Z24X8 word a uniform depth/stencil clear leaves in every texel.
-pub(super) fn packed_depth_clear(depth: f32, stencil: u8) -> u32 {
-    ((depth.clamp(0.0, 1.0) * 16_777_215.0).round() as u32 & 0x00ff_ffff)
-        | (u32::from(stencil) << 24)
-}
-
 impl Unpack {
-    /// Rows of a depth/depth-stencil client image with the full unpack
-    /// state (alignment, row length, skips). Texels are not converted.
-    fn depth_rows(self, size: [u32; 2], format: u32, ty: u32) -> Result<Rows> {
-        let bpp = depth_src_bpp(ty).ok_or(INVALID_OPERATION)?;
-        let (span, start, pitch, row_bytes) = self.layout(size, bpp)?;
-        Ok(Rows {
-            span,
-            start,
-            pitch,
-            row_bytes,
-            format,
-            half_float: false,
-            convert: None,
-            packed: None,
-            raw: None,
-        })
-    }
-
     fn layout(self, size: [u32; 2], bpp: usize) -> Result<(usize, usize, usize, usize)> {
         let [w, h] = size.map(|n| n as usize);
         let width = if self.row_length == 0 {
@@ -2334,38 +2243,6 @@ impl Rows {
                 if let Some(floats) = Floats::of(internal) {
                     floats.store(floats::color_of(ty, texel), out);
                 }
-            }
-        }
-    }
-
-    /// Convert depth rows from `depth_rows` into Z24X8 words at `at` in a
-    /// destination `dst_width` texels wide.
-    /// SAFETY: as `copy`.
-    unsafe fn copy_depth(
-        &self,
-        base: *const c_void,
-        size: [u32; 2],
-        ty: u32,
-        dst: &mut [u8],
-        at: [u32; 2],
-        dst_width: u32,
-    ) {
-        if size.contains(&0) {
-            return;
-        }
-        let w = size[0] as usize;
-        let bpp = self.row_bytes / w;
-        for y in 0..size[1] as usize {
-            let from = self.start + y * self.pitch;
-            // SAFETY: checked end arithmetic, caller guarantees active rows.
-            let row =
-                unsafe { std::slice::from_raw_parts(base.cast::<u8>().add(from), self.row_bytes) };
-            let offset = 4 * ((at[1] as usize + y) * dst_width as usize + at[0] as usize);
-            for (s, out) in row
-                .chunks_exact(bpp)
-                .zip(dst[offset..offset + 4 * w].as_chunks_mut::<4>().0)
-            {
-                *out = pack_depth(ty, s).to_le_bytes();
             }
         }
     }
@@ -4415,11 +4292,13 @@ mod tests {
             assert_eq!(gl_error(), 0, "sub {internal:#x}/{ty:#x}");
             let (after_left, written) = depth_level();
             assert!(written);
-            for y in 0..h {
-                for x in 0..w {
-                    let want = if x < left { reference[y * w + x] } else { 0 };
-                    assert_eq!(after_left[y * w + x], want, "{internal:#x} ({x},{y})");
-                }
+            // A stencil beside a float has a word of its own.
+            let words = host_bpp(internal) / 4;
+            assert_eq!(reference.len(), words * w * h);
+            for (i, word) in after_left.iter().enumerate() {
+                let (x, y) = (i / words % w, i / words / w);
+                let want = if x < left { reference[i] } else { 0 };
+                assert_eq!(*word, want, "{internal:#x} ({x},{y})");
             }
             unsafe {
                 sub(

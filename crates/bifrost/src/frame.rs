@@ -435,6 +435,8 @@ pub enum Depth {
     D16(f32),
     D24S8(f32, u8),
     D32(f32),
+    /// The stencil is in the second word of each pixel.
+    D32S8(f32, u8),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -601,6 +603,7 @@ impl MrtPass<'_> {
                 // Stencil rides the ZS store. No separate S plane is enabled.
                 Depth::D24S8(v, s) => (1, 5, 4, v, s),
                 Depth::D32(v) => (2, 14, 4, v, 0),
+                Depth::D32S8(v, s) => (2, 15, 8, v, s),
             };
             if !(0.0..=1.0).contains(&depth_value) {
                 return Err(Error::InvalidTarget);

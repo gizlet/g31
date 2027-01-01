@@ -276,15 +276,17 @@ impl Target<'_> {
         let offset = attachment_offset(self.offset)?;
         if self.mode == SampleMode::Single {
             self.dst.validate(self.device, offset)?;
-            if let Some(z) = self.depth.filter(|z| z.format == crate::DepthFormat::D16) {
-                super::d16::validate(self.device, z, self.dst.size, self.mode)?;
+            if let Some(z) = self.depth.filter(|z| z.format != crate::DepthFormat::D24S8) {
+                super::depths::validate(self.device, z, self.dst.size, self.mode)?;
                 if !z.disjoint_from_color(self.dst, offset)?
                     || ops.iter().any(|op| match op {
-                        RenderOp::Draw(draw) => !super::d16::valid_draw(draw),
-                        RenderOp::Clear(clear) => clear.stencil.is_some(),
+                        RenderOp::Draw(draw) => !super::depths::valid_draw(z.format, draw),
+                        RenderOp::Clear(clear) => {
+                            clear.stencil.is_some() && !z.format.has_stencil()
+                        }
                     })
                 {
-                    return Err(invalid("invalid streamed D16 depth or stencil operation"));
+                    return Err(invalid("invalid streamed depth or stencil operation"));
                 }
             }
         } else {
