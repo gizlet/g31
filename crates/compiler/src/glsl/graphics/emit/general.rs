@@ -5,6 +5,7 @@ use super::*;
 use crate::Type;
 mod acts;
 pub(super) mod capture;
+mod cost;
 mod kernel;
 mod locations;
 mod offset;
@@ -26,6 +27,7 @@ use crate::glsl::graphics::{
     lookups, opt, scalar_of,
     terms::Terms,
 };
+use cost::Cost;
 use g31_bifrost::isa::schedule::general as sched;
 pub use kernel::{DriverWord, Kernel, link_compute};
 use locations::Locations;
@@ -4507,6 +4509,7 @@ struct StageBuilt {
     mrt_reused_lit: bool,
     /// Memory of a thread for values that have no register.
     private_bytes: u32,
+    cost: Cost,
 }
 
 /// Fast hardware `VAR_TEX` + `v2f16` path for general fragment shaders (including
@@ -4847,6 +4850,7 @@ fn try_build_general_var_tex_fp16(
         wide_regs: enc.wide_regs,
         mrt_reused_lit: false,
         private_bytes: enc.tls_per_thread,
+        cost: Cost::default(),
     })
 }
 
@@ -5545,6 +5549,7 @@ fn build_general_stage(
         #[cfg(test)]
         emitter.keep_version(message_preload_2);
         let built = StageBuilt {
+            cost: Cost::of(&emitter.ops, enc.tls_per_thread),
             push: emitter.slots,
             push_map: emitter.push_map,
             promoted_push: emitter.promoted_push,
@@ -6555,28 +6560,47 @@ pub(super) fn link_general(
     binding: impl Fn(&str) -> Option<(u32, u32)>,
     capture: Option<capture::Request>,
 ) -> Result<Program> {
-    let link = |vertex: &Shader<'_>, fragment: &Shader<'_>| {
+    let link = |stages: &[Cow<'_, Shader<'_>>; 2]| {
+        let [vertex, fragment] = stages;
         link_once(vertex, fragment, mask, enabled, &binding, capture.clone())
     };
-    let first = link(vertex, fragment);
-    let Err(why) = &first else {
-        return first;
-    };
-    // With more variables in memory there may be enough registers.
-    let (mut vertex, mut fragment) = (Cow::Borrowed(vertex), Cow::Borrowed(fragment));
-    while needs_memory(why) {
-        let more = [vertex.in_memory(), fragment.in_memory()];
-        if more.iter().all(Option::is_none) {
-            break;
-        }
-        let [v, f] = more;
-        vertex = v.map_or(vertex, Cow::Owned);
-        fragment = f.map_or(fragment, Cow::Owned);
-        if let Ok(program) = link(&vertex, &fragment) {
-            return Ok(program);
+    let mut stages = [Cow::Borrowed(vertex), Cow::Borrowed(fragment)];
+    let mut linked = link(&stages);
+    if linked.as_ref().err().is_some_and(needs_memory) {
+        // With more variables in memory there may be enough registers.
+        let mut next = stages.clone();
+        while linked.is_err() {
+            let more = next.each_ref().map(|shader| shader.in_memory());
+            if more.iter().all(Option::is_none) {
+                break;
+            }
+            for (shader, more) in next.iter_mut().zip(more) {
+                *shader = more.map_or_else(|| shader.clone(), Cow::Owned);
+            }
+            if let Ok(found) = link(&next) {
+                linked = Ok(found);
+                stages.clone_from(&next);
+            }
         }
     }
-    first
+    let (mut program, mut costs) = linked?;
+    for i in 0..stages.len() {
+        let mut next = stages.clone();
+        while (costs[i].is_high() || stages[i].chooses_often())
+            && let Some(more) = next[i].in_memory().filter(|shader| !shader.is_last_try())
+        {
+            let same = more.private_bytes() == next[i].private_bytes();
+            next[i] = Cow::Owned(more);
+            if !same
+                && let Ok((other, other_costs)) = link(&next)
+                && other_costs[i].all < costs[i].all
+            {
+                (program, costs) = (other, other_costs);
+                stages.clone_from(&next);
+            }
+        }
+    }
+    Ok(program)
 }
 
 /// Whether a shader failed because it has too much at once for the registers.
@@ -6593,7 +6617,7 @@ fn link_once(
     enabled: u8,
     binding: impl Fn(&str) -> Option<(u32, u32)>,
     capture: Option<capture::Request>,
-) -> Result<Program> {
+) -> Result<(Program, [Cost; 2])> {
     if !vertex.general || !fragment.general {
         return Err(error(1, "both stages must use general profile"));
     }
@@ -7072,7 +7096,8 @@ fn link_once(
 
     let push_flags = super::PushFlags::from_pushes(&vs_built.push, &fs_built.push, words);
     let fs_code_len = code.len().saturating_sub(fragment_entry);
-    Ok(Program {
+    let costs = [vs_built.cost, fs_built.cost];
+    let program = Program {
         code,
         fragment_entry,
         fragment_tuples: fs_built.tuples,
@@ -7145,5 +7170,6 @@ fn link_once(
         push_flags,
         kernel: None,
         id: next_program_id(),
-    })
+    };
+    Ok((program, costs))
 }

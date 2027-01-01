@@ -125,6 +125,7 @@ struct Snapshot<'a> {
     trig_ops: usize,
     block_nodes: usize,
     privates: (usize, u32),
+    choices: usize,
 }
 
 /// A scalar that a loop body may change.
@@ -289,6 +290,7 @@ impl<'a> Snapshot<'a> {
             trig_ops: r.trig_ops.len(),
             block_nodes: r.block_nodes.len(),
             privates: (r.privates.len(), r.private_top),
+            choices: r.choices,
         }
     }
 
@@ -313,6 +315,7 @@ impl<'a> Snapshot<'a> {
         r.block_nodes.truncate(self.block_nodes);
         r.privates.truncate(self.privates.0);
         r.private_top = self.privates.1;
+        r.choices = self.choices;
     }
 
     /// Whether every variable has the value it had.

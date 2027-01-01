@@ -468,6 +468,23 @@ fn compile(stage: Stage, source: &str, translated: bool) -> Result<Shader<'_>> {
 }
 
 impl<'a> Shader<'a> {
+    /// Whether subscripts choose from so many elements that it is worth a try to have these
+    /// in memory. There is an instruction for each of them, unless it is known after all.
+    pub(super) fn chooses_often(&self) -> bool {
+        self.choices > 1000
+    }
+
+    /// The size of its variables in memory.
+    pub(super) fn private_bytes(&self) -> u32 {
+        self.compute.private_bytes
+    }
+
+    /// Whether all of its variables are in memory. That only makes sense if nothing else
+    /// does.
+    pub(super) fn is_last_try(&self) -> bool {
+        self.attempt + 1 == ATTEMPTS.len()
+    }
+
     /// The same shader with more of its variables in memory, if that is possible.
     pub(super) fn in_memory(&self) -> Option<Self> {
         let more = (self.attempt + 1..ATTEMPTS.len()).filter(|_| self.general);
@@ -561,6 +578,7 @@ fn compile_once(
         loop_effort: 0,
         globals: Scope::default(),
         private_from: ATTEMPTS[attempt],
+        choices: 0,
         privates: Vec::new(),
         private_top: 0,
         extensions,
@@ -1097,6 +1115,7 @@ impl<'a> Reader<'a> {
             translated: self.translated,
             source: "",
             attempt: 0,
+            choices: self.choices,
             uniforms: Vec::new(),
             blocks: self.blocks,
             block_nodes: Vec::new(),
@@ -2135,7 +2154,7 @@ impl<'a> Reader<'a> {
                 Subscript::Constant(i) => Ok(self.local_arrays[k].elems[i].clone()),
                 Subscript::Node(node) => {
                     let elems = self.local_arrays[k].elems.clone();
-                    self.element(elems, node, t.line)
+                    self.element(elems.into_iter(), node, t.line)
                 }
             };
         }

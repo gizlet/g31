@@ -2885,10 +2885,9 @@ fn write_roots(shader: &mut Shader<'_>, roots: &[usize]) {
     if let Some(ps) = &mut shader.point_size {
         *ps = next();
     }
-    for node in [&mut shader.frag_depth, &mut shader.sample_mask] {
-        if let Some(node) = node {
-            *node = next();
-        }
+    let last = [&mut shader.frag_depth, &mut shader.sample_mask];
+    for node in last.into_iter().flatten() {
+        *node = next();
     }
     for slot in shader.clip.iter_mut().flatten() {
         *slot = next();
@@ -3033,6 +3032,7 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         translated: shader.translated,
         source: shader.source,
         attempt: shader.attempt,
+        choices: shader.choices,
         uniforms: shader.uniforms.clone(),
         blocks: shader.blocks.clone(),
         block_nodes: Vec::new(),

@@ -407,6 +407,8 @@ pub struct Shader<'a> {
     /// The text of a general shader, and how often it has been compiled.
     source: &'a str,
     attempt: usize,
+    /// Scalars that its subscripts choose from, more often in loops.
+    choices: usize,
     uniforms: Vec<Decl<'a>>,
     blocks: blocks::Declarations,
     block_nodes: Vec<usize>,
@@ -713,6 +715,8 @@ struct Reader<'a> {
     globals: general::Scope,
     /// Variables with so many scalars or more are in memory.
     private_from: usize,
+    /// Scalars that subscripts have chosen from.
+    choices: usize,
     privates: Vec<general::Private<'a>>,
     /// The first byte behind them.
     private_top: u32,
@@ -1824,6 +1828,7 @@ impl<'a> Reader<'a> {
             translated: false,
             source: "",
             attempt: 0,
+            choices: 0,
             uniforms: self.uniforms,
             blocks: self.blocks,
             block_nodes: self.block_nodes,
@@ -2102,6 +2107,7 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         loop_effort: 0,
         globals: general::Scope::default(),
         private_from: usize::MAX,
+        choices: 0,
         privates: Vec::new(),
         private_top: 0,
         extensions,

@@ -77,23 +77,34 @@ pub struct Kernel {
 
 /// Compile a shader that `compile_general_shader` has read.
 pub fn link_compute(shader: &Shader<'_>) -> Result<Program> {
-    let first = link_once(shader);
-    let Err(why) = &first else {
-        return first;
-    };
+    let mut linked = link_once(shader);
+    let short = linked.as_ref().err().is_some_and(needs_memory);
     let mut shader = Cow::Borrowed(shader);
-    while needs_memory(why)
+    while short
+        && linked.is_err()
         && let Some(more) = shader.in_memory()
     {
         shader = Cow::Owned(more);
-        if let Ok(program) = link_once(&shader) {
-            return Ok(program);
+        linked = link_once(&shader).or(linked);
+    }
+    let (mut program, mut cost) = linked?;
+    let often = shader.chooses_often();
+    while (cost.is_high() || often)
+        && let Some(more) = shader.in_memory().filter(|shader| !shader.is_last_try())
+    {
+        let same = more.private_bytes() == shader.private_bytes();
+        shader = Cow::Owned(more);
+        if !same
+            && let Ok((other, other_cost)) = link_once(&shader)
+            && other_cost.all < cost.all
+        {
+            (program, cost) = (other, other_cost);
         }
     }
-    first
+    Ok(program)
 }
 
-fn link_once(shader: &Shader<'_>) -> Result<Program> {
+fn link_once(shader: &Shader<'_>) -> Result<(Program, Cost)> {
     if shader.stage != Stage::Compute {
         return Err(error(1, "not a compute shader"));
     }
@@ -151,7 +162,8 @@ fn link_once(shader: &Shader<'_>) -> Result<Program> {
         &mut code,
     )?;
     let barrier = |act: &Act| act.deed == Deed::Barrier;
-    Ok(Program {
+    let cost = built.cost;
+    let program = Program {
         fragment_entry: code.len(),
         code,
         uniforms,
@@ -181,5 +193,6 @@ fn link_once(shader: &Shader<'_>) -> Result<Program> {
         })),
         id: next_program_id(),
         ..Program::default()
-    })
+    };
+    Ok((program, cost))
 }

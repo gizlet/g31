@@ -161,16 +161,26 @@ impl<'a> Reader<'a> {
         self.p.push(Expr::FCompare(FloatCmp::IEq, node, k), line)
     }
 
+    /// Note that a subscript chooses from variables in registers. In memory they would take
+    /// one access.
+    fn choose_from(&mut self, scalars: usize) {
+        if self.private_from == usize::MAX {
+            self.choices += scalars << (3 * self.real_loops.min(3));
+        }
+    }
+
     /// The element of `elements` that a subscript names. The first one stands
     /// for all numbers that are out of range.
     pub(super) fn element(
         &mut self,
-        elements: impl IntoIterator<Item = Value>,
+        elements: impl ExactSizeIterator<Item = Value>,
         node: usize,
         line: usize,
     ) -> Result<Value> {
-        let mut elements = elements.into_iter().enumerate();
+        let count = elements.len();
+        let mut elements = elements.enumerate();
         let (_, mut chosen) = elements.next().ok_or(error(line, "empty array"))?;
+        self.choose_from(count * chosen.len);
         for (k, element) in elements {
             let hit = self.is_element(node, k, line)?;
             chosen = self.merge_value(hit, element, chosen, line)?;
@@ -221,6 +231,7 @@ impl<'a> Reader<'a> {
                         }
                     }
                     Subscript::Node(node) => {
+                        self.choose_from(target.ty.lanes());
                         let outer = std::mem::take(&mut target.parts);
                         for k in 0..count {
                             let hit = self.is_element(node, k, line)?;
