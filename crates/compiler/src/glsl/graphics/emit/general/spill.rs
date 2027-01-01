@@ -295,7 +295,7 @@ impl GenEmitter<'_> {
             Expr::ToSigned(x) | Expr::ToUnsigned(x) => Op::Move { dst, src: reg(x) },
             _ => Op::Arithmetic {
                 dst,
-                op: joint::arithmetic(expr, reg, line)?,
+                op: joint::instruction(&self.shader.nodes, node, reg, line)?,
             },
         })?;
         Ok(dst)

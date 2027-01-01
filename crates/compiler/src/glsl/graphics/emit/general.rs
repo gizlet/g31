@@ -23,7 +23,7 @@ use crate::glsl::graphics::{
         MAX_DECLARED_ATTRIBUTES, MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS, MAX_SAMPLERS,
         MAX_VARYINGS, Varying,
     },
-    lookups, scalar_of,
+    lookups, opt, scalar_of,
     terms::Terms,
 };
 use g31_bifrost::isa::schedule::general as sched;
@@ -205,6 +205,10 @@ struct GenEmitter<'a> {
     quad_hint: Option<u8>,
     /// A lookup and the registers where its result is needed.
     arm_quad: Option<(usize, u8)>,
+    /// What r0 to r3 have at the end of the shader.
+    finals: [Option<usize>; 4],
+    /// Has 1.0 in the blocks of a long chain of conditions.
+    one: Option<u8>,
     wide_regs: bool,
     compact_alu: bool,
     r03_lits: [Option<u32>; 4],
@@ -2195,7 +2199,6 @@ impl<'a> GenEmitter<'a> {
         self.lookup_done[k] = true;
         let lookup = self.shader.lookups[k];
         let unit = self.lookup_unit[k].ok_or(error(lookup.line, "inactive texture lookup"))?;
-        let u_bits = u32::from(unit) | (u32::from(unit) << 4);
         // Reserve one free aligned quad while computing UV operands if enough
         // free registers exist outside it, so UV temps do not split the quad.
         let dead = self.pending_dead_mask();
@@ -2235,10 +2238,7 @@ impl<'a> GenEmitter<'a> {
         let wanted = self.arm_quad.filter(|&(lookup, _)| lookup == k);
         let outer = std::mem::replace(&mut self.quad_hint, wanted.map(|(_, base)| base));
         let dst_base = match lookup.kind {
-            lookups::LookupKind::Sample2D if unit >= SHORT_UNITS => {
-                self.emit_access(lookups::Access::PLAIN, unit, [ru, rv], pin_uv, lookup.line)?
-            }
-            lookups::LookupKind::Sample2D => {
+            lookups::LookupKind::Sample2D if unit < SHORT_UNITS => {
                 let dst_base = self.alloc_quad(pin_uv, lookup.line)?;
                 self.emit(Op::Sample2DInto {
                     unit,
@@ -2248,478 +2248,10 @@ impl<'a> GenEmitter<'a> {
                 })?;
                 dst_base
             }
-            lookups::LookupKind::Bias { bias } | lookups::LookupKind::Lod { lod: bias } => {
-                let is_bias = matches!(lookup.kind, lookups::LookupKind::Bias { .. });
-                let desc = (if is_bias { 0xf458_7800 } else { 0xf448_7800 }) | u_bits;
-                if let Expr::Literal(Type::F32, bits) = self.shader.nodes[bias] {
-                    self.dec_use(bias);
-                    let fixed88 = ((f32::from_bits(bits).clamp(-16.0, 16.0) * 256.0).round() as i32
-                        as u32)
-                        & 0xffff;
-                    let dst_base = self.alloc_quad(pin_uv, lookup.line)?;
-                    self.emit(Op::Literal {
-                        dst: dst_base,
-                        bits: fixed88,
-                    })?;
-                    self.emit(Op::Literal {
-                        dst: dst_base + 1,
-                        bits: desc,
-                    })?;
-                    self.emit(Op::Texc {
-                        dst_base,
-                        uv: [ru, rv],
-                        desc_reg: dst_base + 1,
-                        sr_count: 1,
-                        implicit_lod: is_bias,
-                    })?;
-                    dst_base
-                } else {
-                    let (rlod, tlod) = self.materialize(bias, pin_uv)?;
-                    let pin_all = pin_uv | (1u64 << rlod);
-                    let dst_base = self.alloc_quad(pin_all, lookup.line)?;
-                    self.emit(Op::Literal {
-                        dst: dst_base + 1,
-                        bits: (-16.0f32).to_bits(),
-                    })?;
-                    self.emit(Op::Arithmetic {
-                        dst: dst_base,
-                        op: Alu::FMax(rlod, dst_base + 1),
-                    })?;
-                    self.emit(Op::Literal {
-                        dst: dst_base + 1,
-                        bits: 16.0f32.to_bits(),
-                    })?;
-                    self.emit(Op::Arithmetic {
-                        dst: dst_base,
-                        op: Alu::FMin(dst_base, dst_base + 1),
-                    })?;
-                    self.emit(Op::Literal {
-                        dst: dst_base + 1,
-                        bits: 256.0f32.to_bits(),
-                    })?;
-                    self.emit(Op::Arithmetic {
-                        dst: dst_base,
-                        op: Alu::FMul(dst_base, dst_base + 1),
-                    })?;
-                    self.emit(Op::Arithmetic {
-                        dst: dst_base,
-                        op: Alu::FloatToInt {
-                            src: dst_base,
-                            signed: true,
-                        },
-                    })?;
-                    self.emit(Op::Literal {
-                        dst: dst_base + 1,
-                        bits: 0xffff,
-                    })?;
-                    self.emit(Op::Arithmetic {
-                        dst: dst_base,
-                        op: Alu::Bitwise {
-                            left: dst_base,
-                            right: dst_base + 1,
-                            op: g31_bifrost::isa::Bitwise::And,
-                        },
-                    })?;
-                    self.emit(Op::Literal {
-                        dst: dst_base + 1,
-                        bits: desc,
-                    })?;
-                    self.emit(Op::Texc {
-                        dst_base,
-                        uv: [ru, rv],
-                        desc_reg: dst_base + 1,
-                        sr_count: 1,
-                        implicit_lod: is_bias,
-                    })?;
-                    if tlod {
-                        self.free_temp(rlod);
-                    } else {
-                        self.dec_use(bias);
-                    }
-                    dst_base
-                }
+            kind => {
+                let pins = [pin_uv, reserved_quad_mask];
+                self.emit_access(kind.access(), unit, [ru, rv], pins, lookup.line)?
             }
-            lookups::LookupKind::Fetch { lod, layer: None } => {
-                let desc = 0xf418_6800 | u_bits;
-                if let Expr::Literal(Type::I32 | Type::U32, w) = self.shader.nodes[lod] {
-                    self.dec_use(lod);
-                    let dst_base = self.alloc_quad(pin_uv, lookup.line)?;
-                    self.emit(Op::Literal {
-                        dst: dst_base,
-                        bits: w.wrapping_shl(8),
-                    })?;
-                    self.emit(Op::Literal {
-                        dst: dst_base + 1,
-                        bits: desc,
-                    })?;
-                    self.emit(Op::Texc {
-                        dst_base,
-                        uv: [ru, rv],
-                        desc_reg: dst_base + 1,
-                        sr_count: 1,
-                        implicit_lod: false,
-                    })?;
-                    dst_base
-                } else {
-                    let (rlod, tlod) = self.materialize(lod, pin_uv)?;
-                    let pin_all = pin_uv | (1u64 << rlod);
-                    let dst_base = self.alloc_quad(pin_all, lookup.line)?;
-                    self.emit(Op::Literal {
-                        dst: dst_base + 1,
-                        bits: 8,
-                    })?;
-                    self.emit(Op::Arithmetic {
-                        dst: dst_base,
-                        op: Alu::Bitwise {
-                            left: rlod,
-                            right: dst_base + 1,
-                            op: g31_bifrost::isa::Bitwise::Shl,
-                        },
-                    })?;
-                    self.emit(Op::Literal {
-                        dst: dst_base + 1,
-                        bits: desc,
-                    })?;
-                    self.emit(Op::Texc {
-                        dst_base,
-                        uv: [ru, rv],
-                        desc_reg: dst_base + 1,
-                        sr_count: 1,
-                        implicit_lod: false,
-                    })?;
-                    if tlod {
-                        self.free_temp(rlod);
-                    } else {
-                        self.dec_use(lod);
-                    }
-                    dst_base
-                }
-            }
-            lookups::LookupKind::Fetch {
-                lod,
-                layer: Some(layer),
-            } => {
-                // Mesa pan_nir_lower_tex.c: BIFROST_TEX_OP_FETCH + array=1
-                // (0xf41a_6800), SR0 = BI_TEX_SR_LOD (lod << 8), SR1 = BI_TEX_SR_ARRAY (u32 layer).
-                let desc = 0xf41a_6800 | u_bits;
-                let (lod_lit, lod_reg) =
-                    if let Expr::Literal(Type::I32 | Type::U32, w) = self.shader.nodes[lod] {
-                        self.dec_use(lod);
-                        (Some(w), None)
-                    } else {
-                        let (r, tmp) = self.materialize(lod, pin_uv)?;
-                        (None, Some((r, tmp)))
-                    };
-                let pin1 = pin_uv | lod_reg.map_or(0, |(r, _)| 1u64 << r);
-                let (layer_lit, layer_reg) =
-                    if let Expr::Literal(Type::I32 | Type::U32, w) = self.shader.nodes[layer] {
-                        self.dec_use(layer);
-                        (Some(w), None)
-                    } else {
-                        let (r, tmp) = self.materialize(layer, pin1)?;
-                        (None, Some((r, tmp)))
-                    };
-                let pin_all = pin1 | layer_reg.map_or(0, |(r, _)| 1u64 << r);
-                let dst_base = self.alloc_quad(pin_all, lookup.line)?;
-                if let Some(w) = lod_lit {
-                    self.emit(Op::Literal {
-                        dst: dst_base,
-                        bits: w.wrapping_shl(8),
-                    })?;
-                } else if let Some((rlod, _)) = lod_reg {
-                    self.emit(Op::Literal {
-                        dst: dst_base + 1,
-                        bits: 8,
-                    })?;
-                    self.emit(Op::Arithmetic {
-                        dst: dst_base,
-                        op: Alu::Bitwise {
-                            left: rlod,
-                            right: dst_base + 1,
-                            op: g31_bifrost::isa::Bitwise::Shl,
-                        },
-                    })?;
-                }
-                if let Some(w) = layer_lit {
-                    self.emit(Op::Literal {
-                        dst: dst_base + 1,
-                        bits: w,
-                    })?;
-                } else if let Some((rlayer, _)) = layer_reg {
-                    self.emit(Op::Move {
-                        dst: dst_base + 1,
-                        src: rlayer,
-                    })?;
-                }
-                self.emit(Op::Literal {
-                    dst: dst_base + 2,
-                    bits: desc,
-                })?;
-                self.emit(Op::Texc {
-                    dst_base,
-                    uv: [ru, rv],
-                    desc_reg: dst_base + 2,
-                    sr_count: 2,
-                    implicit_lod: false,
-                })?;
-                if let Some((rlayer, tlayer)) = layer_reg {
-                    if tlayer {
-                        self.free_temp(rlayer);
-                    } else {
-                        self.dec_use(layer);
-                    }
-                }
-                if let Some((rlod, tlod)) = lod_reg {
-                    if tlod {
-                        self.free_temp(rlod);
-                    } else {
-                        self.dec_use(lod);
-                    }
-                }
-                dst_base
-            }
-            lookups::LookupKind::Volume { z } | lookups::LookupKind::Shadow { reference: z } => {
-                // Mesa pan_nir_lower_tex.c, BI_TEX_SR_Z_COORD / BI_TEX_SR_SHADOW.
-                // Each uses one FP32 staging register with implicit LOD. The
-                // shadow operation writes only the scalar comparison result.
-                let desc = match lookup.kind {
-                    lookups::LookupKind::Volume { .. } => 0xf47c_7800,
-                    _ => 0x1479_7800,
-                } | u_bits;
-                let (rz, tz) = self.materialize(z, pin_uv | reserved_quad_mask)?;
-                let dst_base = self.alloc_quad(pin_uv | (1u64 << rz), lookup.line)?;
-                self.emit(Op::Move {
-                    dst: dst_base,
-                    src: rz,
-                })?;
-                self.emit(Op::Literal {
-                    dst: dst_base + 1,
-                    bits: desc,
-                })?;
-                self.emit(Op::Texc {
-                    dst_base,
-                    uv: [ru, rv],
-                    desc_reg: dst_base + 1,
-                    sr_count: 1,
-                    implicit_lod: true,
-                })?;
-                if tz {
-                    self.free_temp(rz);
-                } else {
-                    self.dec_use(z);
-                }
-                dst_base
-            }
-            lookups::LookupKind::Any(access) => {
-                self.emit_access(access, unit, [ru, rv], pin_uv, lookup.line)?
-            }
-            lookups::LookupKind::Array { layer, lod } => match lod {
-                lookups::ArrayLod::Steps(_) => {
-                    return Err(error(lookup.line, "steps belong to a general lookup"));
-                }
-                lookups::ArrayLod::Implicit | lookups::ArrayLod::Zero => {
-                    let zero_lod = matches!(lod, lookups::ArrayLod::Zero);
-                    let desc = (if zero_lod { 0xf46a_7800 } else { 0xf47a_7800 }) | u_bits;
-                    if let Expr::Literal(Type::F32, bits) = self.shader.nodes[layer] {
-                        self.dec_use(layer);
-                        let idx = (f32::from_bits(bits).max(0.0) + 0.5) as u32;
-                        let dst_base = self.alloc_quad(pin_uv, lookup.line)?;
-                        self.emit(Op::Literal {
-                            dst: dst_base,
-                            bits: idx,
-                        })?;
-                        self.emit(Op::Literal {
-                            dst: dst_base + 1,
-                            bits: desc,
-                        })?;
-                        self.emit(Op::Texc {
-                            dst_base,
-                            uv: [ru, rv],
-                            desc_reg: dst_base + 1,
-                            sr_count: 1,
-                            implicit_lod: !zero_lod,
-                        })?;
-                        dst_base
-                    } else {
-                        let (rlayer, tlayer) = self.materialize(layer, pin_uv)?;
-                        let pin_all = pin_uv | (1u64 << rlayer);
-                        let dst_base = self.alloc_quad(pin_all, lookup.line)?;
-                        self.emit(Op::Literal {
-                            dst: dst_base + 1,
-                            bits: 0.5f32.to_bits(),
-                        })?;
-                        self.emit(Op::Arithmetic {
-                            dst: dst_base,
-                            op: Alu::FAdd(rlayer, dst_base + 1),
-                        })?;
-                        self.emit(Op::Literal {
-                            dst: dst_base + 1,
-                            bits: 0.0f32.to_bits(),
-                        })?;
-                        self.emit(Op::Arithmetic {
-                            dst: dst_base,
-                            op: Alu::FMax(dst_base, dst_base + 1),
-                        })?;
-                        self.emit(Op::Arithmetic {
-                            dst: dst_base,
-                            op: Alu::FloatToInt {
-                                src: dst_base,
-                                signed: false,
-                            },
-                        })?;
-                        self.emit(Op::Literal {
-                            dst: dst_base + 1,
-                            bits: desc,
-                        })?;
-                        self.emit(Op::Texc {
-                            dst_base,
-                            uv: [ru, rv],
-                            desc_reg: dst_base + 1,
-                            sr_count: 1,
-                            implicit_lod: !zero_lod,
-                        })?;
-                        if tlayer {
-                            self.free_temp(rlayer);
-                        } else {
-                            self.dec_use(layer);
-                        }
-                        dst_base
-                    }
-                }
-                lookups::ArrayLod::Bias(bias) | lookups::ArrayLod::Explicit(bias) => {
-                    let is_bias = matches!(lod, lookups::ArrayLod::Bias(_));
-                    let desc = (if is_bias { 0xf45a_7800 } else { 0xf44a_7800 }) | u_bits;
-                    let (bias_lit, bias_reg) =
-                        if let Expr::Literal(Type::F32, bits) = self.shader.nodes[bias] {
-                            self.dec_use(bias);
-                            let fixed88 = ((f32::from_bits(bits).clamp(-16.0, 16.0) * 256.0).round()
-                                as i32 as u32)
-                                & 0xffff;
-                            (Some(fixed88), None)
-                        } else {
-                            let (r, tmp) = self.materialize(bias, pin_uv)?;
-                            (None, Some((r, tmp)))
-                        };
-                    let pin1 = pin_uv | bias_reg.map_or(0, |(r, _)| 1u64 << r);
-                    let (layer_lit, layer_reg) =
-                        if let Expr::Literal(Type::F32, bits) = self.shader.nodes[layer] {
-                            self.dec_use(layer);
-                            let idx = (f32::from_bits(bits).max(0.0) + 0.5) as u32;
-                            (Some(idx), None)
-                        } else {
-                            let (r, tmp) = self.materialize(layer, pin1)?;
-                            (None, Some((r, tmp)))
-                        };
-                    let pin_all = pin1 | layer_reg.map_or(0, |(r, _)| 1u64 << r);
-                    let dst_base = self.alloc_quad(pin_all, lookup.line)?;
-                    if let Some(fixed88) = bias_lit {
-                        self.emit(Op::Literal {
-                            dst: dst_base,
-                            bits: fixed88,
-                        })?;
-                    } else if let Some((rbias, _)) = bias_reg {
-                        self.emit(Op::Literal {
-                            dst: dst_base + 1,
-                            bits: (-16.0f32).to_bits(),
-                        })?;
-                        self.emit(Op::Arithmetic {
-                            dst: dst_base,
-                            op: Alu::FMax(rbias, dst_base + 1),
-                        })?;
-                        self.emit(Op::Literal {
-                            dst: dst_base + 1,
-                            bits: 16.0f32.to_bits(),
-                        })?;
-                        self.emit(Op::Arithmetic {
-                            dst: dst_base,
-                            op: Alu::FMin(dst_base, dst_base + 1),
-                        })?;
-                        self.emit(Op::Literal {
-                            dst: dst_base + 1,
-                            bits: 256.0f32.to_bits(),
-                        })?;
-                        self.emit(Op::Arithmetic {
-                            dst: dst_base,
-                            op: Alu::FMul(dst_base, dst_base + 1),
-                        })?;
-                        self.emit(Op::Arithmetic {
-                            dst: dst_base,
-                            op: Alu::FloatToInt {
-                                src: dst_base,
-                                signed: true,
-                            },
-                        })?;
-                        self.emit(Op::Literal {
-                            dst: dst_base + 1,
-                            bits: 0xffff,
-                        })?;
-                        self.emit(Op::Arithmetic {
-                            dst: dst_base,
-                            op: Alu::Bitwise {
-                                left: dst_base,
-                                right: dst_base + 1,
-                                op: g31_bifrost::isa::Bitwise::And,
-                            },
-                        })?;
-                    }
-                    if let Some(idx) = layer_lit {
-                        self.emit(Op::Literal {
-                            dst: dst_base + 1,
-                            bits: idx,
-                        })?;
-                    } else if let Some((rlayer, _)) = layer_reg {
-                        self.emit(Op::Literal {
-                            dst: dst_base + 2,
-                            bits: 0.5f32.to_bits(),
-                        })?;
-                        self.emit(Op::Arithmetic {
-                            dst: dst_base + 1,
-                            op: Alu::FAdd(rlayer, dst_base + 2),
-                        })?;
-                        self.emit(Op::Literal {
-                            dst: dst_base + 2,
-                            bits: 0.0f32.to_bits(),
-                        })?;
-                        self.emit(Op::Arithmetic {
-                            dst: dst_base + 1,
-                            op: Alu::FMax(dst_base + 1, dst_base + 2),
-                        })?;
-                        self.emit(Op::Arithmetic {
-                            dst: dst_base + 1,
-                            op: Alu::FloatToInt {
-                                src: dst_base + 1,
-                                signed: false,
-                            },
-                        })?;
-                    }
-                    self.emit(Op::Literal {
-                        dst: dst_base + 2,
-                        bits: desc,
-                    })?;
-                    self.emit(Op::Texc {
-                        dst_base,
-                        uv: [ru, rv],
-                        desc_reg: dst_base + 2,
-                        sr_count: 2,
-                        implicit_lod: is_bias,
-                    })?;
-                    if let Some((rlayer, tlayer)) = layer_reg {
-                        if tlayer {
-                            self.free_temp(rlayer);
-                        } else {
-                            self.dec_use(layer);
-                        }
-                    }
-                    if let Some((rbias, tbias)) = bias_reg {
-                        if tbias {
-                            self.free_temp(rbias);
-                        } else {
-                            self.dec_use(bias);
-                        }
-                    }
-                    dst_base
-                }
-            },
         };
         self.quad_hint = outer;
         if tu {
@@ -2757,156 +2289,73 @@ impl<'a> GenEmitter<'a> {
     }
 
     /// A lookup with any operands. They have to be in this order in front of
-    /// the result: third coordinate, level, depth to compare, layer, offset.
+    /// the result: third coordinate, level, depth to compare, layer, offset. The
+    /// operands stay out of the registers in `quad`, where the result can go.
     fn emit_access(
         &mut self,
         access: lookups::Access,
         unit: u8,
         uv: [u8; 2],
-        pinned: u64,
+        [pinned, quad]: [u64; 2],
         line: usize,
     ) -> Result<u8> {
         use lookups::{ArrayLod, Task};
-        let fixed = |v: f32| ((v.clamp(-16.0, 16.0) * 256.0).round() as i32 as u32) & 0xffff;
-        // What becomes of the number in a node.
-        #[derive(Clone, Copy)]
-        enum Form {
-            /// As it is.
-            Float,
-            /// Level as 8:8 fixed point.
-            Level,
-            /// Level of a texel, in the same place.
-            Texel,
-            Layer,
+        /// Where a word comes from.
+        enum Source {
+            Word(u32),
+            /// A register and its node, if that keeps it.
+            Register(u8, Option<usize>),
         }
         let mut pins = pinned;
         // The level that follows from steps is there before all others.
-        let mut found = None;
-        let level = match access.lod {
-            _ if matches!(access.task, Task::Gather(_)) => Some(Err(0)),
-            ArrayLod::Bias(v) | ArrayLod::Explicit(v) if access.task == Task::Fetch => {
-                Some(Ok((v, Form::Texel)))
-            }
-            ArrayLod::Bias(v) | ArrayLod::Explicit(v) => Some(Ok((v, Form::Level))),
-            ArrayLod::Implicit | ArrayLod::Zero => None,
+        let steps = match access.lod {
             ArrayLod::Steps(steps) => {
                 let reg = self.emit_steps(steps, unit, pins, line)?;
                 pins |= 1u64 << reg;
-                found = Some(reg);
-                None
+                Some(Source::Register(reg, None))
             }
+            _ => None,
         };
-        let operands = [
-            access.z.map(|v| Ok((v, Form::Float))),
-            level,
-            access.reference.map(|v| Ok((v, Form::Float))),
-            access.layer.map(|v| match access.task {
-                Task::Fetch => Ok((v, Form::Float)),
-                _ => Ok((v, Form::Layer)),
-            }),
-        ];
+        let level = match access.lod {
+            ArrayLod::Bias(level) | ArrayLod::Explicit(level) => Some(level),
+            ArrayLod::Implicit | ArrayLod::Zero | ArrayLod::Steps(_) => None,
+        };
         let mut sources = Vec::with_capacity(5);
-        for (i, operand) in operands.into_iter().enumerate() {
-            if i == 1
-                && let Some(reg) = found
-            {
-                sources.push(Ok((reg, Form::Float, true, usize::MAX)));
-            }
-            let (node, form) = match operand {
-                None => continue,
-                Some(Err(word)) => {
-                    sources.push(Err(word));
-                    continue;
-                }
-                Some(Ok(operand)) => operand,
+        let mut take = |this: &mut Self, sources: &mut Vec<_>, node: Option<usize>| {
+            let Some(node) = node else {
+                return Ok(());
             };
-            if let Expr::Literal(_, bits) = self.shader.nodes[node] {
-                self.dec_use(node);
-                let number = f32::from_bits(bits);
-                sources.push(Err(match form {
-                    Form::Float => bits,
-                    Form::Level => fixed(number),
-                    Form::Texel => bits.wrapping_shl(8),
-                    Form::Layer => (number.max(0.0) + 0.5) as u32,
-                }));
-                continue;
-            }
-            let (reg, temporary) = self.materialize(node, pins)?;
-            pins |= 1u64 << reg;
-            sources.push(Ok((reg, form, temporary, node)));
+            sources.push(if let Expr::Literal(_, bits) = this.shader.nodes[node] {
+                this.dec_use(node);
+                Source::Word(bits)
+            } else {
+                let (reg, temporary) = this.materialize(node, pins | quad)?;
+                pins |= 1u64 << reg;
+                Source::Register(reg, (!temporary).then_some(node))
+            });
+            Ok(())
+        };
+        take(self, &mut sources, access.z)?;
+        sources.extend(steps);
+        sources.extend(matches!(access.task, Task::Gather(_)).then_some(Source::Word(0)));
+        for node in [level, access.reference, access.layer] {
+            take(self, &mut sources, node)?;
         }
-        sources.extend(access.offset.map(Err));
+        sources.extend(access.offset.map(Source::Word));
         let count = sources.len() as u8;
         if count > 4 {
             return Err(error(line, "too many operands of a texture lookup"));
         }
         let base = self.alloc_quad(pins, line)?;
-        // The place of the description holds constants until then.
-        let spare = match count {
+        let description = match count {
             4 => self.alloc_temp(pins | 0xf << base, line)?,
             _ => base + count,
         };
         for (dst, source) in (base..).zip(&sources) {
-            let (src, form) = match *source {
-                Err(bits) => {
-                    self.emit(Op::Literal { dst, bits })?;
-                    continue;
-                }
-                Ok((src, form, ..)) => (src, form),
-            };
-            let literal = |this: &mut Self, bits| this.emit(Op::Literal { dst: spare, bits });
-            let arithmetic = |this: &mut Self, op| this.emit(Op::Arithmetic { dst, op });
-            match form {
-                Form::Float => self.emit(Op::Move { dst, src })?,
-                Form::Level => {
-                    literal(self, (-16.0f32).to_bits())?;
-                    arithmetic(self, Alu::FMax(src, spare))?;
-                    literal(self, 16.0f32.to_bits())?;
-                    arithmetic(self, Alu::FMin(dst, spare))?;
-                    literal(self, 256.0f32.to_bits())?;
-                    arithmetic(self, Alu::FMul(dst, spare))?;
-                    arithmetic(
-                        self,
-                        Alu::FloatToInt {
-                            src: dst,
-                            signed: true,
-                        },
-                    )?;
-                    literal(self, 0xffff)?;
-                    arithmetic(
-                        self,
-                        Alu::Bitwise {
-                            left: dst,
-                            right: spare,
-                            op: g31_bifrost::isa::Bitwise::And,
-                        },
-                    )?;
-                }
-                Form::Texel => {
-                    literal(self, 8)?;
-                    arithmetic(
-                        self,
-                        Alu::Bitwise {
-                            left: src,
-                            right: spare,
-                            op: g31_bifrost::isa::Bitwise::Shl,
-                        },
-                    )?;
-                }
-                Form::Layer => {
-                    literal(self, 0.5f32.to_bits())?;
-                    arithmetic(self, Alu::FAdd(src, spare))?;
-                    literal(self, 0)?;
-                    arithmetic(self, Alu::FMax(dst, spare))?;
-                    arithmetic(
-                        self,
-                        Alu::FloatToInt {
-                            src: dst,
-                            signed: false,
-                        },
-                    )?;
-                }
-            }
+            self.emit(match *source {
+                Source::Word(bits) => Op::Literal { dst, bits },
+                Source::Register(src, _) => Op::Move { dst, src },
+            })?;
         }
         let operation = lookups::Operation {
             task: access.task,
@@ -2919,24 +2368,24 @@ impl<'a> GenEmitter<'a> {
             texels: access.texels,
         };
         self.emit(Op::Literal {
-            dst: spare,
+            dst: description,
             bits: operation.encode(unit),
         })?;
         self.emit(Op::Texc {
             dst_base: base,
             uv,
-            desc_reg: spare,
+            desc_reg: description,
             sr_count: count,
             implicit_lod: operation.implicit(),
         })?;
         if count == 4 {
-            self.free_temp(spare);
+            self.free_temp(description);
         }
-        for (reg, _, temporary, node) in sources.into_iter().flatten() {
-            if temporary {
-                self.free_temp(reg);
-            } else {
-                self.dec_use(node);
+        for source in sources {
+            match source {
+                Source::Register(_, Some(node)) => self.dec_use(node),
+                Source::Register(reg, None) => self.free_temp(reg),
+                Source::Word(_) => {}
             }
         }
         Ok(base)
@@ -4392,7 +3841,7 @@ impl<'a> GenEmitter<'a> {
                 }
             }
             _ => {
-                let op = joint::arithmetic(expr, lookup_reg, line)?;
+                let op = joint::instruction(&self.shader.nodes, node, lookup_reg, line)?;
                 if let Some(bits) = embed_lit {
                     self.emit(Op::ArithmeticLiteral {
                         dst,
@@ -5672,6 +5121,8 @@ fn build_general_stage(
             tex_skip_mask,
             quad_hint: None,
             arm_quad: None,
+            finals: [None; 4],
+            one: None,
             wide_regs,
             compact_alu,
             r03_lits: [None; 4],
@@ -5836,6 +5287,14 @@ fn build_general_stage(
                         }
                     }
                 }
+                let targets: Vec<(u8, usize)> = colors.iter().collect();
+                if let ([(_, entry)], None) = (&targets[..], colors.secondary)
+                    && let Some(color) = &shader.outputs.entries[*entry].value
+                {
+                    for (place, &node) in emitter.finals.iter_mut().zip(&color.idx[..color.len]) {
+                        *place = Some(node);
+                    }
+                }
                 if !shader.discards.is_empty() {
                     let mut d_roots = Vec::with_capacity(shader.discards.len() * 2);
                     for d in &shader.discards {
@@ -5859,7 +5318,6 @@ fn build_general_stage(
                         }
                     }
                 }
-                let targets: Vec<(u8, usize)> = colors.iter().collect();
                 if targets.is_empty()
                     && colors.secondary.is_none()
                     && shader.discards.is_empty()
@@ -6212,6 +5670,8 @@ fn build_general_idvs(
             tex_skip_mask: 0,
             quad_hint: None,
             arm_quad: None,
+            finals: [None; 4],
+            one: None,
             wide_regs: try_wide,
             compact_alu: false,
             r03_lits: [None; 4],
@@ -6368,6 +5828,8 @@ fn build_general_idvs(
             tex_skip_mask: 0,
             quad_hint: None,
             arm_quad: None,
+            finals: [None; 4],
+            one: None,
             wide_regs: try_wide,
             compact_alu: false,
             r03_lits: [None; 4],
@@ -6593,8 +6055,23 @@ fn unit_scale(nodes: &[Expr], live: &[bool]) -> Option<u8> {
     (eligible != 0).then(|| eligible.trailing_zeros() as u8)
 }
 
+/// The uniform that is the bias of the only lookup, before that gets its words.
+fn uniform_bias(shader: &Shader<'_>) -> Option<u8> {
+    let [lookup] = shader.lookups.as_slice() else {
+        return None;
+    };
+    let lookups::LookupKind::Bias { bias } = lookup.kind else {
+        return None;
+    };
+    match shader.nodes[bias] {
+        Expr::Input(Type::F32, slot @ 4..=59) => Some(slot as u8),
+        _ => None,
+    }
+}
+
 fn detect_uniform_guards(
     fragment: &Shader<'_>,
+    bias: Option<u8>,
     fs_live: &[bool],
     fs_plan: &StageUniformPlan,
 ) -> Vec<super::UniformGuard> {
@@ -6750,13 +6227,10 @@ fn detect_uniform_guards(
     }
     // One bit covers both signed zeros. No per-value cache key is needed.
     if guards.len() < 6
-        && let [lk] = fragment.lookups.as_slice()
-        && let lookups::LookupKind::Bias { bias } = lk.kind
-        && let Expr::Input(Type::F32, slot @ 4..=59) = fragment.nodes[bias]
-        && fs_live[bias]
-        && let Some(word) = word_of_slot(slot as u8)
+        && let Some(slot) = bias
+        && let Some(word) = word_of_slot(slot)
     {
-        let guard = zero_bias_guard(slot as u8, word);
+        let guard = zero_bias_guard(slot, word);
         if !guards.contains(&guard) {
             guards.push(guard);
         }
@@ -6993,6 +6467,13 @@ fn place_blocks<const N: usize>(
     Ok(places)
 }
 
+/// The shader in the form that the emitter takes: the optimized one, if there is one.
+fn ready<'a>(optimized: Option<Shader<'a>>, shader: &Shader<'a>) -> Shader<'a> {
+    let mut shader = optimized.unwrap_or_else(|| shader.clone());
+    opt::operands::settle(&mut shader);
+    shader
+}
+
 pub(super) fn link_general(
     vertex: &Shader<'_>,
     fragment: &Shader<'_>,
@@ -7007,11 +6488,10 @@ pub(super) fn link_general(
     if mask != 0 {
         return Err(error(1, "clip distances unsupported on general path"));
     }
-    let mut opt_vs = crate::glsl::graphics::opt::optimize(vertex);
+    let mut opt_vs = opt::optimize(vertex);
     let vs_const_specs = &vertex.vs_const_specs;
     let is_vs_specialized = !vs_const_specs.is_empty();
-    let opt_vs2;
-    let vertex = if is_vs_specialized && let Some(ref mut vs_mut) = opt_vs {
+    if is_vs_specialized && let Some(vs_mut) = &mut opt_vs {
         let mut sub_any = false;
         for &(u_idx, unsigned, bits) in vs_const_specs {
             if let Some(u) = vs_mut.general_uniforms.get(usize::from(u_idx)).cloned() {
@@ -7043,21 +6523,16 @@ pub(super) fn link_general(
                 }
             }
         }
-        if sub_any {
-            opt_vs2 = crate::glsl::graphics::opt::optimize(vs_mut);
-            opt_vs2.as_ref().unwrap_or(vs_mut)
-        } else {
-            vs_mut as &Shader<'_>
+        if sub_any && let Some(better) = opt::optimize(vs_mut) {
+            *vs_mut = better;
         }
-    } else {
-        opt_vs.as_ref().unwrap_or(vertex)
-    };
-    let mut opt_fs = crate::glsl::graphics::opt::optimize(fragment);
+    }
+    let vertex = &ready(opt_vs, vertex);
+    let mut opt_fs = opt::optimize(fragment);
     let guard_specs = &fragment.uniform_guard_specs;
     let fs_const_specs = &fragment.vs_const_specs;
     let is_specialized = !guard_specs.is_empty() || !fs_const_specs.is_empty();
-    let opt_fs2;
-    let fragment = if is_specialized && let Some(ref mut fs_mut) = opt_fs {
+    if is_specialized && let Some(fs_mut) = &mut opt_fs {
         let mut sub_any = false;
         for &(u_idx, unsigned, bits) in fs_const_specs {
             if let Some(u) = fs_mut.general_uniforms.get(usize::from(u_idx)).cloned() {
@@ -7139,15 +6614,12 @@ pub(super) fn link_general(
         }
         sub_any |= offset::fold(&mut fs_mut.nodes, guard_specs);
         sub_any |= crate::glsl::graphics::opt::pixel::fold(fs_mut, guard_specs);
-        if sub_any {
-            opt_fs2 = crate::glsl::graphics::opt::optimize(fs_mut);
-            opt_fs2.as_ref().unwrap_or(fs_mut)
-        } else {
-            fs_mut as &Shader<'_>
+        if sub_any && let Some(better) = opt::optimize(fs_mut) {
+            *fs_mut = better;
         }
-    } else {
-        opt_fs.as_ref().unwrap_or(fragment)
-    };
+    }
+    let bias = uniform_bias(opt_fs.as_ref().unwrap_or(fragment));
+    let fragment = &ready(opt_fs, fragment);
 
     // 1. Validate cross-stage uniform name compatibility.
     for vu in &vertex.general_uniforms {
@@ -7341,7 +6813,7 @@ pub(super) fn link_general(
         && fragment.language != Language::Spirv
         && blocks.blocks.is_empty()
     {
-        detect_uniform_guards(fragment, &fs_live, &fs_plan)
+        detect_uniform_guards(fragment, bias, &fs_live, &fs_plan)
     } else {
         Vec::new()
     };

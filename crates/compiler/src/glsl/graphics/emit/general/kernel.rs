@@ -84,8 +84,7 @@ pub fn link_compute(shader: &Shader<'_>) -> Result<Program> {
         1,
         "a compute shader needs the size of its workgroups",
     ))?;
-    let optimized = crate::glsl::graphics::opt::optimize(shader);
-    let shader = optimized.as_ref().unwrap_or(shader);
+    let shader = &ready(opt::optimize(shader), shader);
     let (live, lookups, uses) = mark_general_live_roots(shader, false, &[], false);
     let mut samplers = Samplers::default();
     let units = samplers.add(shader, &lookups)?;

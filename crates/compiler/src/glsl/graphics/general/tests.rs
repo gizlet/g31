@@ -482,6 +482,38 @@ fn steps_inside_expressions_use_the_right_value() {
 }
 
 #[test]
+fn a_tile_of_an_atlas_needs_one_product() {
+    let values = [
+        0.0, 0.3, 1.0, 1.999, 2.0, 5.7, -0.1, -2.0, -7.3, -1e-9, 1e-9, 12345.678, -98765.4, 3e7,
+    ];
+    for (size, power_of_two) in [
+        ("2.0", true),
+        ("0.25", true),
+        ("64.0", true),
+        ("3.0", false),
+        ("0.1", false),
+    ] {
+        let source =
+            format!("{HEAD} void main() {{ color = vec4(mod(uv.x + 0.5, {size}) * 0.3); }}");
+        let shader = compile_general_shader(Stage::Fragment, &source).unwrap();
+        let fast = opt::optimize(&shader).unwrap();
+        let product = |e: &&Expr| matches!(e, Expr::Fma(..) | Expr::FMul(..));
+        let products = fast.nodes.iter().filter(product).count();
+        // One for the quotient and one for the place in the atlas.
+        assert_eq!(products == 2, power_of_two, "{size}: {products}");
+        for v in values {
+            let mut env = env(0.125, 0);
+            env.named.insert("uv", vec![f32::to_bits(v), 0]);
+            let run = |shader| interp::run(shader, &env).values.unwrap();
+            let (plain, fast) = (run(&shader), run(&fast));
+            if power_of_two {
+                assert_eq!(plain, fast, "mod({v}, {size})");
+            }
+        }
+    }
+}
+
+#[test]
 fn outputs_may_have_fewer_components_or_be_missing() {
     let shader = |code: &str| {
         let source = format!("#version 330 core\nin vec2 uv; uniform float k; {code}");

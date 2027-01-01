@@ -12,6 +12,7 @@
 //! 5. Reachability-based dead-code elimination and node compaction.
 use super::*;
 mod byte_select;
+pub(super) mod operands;
 pub(super) mod pixel;
 #[cfg(test)]
 mod selector_tests;
@@ -1620,6 +1621,9 @@ impl Builder {
                             return self.simplify(FMul(u, k), line, uses);
                         }
                     }
+                    if let Some((part, k)) = self.scaled_remainder(x, c, line, uses)? {
+                        return self.simplify(FMul(part, k), line, uses);
+                    }
                     // (u + c1) * c2 -> Fma(u, c2, c1 * c2)
                     if let FAdd(u, v) = self.nodes[x]
                         && let Some(c1) = self.f32_val(v)
@@ -1870,6 +1874,9 @@ impl Builder {
                     if cv == -1.0 {
                         return self.simplify(FSub(c, x), line, uses);
                     }
+                    if let Some((part, k)) = self.scaled_remainder(x, cv, line, uses)? {
+                        return self.simplify(Fma(part, k, c), line, uses);
+                    }
                     // Fma(u * c1, c2, c) -> Fma(u, c1 * c2, c)
                     if let FMul(u, v) = self.nodes[x]
                         && let Some(c1) = self.f32_val(v)
@@ -1952,6 +1959,64 @@ impl Builder {
                 self.push(IntegerToFloat { input, signed }, line)
             }
             other => self.push(other, line),
+        }
+    }
+
+    /// `mod(x, n) * scale` as `(q - floor(q)) * (n * scale)` with `q = x / n`, which
+    /// is there already. This has the same bits if `n` is a power of two. Lookups of
+    /// a tile in a texture come down to two sums that way. None if `id` is no such
+    /// remainder, or if somebody else needs it as well.
+    #[allow(clippy::option_option)]
+    fn scaled_remainder(
+        &mut self,
+        id: usize,
+        scale: f32,
+        line: usize,
+        uses: &[u32],
+    ) -> Option<Option<(usize, usize)>> {
+        use Expr::{FSub, Floor, Fma};
+        let Fma(whole, n, x) = self.nodes[id] else {
+            return Some(None);
+        };
+        let (Floor(q), Some(n)) = (self.nodes[whole], self.f32_val(n)) else {
+            return Some(None);
+        };
+        let power = n < 0. && n.is_normal() && n.to_bits() & 0x7f_ffff == 0;
+        let k = -n * scale;
+        if !power
+            || !k.is_finite()
+            || uses.get(id).copied().unwrap_or(2) > 1
+            || !self.is_scaled(q, x, -1. / n, 6)
+        {
+            return Some(None);
+        }
+        let part = self.simplify(FSub(q, whole), line, uses)?;
+        let k = self.lit(k, line)?;
+        Some(Some((part, k)))
+    }
+
+    /// Whether `q` has the value of `x * s`, for a power of two `s`. It moves through
+    /// sums and products without another rounding.
+    fn is_scaled(&self, q: usize, x: usize, s: f32, depth: u8) -> bool {
+        use Expr::{FAdd, FMul, Fma};
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        let scaled = |q, x| self.is_scaled(q, x, s, depth);
+        if let (Some(a), Some(b)) = (self.f32_val(q), self.f32_val(x)) {
+            return a == b * s;
+        }
+        match (self.nodes[q], self.nodes[x]) {
+            (FMul(u, v), _) if u == x && self.f32_val(v) == Some(s) => true,
+            (Fma(u, v, w), FAdd(a, b)) if self.f32_val(v) == Some(s) => {
+                u == a && scaled(w, b) || u == b && scaled(w, a)
+            }
+            (FAdd(u, v), FAdd(a, b)) => {
+                scaled(u, a) && scaled(v, b) || scaled(u, b) && scaled(v, a)
+            }
+            (FMul(u, v), FMul(a, b)) => u == a && scaled(v, b),
+            (Fma(u, v, w), Fma(a, b, c)) => u == a && scaled(v, b) && scaled(w, c),
+            _ => false,
         }
     }
 

@@ -152,6 +152,7 @@ impl Window {
             alu,
             tail: None,
             live_out,
+            live_behind: live_out,
         };
         let mut clauses = Vec::new();
         let scheduled = schedule_block(&block, &mut clauses);

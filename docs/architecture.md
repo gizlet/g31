@@ -251,7 +251,9 @@ shader once and makes a graph of scalar values of it.
 - Structures, arrays, also of arrays, and matrices are sets of up to 4096
   scalars. An index that is known only at run time selects between them.
 - A lookup can have an offset, a bias, a level or gradients, and compare depths,
-  in every kind of texture that the language allows. With gradients the texture
+  in every kind of texture that the language allows. Its level and its layer are
+  [words in the graph](../crates/compiler/src/glsl/graphics/opt/operands.rs), so
+  that several lookups can share them. With gradients the texture
   unit first finds the level and then looks up with it. On a cube, the steps of
   the direction become [steps on the side](../crates/compiler/src/glsl/graphics/general/textures.rs)
   that it meets. The checks `images-*` of `glcheck` and `lookup-*` of `vkcheck`
@@ -294,8 +296,36 @@ them, and the others get
 [numbers above](../crates/core/src/gl/objects/uniforms.rs) those. A sampler can
 name its texture unit.
 
-The [tests](../crates/compiler/src/glsl/graphics/general/tests.rs) execute both
-the graph and the instructions of a program and compare the results.
+The [tests](../crates/compiler/src/glsl/graphics/general/tests.rs) execute the
+graph, the instructions and the clauses of a program and compare the results.
+
+### From instructions to clauses
+
+A pixel shader takes about as long as it has tuples. A tuple has one instruction
+for each of the two pipes, and a clause has up to eight tuples and one message to
+another unit. The [scheduler](../crates/bifrost/src/isa/schedule/general.rs) puts
+the instructions into them:
+
+- A comparison becomes a part of the selection that reads it. If a selection asks
+  for two of them, with *and* or *or* in between, it becomes two selections, each
+  with a comparison of its own.
+- Other conditions are the numbers zero and one. Then both pipes can select.
+- A message can share the tuple of an instruction that computes one of its
+  operands. Lookups and `discard` can also read constants, and a lookup with a
+  level has room behind other instructions.
+- A branch shares the tuple of its comparison. Its distance is a half of a
+  constant, and an instruction can use the other half.
+- Instructions between two messages [move](../crates/bifrost/src/isa/schedule/general.rs)
+  across one of them if the clauses on both sides get shorter together. Trials
+  have a limit for each shader, so that it compiles in the same time as before.
+- A value that only the next tuple or the same one reads needs no register.
+
+An instruction that gets a part of another one must still find the operands of
+it. The [tests of these rules](../crates/bifrost/src/isa/schedule/general/rules.rs)
+run thousands of random blocks before and after. A
+[model of the clauses](../crates/bifrost/src/isa/schedule/general/model.rs) knows
+when a tuple sees what the ones in front of it have written, and refuses what the
+GPU would not do. The tests of the compiler run all their shaders on it.
 
 ### Programs of earlier runs
 

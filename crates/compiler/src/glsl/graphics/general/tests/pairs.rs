@@ -209,7 +209,7 @@ fn check(vertex: &str, fragment: &str, seeds: u32) -> std::result::Result<Lookup
                     company,
                     ..Default::default()
                 };
-                let found = machine::run(&version.ops, &push, &start).stored;
+                let found = machine::run_both(&version.ops, false, &push, &start).stored;
                 for (slot, value) in &found {
                     let expected = match slot {
                         0 => &position,
@@ -241,7 +241,7 @@ fn check(vertex: &str, fragment: &str, seeds: u32) -> std::result::Result<Lookup
                     company,
                     ..Default::default()
                 };
-                let end = machine::run(&version.ops, &push, &start);
+                let end = machine::run_both(&version.ops, true, &push, &start);
                 if let Some(most) = [0, !0].iter().position(|&c| c == company) {
                     lookups[most] = end.lookups.max(lookups[most]);
                 }
@@ -390,6 +390,78 @@ fn a_pixel_runs_only_the_arms_that_it_needs() {
 }
 
 #[test]
+fn lookups_share_the_words_of_their_levels_and_layers() {
+    let vertex = "#version 300 es
+        in vec2 at; out vec2 uv; out float far;
+        void main() { uv = at; far = at.x * 9.0 - 3.0; gl_Position = vec4(at, 0.0, 1.0); }";
+    for (lookups, conversions) in [
+        ("textureLod(image, uv, far)", 1),
+        (
+            "textureLod(image, uv, far) + textureLod(image, uv.yx, far) + textureLod(image, uv * 0.5, far)",
+            1,
+        ),
+        (
+            "textureLod(image, uv, far) + textureLod(image, uv.yx, far * 0.5)",
+            2,
+        ),
+        (
+            "textureLod(image, uv, 1.5) + textureLod(image, uv.yx, 1.5)",
+            0,
+        ),
+        (
+            "textureLod(layers, vec3(uv, far), 2.0) + textureLod(layers, vec3(uv.yx, far), 1.0)",
+            1,
+        ),
+        (
+            "textureLod(layers, vec3(uv, far), far) + textureLod(layers, vec3(uv.yx, far), far)",
+            2,
+        ),
+        (
+            "texelFetch(image, ivec2(uv * 4.0), 0) + texelFetch(image, ivec2(uv * 3.0), 0)",
+            4,
+        ),
+    ] {
+        let fragment = format!(
+            "#version 300 es
+            precision highp float; precision highp sampler2DArray;
+            in vec2 uv; in float far;
+            uniform sampler2D image; uniform sampler2DArray layers;
+            out vec4 color;
+            void main() {{ color = ({lookups}) * 0.25; }}"
+        );
+        // The graphs know no layers.
+        let known = !lookups.contains("layers");
+        if let Err(why) = known.then(|| check(vertex, &fragment, 16)).transpose() {
+            panic!("{why}\n{fragment}");
+        }
+        let shaders = [(Stage::Vertex, vertex), (Stage::Fragment, &fragment[..])];
+        let [vertex, fragment] = shaders.map(|(stage, source)| {
+            let mut shader = compile_general_shader(stage, source).unwrap();
+            shader.enable_fast_opt();
+            shader
+        });
+        emit::VERSIONS.take();
+        link(&vertex, &fragment).unwrap();
+        for version in emit::VERSIONS.take() {
+            if version.stage == Stage::Fragment {
+                let whole = |op: &&Op| {
+                    use g31_bifrost::isa::Alu::FloatToInt;
+                    matches!(
+                        op,
+                        Op::Arithmetic {
+                            op: FloatToInt { .. },
+                            ..
+                        }
+                    )
+                };
+                let found = version.ops.iter().filter(whole).count();
+                assert_eq!(found, conversions, "{lookups}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_color_does_not_change_what_the_others_need() {
     let vertex = "#version 300 es
         in vec4 place; in vec4 a; in vec4 b; in vec4 c; in vec4 d;
@@ -436,7 +508,9 @@ fn programs_of_a_folder_mean_the_same_as_their_graphs() {
         return;
     };
     let read = |file: String| std::fs::read_to_string(format!("{folder}/{file}")).unwrap();
-    let (mut right, mut others) = (0, 0);
+    // What the machine does not have.
+    let limits = ["not modelled", "flat texture", "level", "palette"];
+    let (mut right, mut others, mut wrong) = (0, 0, 0);
     for line in read("index.txt".into()).lines() {
         let name = line.split(' ').next().unwrap();
         let [vertex, fragment] = ["vert", "frag"].map(|end| read(format!("{name}.{end}")));
@@ -447,8 +521,16 @@ fn programs_of_a_folder_mean_the_same_as_their_graphs() {
                 others += 1;
                 println!("{line}: {why}");
             }
-            Err(_) => others += 1,
+            Err(why) => {
+                let why = why.downcast_ref::<String>().map_or("?", String::as_str);
+                match limits.iter().any(|limit| why.contains(limit)) {
+                    true => others += 1,
+                    false => wrong += 1,
+                }
+                println!("{line}: {}", why.lines().next().unwrap_or_default());
+            }
         }
     }
+    assert_eq!(wrong, 0, "{right} programs right, {others} others");
     println!("{right} programs right, {others} others");
 }

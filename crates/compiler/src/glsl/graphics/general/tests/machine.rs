@@ -1,11 +1,14 @@
 //! Runs the instructions of a linked shader for one vertex or pixel. This
-//! covers register allocation, branches and loops. Scheduling and encoding
-//! come after it.
+//! covers register allocation, branches and loops. The same can be done with the
+//! clauses that the scheduler makes of them. Only the encoding comes after that.
 use super::interp::{TEXELS, numbers, scaled, split, table, texel};
 use super::team::{SHARED, Thread};
 use crate::glsl::graphics::{TexelClass, emit::Push, general::Deed};
 use g31_bifrost::atomic::Operation;
-use g31_bifrost::isa::schedule::general::LOST_WITH_BLEND;
+use g31_bifrost::isa::schedule::general::{
+    LOST_WITH_BLEND,
+    model::{Around, HALF, Model},
+};
 use g31_bifrost::isa::{Alu, Bitwise, DiscardComparison, FloatCmp, GraphicsOp as Op, Place};
 use g31_bifrost::triangle::list::Integers;
 use std::collections::HashMap;
@@ -17,9 +20,6 @@ const FETCH: u32 = 0xf018_6800;
 const BUFFER: [u32; 2] = [0x7654_3210, 0x1234_5678];
 /// Position stores need their address, which the hardware puts there.
 const ADDRESS: [(usize, u32); 2] = [(58, 0xadd4_e550), (59, 0xadd4_e551)];
-/// An atomic operation answers with two words that only belong together.
-const HALF: u32 = 0x5a3c_96e1;
-
 /// What an invocation finds when it starts.
 #[derive(Default)]
 pub(super) struct Start<'a> {
@@ -57,6 +57,32 @@ pub(super) struct Outcome {
     pub stored: HashMap<u8, [f32; 4]>,
     /// Texture lookups that were made on the way.
     pub lookups: usize,
+}
+
+impl Outcome {
+    /// Whether a shader that has been compiled in another way has left the same.
+    /// It can have made other lookups.
+    fn is_like(&self, other: &Self) -> bool {
+        let same = |a: &[f32; 4], b: &[f32; 4]| {
+            let pairs = a.iter().zip(b);
+            pairs.fold(true, |all, (a, b)| {
+                all & (a == b || a.is_nan() && b.is_nan())
+            })
+        };
+        self.color.is_some() == other.color.is_some()
+            && self.color.iter().zip(&other.color).all(|(a, b)| same(a, b))
+            && self.others.len() == other.others.len()
+            && self
+                .others
+                .iter()
+                .zip(&other.others)
+                .all(|(a, b)| same(a, b))
+            && self.stored.len() == other.stored.len()
+            && self
+                .stored
+                .iter()
+                .all(|(slot, a)| other.stored.get(slot).is_some_and(|b| same(a, b)))
+    }
 }
 
 struct Machine<'a> {
@@ -136,6 +162,14 @@ impl Machine<'_> {
                 FloatCmp::UGe => i(a) >= i(b),
             }),
             Alu::FSelect { cond, yes, no } => i(if v(cond) > 0.0 { yes } else { no }),
+            Alu::Pick { cond, yes, no } => match i(cond) {
+                0 => i(no),
+                0x3f80_0000 => i(yes),
+                // A path that leaves the condition out gets one of both, nobody knows
+                // which.
+                _ if i(yes) == i(no) => i(yes),
+                other => other ^ HALF,
+            },
             Alu::ClampIndex { src, limit } => Some(i(src)).filter(|v| *v < limit).unwrap_or(0),
             Alu::Uniform(word) => self.push[usize::from(word)],
             Alu::Add(a, b) => i(a).wrapping_add(i(b)),
@@ -222,82 +256,105 @@ fn written(op: Op) -> std::ops::Range<u8> {
     }
 }
 
-pub(super) fn run(ops: &[Op], push: &[u32], start: &Start<'_>) -> Outcome {
-    let noise = |r: usize| start.noise.wrapping_mul(2 * r as u32 + 1);
-    let mut m = Machine {
-        regs: std::array::from_fn(noise),
-        push,
-        replaced: None,
-        memory: HashMap::new(),
-    };
-    let vertex = !start.attributes.is_empty();
-    if let Some((thread, words)) = start.thread {
-        for (k, &word) in thread.words.iter().enumerate() {
-            if words >> k & 1 != 0 {
-                m.regs[55 + k] = word;
-            }
-        }
-    } else if vertex {
-        for (r, word) in ADDRESS {
-            m.regs[r] = word;
-        }
-    } else {
-        if let Some(back) = start.back {
-            m.regs[58] = u32::from(back) << 9;
-        }
-        m.regs[59] = start.pixel[0] | start.pixel[1] << 16;
-        if start.message != 0 {
-            let vector = start.varyings[usize::from(start.message >> 4 & 7)];
-            if start.message & 15 == 1 {
-                for (reg, value) in (4..).zip(vector) {
-                    m.set(reg, value.to_bits());
+/// What a shader has done so far.
+struct Run<'a> {
+    m: Machine<'a>,
+    start: &'a Start<'a>,
+    out: Outcome,
+    killed: bool,
+    slot: u8,
+    /// How often the pixels of a quad could have jumped together.
+    chances: u32,
+    /// Whether it can have jumped over a store that somebody fills from.
+    skips: bool,
+    /// What came out of each message, if somebody wants to know.
+    log: Option<Vec<String>>,
+}
+
+enum Flow {
+    Next,
+    To(u16),
+    End,
+}
+
+impl<'a> Run<'a> {
+    fn noise(&self, r: usize) -> u32 {
+        self.start.noise.wrapping_mul(2 * r as u32 + 1)
+    }
+
+    fn new(push: &'a [u32], start: &'a Start<'a>) -> Self {
+        let noise = |r: usize| start.noise.wrapping_mul(2 * r as u32 + 1);
+        let mut m = Machine {
+            regs: std::array::from_fn(noise),
+            push,
+            replaced: None,
+            memory: HashMap::new(),
+        };
+        let vertex = !start.attributes.is_empty();
+        if let Some((thread, words)) = start.thread {
+            for (k, &word) in thread.words.iter().enumerate() {
+                if words >> k & 1 != 0 {
+                    m.regs[55 + k] = word;
                 }
-            } else {
-                let texel = |v: f32| (v * TEXELS as f32).floor() as i32;
-                let at = [texel(vector[0]), texel(vector[1])];
-                m.sample(4, TexelClass::Float, at);
             }
+        } else if vertex {
+            for (r, word) in ADDRESS {
+                m.regs[r] = word;
+            }
+        } else {
+            if let Some(back) = start.back {
+                m.regs[58] = u32::from(back) << 9;
+            }
+            m.regs[59] = start.pixel[0] | start.pixel[1] << 16;
+            if start.message != 0 {
+                let vector = start.varyings[usize::from(start.message >> 4 & 7)];
+                if start.message & 15 == 1 {
+                    for (reg, value) in (4..).zip(vector) {
+                        m.set(reg, value.to_bits());
+                    }
+                } else {
+                    let texel = |v: f32| (v * TEXELS as f32).floor() as i32;
+                    let at = [texel(vector[0]), texel(vector[1])];
+                    m.sample(4, TexelClass::Float, at);
+                }
+            }
+        }
+        Self {
+            m,
+            start,
+            out: Outcome::default(),
+            killed: false,
+            slot: 0,
+            chances: 0,
+            skips: false,
+            log: None,
         }
     }
-    let labels: HashMap<u16, usize> = ops
-        .iter()
-        .enumerate()
-        .filter_map(|(at, op)| match op {
-            Op::Label(id) => Some((*id, at)),
-            _ => None,
-        })
-        .collect();
-    let mut out = Outcome::default();
-    let mut killed = false;
-    let mut slot = 0;
-    let mut at = 0;
-    for steps in 0.. {
-        assert!(steps < 1_000_000, "a loop does not end");
-        let Some(&op) = ops.get(at) else {
-            break;
-        };
-        at += 1;
+
+    /// `together` says that all pixels of the quad would jump.
+    fn step(&mut self, op: Op, together: bool) -> Flow {
+        let (m, start) = (&mut self.m, self.start);
+        let noise = |r: usize| start.noise.wrapping_mul(2 * r as u32 + 1);
         m.replaced = None;
-        let mut next = None;
         match op {
             Op::Label(_) | Op::AlphaTest => {}
             Op::Literal { dst, bits } => m.set(dst, bits),
             Op::Move { dst, src } => m.set(dst, m.get(src)),
-            Op::Push { dst, word } => m.set(dst, push[usize::from(word)]),
+            Op::Push { dst, word } => m.set(dst, m.push[usize::from(word)]),
             Op::Arithmetic { dst, op } => m.set(dst, m.alu(op)),
             Op::ArithmeticLiteral { dst, op, src, bits } => {
                 m.replaced = Some((src, bits));
                 m.set(dst, m.alu(op));
             }
             Op::ArithmeticPush { dst, op, src, word } => {
-                m.replaced = Some((src, push[usize::from(word)]));
+                m.replaced = Some((src, m.push[usize::from(word)]));
                 m.set(dst, m.alu(op));
             }
             Op::FmaLiterals { dst, src, mul, add } => {
                 m.set(dst, f(m.get(src)).mul_add(f(mul), f(add)).to_bits());
             }
             Op::FmaPair { dst, src, pair } => {
-                let [mul, add] = [0, 1].map(|k| f(push[2 * usize::from(pair) + k]));
+                let [mul, add] = [0, 1].map(|k| f(m.push[2 * usize::from(pair) + k]));
                 m.set(dst, f(m.get(src)).mul_add(mul, add).to_bits());
             }
             Op::NegativeProduct { dst, inputs } => {
@@ -341,7 +398,11 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start<'_>) -> Outcome {
                 addr_lo,
                 hi_word,
             } => {
-                assert_eq!(push[usize::from(hi_word)], BUFFER[1], "address of uniforms");
+                assert_eq!(
+                    m.push[usize::from(hi_word)],
+                    BUFFER[1],
+                    "address of uniforms"
+                );
                 let bytes = m.get(addr_lo).wrapping_sub(BUFFER[0]) as usize;
                 let lanes = if quad { 4 } else { 1 };
                 assert!(bytes.is_multiple_of(4 * lanes), "address of uniforms");
@@ -351,14 +412,14 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start<'_>) -> Outcome {
                 }
             }
             Op::Viewport(axis) => {
-                let [scale, offset] = [0, 1].map(|k| f(push[2 * usize::from(axis) + k]));
+                let [scale, offset] = [0, 1].map(|k| f(m.push[2 * usize::from(axis) + k]));
                 m.set(axis, f(m.get(axis)).mul_add(scale, offset).to_bits());
             }
             Op::VaryingAddress(_)
             | Op::VaryingAddressOf(_)
             | Op::WordsAddress(_)
             | Op::WordsAddressOf(_) => {
-                slot = match op {
+                self.slot = match op {
                     Op::VaryingAddress(to) | Op::WordsAddress(to) => to,
                     Op::VaryingAddressOf(r) | Op::WordsAddressOf(r) => m.get(r) as u8,
                     _ => unreachable!(),
@@ -368,19 +429,19 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start<'_>) -> Outcome {
                 }
             }
             Op::StoreVarying => {
-                out.stored.insert(slot, m.vector());
+                self.out.stored.insert(self.slot, m.vector());
             }
             Op::StoreVaryingN(lanes @ 1..=4) => {
                 // The others are not in memory.
                 let mut vector = m.vector();
                 vector[usize::from(lanes)..].fill(f32::NAN);
-                out.stored.insert(slot, vector);
+                self.out.stored.insert(self.slot, vector);
             }
             Op::StoreIdvsPosition => {
                 for (r, word) in ADDRESS {
                     assert_eq!(m.regs[r], word, "r{r} is the address");
                 }
-                out.stored.insert(0, m.vector());
+                self.out.stored.insert(0, m.vector());
             }
             Op::Texc {
                 dst_base,
@@ -403,18 +464,22 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start<'_>) -> Outcome {
                     uv.map(|r| (f(m.get(r)) * TEXELS as f32).floor() as i32)
                 };
                 m.sample(dst_base, texels, texel);
-                out.lookups += 1;
+                self.out.lookups += 1;
             }
             Op::Sample2DInto { dst_base, uv, .. } => {
                 let texel = uv.map(|r| (f(m.get(r)) * TEXELS as f32).floor() as i32);
                 m.sample(dst_base, TexelClass::Float, texel);
-                out.lookups += 1;
+                self.out.lookups += 1;
             }
             Op::ThreadLocal { reg, offset, store } => {
                 if store {
                     m.memory.insert(offset, m.get(reg));
                 } else {
-                    m.set(reg, m.memory[&offset]);
+                    // After a jump over the block with the store, a fill can find
+                    // anything. `all` knows about these jumps.
+                    let word = m.memory.get(&offset).copied();
+                    assert!(word.is_some() || self.skips, "a fill without a store");
+                    m.set(reg, word.unwrap_or(noise(64 + usize::from(offset))));
                 }
             }
             Op::BranchIfZero {
@@ -423,18 +488,18 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start<'_>) -> Outcome {
                 target,
             } => {
                 if (m.get(cond) == 0) != invert {
-                    next = Some(target);
+                    return Flow::To(target);
                 }
             }
             Op::BranchIfAll { cond, target } => {
-                if m.get(cond) != 0 && start.company >> (at % 32) & 1 == 0 {
-                    next = Some(target);
+                if m.get(cond) != 0 && together {
+                    return Flow::To(target);
                 }
             }
-            Op::Jump { target } => next = Some(target),
+            Op::Jump { target } => return Flow::To(target),
             Op::Discard(cmp, a, b) => {
                 let (a, b) = (f(m.get(a)), f(m.get(b)));
-                killed |= match cmp {
+                self.killed |= match cmp {
                     DiscardComparison::Equal => a == b,
                     DiscardComparison::NotEqual => a != b,
                     DiscardComparison::Less => a < b,
@@ -498,15 +563,15 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start<'_>) -> Outcome {
             }
             Op::Fence => {}
             Op::Barrier => start.thread.unwrap().0.wait(),
-            Op::End => break,
+            Op::End => return Flow::End,
             Op::BlendTarget(target) => {
-                if killed {
-                    break;
+                if self.killed {
+                    return Flow::End;
                 }
                 if target == 0 {
-                    out.color = Some(m.vector());
+                    self.out.color = Some(m.vector());
                 } else {
-                    out.others.push(m.vector());
+                    self.out.others.push(m.vector());
                 }
                 // A blend shader works with some of the registers.
                 for r in (0..64).filter(|r| LOST_WITH_BLEND >> r & 1 != 0) {
@@ -515,28 +580,197 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start<'_>) -> Outcome {
             }
             op => panic!("{op:?} is not modelled"),
         }
-        if let Some(target) = next {
-            let from = std::mem::replace(&mut at, labels[&target]);
-            if let Some((_, kept)) = start.jumps.iter().find(|jump| jump.0 == from - 1) {
-                // Nobody may rely on what the block would have written.
-                for &op in &ops[from..at] {
-                    if let Op::ThreadLocal {
-                        offset,
-                        store: true,
-                        ..
-                    } = op
-                    {
-                        let word = noise(64 + usize::from(offset));
-                        m.memory.insert(offset, word);
-                    }
-                    for r in written(op) {
-                        if kept >> r & 1 == 0 {
-                            m.regs[usize::from(r)] = noise(usize::from(r)) ^ 0x5bd1_e995;
+        Flow::Next
+    }
+}
+
+pub(super) fn run(ops: &[Op], push: &[u32], start: &Start<'_>) -> Outcome {
+    let mut run = Run::new(push, start);
+    run.all(ops);
+    run.out
+}
+
+impl Run<'_> {
+    fn all(&mut self, ops: &[Op]) {
+        let start = self.start;
+        let run = self;
+        let labels: HashMap<u16, usize> = ops
+            .iter()
+            .enumerate()
+            .filter_map(|(at, op)| match op {
+                Op::Label(id) => Some((*id, at)),
+                _ => None,
+            })
+            .collect();
+        let mut at = 0;
+        for steps in 0.. {
+            assert!(steps < 1_000_000, "a loop does not end");
+            let Some(&op) = ops.get(at) else {
+                break;
+            };
+            at += 1;
+            run.note(op, false);
+            let flow = run.step(op, start.company >> (at % 32) & 1 == 0);
+            run.note(op, true);
+            let next = match flow {
+                Flow::Next => None,
+                Flow::To(target) => Some(target),
+                Flow::End => break,
+            };
+            if let Some(target) = next {
+                let from = std::mem::replace(&mut at, labels[&target]);
+                if let Some((_, kept)) = start.jumps.iter().find(|jump| jump.0 == from - 1) {
+                    // Nobody may rely on what the block would have written.
+                    for &op in &ops[from..at] {
+                        if let Op::ThreadLocal {
+                            offset,
+                            store: true,
+                            ..
+                        } = op
+                        {
+                            let word = run.noise(64 + usize::from(offset));
+                            run.m.memory.insert(offset, word);
+                        }
+                        for r in written(op) {
+                            if kept >> r & 1 == 0 {
+                                run.m.regs[usize::from(r)] =
+                                    run.noise(usize::from(r)) ^ 0x5bd1_e995;
+                            }
                         }
                     }
                 }
             }
         }
     }
-    out
+
+    fn clauses(&mut self, model: &Model) {
+        self.skips = true;
+        let mut regs = self.m.regs;
+        for lane in 0..usize::from(model.preload().unwrap_or(0)) {
+            regs[lane] = self.start.varyings[0][lane].to_bits();
+        }
+        model.run(regs, self);
+    }
+
+    /// Remember what a message takes or brings, but not where its registers are.
+    fn note(&mut self, op: Op, done: bool) {
+        if let Some(log) = &mut self.log {
+            let kind = format!("{op:?}");
+            let kind = kind.split([' ', '(']).next().unwrap();
+            let word = |r: u8| self.m.regs[usize::from(r)];
+            let takes = matches!(
+                op,
+                Op::Memory { store: true, .. }
+                    | Op::StoreVarying
+                    | Op::StoreVaryingN(_)
+                    | Op::StoreIdvsPosition
+                    | Op::BlendTarget(_)
+            );
+            if takes == done {
+                return;
+            }
+            let found = match op {
+                Op::Memory {
+                    words,
+                    reg,
+                    address,
+                    ..
+                } => {
+                    let data: Vec<_> = (reg..reg + words).map(word).collect();
+                    format!("{:#x}, {data:x?}", word(address))
+                }
+                Op::Sample2DInto { dst_base, .. }
+                | Op::Texc { dst_base, .. }
+                | Op::AttributeInto { dst_base, .. }
+                | Op::InterpolateInto { dst_base, .. } => {
+                    let data: Vec<_> = (dst_base..dst_base + 4).map(|r| f(word(r))).collect();
+                    format!("{data:?}")
+                }
+                Op::LoadUniform { dst_base, .. } => format!("{:x}", word(dst_base)),
+                Op::Atomic { reg, .. } | Op::Exchange { reg, .. } => format!("{:x}", word(reg)),
+                Op::StoreVarying
+                | Op::StoreVaryingN(_)
+                | Op::StoreIdvsPosition
+                | Op::BlendTarget(_) => {
+                    format!("{:?}", [0, 1, 2, 3].map(|r| f(word(r))))
+                }
+                _ => return,
+            };
+            log.push(format!("{kind} {found}"));
+        }
+    }
+}
+
+/// Run the clauses of these operations as well, which have to do the same.
+#[track_caller]
+pub(super) fn run_both(ops: &[Op], fragment: bool, push: &[u32], start: &Start<'_>) -> Outcome {
+    let outcome = run(ops, push, start);
+    if let Some(clauses) = run_clauses(ops, fragment, push, start)
+        && !outcome.is_like(&clauses)
+    {
+        let model = Model::new(ops, fragment).unwrap();
+        let logs = [None, Some(fragment)].map(|clauses| log(ops, clauses, push, start));
+        let first = first_difference(&logs[0], &logs[1]);
+        panic!("the operations leave {outcome:?}, and their clauses {clauses:?}\n{first}\n{model}");
+    }
+    outcome
+}
+
+/// What all messages take and bring, when the operations run or their clauses.
+pub(super) fn log(
+    ops: &[Op],
+    fragment: Option<bool>,
+    push: &[u32],
+    start: &Start<'_>,
+) -> Vec<String> {
+    let mut run = Run::new(push, start);
+    run.log = Some(Vec::new());
+    match fragment {
+        None => run.all(ops),
+        Some(fragment) => run.clauses(&Model::new(ops, fragment).unwrap()),
+    }
+    run.log.unwrap()
+}
+
+pub(super) fn first_difference(a: &[String], b: &[String]) -> String {
+    let same = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    format!(
+        "{same} messages are the same, then comes {:?} or {:?}",
+        a.get(same),
+        b.get(same)
+    )
+}
+
+/// None if only the older encoder knows some of these operations.
+pub(super) fn run_clauses(
+    ops: &[Op],
+    fragment: bool,
+    push: &[u32],
+    start: &Start<'_>,
+) -> Option<Outcome> {
+    let model = Model::new(ops, fragment)?;
+    let mut run = Run::new(push, start);
+    run.clauses(&model);
+    Some(run.out)
+}
+
+impl Around for Run<'_> {
+    fn constant(&self, word: u8) -> u32 {
+        // A tuple gets them in pairs, but may need only one of the two.
+        let word = self.m.push.get(usize::from(word));
+        word.copied().unwrap_or(0xdead_beef)
+    }
+
+    fn message(&mut self, op: Op, regs: &mut [u32; 64]) {
+        std::mem::swap(&mut self.m.regs, regs);
+        self.note(op, false);
+        self.step(op, false);
+        self.note(op, true);
+        std::mem::swap(&mut self.m.regs, regs);
+    }
+
+    fn together(&mut self) -> bool {
+        self.chances += 1;
+        self.start.company >> (self.chances % 32) & 1 == 0
+    }
 }
