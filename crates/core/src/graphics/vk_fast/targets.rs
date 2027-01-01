@@ -204,6 +204,7 @@ impl Blit<'_> {
             waits: self.waits,
             writes: self.writes,
             queries: &[],
+            buffers: &[],
         };
         let targets = DrawTargets {
             colors: &colors,

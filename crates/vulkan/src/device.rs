@@ -502,21 +502,14 @@ pub(super) unsafe extern "system" fn open(
         if enabled.draw_indirect_count && !physical.indirect_count() {
             return Err(UNSUPPORTED);
         }
-        if (enabled.multi_draw_indirect || enabled.draw_indirect_first_instance)
-            && !physical.indirect_draw()
-        {
+        let has = features::base_bits(&super::physical::base_features(Some(physical)));
+        if enabled.base & !has != 0 {
             return Err(UNSUPPORTED);
         }
         if enabled.draw_parameters && !physical.draw_parameters() {
             return Err(UNSUPPORTED);
         }
         if enabled.zero_workgroup && !physical.workgroup() {
-            return Err(UNSUPPORTED);
-        }
-        if enabled.anisotropy && !physical.vk_fast()
-            || enabled.dual_src_blend && !physical.dual_src_blend()
-            || enabled.precise_queries && !physical.counts_samples()
-        {
             return Err(UNSUPPORTED);
         }
         if (enabled.dynamic_rendering
@@ -576,8 +569,8 @@ pub(super) unsafe extern "system" fn open(
                 .queue
                 .backend
                 .render
-                .as_ref()
-                .and_then(|r| r.api.graphics_vk())
+                .as_deref()
+                .and_then(graphics::Tables::of)
             {
                 logical.vk_fast_cache = cache::VkFastCache::with_disk(
                     physical.gpu_id,

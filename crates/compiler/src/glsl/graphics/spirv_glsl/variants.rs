@@ -194,6 +194,8 @@ mod tests {
             samplers: vec![],
             uniform_copies: vec![],
             texture_sizes: vec![],
+            buffers: vec![],
+            buffer_words: vec![],
             inputs: vec![],
         }
     }

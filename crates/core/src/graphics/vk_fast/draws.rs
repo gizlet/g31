@@ -110,6 +110,8 @@ pub(super) struct Draws<'a> {
     listed: Vec<Listed>,
     /// The clears between the draws.
     pub clears: Vec<InlineClear>,
+    /// The buffers that the shaders read, and whether those for vertices and for pixels do.
+    pub buffers: Vec<(Buffer, [bool; 2])>,
     /// Images that the draws sample where they are, and what other memory they
     /// read, by reservations.
     pub sampled: Vec<(u64, Handle)>,
@@ -344,6 +346,7 @@ pub(super) fn collect<'a>(
             words: Vec::new(),
             listed: Vec::with_capacity(pass.steps.len()),
             clears: Vec::new(),
+            buffers: Vec::new(),
             sampled: Vec::new(),
             read: Vec::new(),
             tests_depth: false,
@@ -562,6 +565,7 @@ impl<'a> Collector<'a, '_> {
         build_uniforms(prog, ubos, self.st, words)?;
         let program = &prog.inner;
         put_sizes(&program.texture_sizes, &program.samplers, textures, words);
+        self.blocks(prog, ubos, start)?;
         // The last ones are there for their size only.
         let count = program.program.sampler_count().min(textures.len());
         let textures = &textures[..count];
@@ -571,6 +575,52 @@ impl<'a> Collector<'a, '_> {
             textures,
             views: Vec::with_capacity(1),
         })
+    }
+
+    /// Say where the buffers are that the shaders read themselves.
+    fn blocks(
+        &mut self,
+        prog: &VkProgram,
+        bound: &[abi::BoundUbo],
+        start: usize,
+    ) -> io::Result<()> {
+        let own = &prog.inner.buffers;
+        if own.is_empty() {
+            return Ok(());
+        }
+        let mut blocks = Vec::with_capacity(own.len());
+        for buffer in own {
+            let of = |u: &&abi::BoundUbo| (u.set, u.binding) == (buffer.set, buffer.binding);
+            let part = bound.iter().find(of).ok_or_else(|| refused!())?;
+            let part = abi::BoundBuffer {
+                bo: part.bo,
+                offset: part.offset,
+                range: part.range,
+            };
+            // SAFETY: the caller keeps the buffers of the draws during the call.
+            let block = unsafe { self.st.block(&self.session.device, part)? };
+            let stages = [buffer.vertex, buffer.fragment];
+            let handle = block.buffer.handle();
+            match self
+                .out
+                .buffers
+                .iter_mut()
+                .find(|(b, _)| b.handle() == handle)
+            {
+                Some((_, known)) => (0..2).for_each(|i| known[i] |= stages[i]),
+                None => {
+                    self.out.read.push(block.buffer.mapping().reservation);
+                    self.out.buffers.push((block.buffer.clone(), stages));
+                }
+            }
+            blocks.push(block);
+        }
+        for &(word, what) in &prog.inner.buffer_words {
+            let value = kernel::Block::word(&blocks, what).ok_or_else(|| refused!())?;
+            let word = self.out.words.get_mut(start + word as usize);
+            *word.ok_or_else(|| refused!())? = f32::from_bits(value);
+        }
+        Ok(())
     }
 
     /// The number of the mesh of a draw, `NONE` if it cannot have one.

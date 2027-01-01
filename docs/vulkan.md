@@ -353,7 +353,14 @@ and 64 bits.
 A stage can have 16 storage buffers, 12 uniform buffers, 16 textures, 16 samplers
 and 16 storage images, in any mixture of sets. Buffers start at multiples of 16
 bytes. Workgroups can have 128 threads and share 32 KB, and there can be 65,535 of
-them along each axis. Draws have no storage buffers and images yet.
+them along each axis.
+
+The stages of a draw can have as many buffers. The CPU reads the contents of up to
+eight uniform buffers and makes constants of the draw of them, and the shaders
+[load all others](../crates/compiler/src/glsl/graphics/spirv_glsl/memory.rs), and all
+storage buffers, from memory (`vk_program_buffers`). The pass waits for dispatches
+and transfers that write to them. Draws cannot store anything yet, and have no
+storage images.
 
 `vkcheck compute- storage-` tests this on a board, most of the dispatches with the
 shaders that `glcheck compute-` has.

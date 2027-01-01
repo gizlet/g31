@@ -292,6 +292,8 @@ pub(in crate::device) struct Program {
     pub(in crate::device) ops: &'static GraphicsVk,
     pub(in crate::device) raw: Token,
     pub(in crate::device) info: abi::ProgramInfo,
+    /// What the shaders read from memory themselves.
+    pub(in crate::device) buffers: Vec<abi::KernelBuffer>,
 }
 
 unsafe impl Send for Program {}
@@ -404,7 +406,7 @@ pub(super) unsafe fn try_compile(
         .render
         .as_ref()
         .ok_or(UNSUPPORTED)?;
-    let ops = vk_table(render).ok_or(UNSUPPORTED)?;
+    let tables = Tables::of(render).ok_or(UNSUPPORTED)?;
     let device = request.device;
     if info.s_type != Ty::GRAPHICS_PIPELINE_CREATE_INFO || !matches!(info.stage_count, 1 | 2) {
         return Err(UNSUPPORTED);
@@ -720,7 +722,7 @@ pub(super) unsafe fn try_compile(
         let (program, _) = request
             .logical
             .vk_fast_cache
-            .get_or_compile(key, |k| k.compile(Some(ops), None))?;
+            .get_or_compile(key, |k| k.compile(Some(tables), None))?;
         let cache::Compiled::Graphics(program) = program else {
             return Err(INVALID);
         };
@@ -756,6 +758,7 @@ pub(super) unsafe fn try_compile(
         }
         let ubos = &pinfo.ubos[..pinfo.ubo_count as usize];
         let ubos = ubos.iter().map(|u| u.set).filter(|&s| s != abi::PUSH_SET);
+        let ubos = ubos.chain(program.buffers.iter().map(|b| b.set));
         let samplers = &pinfo.samplers[..pinfo.sampler_count as usize];
         Ok(pipeline::Pipeline::VkGraphics(Arc::new(VkPipeline {
             device,

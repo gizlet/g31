@@ -159,7 +159,11 @@ impl<'a> Reader<'a> {
     /// false without having read anything if none of them is next.
     pub(super) fn memory_declaration(&mut self) -> Result<bool> {
         if self.stage != Stage::Compute {
-            return Ok(false);
+            // OpenGL ES says that the other stages have no such buffers.
+            return match self.translated {
+                true => self.blocks.storage(&mut self.p),
+                false => Ok(false),
+            };
         }
         if self.p.current().text == "shared" {
             self.shared_variables()?;
@@ -364,7 +368,8 @@ impl<'a> Reader<'a> {
     /// shader can change.
     pub(super) fn reference(&mut self, depth: usize) -> Result<Option<Reference>> {
         let name = self.p.current();
-        if self.stage != Stage::Compute || self.variable(name.text).is_some() {
+        let none = self.stage != Stage::Compute && !self.translated;
+        if none || self.variable(name.text).is_some() {
             return Ok(None);
         }
         let shared = self.compute.shared.iter().find(|s| s.name == name.text);

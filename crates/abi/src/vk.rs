@@ -111,6 +111,15 @@ pub struct KernelBuffer {
     pub changed: u32,
 }
 
+/// The buffers that the shaders of a graphics program read from memory. Draws have them
+/// among their `Lists::ubos`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ProgramBuffers {
+    pub count: u32,
+    pub buffers: [KernelBuffer; MAX_KERNEL_BUFFERS],
+}
+
 /// An image that a compute shader loads texels from or stores them to.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

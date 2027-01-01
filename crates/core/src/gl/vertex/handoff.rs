@@ -2199,6 +2199,7 @@ fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedRea
             writes: owned_writes,
             reads: deferred_owned,
             queries: &[],
+            buffers: &[],
         },
     );
     drop(hook);
@@ -2327,6 +2328,7 @@ fn execute_mrt_work(work: &MrtWork) -> io::Result<(g31_linux::Fence, PreparedRea
             writes: owned_writes,
             reads: deferred_owned,
             queries: &[],
+            buffers: &[],
         };
         pooled.submit_ops(&all, &ops, waits)
     } else {

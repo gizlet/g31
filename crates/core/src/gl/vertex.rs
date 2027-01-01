@@ -4741,6 +4741,7 @@ fn try_submit_bound(
         writes: chained.as_ref().map_or(&[], ChainedWrite::owned_writes),
         reads: earlier.deferred().map(|prev| &prev.deferred_owned),
         queries: &queries,
+        buffers: &[],
     };
     let submitted = match commands {
         Direct::Lists(batch) if layered_clear => {

@@ -3556,6 +3556,14 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
         }
     }
 
+    // The ways that only a single image can go do not count samples, and those for several
+    // samples know few formats. No buffer that shaders read has a place there.
+    let simple = found.buffers.is_empty()
+        && match colors[0].format {
+            VK_FMT_R8G8B8A8_UNORM | VK_FMT_B8G8R8A8_UNORM => msaa || !counted,
+            format => targets::is_simple(format) && !msaa && !counted,
+        };
+
     // Decide before leasing the resolve target. A declined pack retains the
     // ordinary layered pass and its separately recorded resolve. A GPU error
     // after submission is terminal and must never replay the draw list.
@@ -3580,7 +3588,8 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
         };
         clear
             .filter(|_| {
-                !restore_depth
+                simple
+                    && !restore_depth
                     && color_bos[0].is_some_and(|color| !bo.shares_image(color))
                     && depth_bo.is_none_or(|z| !bo.shares_image(z))
                     && !sampled_rt_res
@@ -3686,11 +3695,20 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
     let mut extra_fences: Vec<Fence> = Vec::new();
     let mut queries: Vec<&Occlusion> = prepared.iter().filter_map(|p| p.counter).collect();
     queries.dedup_by_key(|counter| counter.address());
+    let buffers = found.buffers.iter();
+    let buffers: Vec<_> = buffers
+        .map(|(buffer, [vertex, fragment])| g31_linux::ReadBuffer {
+            buffer,
+            vertex: *vertex,
+            fragment: *fragment,
+        })
+        .collect();
     let whole = Whole {
         device: pooled,
         waits: wait_refs,
         writes: owned_writes,
         queries: &queries,
+        buffers: &buffers,
     };
     // Reading depth and stencil back restores both.
     let half_clear = depth
@@ -3705,12 +3723,6 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
         });
 
     let fence_res = 'pass: {
-        // The ways that only a single image can go do not count samples, and those for
-        // several samples know few formats.
-        let simple = match colors[0].format {
-            VK_FMT_R8G8B8A8_UNORM | VK_FMT_B8G8R8A8_UNORM => msaa || !counted,
-            format => targets::is_simple(format) && !msaa && !counted,
-        };
         if let [Some(buffer)] = color_bos[..]
             && simple
         {
@@ -4285,6 +4297,9 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                 && let Some(result) = whole.ops(&whole_targets, &ops)
             {
                 break 'pass result;
+            }
+            if !buffers.is_empty() {
+                break 'pass Err(unsupported!());
             }
             let expanded = expand_draws(&prepared, owned_writes);
             let total_tris: usize = expanded.iter().map(|e| e.points.len()).sum();
@@ -5242,6 +5257,35 @@ pub(super) unsafe extern "C" fn compile_vk(
         input_mask,
     })
     .cast()
+}
+
+pub(super) unsafe extern "C" fn vk_program_buffers(
+    program: Handle,
+    out: *mut abi::ProgramBuffers,
+) -> bool {
+    if program.is_null() || !program.cast::<VkProgram>().is_aligned() {
+        return false;
+    }
+    // SAFETY: the caller keeps the program.
+    let own = unsafe { &(*program.cast::<VkProgram>()).inner.buffers };
+    let mut all = abi::ProgramBuffers {
+        count: own.len() as u32,
+        buffers: [abi::KernelBuffer::default(); abi::MAX_KERNEL_BUFFERS],
+    };
+    if out.is_null() || !out.is_aligned() || own.len() > all.buffers.len() {
+        return false;
+    }
+    for (to, from) in all.buffers.iter_mut().zip(own) {
+        *to = abi::KernelBuffer {
+            set: from.set,
+            binding: from.binding,
+            uniform: from.uniform.into(),
+            changed: 0,
+        };
+    }
+    // SAFETY: there is room for one.
+    unsafe { out.write(all) };
+    true
 }
 
 pub(super) unsafe extern "C" fn destroy_vk_program(program: Handle) {

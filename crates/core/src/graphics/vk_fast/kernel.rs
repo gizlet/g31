@@ -69,7 +69,61 @@ pub(super) struct Batch<'a> {
     pub(super) staging: Vec<(Buffer, u64)>,
 }
 
+/// The bytes of a buffer that a shader can read.
+pub(super) struct Block {
+    pub buffer: Buffer,
+    /// Where they are in it, and for the GPU.
+    pub start: u64,
+    pub address: u32,
+    pub bytes: u32,
+}
+
+impl Block {
+    /// What the driver puts into a word, if that is about one of these blocks.
+    pub fn word(blocks: &[Self], what: DriverWord) -> Option<u32> {
+        let of = |k: u8| blocks.get(usize::from(k));
+        Some(match what {
+            DriverWord::Address(k) => of(k)?.address,
+            DriverWord::Size(k) => of(k)?.bytes,
+            // No access goes over the end of the last whole word.
+            DriverWord::Last(k, bytes) => (of(k)?.bytes & !3).saturating_sub(bytes.into()),
+            _ => return None,
+        })
+    }
+}
+
 impl SessionState {
+    /// A part of a buffer as a block. Without a buffer there is nothing in it.
+    ///
+    /// # Safety
+    /// The caller keeps the buffer.
+    pub(super) unsafe fn block(
+        &mut self,
+        device: &Device,
+        bound: abi::BoundBuffer,
+    ) -> io::Result<Block> {
+        let bo = if bound.bo.is_null() || !bound.bo.cast::<Buffer>().is_aligned() {
+            None
+        } else {
+            // SAFETY: as for this function.
+            let bo = unsafe { &*bound.bo.cast::<Buffer>() };
+            (bound.offset < bo.size() && bound.range != 0).then_some(bo)
+        };
+        let (buffer, start, bytes) = match bo {
+            Some(bo) => {
+                let bytes = bound.range.min(bo.size() - bound.offset);
+                (bo.clone(), bound.offset, bytes)
+            }
+            None => (self.nothing(device)?, 0, 0),
+        };
+        Ok(Block {
+            address: u32::try_from(buffer.gpu_va() + start).map_err(io::Error::other)?,
+            bytes: u32::try_from(bytes).map_err(io::Error::other)?,
+            buffer,
+            start,
+        })
+    }
+
     /// Wait for the dispatches that use a buffer, so that the CPU can.
     pub(super) fn settle_kernels(&mut self, bo: &Buffer) -> io::Result<()> {
         let res = bo.mapping().reservation;
@@ -175,33 +229,18 @@ unsafe fn prepare<'a>(
     if textures.iter().any(is_changed) {
         batch.submit(session, st)?;
     }
-    // Address and size of each block.
-    let mut parts = Vec::with_capacity(buffers.len());
-    let mut used = Vec::with_capacity(buffers.len());
-    for bound in buffers {
-        let bo = if bound.bo.is_null() || !bound.bo.cast::<Buffer>().is_aligned() {
-            None
-        } else {
-            // SAFETY: the caller keeps it during the command.
-            let bo = unsafe { &*bound.bo.cast::<Buffer>() };
-            (bound.offset < bo.size() && bound.range != 0).then_some(bo)
-        };
-        let (bo, start, bytes) = match bo {
-            Some(bo) => {
-                let bytes = bound.range.min(bo.size() - bound.offset);
-                (bo.clone(), bound.offset, bytes)
-            }
-            None => (st.nothing(&session.device)?, 0, 0),
-        };
-        let address = u32::try_from(bo.gpu_va() + start).map_err(io::Error::other)?;
-        let bytes = u32::try_from(bytes).map_err(io::Error::other)?;
-        if what.buffers[parts.len()].changed {
-            let range = start..start + u64::from(bytes);
-            batch.changed.push((bo.mapping().reservation, range));
+    let mut blocks = Vec::with_capacity(buffers.len());
+    for (&bound, own) in buffers.iter().zip(&what.buffers) {
+        // SAFETY: the caller keeps it during the command.
+        let block = unsafe { st.block(&session.device, bound)? };
+        if own.changed {
+            let range = block.start..block.start + u64::from(block.bytes);
+            let changed = (block.buffer.mapping().reservation, range);
+            batch.changed.push(changed);
         }
-        parts.push((address, bytes));
-        used.push(bo);
+        blocks.push(block);
     }
+    let mut used: Vec<_> = blocks.iter().map(|block| block.buffer.clone()).collect();
     // The words of an image in the order of `ImageWord`. Without an image there are no
     // texels, but the address still has to be one that the shader can read from.
     let mut found = [[0; 6]; MAX_IMAGES];
@@ -247,14 +286,10 @@ unsafe fn prepare<'a>(
         &mut uniforms,
     );
     for &(word, what) in &what.driver {
-        let part = |k: u8| parts[usize::from(k)];
         let number = match what {
-            DriverWord::Address(k) => part(k).0,
-            DriverWord::Size(k) => part(k).1,
-            // No access goes over the end of the last whole word.
-            DriverWord::Last(k, bytes) => (part(k).1 & !3).saturating_sub(bytes.into()),
             DriverWord::Groups(axis) => groups[usize::from(axis)],
             DriverWord::Image(k, word) => found[usize::from(k)][word as usize],
+            of_block => Block::word(&blocks, of_block).ok_or_else(|| refused!())?,
         };
         uniforms[usize::from(word)] = f32::from_bits(number);
     }

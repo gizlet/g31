@@ -34,6 +34,10 @@ pub struct SpirvBuffer {
 #[derive(Default)]
 pub(super) struct Memory {
     pub(super) buffers: Vec<SpirvBuffer>,
+    /// A bit for each of them that the shader uses.
+    pub(super) used: u64,
+    /// Set and binding of uniform buffers that other stages than compute shaders read here.
+    pub(super) far: HashSet<(u32, u32)>,
     /// Where the variables of a workgroup are, and the bytes of all of them.
     shared: HashMap<u32, u32>,
     pub(super) shared_bytes: u32,
@@ -113,7 +117,7 @@ impl SpvModule {
     }
 
     /// The block of a buffer, for a variable that is one.
-    fn is_buffer(&self, g: &GlobalVar) -> bool {
+    pub(super) fn is_buffer(&self, g: &GlobalVar) -> bool {
         g.sc == 12 || g.sc == 2 && self.dec(g.pointee).is_some_and(|d| d.buffer)
     }
 }
@@ -150,7 +154,7 @@ impl Place {
 
 impl<'a> Emitter<'a> {
     /// The memory of a global variable, if it is in one that compute shaders
-    /// can change, or in a uniform buffer.
+    /// can change, or in a uniform buffer. Other stages have another way to the latter.
     pub(super) fn memory_of(&mut self, g: &GlobalVar) -> Result<Option<Place>> {
         let place = |words, bytes| Place {
             words,
@@ -160,7 +164,7 @@ impl<'a> Emitter<'a> {
             matrix: None,
             to_next: 4,
         };
-        if self.m.stage != Stage::Compute {
+        if self.m.stage != Stage::Compute && !self.m.is_buffer(g) && !self.is_far(g) {
             return Ok(None);
         }
         if g.sc == 4 {
@@ -203,7 +207,20 @@ impl<'a> Emitter<'a> {
                 self.memory.buffers.len() - 1
             }
         };
+        if k >= super::super::blocks::TRANSLATED_BUFFERS as usize {
+            return Err(error(1, "too many buffers"));
+        }
+        self.memory.used |= 1 << k;
         Ok(Some(place(format!("_b{k}"), 0)))
+    }
+
+    fn is_far(&self, g: &GlobalVar) -> bool {
+        let place = |d: &Decs| (d.set.unwrap_or(0), d.binding.unwrap_or(0));
+        g.sc == 2
+            && self
+                .m
+                .dec(g.id)
+                .is_some_and(|d| self.memory.far.contains(&place(d)))
     }
 
     /// The part of a place that an index leads to.
@@ -470,7 +487,9 @@ impl<'a> Emitter<'a> {
     /// The declarations of all of it.
     pub(super) fn declare_memory(&self, out: &mut String) {
         for (k, buffer) in self.memory.buffers.iter().enumerate() {
-            let access = if buffer.uniform { "readonly " } else { "" };
+            // Only compute shaders write to memory.
+            let changes = self.m.stage == Stage::Compute && !buffer.uniform;
+            let access = if changes { "" } else { "readonly " };
             let _ = writeln!(
                 out,
                 "layout(std430, binding = {k}) {access}buffer _B{k} {{ uint _b{k}[]; }};"

@@ -89,6 +89,23 @@ pub(crate) fn vk_table(render: &Render) -> Option<&'static g31_abi::GraphicsVk> 
     }
 }
 
+/// The functions of the core for general passes.
+#[derive(Clone, Copy)]
+pub(crate) struct Tables {
+    pub vk: &'static g31_abi::GraphicsVk,
+    pub steps: &'static g31_abi::GraphicsVkSteps,
+}
+
+impl Tables {
+    pub fn of(render: &Render) -> Option<Self> {
+        Some(Self {
+            vk: vk_table(render)?,
+            // SAFETY: as for `vk_table`.
+            steps: unsafe { render.api.graphics_vk_steps() }?,
+        })
+    }
+}
+
 // A recorder's device token has no native Device behind it.
 #[cfg(test)]
 pub(crate) unsafe extern "C" fn fixture_gpu_revision(_: Token) -> u32 {

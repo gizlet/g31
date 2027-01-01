@@ -5,7 +5,8 @@
 //! compiler backend (fast-opt, `GeneralLoop`, dual-issue scheduler, IDVS, `LD_VAR`
 //! preload, and affine fullscreen-clear detection).
 use super::{
-    NO_ATTRIBUTE, Program, Result, SamplerKind, Stage, TexelClass, VERTEX_ID, emit, error,
+    DriverWord, NO_ATTRIBUTE, Program, Result, SamplerKind, Stage, TexelClass, VERTEX_ID, emit,
+    error,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -22,6 +23,10 @@ pub use memory::SpirvBuffer;
 /// application can use it. It also stands in for the inputs of a shader that
 /// has none, since the draw paths fetch at least one.
 pub const VERTEX_INDEX: u32 = u32::MAX;
+
+/// Uniform buffers whose words a draw can have beside its push constants, all together.
+/// Shaders with more of them read the rest from memory.
+pub const UNIFORM_BUFFERS: usize = 8;
 
 /// The descriptor set that stands for the push constants. They are read like
 /// a uniform buffer with the binding 0.
@@ -83,6 +88,17 @@ pub struct SpirvKernel {
     pub glsl: String,
 }
 
+/// A buffer that shaders of a pass read from memory: a storage buffer, or one of many
+/// uniform buffers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageBuffer {
+    pub set: u32,
+    pub binding: u32,
+    pub uniform: bool,
+    pub vertex: bool,
+    pub fragment: bool,
+}
+
 /// Linked Vulkan graphics program + reflected descriptor bindings.
 #[derive(Debug)]
 pub struct SpirvProgram {
@@ -94,6 +110,10 @@ pub struct SpirvProgram {
     pub uniform_copies: Vec<SpirvUniformCopy>,
     /// Texture dimension uniforms (`[width, height, depth_or_layers]`) for `textureSize`.
     pub texture_sizes: Vec<SpirvTextureSize>,
+    /// What the stages read from memory themselves.
+    pub buffers: Vec<StageBuffer>,
+    /// The words of the uniforms that say where these buffers are.
+    pub buffer_words: Vec<(u32, DriverWord)>,
     /// Vertex attribute `(location, hw_stream_index, components, is_int)` list.
     /// One of the locations may be `VERTEX_INDEX`.
     pub inputs: Vec<(u32, u8, u8, bool)>,
@@ -1416,6 +1436,8 @@ struct Text {
     /// Location, components and whether they are integers.
     inputs: Vec<(u32, u8, bool)>,
     buffers: Vec<SpirvBuffer>,
+    /// A bit for each of the buffers that this stage uses.
+    used: u64,
     images: Vec<SpirvImage>,
 }
 
@@ -1479,7 +1501,7 @@ impl<'a> Emitter<'a> {
         for g in &m.globals {
             // Uniform buffers and push constants. Compute shaders find the
             // former in memory.
-            if g.sc == 9 || g.sc == 2 && m.stage != Stage::Compute {
+            if g.sc == 9 || g.sc == 2 && m.stage != Stage::Compute && !m.is_buffer(g) {
                 let d = m.dec(g.id).cloned().unwrap_or_default();
                 let (set, binding) = if g.sc == 9 {
                     (PUSH_SET, 0)
@@ -4009,6 +4031,7 @@ impl<'a> Emitter<'a> {
             sized,
             inputs,
             buffers: self.memory.buffers,
+            used: self.memory.used,
             images: self.images.all(),
         })
     }
@@ -4280,13 +4303,44 @@ pub fn link_spirv_general(
     fragment: &[u32],
     fragment_entry: &str,
 ) -> Result<SpirvProgram> {
-    let vm = parse_spv(Stage::Vertex, vertex, vertex_entry)?;
-    let fm = parse_spv(Stage::Fragment, fragment, fragment_entry)?;
-    let mut vertex = Emitter::new(&vm)?;
-    let mut fragment = Emitter::new(&fm)?;
+    let vertex = parse_spv(Stage::Vertex, vertex, vertex_entry)?;
+    let fragment = parse_spv(Stage::Fragment, fragment, fragment_entry)?;
+    let program = link_stages(&vertex, &fragment, &HashSet::new())?;
+    let copies = program.uniform_copies.iter();
+    let mut places: Vec<_> = copies.map(|copy| (copy.set, copy.binding)).collect();
+    places.sort_unstable();
+    places.dedup();
+    if places.len() <= UNIFORM_BUFFERS {
+        return Ok(program);
+    }
+    // The push constants have the last place, and no memory.
+    let pushes = usize::from(places.last().is_some_and(|place| place.0 == PUSH_SET));
+    places.truncate(places.len() - pushes);
+    let far = places.into_iter().skip(UNIFORM_BUFFERS - pushes).collect();
+    link_stages(&vertex, &fragment, &far)
+}
+
+/// The shaders read uniform buffers in these places from memory.
+fn link_stages(vm: &SpvModule, fm: &SpvModule, far: &HashSet<(u32, u32)>) -> Result<SpirvProgram> {
+    let mut vertex = Emitter::new(vm)?;
+    let mut fragment = Emitter::new(fm)?;
+    for stage in [&mut vertex, &mut fragment] {
+        stage.memory.far.clone_from(far);
+    }
     vertex.share_blocks(&mut fragment);
     let mut vertex = vertex.finish()?;
+    // A buffer that both stages read has one name.
+    fragment.memory.buffers = std::mem::take(&mut vertex.buffers);
     let fragment = fragment.finish()?;
+    let all = fragment.buffers.iter().enumerate();
+    let buffers = all.map(|(k, buffer)| StageBuffer {
+        set: buffer.set,
+        binding: buffer.binding,
+        uniform: buffer.uniform,
+        vertex: vertex.used >> k & 1 != 0,
+        fragment: fragment.used >> k & 1 != 0,
+    });
+    let buffers = buffers.collect();
     vertex.samplers.extend(fragment.samplers);
     vertex.sized.extend(fragment.sized);
     let raw_inputs = vertex.inputs;
@@ -4303,6 +4357,9 @@ pub fn link_spirv_general(
     let program = emit::link_with_indexed_targets(&vs, &fs, 0, &[], 0xff)?;
     let (coalesced, texture_sizes) = uniforms_of(&program);
     let ordered_samplers = samplers_of(&program, vertex.samplers, &vertex.sized, &texture_sizes)?;
+    let words = program.uniforms().iter();
+    let words = words.filter_map(|u| Some((u32::from(u.word), DriverWord::parse(&u.name)?)));
+    let buffer_words = words.collect();
 
     // Map vertex inputs `(location, comps, is_int)` to hardware stream indices.
     let mut inputs = Vec::new();
@@ -4333,6 +4390,8 @@ pub fn link_spirv_general(
         samplers: ordered_samplers,
         uniform_copies: coalesced,
         texture_sizes,
+        buffers,
+        buffer_words,
         inputs,
         vertex_glsl: if retain { vs_glsl } else { String::new() },
         fragment_glsl: if retain { fs_glsl } else { String::new() },

@@ -256,7 +256,7 @@ unsafe fn clear<T: Default>(out: *mut T) {
     }
 }
 
-fn base_features(physical: Option<&Physical>) -> vk::PhysicalDeviceFeatures {
+pub(super) fn base_features(physical: Option<&Physical>) -> vk::PhysicalDeviceFeatures {
     let sampled = physical.is_some_and(|p| p.graphics() && p.transfers());
     let indirect = physical.is_some_and(Physical::indirect_draw);
     // Only some shaders of a special form can have such integers.
@@ -267,6 +267,7 @@ fn base_features(physical: Option<&Physical>) -> vk::PhysicalDeviceFeatures {
         .occlusion_query_precise(physical.is_some_and(Physical::counts_samples))
         .sampler_anisotropy(sampled && physical.is_some_and(Physical::vk_fast))
         .image_cube_array(physical.is_some_and(Physical::kernels))
+        .independent_blend(sampled && physical.is_some_and(Physical::vk_fast))
         .multi_draw_indirect(indirect)
         .draw_indirect_first_instance(indirect)
         .shader_int16(other_integers)
