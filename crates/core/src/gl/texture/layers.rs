@@ -510,7 +510,7 @@ impl Texture {
             // Nobody has to write an alpha that the format does not have.
             params.swizzle = params.swizzle.map(|from| if from == 3 { 5 } else { from });
         }
-        params.border = stack.images[0].border(params.border);
+        params.border = stack.images[0].border(params.border, stack.stencil);
         if let Some(depths) = Depths::of(stack.images[0].internal) {
             params.swizzle = depths.channels(stack.stencil, params.swizzle);
         }

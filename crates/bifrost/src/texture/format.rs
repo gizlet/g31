@@ -1,7 +1,8 @@
 //! V7 sampling formats. Hardware format numbers double as the bit index
 //! in TEXTURE_FEATURES_0 for compressed textures. Later architectures
 //! use a different plane encoding.
-use crate::Error;
+use super::Border;
+use crate::{Error, texel::Class};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BlockFormat {
@@ -338,9 +339,20 @@ impl Format {
             Self::Block(_) => (0, 0),
         }
     }
-    pub(super) fn border(self, channel: f32) -> f32 {
+    /// The words that stand for a border in the descriptor of a sampler.
+    pub(super) fn border(self, border: Border) -> [u32; 4] {
         use BlockFormat::*;
-        match self {
+        let integers = match self {
+            Self::Texel(texels) => texels.class() != Class::Float,
+            _ => self == Self::Rgb10A2Uint,
+        };
+        let channels = match border {
+            Border::Integer(channels) if integers => return channels,
+            Border::Float(channels) if integers => return channels.map(|v| v as i64 as u32),
+            Border::Integer(channels) => channels.map(|v| v as i32 as f32),
+            Border::Float(channels) => channels,
+        };
+        let limited = |channel: f32| match self {
             Self::R8Snorm
             | Self::Rg8Snorm
             | Self::Rgba8Snorm
@@ -365,7 +377,11 @@ impl Format {
             | Self::Z32X32
             | Self::Block(Bc6hUfloat | Bc6hSfloat) => channel,
             _ => channel.clamp(0., 1.),
-        }
+        };
+        channels.map(|channel| match channel.is_nan() {
+            true => 0,
+            false => limited(channel).to_bits(),
+        })
     }
 }
 

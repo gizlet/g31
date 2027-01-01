@@ -6,7 +6,7 @@ mod tests;
 use g31_abi::{GraphicsBlit, GraphicsMip, GraphicsSampling};
 use g31_blocks::vulkan_format as format;
 use g31_linux::{
-    BlockFormat, Filter, LinearMip, SampledImage, Sampler, SamplerParams, TextureCharge,
+    BlockFormat, Border, Filter, LinearMip, SampledImage, Sampler, SamplerParams, TextureCharge,
     TextureFormat as Format, Wrap, texture_bytes, validate_mips,
 };
 use std::{
@@ -19,6 +19,19 @@ const MAX_LEVELS: usize = 15;
 const LIMIT: usize = 96 << 20;
 const INVALID: io::ErrorKind = io::ErrorKind::InvalidInput;
 const OOM: io::ErrorKind = io::ErrorKind::OutOfMemory;
+
+/// The colors of `VkBorderColor`.
+pub(super) fn border(color: u32) -> Option<Border> {
+    Some(match color {
+        0 => Border::Float([0.; 4]),
+        1 => Border::Integer([0; 4]),
+        2 => Border::Float([0., 0., 0., 1.]),
+        3 => Border::Integer([0, 0, 0, 1]),
+        4 => Border::Float([1.; 4]),
+        5 => Border::Integer([1; 4]),
+        _ => return None,
+    })
+}
 
 struct View {
     size: [u32; 2],
@@ -63,12 +76,7 @@ impl View {
             min_lod: source.min_lod,
             max_lod: source.max_lod,
             bias: source.mip_lod_bias,
-            border: match source.border_color {
-                0 => [0.; 4],
-                2 => [0., 0., 0., 1.],
-                4 => [1.; 4],
-                _ => return Err(INVALID.into()),
-            },
+            border: border(source.border_color).ok_or(INVALID)?,
             swizzle: [0, 1, 2, 3],
             ..SamplerParams::default()
         };

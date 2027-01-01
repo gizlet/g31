@@ -24,6 +24,8 @@ pub enum Wrap {
     Clamp = 9,
     Border = 11,
     Mirrored = 12,
+    /// The image and its mirror image, and then the last texel.
+    MirroredOnce = 13,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,14 +42,31 @@ pub struct Sampler {
     pub wrap: [Wrap; 2],
 }
 
+/// What a lookup finds beside an image: red, green, blue and alpha. Formats with
+/// integers take floats as the integers in front of them, and the other way round.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Border {
+    Float([f32; 4]),
+    /// Of a format with a sign, too.
+    Integer([u32; 4]),
+}
+
+impl Default for Border {
+    fn default() -> Self {
+        Self::Float([0.0; 4])
+    }
+}
+
 /// Extra state of a normalized sampler. LOD zero refers to the first
-/// visible level. Border values are in the logical RGBA coordinate order.
+/// visible level.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SamplerParams {
     pub min_lod: f32,
     pub max_lod: f32,
     pub bias: f32,
-    pub border: [f32; 4],
+    pub border: Border,
+    /// Lookups in an sRGB format find what memory has, and do not make it linear.
+    pub encoded: bool,
     /// Post-sample RGBA channel swizzle (`0=R, 1=G, 2=B, 3=A, 4=0.0, 5=1.0`).
     pub swizzle: [u8; 4],
     /// Maximum hardware anisotropic filtering ratio (`1..=16`; `0` and `1` = isotropic).
@@ -64,7 +83,8 @@ impl Default for SamplerParams {
             min_lod: -1000.0,
             max_lod: 1000.0,
             bias: 0.0,
-            border: [0.0; 4],
+            border: Border::default(),
+            encoded: false,
             swizzle: [0, 1, 2, 3],
             max_anisotropy: 1,
             wrap_r: Wrap::Clamp,
@@ -79,7 +99,6 @@ impl SamplerParams {
             || !self.min_lod.is_finite()
             || !self.max_lod.is_finite()
             || !self.bias.is_finite()
-            || !self.border.into_iter().all(f32::is_finite)
             || !self.swizzle.into_iter().all(|c| c <= 5)
         {
             return Err(Error::InvalidSampler);
@@ -353,7 +372,7 @@ impl Head {
             Format::Bgrx8 if self.compressed => (Format::Rgbx8, true),
             format => (format, false),
         };
-        let format = texel.pixel_format(self.srgb, features)?;
+        let format = texel.pixel_format(self.srgb && !params.encoded, features)?;
         word(&mut image, 0, 2 | (self.dimension << 4) | (format << 10));
         word(&mut image, 4, (w - 1) | ((h - 1) << 16));
         let max_level = self.levels - 1;
@@ -411,16 +430,12 @@ impl Head {
             // Linear and U-tiled textures use the hardware component order
             // in the format and an identity post-swizzle. The sampler takes
             // logical channels, even when the pixel bytes are stored BGRA.
-            let mut border = params.border;
+            let mut border = self.format.border(params.border);
             if swapped {
                 border.swap(0, 2);
             }
             for (i, channel) in border.into_iter().enumerate() {
-                word(
-                    &mut image,
-                    48 + 4 * i,
-                    self.format.border(channel).to_bits(),
-                );
+                word(&mut image, 48 + 4 * i, channel);
             }
         }
         Ok(image)

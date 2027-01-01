@@ -65,7 +65,7 @@ fn compressed_bgra_images_are_read_as_rgba_with_a_swizzle() {
     };
     let params = |swizzle, border| SamplerParams {
         swizzle,
-        border,
+        border: Border::Float(border),
         ..Default::default()
     };
     let compressed = Layout::AfbcTiled { ytr: false };
@@ -128,7 +128,7 @@ fn v7_sampler_matches_hand_packed_lod_and_logical_border_words() {
         min_lod: 0.25,
         max_lod: 2.75,
         bias: -1.25,
-        border: [0.125, 0.5, 2.0, -0.75],
+        border: Border::Float([0.125, 0.5, 2.0, -0.75]),
         ..SamplerParams::default()
     };
     // The first 32 bytes are texture state. The eight sampler words are
@@ -266,7 +266,7 @@ fn lod_is_rounded_after_saturation_and_never_spills_into_compare_or_anisotropy()
             min_lod,
             max_lod,
             bias,
-            border: [1.; 4],
+            border: Border::Float([1.; 4]),
             ..SamplerParams::default()
         };
         let bytes = mip_descriptor(Format::Rgba8, trilinear, params).unwrap();
@@ -278,7 +278,7 @@ fn lod_is_rounded_after_saturation_and_never_spills_into_compare_or_anisotropy()
 }
 
 #[test]
-fn invalid_lod_or_border_never_reaches_packing() {
+fn invalid_lod_never_reaches_packing() {
     let reject = |params| {
         assert_eq!(
             mip_descriptor(Format::Rgba8, Sampler::NEAREST, params),
@@ -303,11 +303,6 @@ fn invalid_lod_or_border_never_reaches_packing() {
             bias: bad,
             ..Default::default()
         });
-        for i in 0..4 {
-            let mut p = SamplerParams::default();
-            p.border[i] = bad;
-            reject(p);
-        }
     }
 }
 

@@ -37,7 +37,7 @@ use super::{
 };
 use crate::interop::{self, Image};
 use g31_linux::ClearColor;
-use g31_linux::{Device, Filter, SampledImage, Sampler, SamplerParams, TexelClass, Wrap};
+use g31_linux::{Border, Device, Filter, SampledImage, Sampler, SamplerParams, TexelClass, Wrap};
 #[cfg(test)]
 use integers::RED_INTEGER;
 use parameter::Params;
@@ -306,20 +306,33 @@ impl Level {
             && !is_depth_format(self.internal)
     }
     /// The color of a border as a texture of this format can have it.
-    fn border(&self, mut color: [f32; 4]) -> [f32; 4] {
+    fn border(&self, color: Border, stencil: bool) -> Border {
+        let mut color = match color {
+            // All channels are the one that has the stencil.
+            Border::Integer([s, ..]) if stencil => return Border::Integer([s; 4]),
+            Border::Float([s, ..]) if stencil => return Border::Float([s; 4]),
+            Border::Integer(mut color) => {
+                let missing = [0, 0, 0, 1].into_iter().enumerate();
+                for (i, missing) in missing.skip(self.channels() as usize) {
+                    color[i] = missing;
+                }
+                return Border::Integer(color);
+            }
+            Border::Float(color) => color,
+        };
         let components = self.channels() as usize;
         let [l, _, _, a] = color;
         match self.internal {
-            ALPHA | ALPHA16F | ALPHA32F => return [0., 0., 0., a],
-            LUMINANCE | LUMINANCE16F | LUMINANCE32F => return [l, l, l, 1.],
-            LUMINANCE_ALPHA | LUMINANCE_ALPHA16F | LUMINANCE_ALPHA32F => return [l, l, l, a],
+            ALPHA | ALPHA16F | ALPHA32F => color = [0., 0., 0., a],
+            LUMINANCE | LUMINANCE16F | LUMINANCE32F => color = [l, l, l, 1.],
+            LUMINANCE_ALPHA | LUMINANCE_ALPHA16F | LUMINANCE_ALPHA32F => color = [l, l, l, a],
+            _ if components < 4 => {
+                color[components..3].fill(0.);
+                color[3] = 1.;
+            }
             _ => (),
         }
-        if components < 4 {
-            color[components..3].fill(0.);
-            color[3] = 1.;
-        }
-        color
+        Border::Float(color)
     }
     // A mip chain must agree on its component type. Equal byte size
     // permits an image-unit view but does not establish mip completeness.
@@ -1503,7 +1516,7 @@ impl Texture {
         // One sampler can be used with several different base formats.
         let mut params = sampling.params()?;
         params.swizzle = self.params.swizzle;
-        params.border = base.border(params.border);
+        params.border = base.border(params.border, stencil);
         if let Some(depths) = Depths::of(base.internal) {
             params.swizzle = depths.channels(stencil, params.swizzle);
         }

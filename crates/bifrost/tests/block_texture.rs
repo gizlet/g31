@@ -2,9 +2,10 @@
 //! Surface With Stride), pan_format.c and pan_texture.c. No GPU required.
 use g31_bifrost::{
     Error, Layout, Surface,
+    texel::Format as Texels,
     texture::{
         BlockFormat::{self, *},
-        Format, Sampler, SamplerParams, TEXTURE_BYTES, Texture2D, Wrap,
+        Border, Format, Sampler, SamplerParams, TEXTURE_BYTES, Texture2D, Wrap,
     },
 };
 
@@ -362,13 +363,63 @@ fn raw_addresses_and_full_padded_strides_are_validated_before_tagging() {
 }
 
 #[test]
+fn borders_have_the_type_of_the_format() {
+    let sampler = Sampler {
+        wrap: [Wrap::Border, Wrap::MirroredOnce],
+        ..Sampler::NEAREST
+    };
+    let words = |format, srgb, border, encoded| {
+        let params = SamplerParams {
+            border,
+            encoded,
+            ..Default::default()
+        };
+        let mips = [surface(0, 128, 4)];
+        let tex = Texture2D {
+            size: [4, 4],
+            format,
+            srgb,
+            mips: &mips,
+        };
+        let b = tex.encode_with_params(DESCRIPTOR, sampler, params).unwrap();
+        assert_eq!(word(&b, 32) >> 12 & 0xff, 0xbd);
+        (word(&b, 0), [48, 52, 56, 60].map(|at| word(&b, at)))
+    };
+    let border = |format, border| words(format, false, border, false).1;
+    let raw = [u32::MAX, 0x8000_0000, 7, 0x7fc0_0001];
+    for format in [
+        Format::Texel(Texels::R16Sint),
+        Format::Texel(Texels::Rgba32Uint),
+        Format::Rgb10A2Uint,
+    ] {
+        assert_eq!(border(format, Border::Integer(raw)), raw);
+        let floats = Border::Float([-1., 0.5, 7., 4e9]);
+        assert_eq!(border(format, floats), [u32::MAX, 0, 7, 4_000_000_000]);
+    }
+    let infinite = Border::Float([f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 2.]);
+    let kept = [f32::INFINITY, f32::NEG_INFINITY, 0., 2.];
+    assert_eq!(border(Format::R32Float, infinite), kept.map(f32::to_bits));
+    let unsigned = [1., 0., 0., 1f32].map(f32::to_bits);
+    assert_eq!(border(Format::Z24X8, infinite), unsigned);
+    assert_eq!(
+        border(Format::Rgba8, Border::Integer([1, 0, 0, 9])),
+        unsigned
+    );
+
+    // The sampler says whether the numbers of a format become linear.
+    let head = |srgb, encoded| words(Format::Rgba8, srgb, infinite, encoded).0;
+    assert_eq!(head(true, true), head(false, false));
+    assert_ne!(head(true, false), head(false, false));
+}
+
+#[test]
 fn decoded_texel_formats_use_full_width_and_signed_border_values() {
     let sampler = Sampler {
         wrap: [Wrap::Border; 2],
         ..Sampler::NEAREST
     };
     let params = SamplerParams {
-        border: [-2., -0.5, 0.5, 2.],
+        border: Border::Float([-2., -0.5, 0.5, 2.]),
         ..Default::default()
     };
     for (format, bytes, header, border) in [
@@ -376,7 +427,7 @@ fn decoded_texel_formats_use_full_width_and_signed_border_values() {
         (Format::Rg16Unorm, 4, 0x2b00_4022, [0., 0., 0.5, 1.]),
         (Format::R16Snorm, 2, 0x1900_4022, [-1., -0.5, 0.5, 1.]),
         (Format::Rg16Snorm, 4, 0x1b00_4022, [-1., -0.5, 0.5, 1.]),
-        (Format::Rgba16Float, 8, 0x37c0_0022, params.border),
+        (Format::Rgba16Float, 8, 0x37c0_0022, [-2., -0.5, 0.5, 2.]),
     ] {
         let mips = [surface(0, 128, 3)];
         let tex = Texture2D {
@@ -391,7 +442,7 @@ fn decoded_texel_formats_use_full_width_and_signed_border_values() {
         assert_eq!(word(&b, 0), header);
         assert_eq!((word(&b, 72), word(&b, 76)), (128, 384));
         for (i, n) in border.into_iter().enumerate() {
-            assert_eq!(word(&b, 48 + 4 * i), n.to_bits());
+            assert_eq!(word(&b, 48 + 4 * i), f32::to_bits(n));
         }
         assert_eq!(
             encode(&Texture2D { srgb: true, ..tex }, [u64::MAX; 4]),

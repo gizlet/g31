@@ -13,6 +13,7 @@ const SCISSOR: u32 = 0x0c11;
 const DEPTH: u32 = 0x0b71;
 const STENCIL: u32 = 0x0b90;
 pub(super) const DITHER: u32 = 0x0bd0;
+const COHERENT: u32 = 0x9285;
 const CULL: u32 = 0x0b44;
 const FRONT: u32 = 0x0404;
 const BACK: u32 = 0x0405;
@@ -170,6 +171,9 @@ pub(super) struct State {
     // Current normalized color attachments preserve all eight tile bits
     // per channel. Retain the GL enable without changing quantization.
     dither: bool,
+    /// A hint for the blend equations that need what the target has. They always see all
+    /// draws in front of theirs.
+    coherent: bool,
     cull: bool,
     face: u32,
     winding: u32,
@@ -260,6 +264,7 @@ impl Default for State {
             viewport: None,
             clip: None,
             dither: true,
+            coherent: true,
             cull: false,
             face: BACK,
             winding: CCW,
@@ -792,6 +797,7 @@ impl State {
             0x0ba2 => rect(self.viewport),
             0x0c10 => rect(self.clip),
             SCISSOR => one(self.scissor.into()),
+            COHERENT => one(self.coherent.into()),
             _ => None,
         }
     }
@@ -1058,6 +1064,10 @@ fn capability(c: &mut Binding, cap: u32, update: Option<bool>) -> Result<bool> {
         let flag = c.debug.flag(cap);
         *flag = update.unwrap_or(*flag);
         return Ok(*flag);
+    }
+    if cap == COHERENT && c.client == Client::Es {
+        c.raster.coherent = update.unwrap_or(c.raster.coherent);
+        return Ok(c.raster.coherent);
     }
     if cap == DITHER {
         if let Some(v) = update {

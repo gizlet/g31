@@ -135,6 +135,8 @@ impl State {
 
     pub fn integer(&self, name: u32) -> Option<u32> {
         Some(match name {
+            OUTPUT => self.output.into(),
+            SYNCHRONOUS => self.synchronous.into(),
             0x8243 => self.log.front().map_or(0, |m| m.text.len() as u32),
             0x826c => MAX_GROUPS as u32,
             0x826d => self.groups.len() as u32 + 1,

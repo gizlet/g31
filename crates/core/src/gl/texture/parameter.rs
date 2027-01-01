@@ -12,6 +12,8 @@ pub(super) const COMPARE_MODE: u32 = 0x884c;
 pub(super) const COMPARE_FUNC: u32 = 0x884d;
 pub(super) const BORDER_COLOR: u32 = 0x1004;
 pub(super) const BORDER: i32 = 0x812d;
+pub(super) const MIRRORED_ONCE: i32 = 0x8743;
+pub(super) const SRGB_DECODE: u32 = 0x8a48;
 pub(super) const SWIZZLE_R: u32 = 0x8e42;
 pub(super) const SWIZZLE_G: u32 = 0x8e43;
 pub(super) const SWIZZLE_B: u32 = 0x8e44;
@@ -88,22 +90,19 @@ impl Value {
     pub(super) fn integer(self) -> Result<i32> {
         match self {
             Self::Integer(v) => Ok(v),
-            Self::Float(v) if v.is_finite() => Ok(v.round() as i32),
-            Self::Float(_) => Err(INVALID_VALUE),
+            Self::Float(v) => Ok(v.round() as i32),
             Self::Border(_) | Self::Swizzle(_) => Err(INVALID_ENUM),
         }
     }
     pub(super) fn float(self) -> Result<f32> {
         match self {
-            Self::Float(v) if v.is_finite() => Ok(v),
-            Self::Float(_) => Err(INVALID_VALUE),
+            Self::Float(v) => Ok(v),
             Self::Integer(v) => Ok(v as f32),
             Self::Border(_) | Self::Swizzle(_) => Err(INVALID_ENUM),
         }
     }
     pub(super) fn color(self) -> Result<Color> {
         match self {
-            Self::Border(Color::Float(v)) if !v.iter().all(|x| x.is_finite()) => Err(INVALID_VALUE),
             Self::Border(v) => Ok(v),
             _ => Err(INVALID_ENUM),
         }

@@ -80,10 +80,8 @@ impl Settings {
             },
         ];
         let border = if wrap.contains(&Wrap::CLAMP_TO_BORDER) {
-            match s.border_color {
-                vk::BorderColor::FLOAT_TRANSPARENT_BLACK
-                | vk::BorderColor::FLOAT_OPAQUE_BLACK
-                | vk::BorderColor::FLOAT_OPAQUE_WHITE => s.border_color,
+            match s.border_color.as_raw() {
+                0..=5 => s.border_color,
                 _ => return Err(UNSUPPORTED),
             }
         } else {
