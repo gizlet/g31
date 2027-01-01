@@ -86,12 +86,13 @@ fn probe_glx() -> Result<()> {
             .arg(format!("crates/glx/tests/{fixture}.c"))
             .args(["-lGLX", "-lX11", "-ldl", "-o"])
             .arg(&bin))?;
-        // Only the client uses the staged driver. Xvfb has no G31 hardware.
+        // Only the client uses the staged driver. Xvfb has no G31 hardware, and
+        // it starts slowly while the host builds something else.
         let mut cmd = Command::new("timeout");
         cmd.env_remove("__GLX_VENDOR_LIBRARY_NAME")
             .env("TMPDIR", &temp)
             .args([
-                "20",
+                "90",
                 "xvfb-run",
                 "-a",
                 "-s",
