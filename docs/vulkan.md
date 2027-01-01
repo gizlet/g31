@@ -242,7 +242,9 @@ with whatever else the application keeps there. Only their bytes must not
 overlap. An image that the driver compresses is the exception, but it only does
 that if the allocation has nothing else in it.
 
-Pipelines can have a depth bias, fixed or dynamic, without the clamp.
+Pipelines can have a depth bias, fixed or dynamic, without the clamp. Its constant
+part counts in the smallest steps of the depths. OpenGL counts in two of them, and
+so does the structure for the hardware.
 
 Lines are rectangles around the ideal line (`strictLines`), not the diamonds of
 OpenGL.
@@ -1043,7 +1045,8 @@ many bytes a texel has, and whether shaders, filters, blits, passes and depth te
 can use it. All formats that Vulkan 1.0 asks for can be sampled, also integers,
 half floats, shared exponents and depths, and all compressed formats that the GPU
 knows. Images can have one, two or three dimensions, 256 layers and all their
-levels, and views can be cubes.
+levels, and views can be cubes. Images with linear tiling have a single level and
+layer, in all formats for plain colors, and can be used like the others.
 
 An image with `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` can have views in all formats
 with texels of the same size, for lookups and for passes. Each of them is an

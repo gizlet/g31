@@ -58,6 +58,7 @@ pub(super) struct Enabled {
     pub(super) draw_indirect_first_instance: bool,
     pub(super) zero_workgroup: bool,
     pub(super) host_query_reset: bool,
+    pub(super) terminate_invocation: bool,
     /// A bit for each feature of Vulkan 1.0, in the order of the structure.
     pub(super) base: u64,
 }
@@ -106,6 +107,7 @@ impl Enabled {
             "shaderDrawParameters" => Some(&mut self.draw_parameters),
             "imagelessFramebuffer" => Some(&mut self.imageless),
             "dynamicRendering" => Some(&mut self.dynamic_rendering),
+            "shaderTerminateInvocation" => Some(&mut self.terminate_invocation),
             _ => None,
         }
     }
@@ -118,16 +120,22 @@ unsafe fn fields<T>(p: *const T) -> *const u32 {
     unsafe { p.cast::<u8>().add(size_of::<vk::BaseOutStructure>()).cast() }
 }
 
+/// What features depend on in the core library and the GPU.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Has {
+    pub(crate) graphics: bool,
+    /// Pipelines with any shaders.
+    pub(crate) pipelines: bool,
+    pub(crate) workgroup: bool,
+    pub(crate) draw_parameters: bool,
+    pub(crate) draw_count: bool,
+}
+
+/// Without a physical device nothing is there.
+///
 /// SAFETY: the queried chain must contain writable records of the type
 /// specified in each header. The boolean output slots may be uninitialized.
-pub(crate) unsafe fn report(
-    mut p: *mut c_void,
-    supported: bool,
-    graphics: bool,
-    workgroup: bool,
-    draw_parameters: bool,
-    draw_count: bool,
-) {
+pub(crate) unsafe fn report(mut p: *mut c_void, has: Option<Has>) {
     let mut available = Enabled::default();
     for _ in 0..256 {
         let header = p.cast::<vk::BaseOutStructure>();
@@ -138,17 +146,17 @@ pub(crate) unsafe fn report(
         if let Some(block) = BLOCKS.iter().find(|b| b.kind == kind) {
             let start = unsafe { fields(p) }.cast_mut();
             for (i, name) in block.fields.iter().enumerate() {
-                let present = supported
-                    && available.bit(name).is_some()
-                    && (*name != "drawIndirectCount" || graphics && draw_count)
-                    && (*name != "shaderDrawParameters" || graphics && draw_parameters)
-                    && (*name != "shaderZeroInitializeWorkgroupMemory" || workgroup)
-                    && (!matches!(
-                        *name,
+                let present = available.bit(name).is_some()
+                    && has.is_some_and(|has| match *name {
+                        "drawIndirectCount" => has.graphics && has.draw_count,
+                        "shaderDrawParameters" => has.graphics && has.draw_parameters,
+                        "shaderZeroInitializeWorkgroupMemory" => has.workgroup,
+                        "shaderTerminateInvocation" => has.pipelines,
                         "dynamicRendering"
-                            | "imagelessFramebuffer"
-                            | "descriptorBindingSampledImageUpdateAfterBind"
-                    ) || graphics);
+                        | "imagelessFramebuffer"
+                        | "descriptorBindingSampledImageUpdateAfterBind" => has.graphics,
+                        _ => true,
+                    });
                 unsafe { start.add(i).write(present.into()) };
             }
         }
@@ -268,14 +276,21 @@ mod tests {
             // SAFETY: both records are live throughout every query. The
             // feature storage is large enough for every generated block.
             unsafe {
-                report(raw, true, true, true, true, true);
+                let all = Has {
+                    graphics: true,
+                    pipelines: true,
+                    workgroup: true,
+                    draw_parameters: true,
+                    draw_count: true,
+                };
+                report(raw, Some(all));
                 let n = block.fields.len();
                 assert!(data.header.s_type == block.kind);
                 assert_eq!(data.header.p_next, ptr::from_mut(&mut unknown));
                 assert_eq!(unknown.s_type.as_raw(), 1_999_999_991);
                 assert!(data.payload[n..].iter().all(|v| *v == 0xcacacaca));
                 let answers = data.payload;
-                report(raw, false, false, false, false, false);
+                report(raw, None);
                 assert!(data.payload[..n].iter().all(|v| *v == 0));
                 assert_eq!(requested(&info).unwrap(), Enabled::default());
                 for (i, field) in block.fields.iter().enumerate() {
@@ -311,6 +326,7 @@ mod tests {
                         "imagelessFramebuffer" => expected.imageless = true,
                         "dynamicRendering" => expected.dynamic_rendering = true,
                         "timelineSemaphore" => expected.timeline = true,
+                        "shaderTerminateInvocation" => expected.terminate_invocation = true,
                         "descriptorBindingStorageBufferUpdateAfterBind" => expected.update = true,
                         "descriptorBindingSampledImageUpdateAfterBind" => {
                             expected.sampled_update = true
@@ -340,7 +356,11 @@ mod tests {
             let info = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut a)
                 .push_next(&mut b);
-            unsafe { report(info.p_next, supported, false, wls, false, false) };
+            let has = Has {
+                workgroup: wls,
+                ..Has::default()
+            };
+            unsafe { report(info.p_next, supported.then_some(has)) };
             let expected = u32::from(supported && wls);
             assert_eq!(a.shader_zero_initialize_workgroup_memory, expected);
             assert_eq!(b.shader_zero_initialize_workgroup_memory, expected);
@@ -356,7 +376,13 @@ mod tests {
                     let mut v12 =
                         vk::PhysicalDeviceVulkan12Features::default().draw_indirect_count(true);
                     let out = vk::PhysicalDeviceFeatures2::default().push_next(&mut v12);
-                    unsafe { report(out.p_next, supported, graphics, false, true, tail) };
+                    let has = Has {
+                        graphics,
+                        draw_parameters: true,
+                        draw_count: tail,
+                        ..Has::default()
+                    };
+                    unsafe { report(out.p_next, supported.then_some(has)) };
                     assert_eq!(
                         v12.draw_indirect_count,
                         u32::from(supported && graphics && tail)
@@ -374,9 +400,12 @@ mod tests {
             let out = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut a)
                 .push_next(&mut b);
-            unsafe {
-                report(out.p_next, true, graphics, false, draw, false);
-            }
+            let has = Has {
+                graphics,
+                draw_parameters: draw,
+                ..Has::default()
+            };
+            unsafe { report(out.p_next, Some(has)) };
             let bit = u32::from(graphics && draw);
             assert_eq!(
                 (a.shader_draw_parameters, b.shader_draw_parameters),
@@ -412,7 +441,11 @@ mod tests {
             let list = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut standalone)
                 .push_next(&mut promoted);
-            unsafe { report(list.p_next, supported, graphics, false, false, false) };
+            let has = Has {
+                graphics,
+                ..Has::default()
+            };
+            unsafe { report(list.p_next, supported.then_some(has)) };
             let expected = u32::from(supported && graphics);
             assert_eq!(standalone.imageless_framebuffer, expected);
             assert_eq!(promoted.imageless_framebuffer, expected);

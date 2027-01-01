@@ -465,20 +465,11 @@ pub(super) unsafe extern "system" fn open(
                 return Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT);
             }
             let name = CStr::from_ptr(p);
-            if name == vk::KHR_SWAPCHAIN_NAME {
-                if !physical.wsi {
-                    return Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT);
-                }
-                swapchain_enabled = true;
-            } else if name == vk::KHR_GET_MEMORY_REQUIREMENTS2_NAME {
-                get_mem_req2_enabled = true;
-            } else if name == vk::KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_NAME {
-                if !physical.vk_fast() {
-                    return Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT);
-                }
-            } else if name != vk::KHR_DEDICATED_ALLOCATION_NAME {
+            if !super::physical::has_extension(physical, name) {
                 return Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT);
             }
+            swapchain_enabled |= name == vk::KHR_SWAPCHAIN_NAME;
+            get_mem_req2_enabled |= name == vk::KHR_GET_MEMORY_REQUIREMENTS2_NAME;
         }
         if info.queue_create_info_count != 1 || !info.flags.is_empty() {
             return Err(UNSUPPORTED);
@@ -506,6 +497,9 @@ pub(super) unsafe extern "system" fn open(
             return Err(UNSUPPORTED);
         }
         if enabled.zero_workgroup && !physical.workgroup() {
+            return Err(UNSUPPORTED);
+        }
+        if enabled.terminate_invocation && !physical.vk_fast() {
             return Err(UNSUPPORTED);
         }
         if (enabled.dynamic_rendering || enabled.imageless || enabled.sampled_update)
