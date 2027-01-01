@@ -719,6 +719,20 @@ mod tests {
     }
 
     #[test]
+    fn a_change_that_must_not_wait_leaves_a_buffer_to_its_job() {
+        // No job is on its way as far as the kernel knows, but its resources are
+        // not back yet.
+        let buffer = Buffer::retirement_fixture_at(&fixture(), 1);
+        let job = buffer.begin_image_write(None).unwrap();
+        assert!(!buffer.write_idle(0, &[]).unwrap());
+        job.complete();
+        let job = buffer.image_read().unwrap();
+        assert!(!buffer.write_idle(0, &[]).unwrap());
+        drop(job);
+        assert!(buffer.write_idle(0, &[]).unwrap());
+    }
+
+    #[test]
     fn contexts_that_share_an_image_do_not_block_each_other() {
         let image = Buffer::retirement_fixture_at(&fixture(), 1);
         let state = || image.0.image.state.load(Ordering::SeqCst);
