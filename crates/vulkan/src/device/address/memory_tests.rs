@@ -107,9 +107,6 @@ fn allocation_flags_single_device_mask_and_capture_replay() {
             .is_err()
     );
     let buffer_info = vk::BufferCreateInfo::default().size(32).usage(ADDRESS);
-    let mut next =
-        vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(0x1000_0000);
-    assert!(h.create(&buffer_info.push_next(&mut next)).is_err());
     assert!(
         h.create(&buffer_info.flags(vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY))
             .is_err()
@@ -293,9 +290,9 @@ fn multi_bind_preflights_all_entries_before_publishing_any_address() {
         assert_eq!((a.address(z), b.address(x)), (0, 0));
         assert_eq!(a.address(vk::Buffer::null()), 0);
         let mut query = vk::BufferDeviceAddressInfo::default().buffer(x);
-        let unsupported = vk::MemoryAllocateFlagsInfo::default();
-        query.p_next = ptr::from_ref(&unsupported).cast();
-        assert_eq!(a.api.get_buffer_device_address(&query), 0);
+        let other = vk::MemoryAllocateFlagsInfo::default();
+        query.p_next = ptr::from_ref(&other).cast();
+        assert_eq!(a.api.get_buffer_device_address(&query), a.address(x));
         query.p_next = ptr::null();
         query.s_type = vk::StructureType::BUFFER_CREATE_INFO;
         assert_eq!(a.api.get_buffer_device_address(&query), 0);

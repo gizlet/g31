@@ -828,7 +828,7 @@ unsafe extern "system" fn create_cache(
         }
         out.write(vk::PipelineCache::null());
         let info = &items(input, 1)?[0];
-        if info.s_type != vk::StructureType::PIPELINE_CACHE_CREATE_INFO || !info.p_next.is_null() {
+        if info.s_type != vk::StructureType::PIPELINE_CACHE_CREATE_INFO {
             return Err(INVALID);
         }
         let d = device.get()?;

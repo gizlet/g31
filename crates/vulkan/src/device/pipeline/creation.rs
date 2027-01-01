@@ -106,13 +106,17 @@ pub(in crate::device) unsafe fn batch<T: Description>(
                     {
                         request.rendering = Some(*ptr.cast::<vk::PipelineRenderingCreateInfo>());
                     }
-                    _ => return Err(UNSUPPORTED),
+                    _ => (),
                 }
                 Ok(())
             });
             if halted {
                 continue;
             }
+            // Nothing to do for these: every pipeline is optimized, and none is made
+            // from another one.
+            let hints = Flags::DISABLE_OPTIMIZATION | Flags::ALLOW_DERIVATIVES | Flags::DERIVATIVE;
+            let flags = flags & !hints;
             let allowed = Flags::FAIL_ON_PIPELINE_COMPILE_REQUIRED | Flags::EARLY_RETURN_ON_FAILURE;
             let result = if !allowed.contains(flags) || !flags.is_empty() && !logical.cache_control
             {

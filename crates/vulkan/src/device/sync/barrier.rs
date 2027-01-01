@@ -98,13 +98,13 @@ pub(super) unsafe fn validate(device: vk::Device, info: &vk::DependencyInfo<'_>)
     if info.s_type != vk::StructureType::DEPENDENCY_INFO {
         return Err(INVALID);
     }
-    if !info.p_next.is_null() || !vk::DependencyFlags::BY_REGION.contains(info.dependency_flags) {
+    if !vk::DependencyFlags::BY_REGION.contains(info.dependency_flags) {
         return Err(UNSUPPORTED);
     }
     // SAFETY: the caller supplies valid arrays and public object handles
     // until the recording call returns. No pointer escapes this validation.
     for m in unsafe { items(info.p_memory_barriers, info.memory_barrier_count)? } {
-        if m.s_type != vk::StructureType::MEMORY_BARRIER_2 || !m.p_next.is_null() {
+        if m.s_type != vk::StructureType::MEMORY_BARRIER_2 {
             return Err(INVALID);
         }
         barrier_scope(m.src_stage_mask, m.src_access_mask)?;
@@ -116,7 +116,7 @@ pub(super) unsafe fn validate(device: vk::Device, info: &vk::DependencyInfo<'_>)
             info.buffer_memory_barrier_count,
         )?
     } {
-        if b.s_type != vk::StructureType::BUFFER_MEMORY_BARRIER_2 || !b.p_next.is_null() {
+        if b.s_type != vk::StructureType::BUFFER_MEMORY_BARRIER_2 {
             return Err(INVALID);
         }
         barrier_scope(b.src_stage_mask, b.src_access_mask)?;
@@ -134,7 +134,7 @@ pub(super) unsafe fn validate(device: vk::Device, info: &vk::DependencyInfo<'_>)
             info.image_memory_barrier_count,
         )?
     } {
-        if m.s_type != vk::StructureType::IMAGE_MEMORY_BARRIER_2 || !m.p_next.is_null() {
+        if m.s_type != vk::StructureType::IMAGE_MEMORY_BARRIER_2 {
             return Err(INVALID);
         }
         barrier_scope(m.src_stage_mask, m.src_access_mask)?;

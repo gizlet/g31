@@ -453,7 +453,7 @@ pub(crate) unsafe fn view_format(format: F, next: *const c_void) -> Result<Optio
     unsafe {
         chain(next, |kind, p| {
             if kind != vk::StructureType::IMAGE_FORMAT_LIST_CREATE_INFO {
-                return Err(UNSUPPORTED);
+                return Ok(());
             }
             if seen {
                 return Err(INVALID);
@@ -704,9 +704,7 @@ unsafe extern "system" fn bind_many(
         names.try_reserve(infos.len()).map_err(|_| OOM)?;
         pending.try_reserve_exact(infos.len()).map_err(|_| OOM)?;
         for info in infos {
-            if info.s_type != vk::StructureType::BIND_IMAGE_MEMORY_INFO
-                || !info.p_next.is_null()
-                || !names.insert(info.image)
+            if info.s_type != vk::StructureType::BIND_IMAGE_MEMORY_INFO || !names.insert(info.image)
             {
                 return Err(INVALID);
             }
@@ -750,7 +748,6 @@ unsafe extern "system" fn requirements2(
         if info.is_aligned()
             && let Some(info) = info.as_ref()
             && info.s_type == vk::StructureType::IMAGE_MEMORY_REQUIREMENTS_INFO_2
-            && info.p_next.is_null()
             && let Ok(image) = info.image.get()
             && image.device == device
         {

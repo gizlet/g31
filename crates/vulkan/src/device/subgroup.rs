@@ -33,7 +33,7 @@ impl Launch {
                 if kind
                     != vk::StructureType::PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO
                 {
-                    return Err(UNSUPPORTED);
+                    return Ok(());
                 }
                 if seen || stage.flags.contains(varying) {
                     return Err(INVALID);

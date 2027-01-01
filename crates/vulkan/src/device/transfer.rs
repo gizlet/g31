@@ -404,11 +404,11 @@ unsafe extern "system" fn copy2(cmd: vk::CommandBuffer, info: *const vk::CopyBuf
     unsafe {
         command::record_op(cmd, |stream, _| {
             let info = &items(info, 1)?[0];
-            if info.s_type != vk::StructureType::COPY_BUFFER_INFO_2 || !info.p_next.is_null() {
+            if info.s_type != vk::StructureType::COPY_BUFFER_INFO_2 {
                 return Err(INVALID);
             }
             let regions = items(info.p_regions, info.region_count)?.iter().map(|r| {
-                if r.s_type != vk::StructureType::BUFFER_COPY_2 || !r.p_next.is_null() {
+                if r.s_type != vk::StructureType::BUFFER_COPY_2 {
                     return Err(INVALID);
                 }
                 Ok(vk::BufferCopy {

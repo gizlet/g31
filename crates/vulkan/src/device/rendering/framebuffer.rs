@@ -35,11 +35,7 @@ impl Spec {
         }
         // The current target and image paths only support complete
         // 2D surfaces, one array layer and empty image creation flags.
-        if !slot.p_next.is_null()
-            || !slot.flags.is_empty()
-            || slot.layer_count != 1
-            || [slot.width, slot.height] != size
-        {
+        if !slot.flags.is_empty() || slot.layer_count != 1 || [slot.width, slot.height] != size {
             return Err(UNSUPPORTED);
         }
         let formats = unsafe { items(slot.p_view_formats, slot.view_format_count)? };
@@ -60,7 +56,7 @@ unsafe fn node<'a, T: vk::TaggedStructure>(link: *const c_void) -> Result<Option
     unsafe {
         chain(link, |kind, p| {
             if kind != T::STRUCTURE_TYPE {
-                return Err(UNSUPPORTED);
+                return Ok(());
             }
             if found.is_some() {
                 return Err(INVALID);

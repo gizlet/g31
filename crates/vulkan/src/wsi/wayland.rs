@@ -86,7 +86,6 @@ pub(super) unsafe fn create(
         return Err(R::ERROR_EXTENSION_NOT_PRESENT);
     }
     if info.s_type != vk::StructureType::WAYLAND_SURFACE_CREATE_INFO_KHR
-        || !info.p_next.is_null()
         || !info.flags.is_empty()
         || info.display.is_null()
         || info.surface.is_null()

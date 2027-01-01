@@ -386,7 +386,6 @@ unsafe extern "system" fn bind_many(
         // named buffers, so an invalid later entry cannot bind a prefix.
         for info in infos {
             if info.s_type != vk::StructureType::BIND_BUFFER_MEMORY_INFO
-                || !info.p_next.is_null()
                 || !names.insert(info.buffer)
             {
                 return Err(INVALID);
@@ -437,8 +436,7 @@ impl Buffer {
         if info.s_type != vk::StructureType::BUFFER_CREATE_INFO {
             return Err(INVALID);
         }
-        if !info.p_next.is_null()
-            || info.size == 0
+        if info.size == 0
             || info.size > u32::MAX as u64
             || info.usage.is_empty()
             || !supported.contains(info.usage)
@@ -509,7 +507,6 @@ unsafe extern "system" fn requirements2(
         if info.is_aligned()
             && let Some(info) = info.as_ref()
             && info.s_type == vk::StructureType::BUFFER_MEMORY_REQUIREMENTS_INFO_2
-            && info.p_next.is_null()
             && let Ok(b) = info.buffer.get()
             && b.device == device
         {

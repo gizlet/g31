@@ -227,7 +227,6 @@ unsafe extern "system" fn blit2(cmd: vk::CommandBuffer, ptr: *const vk::BlitImag
         command::record_op(cmd, |stream, _| {
             let info = &items(ptr, 1)?[0];
             if info.s_type != vk::StructureType::BLIT_IMAGE_INFO_2
-                || !info.p_next.is_null()
                 || info.region_count == 0
                 || info.region_count as usize > queue::MAX_OPS
             {
@@ -236,7 +235,7 @@ unsafe extern "system" fn blit2(cmd: vk::CommandBuffer, ptr: *const vk::BlitImag
             let regions = items(info.p_regions, info.region_count)?;
             if regions
                 .iter()
-                .any(|r| !r.p_next.is_null() || r.s_type != vk::StructureType::IMAGE_BLIT_2)
+                .any(|r| r.s_type != vk::StructureType::IMAGE_BLIT_2)
             {
                 return Err(UNSUPPORTED);
             }

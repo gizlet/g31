@@ -86,7 +86,6 @@ impl Display {
         if self.display == vk::DisplayKHR::null()
             || self.mode != info.display_mode
             || info.s_type != vk::StructureType::DISPLAY_SURFACE_CREATE_INFO_KHR
-            || !info.p_next.is_null()
             || !info.flags.is_empty()
             || info.plane_stack_index != 0
             || info.transform != IDENTITY
@@ -333,7 +332,6 @@ unsafe extern "system" fn create_mode(
             .ok_or(INIT)?;
         if info.s_type != vk::StructureType::DISPLAY_MODE_CREATE_INFO_KHR
             || !info.flags.is_empty()
-            || !info.p_next.is_null()
             || info.parameters.visible_region != extent(entry.output.size)
             || info.parameters.refresh_rate != entry.output.millihz
         {

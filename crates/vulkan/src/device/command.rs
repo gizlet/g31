@@ -672,13 +672,13 @@ pub(super) unsafe fn validate_legacy(
     };
     scopes(vk::AccessFlags::empty(), vk::AccessFlags::empty())?;
     for m in memory {
-        if m.s_type != vk::StructureType::MEMORY_BARRIER || !m.p_next.is_null() {
+        if m.s_type != vk::StructureType::MEMORY_BARRIER {
             return Err(INVALID);
         }
         scopes(m.src_access_mask, m.dst_access_mask)?;
     }
     for m in buffers {
-        if m.s_type != vk::StructureType::BUFFER_MEMORY_BARRIER || !m.p_next.is_null() {
+        if m.s_type != vk::StructureType::BUFFER_MEMORY_BARRIER {
             return Err(INVALID);
         }
         scopes(m.src_access_mask, m.dst_access_mask)?;
@@ -690,7 +690,7 @@ pub(super) unsafe fn validate_legacy(
         buffer.validate_barrier(m.offset, m.size)?;
     }
     for m in images {
-        if m.s_type != vk::StructureType::IMAGE_MEMORY_BARRIER || !m.p_next.is_null() {
+        if m.s_type != vk::StructureType::IMAGE_MEMORY_BARRIER {
             return Err(INVALID);
         }
         scopes(m.src_access_mask, m.dst_access_mask)?;

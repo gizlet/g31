@@ -259,10 +259,7 @@ unsafe extern "system" fn create_view(
             info.view_type,
             V::TYPE_1D | V::TYPE_1D_ARRAY | V::TYPE_2D_ARRAY | V::CUBE | V::TYPE_3D
         );
-        if !info.flags.is_empty()
-            || !info.p_next.is_null()
-            || !(info.view_type == V::TYPE_2D || vk_fast && several)
-        {
+        if !info.flags.is_empty() || !(info.view_type == V::TYPE_2D || vk_fast && several) {
             return Err(UNSUPPORTED);
         }
         let target = info.image.get()?.binding(d, U::empty())?;
@@ -573,7 +570,6 @@ unsafe fn dynamic_scope(
         return Err(INVALID);
     }
     if !info.flags.is_empty()
-        || !info.p_next.is_null()
         || info.layer_count != 1
         || info.view_mask != 0
         || info.color_attachment_count != 1
@@ -588,7 +584,7 @@ unsafe fn dynamic_scope(
             if extra.s_type != vk::StructureType::RENDERING_ATTACHMENT_INFO {
                 return Err(INVALID);
             }
-            if !extra.p_next.is_null() || extra.image_view != vk::ImageView::null() {
+            if extra.image_view != vk::ImageView::null() {
                 return Err(UNSUPPORTED);
             }
         }
@@ -596,9 +592,6 @@ unsafe fn dynamic_scope(
     let a = unsafe { &items(info.p_color_attachments, 1)?[0] };
     if a.s_type != vk::StructureType::RENDERING_ATTACHMENT_INFO {
         return Err(INVALID);
-    }
-    if !a.p_next.is_null() {
-        return Err(UNSUPPORTED);
     }
     load_store(a.load_op, a.store_op)?;
     let view = unsafe { a.image_view.get()? };

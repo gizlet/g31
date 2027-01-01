@@ -69,9 +69,6 @@ unsafe extern "system" fn fence(
         {
             return Err(INVALID);
         }
-        if !info.p_next.is_null() {
-            return Err(UNSUPPORTED);
-        }
         let state = if info.flags.contains(vk::FenceCreateFlags::SIGNALED) {
             Fence::Signaled
         } else {
@@ -201,7 +198,7 @@ unsafe extern "system" fn semaphore(
         let mut kind_info = None;
         chain(info.p_next, |kind, p| {
             if kind != vk::StructureType::SEMAPHORE_TYPE_CREATE_INFO {
-                return Err(UNSUPPORTED);
+                return Ok(());
             }
             if kind_info.is_some() {
                 return Err(INVALID);
@@ -247,7 +244,7 @@ unsafe extern "system" fn signal(
 ) -> vk::Result {
     status(|| unsafe {
         let info = &items(info, 1)?[0];
-        if info.s_type != vk::StructureType::SEMAPHORE_SIGNAL_INFO || !info.p_next.is_null() {
+        if info.s_type != vk::StructureType::SEMAPHORE_SIGNAL_INFO {
             return Err(INVALID);
         }
         let queue = &device.get()?.queue;
@@ -264,7 +261,6 @@ unsafe extern "system" fn wait_points(
     status(|| unsafe {
         let info = &items(info, 1)?[0];
         if info.s_type != vk::StructureType::SEMAPHORE_WAIT_INFO
-            || !info.p_next.is_null()
             || !vk::SemaphoreWaitFlags::ANY.contains(info.flags)
             || info.semaphore_count == 0
         {

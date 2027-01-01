@@ -142,10 +142,7 @@ unsafe extern "system" fn next2(
 ) -> vk::Result {
     status(|| unsafe {
         let info = &items(info, 1)?[0];
-        if info.s_type != vk::StructureType::ACQUIRE_NEXT_IMAGE_INFO_KHR
-            || info.device_mask != 1
-            || !info.p_next.is_null()
-        {
+        if info.s_type != vk::StructureType::ACQUIRE_NEXT_IMAGE_INFO_KHR || info.device_mask != 1 {
             return Err(INVALID);
         }
         acquire(
@@ -274,7 +271,7 @@ unsafe fn enqueue(queue: &Queue, info: &vk::PresentInfoKHR<'_>) -> Result {
     unsafe {
         chain(info.p_next, |kind, p| {
             if kind != vk::StructureType::DEVICE_GROUP_PRESENT_INFO_KHR {
-                return Err(UNSUPPORTED);
+                return Ok(());
             }
             let g = &*p.cast::<vk::DeviceGroupPresentInfoKHR>();
             if g.swapchain_count != info.swapchain_count

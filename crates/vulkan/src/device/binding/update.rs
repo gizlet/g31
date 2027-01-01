@@ -45,8 +45,6 @@ unsafe fn write(dst: &Set, w: &vk::WriteDescriptorSet<'_>) -> Result {
             for (dst, &word) in data.words[span].iter_mut().zip(words) {
                 *dst = Some(word);
             }
-        } else if !w.p_next.is_null() {
-            return Err(UNSUPPORTED);
         } else if s.ty == Ty::COMBINED_IMAGE_SAMPLER {
             let info = w.p_image_info;
             if info.is_null() || !info.is_aligned() {
@@ -166,7 +164,6 @@ fn between(
 unsafe fn copy(dst: &Arc<Set>, c: &vk::CopyDescriptorSet<'_>) -> Result {
     let src = unsafe { c.src_set.get()? };
     if c.s_type != vk::StructureType::COPY_DESCRIPTOR_SET
-        || !c.p_next.is_null()
         || src.layout.device != dst.layout.device
         || src.layout.update_pool != dst.layout.update_pool
         || src.pool_update != dst.pool_update

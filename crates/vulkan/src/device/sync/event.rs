@@ -30,8 +30,7 @@ unsafe extern "system" fn make(
             return Err(INVALID);
         }
         let device_only = info.flags.contains(vk::EventCreateFlags::DEVICE_ONLY);
-        if !info.p_next.is_null()
-            || !vk::EventCreateFlags::DEVICE_ONLY.contains(info.flags)
+        if !vk::EventCreateFlags::DEVICE_ONLY.contains(info.flags)
             || device_only && !device.synchronization2
         {
             return Err(UNSUPPORTED);

@@ -89,8 +89,7 @@ unsafe extern "system" fn create_template(
         {
             return Err(INVALID);
         }
-        if !info.p_next.is_null()
-            || !info.flags.is_empty()
+        if !info.flags.is_empty()
             || info.template_type != vk::DescriptorUpdateTemplateType::DESCRIPTOR_SET
         {
             return Err(UNSUPPORTED);
