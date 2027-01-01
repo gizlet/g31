@@ -296,7 +296,7 @@ fn record_depth_only(format: F, aspects: Aspect, pitch: u32, tag: u8) {
         assert!(scope.target.is_none());
         assert!(scope.clear.is_none());
         let vk_scope = scope.vk.as_ref().unwrap();
-        assert!(vk_scope.required);
+        assert!(vk_scope.required && vk_scope.should_emit());
         drop(scope);
         let partial = begin.render_area(vk::Rect2D {
             extent: vk::Extent2D {
@@ -415,7 +415,10 @@ fn record_depth_only(format: F, aspects: Aspect, pitch: u32, tag: u8) {
         .unwrap();
         let load_begin = shifted_begin.render_pass(load_pass).clear_values(&[]);
         let scope = pass::scope(d.handle(), &load_begin, vk::SubpassContents::INLINE).unwrap();
-        let loaded = scope.vk.unwrap().finish_one().resolve(None).unwrap();
+        let vk_scope = scope.vk.unwrap();
+        // Without a draw the depths stay as they are.
+        assert!(vk_scope.required && !vk_scope.should_emit());
+        let loaded = vk_scope.finish_one().resolve(None).unwrap();
         loaded
             .with_pass_desc(0, |pass, coverage| {
                 assert!(coverage.is_none());

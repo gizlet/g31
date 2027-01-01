@@ -139,7 +139,8 @@ on the size of the pass, so an image that is larger than its framebuffer
 
 The core orders passes by the memory that they read and write. So dependencies
 between subpasses, and with the commands around the pass, say nothing that it does
-not know. Nobody waits for the GPU because of them.
+not know. Nobody waits for the GPU because of them. A pass without any command that keeps
+what its images have is left out.
 
 An input attachment is a [fetch of the texel](../crates/compiler/src/glsl/graphics/spirv_glsl.rs)
 under the pixel, from the memory of the image. This works for colors, integers,
