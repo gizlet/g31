@@ -61,7 +61,7 @@ fn initial_color(
 ) -> Result<Option<u32>> {
     match load {
         Load::LOAD => Ok(None),
-        Load::CLEAR => Ok(Some(clear_word(value()?)?)),
+        Load::CLEAR => Ok(Some(clear_word(value()?))),
         // Discard only the render area. A deterministic clear avoids
         // reading uninitialized samples inside that rectangle.
         Load::DONT_CARE => Ok(Some(0)),
@@ -83,16 +83,13 @@ fn clear_words(value: vk::ClearValue) -> [u32; 4] {
     unsafe { value.color.uint32 }
 }
 
-fn clear_word(value: vk::ClearValue) -> Result<u32> {
-    // SAFETY: both supported UNORM formats use the four float member.
+/// The color for targets with eight bits for a channel. All numbers are fine: integers can
+/// look like none, and then this color is not used.
+fn clear_word(value: vk::ClearValue) -> u32 {
+    // SAFETY: every member of the color has the same four words.
     // Preserve logical RGBA; BGRA selection belongs to hardware writeback.
     let rgba = unsafe { value.color.float32 };
-    if rgba.iter().any(|v| !v.is_finite()) {
-        return Err(INVALID);
-    }
-    Ok(u32::from_le_bytes(
-        rgba.map(|v| (v.clamp(0., 1.) * 255.).round_ties_even() as u8),
-    ))
+    u32::from_le_bytes(rgba.map(|v| (v.clamp(0., 1.) * 255.).round_ties_even() as u8))
 }
 
 fn render_area(area: vk::Rect2D, target: &image::Binding) -> Result<[u32; 4]> {

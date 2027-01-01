@@ -108,33 +108,35 @@ fn texel(format: F) -> Option<(u64, Use)> {
 fn plain_texel(format: F) -> Option<(u64, Use)> {
     const SMOOTH: Use = READ | FILTER;
     const TARGET: Use = SMOOTH | DRAW | BLEND;
+    /// Whole numbers, which have no mean.
+    const WHOLE: Use = READ | DRAW;
     Some(match format {
-        F::R8_UNORM => (1, TARGET),
-        F::R8_SNORM => (1, SMOOTH),
-        F::R8_UINT | F::R8_SINT => (1, READ),
-        F::R8G8_UNORM | F::R5G6B5_UNORM_PACK16 => (2, TARGET),
-        F::R8G8_SNORM
-        | F::R4G4B4A4_UNORM_PACK16
-        | F::B4G4R4A4_UNORM_PACK16
+        F::R8_UNORM | F::R8_SNORM => (1, TARGET),
+        F::R8_UINT | F::R8_SINT => (1, WHOLE),
+        F::R8G8_UNORM
+        | F::R8G8_SNORM
+        | F::R5G6B5_UNORM_PACK16
         | F::A1R5G5B5_UNORM_PACK16
         | F::R16_UNORM
         | F::R16_SNORM
-        | F::R16_SFLOAT => (2, SMOOTH),
-        F::R8G8_UINT | F::R8G8_SINT | F::R16_UINT | F::R16_SINT => (2, READ),
-        F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB | F::B8G8R8A8_UNORM | F::A8B8G8R8_UNORM_PACK32 => {
-            (4, TARGET)
-        }
-        F::R16G16_SFLOAT => (4, SMOOTH | DRAW),
-        F::B8G8R8A8_SRGB
+        | F::R16_SFLOAT => (2, TARGET),
+        F::R4G4B4A4_UNORM_PACK16 | F::B4G4R4A4_UNORM_PACK16 => (2, SMOOTH),
+        F::R8G8_UINT | F::R8G8_SINT | F::R16_UINT | F::R16_SINT => (2, WHOLE),
+        F::R8G8B8A8_UNORM
+        | F::R8G8B8A8_SRGB
+        | F::B8G8R8A8_UNORM
+        | F::B8G8R8A8_SRGB
+        | F::A8B8G8R8_UNORM_PACK32
         | F::A8B8G8R8_SRGB_PACK32
         | F::R8G8B8A8_SNORM
         | F::A8B8G8R8_SNORM_PACK32
         | F::A2B10G10R10_UNORM_PACK32
         | F::R16G16_UNORM
         | F::R16G16_SNORM
+        | F::R16G16_SFLOAT
         | F::R32_SFLOAT
-        | F::B10G11R11_UFLOAT_PACK32
-        | F::E5B9G9R9_UFLOAT_PACK32 => (4, SMOOTH),
+        | F::B10G11R11_UFLOAT_PACK32 => (4, TARGET),
+        F::E5B9G9R9_UFLOAT_PACK32 => (4, SMOOTH),
         F::R8G8B8A8_UINT
         | F::R8G8B8A8_SINT
         | F::A8B8G8R8_UINT_PACK32
@@ -143,11 +145,14 @@ fn plain_texel(format: F) -> Option<(u64, Use)> {
         | F::R16G16_UINT
         | F::R16G16_SINT
         | F::R32_UINT
-        | F::R32_SINT => (4, READ),
-        F::R16G16B16A16_UNORM | F::R16G16B16A16_SFLOAT | F::R32G32_SFLOAT => (8, SMOOTH),
-        F::R16G16B16A16_UINT | F::R16G16B16A16_SINT | F::R32G32_UINT | F::R32G32_SINT => (8, READ),
-        F::R32G32B32A32_SFLOAT => (16, SMOOTH),
-        F::R32G32B32A32_UINT | F::R32G32B32A32_SINT => (16, READ),
+        | F::R32_SINT => (4, WHOLE),
+        F::R16G16B16A16_UNORM
+        | F::R16G16B16A16_SNORM
+        | F::R16G16B16A16_SFLOAT
+        | F::R32G32_SFLOAT => (8, TARGET),
+        F::R16G16B16A16_UINT | F::R16G16B16A16_SINT | F::R32G32_UINT | F::R32G32_SINT => (8, WHOLE),
+        F::R32G32B32A32_SFLOAT => (16, TARGET),
+        F::R32G32B32A32_UINT | F::R32G32B32A32_SINT => (16, WHOLE),
         F::D16_UNORM => (2, SMOOTH | DEPTH),
         F::D24_UNORM_S8_UINT | F::X8_D24_UNORM_PACK32 => (4, SMOOTH | DEPTH),
         F::D32_SFLOAT => (4, SMOOTH),
@@ -780,6 +785,61 @@ mod tests {
             assert!(row.is_none_or(|row| u64::from(row) == bytes), "{name}");
         }
         assert!(!sampled_vk(F::R8G8B8_UNORM));
+    }
+
+    /// The same tables for images that passes and blits write to.
+    #[test]
+    fn all_formats_that_every_driver_draws_to_are_there() {
+        let target = Feature::COLOR_ATTACHMENT | Feature::BLIT_DST | Feature::BLIT_SRC;
+        let blended = [
+            F::R5G6B5_UNORM_PACK16,
+            F::A1R5G5B5_UNORM_PACK16,
+            F::R8_UNORM,
+            F::R8G8_UNORM,
+            F::R8G8B8A8_UNORM,
+            F::R8G8B8A8_SRGB,
+            F::B8G8R8A8_UNORM,
+            F::B8G8R8A8_SRGB,
+            F::A8B8G8R8_UNORM_PACK32,
+            F::A8B8G8R8_SRGB_PACK32,
+            F::A2B10G10R10_UNORM_PACK32,
+            F::R16_SFLOAT,
+            F::R16G16_SFLOAT,
+            F::R16G16B16A16_SFLOAT,
+        ];
+        let others = [
+            F::R8_UINT,
+            F::R8_SINT,
+            F::R8G8_UINT,
+            F::R8G8_SINT,
+            F::R8G8B8A8_UINT,
+            F::R8G8B8A8_SINT,
+            F::A8B8G8R8_UINT_PACK32,
+            F::A8B8G8R8_SINT_PACK32,
+            F::A2B10G10R10_UINT_PACK32,
+            F::R16_UINT,
+            F::R16_SINT,
+            F::R16G16_UINT,
+            F::R16G16_SINT,
+            F::R16G16B16A16_UINT,
+            F::R16G16B16A16_SINT,
+            F::R32_UINT,
+            F::R32_SINT,
+            F::R32_SFLOAT,
+            F::R32G32_UINT,
+            F::R32G32_SINT,
+            F::R32G32_SFLOAT,
+            F::R32G32B32A32_UINT,
+            F::R32G32B32A32_SINT,
+            F::R32G32B32A32_SFLOAT,
+        ];
+        for (i, format) in blended.into_iter().chain(others).enumerate() {
+            let features = formats_vk(format, ImageCaps::default()).optimal_tiling_features;
+            let name = format.as_raw();
+            assert!(features.contains(target), "{name}");
+            let blends = features.contains(Feature::COLOR_ATTACHMENT_BLEND);
+            assert!(blends || i >= blended.len(), "{name}");
+        }
     }
 
     #[test]

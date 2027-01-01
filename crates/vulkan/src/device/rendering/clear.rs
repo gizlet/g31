@@ -38,7 +38,7 @@ fn operation(
     }
     Ok(AttachmentClear {
         samples,
-        color: clear_word(a.clear_value)?.to_le_bytes(),
+        color: clear_word(a.clear_value).to_le_bytes(),
         rect: rectangle(r, area)?,
     })
 }

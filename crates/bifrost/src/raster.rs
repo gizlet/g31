@@ -622,6 +622,8 @@ pub enum TargetFormat {
     Rgb565,
     /// Red in the lowest ten bits, alpha in the two highest.
     Rgb10A2,
+    /// Blue in the lowest five bits, alpha in the highest one.
+    Bgr5A1,
     Raw(RawFormat),
 }
 
@@ -814,7 +816,7 @@ impl RawFormat {
 
 impl TargetFormat {
     /// The numbers of the formats that are no `RawFormat`.
-    const OTHERS: [Self; 8] = [
+    const OTHERS: [Self; 9] = [
         Self::Rgba8,
         Self::R8,
         Self::Rg8,
@@ -823,7 +825,11 @@ impl TargetFormat {
         Self::Rgba16Float,
         Self::Rgb565,
         Self::Rgb10A2,
+        Self::Bgr5A1,
     ];
+    pub fn all() -> impl Iterator<Item = Self> {
+        (0..Self::OTHERS.len() + RawFormat::ALL.len()).map(|n| Self::from_u8(n as u8))
+    }
     pub const fn from_u8(v: u8) -> Self {
         let others = Self::OTHERS.len();
         let n = v as usize;
@@ -845,7 +851,8 @@ impl TargetFormat {
             Self::Rgba16Float => 5,
             Self::Rgb565 => 6,
             Self::Rgb10A2 => 7,
-            Self::Raw(format) => 8 + format as u8,
+            Self::Bgr5A1 => 8,
+            Self::Raw(format) => 9 + format as u8,
         }
     }
     /// Whether it has more bits of a number than half floats.
@@ -869,7 +876,7 @@ impl TargetFormat {
     pub const fn bytes_per_pixel(self) -> u32 {
         match self {
             Self::R8 => 1,
-            Self::Rg8 | Self::Rgb565 => 2,
+            Self::Rg8 | Self::Rgb565 | Self::Bgr5A1 => 2,
             Self::Rgba16Float => 8,
             Self::Rgba8 | Self::Srgb8Alpha8 | Self::Rg16Float | Self::Rgb10A2 => 4,
             Self::Raw(format) => format.bytes(),
@@ -897,6 +904,7 @@ impl TargetFormat {
             Self::Rg8 => Pixel::Rg8Unorm,
             Self::Rgb565 => Pixel::Rgb565,
             Self::Rgb10A2 => Pixel::Rgb10A2Unorm,
+            Self::Bgr5A1 => Pixel::Bgr5A1,
             Self::Rg16Float => Pixel::Rg16Float,
             Self::Rgba16Float => Pixel::Rgba16Float,
             Self::Raw(format) => format.texture(),
@@ -918,6 +926,7 @@ impl TargetFormat {
             Self::Rg8 => (1, 17),
             Self::Rgb565 => (5, 21),
             Self::Rgb10A2 => (2, 24),
+            Self::Bgr5A1 => (6, 28),
             Self::Rg16Float | Self::Rgba16Float | Self::Raw(_) => match self.bytes_per_pixel() {
                 1 => (32, 0),
                 2 => (33, 1),
@@ -941,6 +950,7 @@ impl TargetFormat {
             // `R5G6B5_PU` (227) with `RGB1` swizzle (16) into `R5G6B5A0` TIB.
             Self::Rgb565 => ((227 << 12) | RGB1, 0),
             Self::Rgb10A2 => (238 << 12, 0),
+            Self::Bgr5A1 => (225 << 12, 0),
             Self::Rg16Float => (207 << 12, 0),
             Self::Rgba16Float => (223 << 12, 0),
             // Without the order of the channels, like the ones above.

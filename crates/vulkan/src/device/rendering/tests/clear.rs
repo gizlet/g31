@@ -111,11 +111,6 @@ fn malformed_rectangles_invalid_bindings_and_missing_backend_fail_at_recording()
             a.color_attachment(1),
             a.aspect_mask(vk::ImageAspectFlags::DEPTH),
             a.aspect_mask(vk::ImageAspectFlags::COLOR | vk::ImageAspectFlags::STENCIL),
-            a.clear_value(vk::ClearValue {
-                color: vk::ClearColorValue {
-                    float32: [f32::NAN; 4],
-                },
-            }),
         ] {
             assert!(
                 record(&app, || app.api.cmd_clear_attachments(

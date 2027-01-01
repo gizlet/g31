@@ -1205,23 +1205,10 @@ fn copy_uv_shader() -> io::Result<&'static Program> {
     Ok(COPY_UV.get_or_init(|| program))
 }
 
-/// Blending sees an alpha of one in the pixels of such an image.
-fn lacks_alpha(fmt: u32) -> bool {
-    matches!(
-        fmt,
-        VK_FMT_R8_UNORM | VK_FMT_R8G8_UNORM | VK_FMT_R5G6B5_UNORM_PACK16 | VK_FMT_R16G16_SFLOAT
-    )
-}
-
+/// How passes and blits write texels of this format. Copies of depths write words with
+/// four channels.
 fn vk_target_format(fmt: u32) -> g31_linux::TargetFormat {
-    match fmt {
-        VK_FMT_R8_UNORM => g31_linux::TargetFormat::R8,
-        VK_FMT_R8G8_UNORM => g31_linux::TargetFormat::Rg8,
-        VK_FMT_R5G6B5_UNORM_PACK16 => g31_linux::TargetFormat::Rgb565,
-        VK_FMT_R8G8B8A8_SRGB => g31_linux::TargetFormat::Srgb8Alpha8,
-        VK_FMT_R16G16_SFLOAT => g31_linux::TargetFormat::Rg16Float,
-        _ => g31_linux::TargetFormat::Rgba8,
-    }
+    targets::format(fmt).unwrap_or_default()
 }
 
 fn vk_attr_to_raw_fmt(fmt: u32, is_int: bool) -> Option<g31_linux::RawAttrFmt> {
@@ -1410,7 +1397,7 @@ fn color_state(b: abi::BlendDesc, constants: [f32; 4], format: u32) -> ColorStat
         return ColorState::for_raw(raw, arithmetic(b, constants), mask);
     }
     let blend = map_blend(b, constants);
-    let blend = if lacks_alpha(format) {
+    let blend = if targets::lacks_alpha(format) {
         blend.for_opaque_target()
     } else {
         blend
@@ -1676,6 +1663,7 @@ mod keep;
 mod kernel;
 mod mark;
 mod steps;
+mod targets;
 mod textures;
 mod transfers;
 use textures::resolve_draw_texture;
@@ -3699,13 +3687,13 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
 
     let fence_res = 'pass: {
         // The ways that only a single image can go do not count samples.
-        if color_count == 1 && colors[0].format != VK_FMT_R16G16_SFLOAT && (msaa || !counted) {
+        if color_count == 1 && targets::is_simple(colors[0].format) && (msaa || !counted) {
             let c = &colors[0];
             let target = ColorAttachment {
                 buffer: color_bos[0],
                 size,
                 stride: c.stride,
-                bgra: c.format == VK_FMT_B8G8R8A8_UNORM,
+                bgra: targets::blue_first(c.format),
             };
             let mut load = match c.load_op {
                 abi::LOAD_OP_CLEAR => ColorLoad::Clear(clear_colors[0]),
@@ -4249,7 +4237,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                         buffer: bo,
                         size,
                         stride: c.stride,
-                        bgra: c.format == VK_FMT_B8G8R8A8_UNORM,
+                        bgra: targets::blue_first(c.format),
                     },
                     opaque: false,
                     format: vk_target_format(c.format),
@@ -4502,12 +4490,14 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         let (tmp_bo, tmp_stride) = {
             let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
             st.flush_pending_work(&session.pooled)?;
-            st.blit_tmp_target(&session.device, [b.src_width, b.src_height])?
+            let words = vk_target_format(b.dst_format).bytes_per_pixel().div_ceil(4);
+            st.blit_tmp_target(&session.device, [b.src_width * words, b.src_height])?
         };
         let tmp_handle: Handle = std::ptr::from_ref(&tmp_bo).cast_mut().cast();
-        // It has four bytes for each texel, which keep all that the target can take.
+        // Its texels keep all that the target can take.
         let between = match b.dst_format {
-            VK_FMT_R16G16_SFLOAT | VK_FMT_R8G8B8A8_SRGB => b.dst_format,
+            VK_FMT_R8G8B8A8_SRGB => b.dst_format,
+            other if !targets::is_simple(other) => other,
             _ => VK_FMT_R8G8B8A8_UNORM,
         };
         let to_tmp = abi::BlitDesc {
@@ -4647,7 +4637,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         buffer: dst_bo,
         size: dst_size,
         stride: b.dst_stride,
-        bgra: b.dst_format == VK_FMT_B8G8R8A8_UNORM,
+        bgra: targets::blue_first(b.dst_format),
     };
 
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -4721,7 +4711,8 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
     // Pack all sub-rect quads into ONE single render pass (with 32x32-aligned
     // tile_bounds for partial Keep copies) to eliminate per-rect pass/AFBC overhead.
     let mut submitted = None;
-    if b.dst_format != VK_FMT_R16G16_SFLOAT && b.dst_offset <= u64::from(u32::MAX) {
+    let simple = targets::is_simple(b.dst_format);
+    if simple && b.dst_offset <= u64::from(u32::MAX) {
         let tile_bounds = preload::tile_bounds(dst_size, [ux0, uy0, ux1, uy1]);
         // Copy draws use complete color replacement, no depth and no discard.
         // Avoid reading old texels in tiles they unconditionally overwrite.
@@ -4819,6 +4810,31 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
     }
     let fence_res = match submitted {
         Some(r) => r,
+        None if !simple => {
+            let load = match any_full {
+                true => ColorLoad::Clear(ClearColor::default()),
+                false => ColorLoad::Keep,
+            };
+            let first = abi::BlitRect {
+                src_rect: b.src_rect,
+                dst_rect: b.dst_rect,
+            };
+            let rects = [&[first], extra_rects].concat();
+            let blit = targets::Blit {
+                device: pooled,
+                view: &view,
+                color: MrtColor {
+                    target,
+                    opaque: false,
+                    format: vk_target_format(b.dst_format),
+                    offset: b.dst_offset,
+                    load,
+                },
+                waits: wait_refs,
+                writes: &st.active_writes,
+            };
+            blit.run(pts, uvs, &rects, [b.src_width, b.src_height])
+        }
         None => {
             let load = if any_full {
                 ColorLoad::Clear(ClearColor::default())
@@ -5085,7 +5101,7 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
                 buffer: img_bo,
                 size: [c.image_width, c.image_height],
                 stride: c.image_row_pitch,
-                bgra: c.format == VK_FMT_B8G8R8A8_UNORM,
+                bgra: targets::blue_first(c.format),
             };
             pooled.linearize_rect(src, c.image_offset as u32, [c.x, c.y, c.width, c.height])?
         };
@@ -5429,19 +5445,6 @@ fn instance_data_starts_at_the_first_instance() {
     for (instances, divisor, count) in [(1, 1, 1), (4, 1, 4), (4, 2, 2), (5, 2, 3), (4, 9, 1)] {
         draw.instances = instances;
         assert_eq!(instance_elements(&draw, divisor), (5, count));
-    }
-}
-
-#[test]
-fn formats_without_alpha_are_known() {
-    for (format, expected) in [
-        (VK_FMT_R5G6B5_UNORM_PACK16, true),
-        (VK_FMT_R8G8B8A8_UNORM, false),
-        (VK_FMT_B8G8R8A8_UNORM, false),
-        (VK_FMT_R16G16B16A16_SFLOAT, false),
-        (VK_FMT_R16G16_SFLOAT, true),
-    ] {
-        assert_eq!(lacks_alpha(format), expected, "{format}");
     }
 }
 

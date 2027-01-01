@@ -210,23 +210,7 @@ impl ColorAttachment<'_> {
         offset: u32,
         format: crate::TargetFormat,
     ) -> io::Result<SampledImage> {
-        let fourcc = match format {
-            crate::TargetFormat::Rgba8 => {
-                if self.bgra {
-                    *b"AR24"
-                } else {
-                    *b"AB24"
-                }
-            }
-            crate::TargetFormat::R8 => *b"R8  ",
-            crate::TargetFormat::Rg8 => *b"GR88",
-            crate::TargetFormat::Rgb565 => *b"RG16",
-            crate::TargetFormat::Rgb10A2 => *b"AB30",
-            crate::TargetFormat::Srgb8Alpha8 => *b"SB24",
-            crate::TargetFormat::Rg16Float => *b"RF16",
-            crate::TargetFormat::Rgba16Float => *b"AB4H",
-            crate::TargetFormat::Raw(raw) => super::raster::raw_fourcc(raw).to_le_bytes(),
-        };
+        let fourcc = super::raster::target_fourcc(format, self.bgra);
         self.validate_texels(device, offset, format.bytes_per_pixel())?;
         let mut view = device.sample_linear_with_sampler(
             self.buffer,

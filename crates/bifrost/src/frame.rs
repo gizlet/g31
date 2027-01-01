@@ -321,6 +321,8 @@ pub enum Color {
     /// Encoded bytes. The blend unit encodes what is drawn, but nothing encodes
     /// a clear.
     Srgb8Alpha8([u8; 4]),
+    /// The same with blue in the first byte of each pixel.
+    Sbgr8Alpha8([u8; 4]),
     /// Single-channel 8-bit UNORM writeback (v7 `Color Format::R8` = 16).
     R8(u8),
     /// Two-channel 8-bit UNORM writeback (v7 `Color Format::R8G8` = 17).
@@ -328,6 +330,8 @@ pub enum Color {
     /// Packed 16-bit RGB565 writeback (v7 `Internal::R5G6B5A0`=5, `Color::R5G6B5`=21).
     /// The numbers have five, six and five bits.
     Rgb565([u8; 3]),
+    /// Numbers with five bits, and one for alpha.
+    Bgr5A1([u8; 4]),
     /// Red in the lowest ten bits, alpha in the two highest.
     Rgb10A2(u32),
     /// Four-channel IEEE-754 binary16 writeback (v7 `RAW64` = 35/5).
@@ -360,11 +364,19 @@ impl Color {
             TargetFormat::Rg8 => Self::Rg8([bytes[0], bytes[1]]),
             TargetFormat::Srgb8Alpha8 => {
                 let [r, g, b, a] = color;
-                Self::Srgb8Alpha8(ClearColor::floats([srgb(r), srgb(g), srgb(b), a]).to_unorm())
+                let encoded = ClearColor::floats([srgb(r), srgb(g), srgb(b), a]).to_unorm();
+                match bgra {
+                    true => Self::Sbgr8Alpha8(encoded),
+                    false => Self::Srgb8Alpha8(encoded),
+                }
             }
             TargetFormat::Rgb565 => {
                 let most = [31, 63, 31];
                 Self::Rgb565(std::array::from_fn(|i| scaled(color[i], most[i]) as u8))
+            }
+            TargetFormat::Bgr5A1 => {
+                let most = [31, 31, 31, 1];
+                Self::Bgr5A1(std::array::from_fn(|i| scaled(color[i], most[i]) as u8))
             }
             TargetFormat::Rgb10A2 => {
                 let most = [1023, 1023, 1023, 3];
@@ -391,7 +403,7 @@ impl Color {
     fn cpp(self) -> u32 {
         match self {
             Self::R8(_) | Self::Raw8(_) => 1,
-            Self::Rg8(_) | Self::Rgb565(_) | Self::Raw16(_) => 2,
+            Self::Rg8(_) | Self::Rgb565(_) | Self::Bgr5A1(_) | Self::Raw16(_) => 2,
             Self::Rgba16Float(_) | Self::Raw64(_) => 8,
             Self::Raw128(_) => 16,
             _ => 4,
@@ -409,7 +421,7 @@ impl Color {
         }
     }
     fn srgb(self) -> bool {
-        matches!(self, Self::Srgb8Alpha8(_))
+        matches!(self, Self::Srgb8Alpha8(_) | Self::Sbgr8Alpha8(_))
     }
     fn fields(self) -> (u32, u32, u32, [u32; 4]) {
         const RGBA: u32 = 0x688;
@@ -418,12 +430,18 @@ impl Color {
             Self::Rgba8(bytes) | Self::Srgb8Alpha8(bytes) => {
                 (1, 19, RGBA, [u32::from_le_bytes(bytes); 4])
             }
-            Self::Bgra8(bytes) => (1, 19, BGRA, [u32::from_le_bytes(bytes); 4]),
+            Self::Bgra8(bytes) | Self::Sbgr8Alpha8(bytes) => {
+                (1, 19, BGRA, [u32::from_le_bytes(bytes); 4])
+            }
             Self::R8(v) => (1, 16, RGBA, [u32::from_le_bytes([v, 0, 0, 255]); 4]),
             Self::Rg8([r, g]) => (1, 17, RGBA, [u32::from_le_bytes([r, g, 0, 255]); 4]),
             Self::Rgb565(parts) => {
                 let [r, g, b] = parts.map(u32::from);
                 (5, 21, BGRA, [r << 5 | g << 14 | b << 25; 4])
+            }
+            Self::Bgr5A1(parts) => {
+                let [r, g, b, a] = parts.map(u32::from);
+                (6, 28, BGRA, [r << 5 | g << 15 | b << 25 | a << 31; 4])
             }
             Self::Rgb10A2(x) => (2, 24, RGBA, [x; 4]),
             Self::Rgba16Float([r, g, b, a]) => {
