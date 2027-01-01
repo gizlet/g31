@@ -5,6 +5,7 @@ use super::interp::{TEXELS, numbers, scaled, split, table, texel};
 use super::team::{SHARED, Thread};
 use crate::glsl::graphics::{TexelClass, emit::Push, general::Deed};
 use g31_bifrost::atomic::Operation;
+use g31_bifrost::isa::schedule::general::LOST_WITH_BLEND;
 use g31_bifrost::isa::{Alu, Bitwise, DiscardComparison, FloatCmp, GraphicsOp as Op, Place};
 use g31_bifrost::triangle::list::Integers;
 use std::collections::HashMap;
@@ -50,6 +51,8 @@ pub(super) struct Start<'a> {
 pub(super) struct Outcome {
     /// None for a vertex, or after `discard`.
     pub color: Option<[f32; 4]>,
+    /// The colors of the targets behind the first one.
+    pub others: Vec<[f32; 4]>,
     /// Stored vectors by slot, the position in slot 0.
     pub stored: HashMap<u8, [f32; 4]>,
     /// Texture lookups that were made on the way.
@@ -496,9 +499,19 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start<'_>) -> Outcome {
             Op::Fence => {}
             Op::Barrier => start.thread.unwrap().0.wait(),
             Op::End => break,
-            Op::BlendTarget(0) => {
-                out.color = (!killed).then(|| m.vector());
-                break;
+            Op::BlendTarget(target) => {
+                if killed {
+                    break;
+                }
+                if target == 0 {
+                    out.color = Some(m.vector());
+                } else {
+                    out.others.push(m.vector());
+                }
+                // A blend shader works with some of the registers.
+                for r in (0..64).filter(|r| LOST_WITH_BLEND >> r & 1 != 0) {
+                    m.regs[r] = noise(r) ^ 0x2545_f491;
+                }
             }
             op => panic!("{op:?} is not modelled"),
         }

@@ -323,6 +323,8 @@ fn metadata(p: &Program) -> Result<Program> {
             components: u.components,
             columns: u.columns,
             array_len: u.array_len,
+            array: u.array,
+            around: u.around,
             scalar: u.scalar,
             initial: u.initial.clone(),
             location: u.location,

@@ -38,7 +38,7 @@ const COLOR: Ty = Ty {
     width: 4,
     columns: 1,
     struct_id: None,
-    array: 0,
+    array: Lengths::NONE,
 };
 
 impl<'a> Reader<'a> {
@@ -58,10 +58,10 @@ impl<'a> Reader<'a> {
 
     fn output(&mut self, name: &'a str, ty: Ty, kind: Kind, line: usize) -> Result<()> {
         let value = self.undefined_value(ty.element());
-        let root = if ty.array > 0 {
+        let root = if ty.is_array() {
             self.local_arrays.push(LocalArray {
                 name,
-                elems: vec![value; ty.array],
+                elems: vec![value; ty.array.outer()],
                 after: self.names.len(),
                 constant: false,
             });
@@ -93,7 +93,8 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         self.output("gl_FragColor", COLOR, Kind::Color(Builtin::Color), 1)?;
-        let data = Ty { array: 8, ..COLOR };
+        let array = Lengths::one(8);
+        let data = Ty { array, ..COLOR };
         self.output("gl_FragData", data, Kind::Color(Builtin::Data), 1)?;
         if matches!(self.language, Language::Es(_)) {
             self.output("gl_FragDepthEXT", scalar, Kind::Depth, 1)?;
@@ -109,7 +110,7 @@ impl<'a> Reader<'a> {
         ty: Ty,
         start: Option<Value>,
     ) -> Result<()> {
-        let kind = Kind::Declared(self.outputs.entries.len() - ty.array.max(1));
+        let kind = Kind::Declared(self.outputs.entries.len() - ty.array.all());
         self.output(decl.name, ty, kind, decl.line)?;
         if let Some(start) = start {
             self.names.last_mut().unwrap().1 = start;
@@ -144,7 +145,7 @@ impl<'a> Reader<'a> {
         let mut finished = Finished::default();
         for OutputVariable { root, kind } in std::mem::take(&mut self.general_outputs) {
             let values = match root {
-                Root::Name(i) => vec![self.names[i].1],
+                Root::Name(i) => vec![self.names[i].1.clone()],
                 Root::Array(k) => self.local_arrays[k].elems.clone(),
             };
             for (element, value) in values.into_iter().enumerate() {

@@ -122,7 +122,9 @@ pub(super) struct GeneralUniform<'a> {
     pub name: Cow<'a, str>,
     pub width: usize,
     pub columns: usize,
+    /// Elements that are no arrays, or 1.
     pub array_len: usize,
+    pub lengths: Lengths,
     pub line: usize,
     pub class: Class,
     /// `Some(slot)` in `4..58` when carried in FAU push, `None` when loaded
@@ -156,6 +158,83 @@ pub(super) enum ParamQual {
     InOut,
 }
 
+/// How long an array is, and then the arrays in it. An array that has as many
+/// elements as somebody gives it later has the length 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Lengths {
+    of: [u16; Self::MOST],
+    count: u8,
+}
+impl Lengths {
+    const MOST: usize = 8;
+    /// Of what is no array.
+    pub const NONE: Self = Self {
+        of: [0; Self::MOST],
+        count: 0,
+    };
+    pub fn one(length: usize) -> Self {
+        let mut lengths = Self::NONE;
+        lengths.of[0] = length as u16;
+        lengths.count = 1;
+        lengths
+    }
+    pub fn list(&self) -> &[u16] {
+        &self.of[..usize::from(self.count)]
+    }
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+    /// Elements of the array, whatever they are.
+    pub fn outer(&self) -> usize {
+        self.of[0].into()
+    }
+    /// The lengths of such an element.
+    pub fn inner(&self) -> Self {
+        let mut inner = Self::NONE;
+        for &length in self.list().iter().skip(1) {
+            inner.of[usize::from(inner.count)] = length;
+            inner.count += 1;
+        }
+        inner
+    }
+    /// Those of all arrays but the innermost ones.
+    pub fn around(mut self) -> Self {
+        if let Some(last) = self.count.checked_sub(1) {
+            self.of[usize::from(last)] = 0;
+            self.count = last;
+        }
+        self
+    }
+    /// Elements that are no arrays. One of what is no array itself.
+    pub fn all(&self) -> usize {
+        self.list()
+            .iter()
+            .map(|&length| usize::from(length))
+            .product()
+    }
+    fn is_open(&self) -> bool {
+        self.list().contains(&0)
+    }
+    /// The lengths of an array of these arrays. None if there are too many.
+    pub fn within(&self, outer: Self) -> Option<Self> {
+        let mut both = outer;
+        for &length in self.list() {
+            *both.of.get_mut(usize::from(both.count))? = length;
+            both.count += 1;
+        }
+        Some(both)
+    }
+    /// The subscripts of the element with the number `k` of all.
+    pub fn subscripts(&self, mut k: usize) -> String {
+        let mut text = String::new();
+        for &length in self.list().iter().rev() {
+            text.insert_str(0, &format!("[{}]", k % usize::from(length)));
+            k /= usize::from(length);
+        }
+        text
+    }
+}
+
 /// The type of a variable, a member or a parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Ty {
@@ -164,8 +243,7 @@ pub(super) struct Ty {
     pub width: usize,
     pub columns: usize,
     pub struct_id: Option<u16>,
-    /// Number of elements, or 0 for a type that is not an array.
-    pub array: usize,
+    pub array: Lengths,
 }
 impl Ty {
     fn plain(class: Class, width: usize, columns: usize) -> Self {
@@ -174,20 +252,36 @@ impl Ty {
             width,
             columns,
             struct_id: None,
-            array: 0,
+            array: Lengths::NONE,
         }
     }
+    fn is_array(&self) -> bool {
+        !self.array.is_empty()
+    }
     pub(super) fn lanes(self) -> usize {
-        self.width * self.array.max(1)
+        self.width * self.array.all()
     }
     fn element(self) -> Self {
-        Self { array: 0, ..self }
+        Self {
+            array: self.array.inner(),
+            ..self
+        }
+    }
+    /// This type with the lengths of `value` where it leaves them open.
+    fn closed(mut self, value: &Value) -> Self {
+        if self.array.count == value.array.count {
+            let lengths = self.array.of.iter_mut().zip(value.array.of);
+            for (own, length) in lengths.filter(|(own, _)| **own == 0) {
+                *own = length;
+            }
+        }
+        self
     }
     /// Elements that a subscript selects from, and their type.
     fn parts(self) -> Option<(usize, Self)> {
         let rows = self.width / self.columns;
-        if self.array > 0 {
-            Some((self.array, self.element()))
+        if self.is_array() {
+            Some((self.array.outer(), self.element()))
         } else if self.struct_id.is_some() {
             None
         } else if self.columns > 1 {
@@ -202,7 +296,7 @@ impl Ty {
     /// scalars. Uniform blocks can have larger members.
     fn value(self, line: usize) -> Result<Self> {
         if self.lanes() > MAX_LANES {
-            return Err(error(line, "value exceeds 32 scalar components"));
+            return Err(error(line, "a value with too many components"));
         }
         Ok(self)
     }
@@ -237,7 +331,7 @@ impl Attribute<'_> {
 
 /// A vector that one stage gives to the next. A variable of another type is
 /// taken apart, and its vectors follow each other.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Varying<'a> {
     /// The variable, but with the width of the vector.
     pub decl: Decl<'a>,
@@ -305,9 +399,11 @@ pub(super) struct LocalArray<'a> {
 }
 impl LocalArray<'_> {
     fn ty(&self) -> Ty {
+        let element = self.elems[0].ty();
+        let array = element.array.within(Lengths::one(self.elems.len()));
         Ty {
-            array: self.elems.len(),
-            ..self.elems[0].ty()
+            array: array.expect("checked when it was declared"),
+            ..element
         }
     }
 }
@@ -476,7 +572,7 @@ impl<'a> Reader<'a> {
 
     /// The classes of all scalars that a value of this type has.
     fn classes(&self, ty: Ty, out: &mut Vec<Class>) {
-        for _ in 0..ty.array.max(1) {
+        for _ in 0..ty.array.all() {
             match ty.struct_id {
                 Some(id) => {
                     for f in &self.structs[usize::from(id)].fields {
@@ -490,9 +586,9 @@ impl<'a> Reader<'a> {
 
     /// The vectors that a value of this type consists of.
     fn vectors(&self, ty: Ty, first: usize, out: &mut Vec<VectorPart>) {
-        if ty.array > 0 {
+        if ty.is_array() {
             let element = ty.element();
-            for k in 0..ty.array {
+            for k in 0..ty.array.outer() {
                 self.vectors(element, first + k * element.lanes(), out);
             }
         } else if let Some(id) = ty.struct_id {
@@ -550,7 +646,7 @@ impl<'a> Reader<'a> {
                 .p
                 .push(Expr::Input(class.node(), (base + i) as u16), d.line)?;
         }
-        self.define(d, v)?;
+        self.define(d, v.clone())?;
         Ok(v)
     }
 
@@ -816,7 +912,7 @@ impl<'a> Reader<'a> {
 
     /// `cond ? yes : no`, for values of one type.
     fn merge_value(&mut self, cond: usize, yes: Value, no: Value, line: usize) -> Result<Value> {
-        let mut merged = yes;
+        let mut merged = yes.clone();
         for lane in 0..yes.len {
             let (yes, no) = (yes.idx[lane], no.idx[lane]);
             if yes == no || self.is_undefined(no) {
@@ -910,7 +1006,10 @@ impl<'a> Reader<'a> {
             black.idx[..4].fill(zero);
             self.outputs.without_color(black, tail.line)?;
         }
-        let main = match finished.position.or_else(|| self.outputs.values().next()) {
+        let main = match finished
+            .position
+            .or_else(|| self.outputs.values().next().cloned())
+        {
             Some(value) => value,
             None if self.stage == Stage::Compute => Value::floats(0, 1),
             // Such vertices are somewhere, and nothing useful can be drawn.
@@ -1050,19 +1149,13 @@ impl<'a> Reader<'a> {
             let ty = self
                 .type_name()?
                 .ok_or(error(line, "unsupported struct field type"))?;
-            let shared = self.array_length()?;
+            let shared = self.lengths()?;
             loop {
                 let name = self.language.identifier(&mut self.p)?;
-                let own = self.array_length()?;
-                if shared.is_some() && own.is_some() {
-                    return Err(error(line, "arrays of arrays unsupported"));
-                }
-                let array = shared.or(own);
-                if array == Some(0) {
+                let ty = self.array_of(ty, shared, line)?;
+                if ty.array.is_open() {
                     return Err(error(line, "struct field without array length"));
                 }
-                let array = array.unwrap_or(0);
-                let ty = Ty { array, ..ty };
                 fields.push((StructField { name, ty, offset }, interpolation));
                 offset += ty.lanes();
                 if !self.p.eat(",") {
@@ -1082,7 +1175,7 @@ impl<'a> Reader<'a> {
         let text = |i: usize| self.p.tokens.get(self.p.at + i).map_or("", |t| t.text);
         let first = usize::from(matches!(text(0), "highp" | "mediump" | "lowp"));
         let mut name = first + 1;
-        if text(name) == "[" {
+        while text(name) == "[" {
             while !matches!(text(name), "]" | "") {
                 name += 1;
             }
@@ -1129,8 +1222,7 @@ impl<'a> Reader<'a> {
             let ty = self
                 .resolve_type(t.text)
                 .ok_or(error(line, "expected top-level declaration or function"))?;
-            let array = self.array_length()?.unwrap_or(0);
-            Some(Ty { array, ..ty }.value(line)?)
+            Some(self.array_of(ty, Lengths::NONE, line)?.value(line)?)
         };
         let name = self.language.identifier(&mut self.p)?;
         self.p.expect("(")?;
@@ -1155,14 +1247,13 @@ impl<'a> Reader<'a> {
                 let ty = self
                     .resolve_type(t.text)
                     .ok_or(error(t.line, "unsupported param type"))?;
-                let shared = self.array_length()?;
+                let shared = self.lengths()?;
                 // A prototype does not need names.
                 let name = match self.p.current().text {
                     "," | ")" | "[" => "",
                     _ => self.language.identifier(&mut self.p)?,
                 };
-                let array = shared.or(self.array_length()?).unwrap_or(0);
-                let ty = Ty { array, ..ty }.value(t.line)?;
+                let ty = self.array_of(ty, shared, t.line)?.value(t.line)?;
                 params.push(HelperParam { name, qual, ty });
                 if !self.p.eat(",") {
                     self.p.expect(")")?;
@@ -1280,7 +1371,7 @@ impl<'a> Reader<'a> {
     }
 
     fn coerce_value(&mut self, val: Value, ty: Ty, line: usize) -> Result<Value> {
-        let plain = |t: Ty| t.struct_id.is_none() && t.array == 0;
+        let plain = |t: Ty| t.struct_id.is_none() && !t.is_array();
         let mut val = val;
         if plain(ty) && plain(val.ty()) && ty.class == Class::Float && val.class != Class::Float {
             val = self.float_operand(val, line)?;
@@ -1380,7 +1471,7 @@ impl<'a> Reader<'a> {
                 let v = self.general_expr(0, depth + 1)?;
                 let v = self.coerce_value(v, ty, t.line)?;
                 self.p.expect(";")?;
-                *ret = Some(match *ret {
+                *ret = Some(match ret.take() {
                     None => v,
                     Some(prev) => self.predicate_value(prev, v, t.line)?,
                 });
@@ -1492,7 +1583,9 @@ impl<'a> Reader<'a> {
             if self.p.eat("case") {
                 let value = self.general_expr(0, depth + 1)?;
                 self.p.expect(":")?;
-                let hit = self.general_compare("==", selector, value, t.line)?.idx[0];
+                let hit = self
+                    .general_compare("==", selector.clone(), value, t.line)?
+                    .idx[0];
                 matched = self.or_pred(matched, hit, t.line)?;
                 labels.push((self.p.at, Some(hit)));
             } else if self.p.eat("default") {
@@ -1749,7 +1842,7 @@ impl<'a> Reader<'a> {
             let (yes, no) = if yes.ty() == no.ty() {
                 (yes, no)
             } else if yes.class == Class::Float {
-                (yes, self.coerce_value(no, yes.ty(), line)?)
+                (yes.clone(), self.coerce_value(no, yes.ty(), line)?)
             } else {
                 (self.coerce_value(yes, no.ty(), line)?, no)
             };
@@ -1776,7 +1869,7 @@ impl<'a> Reader<'a> {
         } else if t.text == "~" {
             self.p.take()?;
             let v = self.general_unary(depth + 1)?;
-            if !v.class.is_integer() || v.array > 0 {
+            if !v.class.is_integer() || v.is_array() {
                 return Err(error(t.line, "~ expects integer operand"));
             }
             let all_ones = self.p.push(Expr::Literal(Type::U32, u32::MAX), t.line)?;
@@ -1796,7 +1889,7 @@ impl<'a> Reader<'a> {
         } else if t.text == "-" {
             self.p.take()?;
             let v = self.general_unary(depth + 1)?;
-            if v.struct_id.is_some() || v.array > 0 {
+            if v.struct_id.is_some() || v.is_array() {
                 return Err(error(t.line, "unsupported operator for this type"));
             }
             if v.class != Class::Float {
@@ -1804,7 +1897,7 @@ impl<'a> Reader<'a> {
                 zero.class = v.class;
                 self.integer_binary("-", zero, v, t.line)?
             } else {
-                let mut result = v;
+                let mut result = v.clone();
                 let minus_one = self
                     .p
                     .push(Expr::Literal(Type::F32, (-1.0f32).to_bits()), t.line)?;
@@ -1841,9 +1934,9 @@ impl<'a> Reader<'a> {
                 };
                 continue;
             }
-            if val.array > 0 && self.eat_length() {
+            if val.is_array() && self.eat_length() {
                 let line = self.p.current().line;
-                val = self.signed_number(val.array, line)?;
+                val = self.signed_number(val.array.outer(), line)?;
                 continue;
             }
             if !self.p.eat(".") {
@@ -1851,11 +1944,11 @@ impl<'a> Reader<'a> {
             }
             let name = self.p.take()?;
             val = match val.struct_id {
-                Some(id) if val.array == 0 => {
+                Some(id) if !val.is_array() => {
                     let field = self.field(id, name)?;
                     val.part(field.offset, field.ty)
                 }
-                _ if val.columns != 1 || val.array > 0 => {
+                _ if val.columns != 1 || val.is_array() => {
                     return Err(error(name.line, "invalid swizzle size"));
                 }
                 _ => Swizzle::parse(name, val.len)?.of(&val),
@@ -1954,8 +2047,7 @@ impl<'a> Reader<'a> {
             .is_some_and(|n| n.text == "[")
             && self.resolve_type(t.text).is_some()
         {
-            let (ty, elements) = self.array_constructor(depth)?;
-            return self.join(ty, &elements, t.line);
+            return self.array_constructor(depth);
         }
         if let Some(places::Root::Array(k)) = self.variable(t.text) {
             self.p.take()?;
@@ -1968,7 +2060,7 @@ impl<'a> Reader<'a> {
             }
             let count = self.local_arrays[k].elems.len();
             return match self.subscript(count, depth)? {
-                Subscript::Constant(i) => Ok(self.local_arrays[k].elems[i]),
+                Subscript::Constant(i) => Ok(self.local_arrays[k].elems[i].clone()),
                 Subscript::Node(node) => {
                     let elems = self.local_arrays[k].elems.clone();
                     self.element(elems, node, t.line)
@@ -2117,9 +2209,10 @@ impl<'a> Reader<'a> {
         starts_num && (s.contains('.') || s.contains(['e', 'E']))
     }
 
-    /// An array of up to 32 scalars as a value.
+    /// An array as a value.
     fn join(&self, ty: Ty, elements: &[Value], line: usize) -> Result<Value> {
-        let array = elements.len();
+        let array = ty.array.within(Lengths::one(elements.len()));
+        let array = array.ok_or(error(line, "too many arrays in arrays"))?;
         let mut all = Value::of(Ty { array, ..ty }.value(line)?);
         for (k, element) in elements.iter().enumerate() {
             let first = k * ty.lanes();
@@ -2244,7 +2337,7 @@ impl<'a> Reader<'a> {
         self.returns = helper.ret;
         let mut places = Vec::new();
         for (param, value) in helper.params.iter().zip(values) {
-            if param.ty.array > 0 {
+            if param.ty.is_array() {
                 places.push(places::Root::Array(self.local_arrays.len()));
                 self.local_arrays.push(LocalArray {
                     name: param.name,
@@ -2287,12 +2380,13 @@ impl<'a> Reader<'a> {
             .filter(|&i| self.general_locals[i])
             .collect::<Vec<_>>()
         {
-            self.names[i].1 = self.predicate_value(self.names[i].1, names[i].1, line)?;
+            let old = self.names[i].1.clone();
+            self.names[i].1 = self.predicate_value(old, names[i].1.clone(), line)?;
         }
         for (k, array) in arrays[..globals.1].iter().enumerate() {
-            for (e, &new) in array.elems.iter().enumerate() {
-                let old = self.local_arrays[k].elems[e];
-                self.local_arrays[k].elems[e] = self.predicate_value(old, new, line)?;
+            for (e, new) in array.elems.iter().enumerate() {
+                let old = self.local_arrays[k].elems[e].clone();
+                self.local_arrays[k].elems[e] = self.predicate_value(old, new.clone(), line)?;
             }
         }
         for (target, place) in targets.iter().zip(places) {
@@ -2300,7 +2394,7 @@ impl<'a> Reader<'a> {
                 continue;
             };
             let value = match place {
-                places::Root::Name(i) => names[i].1,
+                places::Root::Name(i) => names[i].1.clone(),
                 places::Root::Array(k) => {
                     let array = &arrays[k];
                     self.join(array.ty().element(), &array.elems, line)?
@@ -2437,7 +2531,7 @@ impl<'a> Reader<'a> {
             if a.class != b.class || !matches!(op, "==" | "!=") {
                 return Err(error(line, "unsupported comparison of a boolean"));
             }
-            for (known, other) in [(a, b), (b, a)] {
+            for (known, other) in [(a.clone(), b.clone()), (b.clone(), a.clone())] {
                 if let Some(known) = self.const_bool(known.idx[0]) {
                     return Ok(if known == (op == "==") {
                         other
@@ -2547,9 +2641,9 @@ impl<'a> Reader<'a> {
         mut rhs: Value,
         line: usize,
     ) -> Result<Value> {
-        if [lhs, rhs]
+        if [lhs.clone(), rhs.clone()]
             .iter()
-            .any(|v| v.struct_id.is_some() || v.array > 0)
+            .any(|v| v.struct_id.is_some() || v.is_array())
         {
             return Err(error(line, "unsupported operator for this type"));
         }
@@ -2570,7 +2664,7 @@ impl<'a> Reader<'a> {
         if lhs.len != 1 && rhs.len != 1 && (lhs.len, lhs.columns) != (rhs.len, rhs.columns) {
             return Err(error(line, "incompatible vector widths"));
         }
-        let left = lhs;
+        let left = lhs.clone();
         lhs.len = left.len.max(rhs.len);
         lhs.columns = left.columns.max(rhs.columns);
         for i in 0..lhs.len {

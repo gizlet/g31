@@ -18,7 +18,7 @@ use crate::glsl::graphics::{
         GENERAL_FRAG_COORD_X, GENERAL_FRAG_COORD_Y, GENERAL_FRAG_COORD_Z, GENERAL_INSTANCE_ID,
         GENERAL_LOOKUP_BASE, GENERAL_LOOKUP_END, GENERAL_LOOP_VAR_BASE, GENERAL_POINT_COORD,
         GENERAL_THREAD_BASE, GENERAL_TILE_BASE, GENERAL_UBO_TAG, GENERAL_VARYING_BASE,
-        GeneralUniform, Lookups, MAX_ATTRIBUTES, MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS,
+        GeneralUniform, Lengths, Lookups, MAX_ATTRIBUTES, MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS,
         MAX_SAMPLERS, MAX_VARYINGS, Varying,
     },
     lookups,
@@ -4730,6 +4730,7 @@ fn allocate_linked_uniform(
     words: &mut usize,
 ) -> Result<(usize, u16)> {
     let scalar = scalar_of(u.class, u.line)?;
+    let around = u.lengths.around();
     if let Some((idx, old)) = uniforms
         .iter_mut()
         .enumerate()
@@ -4739,6 +4740,8 @@ fn allocate_linked_uniform(
         if usize::from(old.components) != u.width
             || usize::from(old.columns) != u.columns
             || usize::from(old.array_len) != u.array_len
+            || old.array == u.lengths.is_empty()
+            || old.around != around
             || old.scalar != scalar
         {
             return Err(error(u.line, "uniform type differs between stages"));
@@ -4768,6 +4771,8 @@ fn allocate_linked_uniform(
         components: u.width as u8,
         columns: u.columns as u8,
         array_len: u.array_len as u16,
+        array: !u.lengths.is_empty(),
+        around,
         word,
         scalar,
         initial: u.initial.clone(),
@@ -4949,7 +4954,7 @@ fn try_build_general_var_tex_fp16(
         return None;
     }
     let root = colors.primary[0]
-        .and_then(|id| shader.outputs.entries[id].value)
+        .and_then(|id| shader.outputs.entries[id].value.clone())
         .filter(|v| v.len == 4)?;
 
     let nodes = &shader.nodes;
@@ -5659,7 +5664,7 @@ fn build_general_stage(
                 }
                 // Export gl_Position into slot 0 (use inline literals for perspective bounds
                 // so push bank stays full-capacity for uniforms).
-                let pos = shader.main;
+                let pos = shader.main.clone();
                 emitter.place_outputs(&pos.idx[..4], false, 0x7f, 1)?;
                 let perspective =
                     shader.nodes[pos.idx[3]] != Expr::Literal(crate::Type::F32, 1f32.to_bits());
@@ -5824,17 +5829,19 @@ fn build_general_stage(
                 if let Some(sec_i) = colors.secondary {
                     let sec_val = shader.outputs.entries[sec_i]
                         .value
+                        .clone()
                         .ok_or(error(1, "unassigned secondary fragment output"))?;
                     let prim_val = colors.primary[0]
                         .map(|ei| {
                             shader.outputs.entries[ei]
                                 .value
+                                .clone()
                                 .ok_or(error(1, "unassigned fragment output"))
                         })
                         .transpose()?;
                     let mut src_nodes = Vec::with_capacity(8);
                     let mut dst_regs = Vec::with_capacity(8);
-                    if let Some(pv) = prim_val {
+                    if let Some(pv) = &prim_val {
                         for (lane, &node) in pv.idx[..pv.len.min(4)].iter().enumerate() {
                             src_nodes.push(node);
                             dst_regs.push(lane as u8);
@@ -5879,6 +5886,7 @@ fn build_general_stage(
                     for (idx, (slot, entry_i)) in targets.iter().enumerate() {
                         let val = shader.outputs.entries[*entry_i]
                             .value
+                            .clone()
                             .ok_or(error(1, "unassigned fragment output"))?;
                         emitter.place_outputs_opts(
                             &val.idx[..val.len],
@@ -5898,6 +5906,9 @@ fn build_general_stage(
                                     emitter.dec_use(z);
                                 }
                             }
+                        }
+                        if idx + 1 < targets.len() {
+                            emitter.vacate_mask(sched::LOST_WITH_BLEND, 0x0f, 1)?;
                         }
                         emitter.emit(Op::BlendTarget(*slot))?;
                     }
@@ -6156,7 +6167,7 @@ fn build_general_idvs(
         if matches!(spilling, Spilling::Always { .. }) {
             pos_em.start_spilling();
         }
-        let pos = vertex.main;
+        let pos = vertex.main.clone();
         if pos_em.place_outputs(&pos.idx[..4], false, 0x1f, 1).is_err() {
             continue;
         }
@@ -6817,9 +6828,45 @@ fn detect_spec_uniform(
     })
 }
 
+/// Give each array in an array an entry of its own, as programs see them.
+fn split_arrays(uniforms: &mut Vec<Uniform>, lists: &mut [&mut Vec<usize>]) {
+    if uniforms.iter().all(|u| u.around.is_empty()) {
+        return;
+    }
+    let mut places = Vec::with_capacity(uniforms.len());
+    let mut all = Vec::with_capacity(uniforms.len());
+    for u in uniforms.drain(..) {
+        let first = all.len();
+        let count = u.around.all() as u16;
+        let length = u.array_len / count;
+        let words = length * u16::from(u.components);
+        all.extend((0..count).map(|k| {
+            Uniform {
+                name: format!("{}{}", u.name, u.around.subscripts(k.into())),
+                array_len: length,
+                around: Lengths::NONE,
+                word: u.word + k * words,
+                initial: u
+                    .initial
+                    .chunks(words.max(1).into())
+                    .nth(k.into())
+                    .map_or(Vec::new(), <[u32]>::to_vec),
+                location: u.location.map(|first| first + k * length),
+                ..u
+            }
+        }));
+        places.push(first..all.len());
+    }
+    for list in lists {
+        **list = list.iter().flat_map(|&i| places[i].clone()).collect();
+    }
+    *uniforms = all;
+}
+
 /// Put uniforms that only the driver knows behind the others. The `lists` have
 /// numbers of uniforms.
-fn hide_last(uniforms: &mut [Uniform], lists: &mut [&mut Vec<usize>]) {
+fn hide_last(uniforms: &mut Vec<Uniform>, lists: &mut [&mut Vec<usize>]) {
+    split_arrays(uniforms, lists);
     let mut order: Vec<usize> = (0..uniforms.len()).collect();
     order.sort_by_key(|&i| super::is_hidden(&uniforms[i].name));
     let mut place = vec![0; order.len()];

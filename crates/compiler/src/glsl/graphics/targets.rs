@@ -180,8 +180,8 @@ impl<'a> Outputs<'a> {
         self.add(None, Some(0), 0, line, 4, Some(any))
     }
 
-    pub fn values(&self) -> impl Iterator<Item = Value> + '_ {
-        self.entries.iter().filter_map(|d| d.value)
+    pub fn values(&self) -> impl Iterator<Item = &Value> {
+        self.entries.iter().filter_map(|d| d.value.as_ref())
     }
 
     pub fn resolve(&self, binding: impl Fn(&str) -> Option<(u32, u32)>) -> Result<Slots> {

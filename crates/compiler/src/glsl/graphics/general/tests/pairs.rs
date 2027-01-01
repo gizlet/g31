@@ -181,7 +181,7 @@ fn check(vertex: &str, fragment: &str, seeds: u32) -> std::result::Result<Lookup
         let outputs = interp::run(vertex_graph, &inputs.env).values.unwrap();
         let mut rest = &outputs[4..];
         for out in &vertex_graph.general_varyings_out {
-            let Some(value) = out.value else { continue };
+            let Some(value) = &out.value else { continue };
             let (words, behind) = rest.split_at(value.len);
             rest = behind;
             let all = inputs.env.named.entry(leak(out.decl.name)).or_default();
@@ -248,12 +248,23 @@ fn check(vertex: &str, fragment: &str, seeds: u32) -> std::result::Result<Lookup
                 let found = end.color;
                 let same = match (&color, &found) {
                     (None, None) => true,
-                    (Some(a), Some(b)) => close(a, b),
+                    (Some(a), Some(b)) => {
+                        // The numbers of all colors follow each other.
+                        let mut rest = &a[..];
+                        let sizes = fragment_graph.outputs.values().map(|v| v.len);
+                        let colors = [*b].into_iter().chain(end.others.iter().copied());
+                        sizes.zip(colors).all(|(len, found)| {
+                            let (own, behind) = rest.split_at(len);
+                            rest = behind;
+                            close(own, &found)
+                        }) && rest.is_empty()
+                    }
                     _ => false,
                 };
                 if !same {
                     return Err(format!(
-                        "seed {seed}, color: {found:?} instead of {color:?}"
+                        "seed {seed}, color: {found:?} {:?} instead of {color:?}",
+                        end.others
                     ));
                 }
             }
@@ -374,6 +385,44 @@ fn a_pixel_runs_only_the_arms_that_it_needs() {
         match check(vertex, &fragment, 32) {
             Ok(found) => assert_eq!(found, lookups, "{fragment}"),
             Err(why) => panic!("{why}\n{fragment}"),
+        }
+    }
+}
+
+#[test]
+fn a_color_does_not_change_what_the_others_need() {
+    let vertex = "#version 300 es
+        in vec4 place; in vec4 a; in vec4 b; in vec4 c; in vec4 d;
+        out vec4 one; out vec4 two; out vec4 three; out vec4 four;
+        void main() { one = a; two = b; three = c; four = d; gl_Position = place; }";
+    let names = ["one", "two", "three", "four"];
+    for targets in 2..=8 {
+        for lanes in 1..=4 {
+            for shared in [false, true] {
+                let swizzle = &"xyzw"[..lanes];
+                let ty = ["float", "vec2", "vec3", "vec4"][lanes - 1];
+                let mut outputs = String::new();
+                let mut body = String::new();
+                for k in 0..targets {
+                    let from = names[k % 4];
+                    outputs += &format!("layout(location = {k}) out {ty} color{k};");
+                    body += &match shared {
+                        // Values of the first color that come back in the last ones.
+                        true => format!("color{k} = (sum * {from}.wzyx * {k}.5 + sum).{swizzle};"),
+                        false => format!("color{k} = {from}.{swizzle} * {}.0;", 1 + k / 4),
+                    };
+                }
+                let fragment = format!(
+                    "#version 300 es
+                    precision highp float;
+                    in vec4 one; in vec4 two; in vec4 three; in vec4 four;
+                    {outputs}
+                    void main() {{ vec4 sum = one * two + three; {body} }}"
+                );
+                if let Err(why) = check(vertex, &fragment, 4) {
+                    panic!("{why}\n{fragment}");
+                }
+            }
         }
     }
 }

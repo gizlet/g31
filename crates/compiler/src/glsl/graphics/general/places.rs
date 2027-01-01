@@ -142,7 +142,7 @@ impl<'a> Reader<'a> {
             .is_some_and(u8::is_ascii_digit);
         let number = digit && self.p.at == end;
         self.p.expect("]")?;
-        if index.len != 1 || !index.class.is_integer() || index.array > 0 {
+        if index.len != 1 || !index.class.is_integer() || index.is_array() {
             return Err(error(line, "subscript must be a scalar integer"));
         }
         match self.p.nodes[index.idx[0]] {
@@ -232,14 +232,14 @@ impl<'a> Reader<'a> {
             } else if self.p.eat(".") {
                 let name = self.p.take()?;
                 match target.ty.struct_id {
-                    Some(id) if target.ty.array == 0 => {
+                    Some(id) if !target.ty.is_array() => {
                         let field = self.field(id, name)?;
                         for (_, first) in &mut target.parts {
                             *first += field.offset;
                         }
                         target.ty = field.ty;
                     }
-                    _ if target.ty.columns != 1 || target.ty.array > 0 => {
+                    _ if target.ty.columns != 1 || target.ty.is_array() => {
                         return Err(error(name.line, "invalid swizzle size"));
                     }
                     _ => target.swizzle = Some(Self::written(name, target.ty)?),
@@ -268,7 +268,7 @@ impl<'a> Reader<'a> {
             return Ok(None);
         };
         let ty = self.referred(&reference, line)?;
-        let plain = ty.struct_id.is_none() && ty.columns == 1 && ty.array == 0;
+        let plain = ty.struct_id.is_none() && ty.columns == 1 && !ty.is_array();
         let swizzle = if self.p.current().text == "." {
             self.p.take()?;
             let name = self.p.take()?;
@@ -298,7 +298,7 @@ impl<'a> Reader<'a> {
             *dst = elems[at / lanes].idx[at % lanes];
         }
         if part.len == 1 {
-            part.idx = [part.idx[0]; MAX_LANES];
+            part.idx = Lanes::all(part.idx[0]);
         }
         part
     }
@@ -313,7 +313,7 @@ impl<'a> Reader<'a> {
             let element = &mut elems[at / lanes];
             if lanes == 1 {
                 // The scalar of a variable is repeated.
-                element.idx = [src; MAX_LANES];
+                element.idx = Lanes::all(src);
             } else {
                 element.idx[at % lanes] = src;
             }
@@ -357,7 +357,7 @@ impl<'a> Reader<'a> {
                     true => self.load(reference, line)?,
                     false => self.undefined_value(target.ty),
                 };
-                let new = update(self, old)?;
+                let new = update(self, old.clone())?;
                 self.store_changes(reference, &old, &new, line)?;
                 return Ok(Some(new));
             }
@@ -366,10 +366,10 @@ impl<'a> Reader<'a> {
         let mut only = None;
         for &(cond, first) in &target.parts {
             let old = self.part(root, target, first);
-            let new = update(self, old)?;
+            let new = update(self, old.clone())?;
             let active = self.cf.active;
             self.cf.active = self.and_pred(active, cond, line)?;
-            let kept = self.predicate_value(old, new, line);
+            let kept = self.predicate_value(old, new.clone(), line);
             self.cf.active = active;
             self.set_part(root, target, first, kept?);
             only = (target.parts.len() == 1).then_some(new);
@@ -391,16 +391,16 @@ impl<'a> Reader<'a> {
     ) -> Result<Option<Value>> {
         let swizzle = target.swizzle;
         self.change(target, operator != "=", line, |r, old| {
-            if old.struct_id.is_some() || old.array > 0 {
+            if old.struct_id.is_some() || old.is_array() {
                 if operator != "=" {
                     return Err(error(line, "unsupported operator for this type"));
                 }
-                return r.coerce_value(value, old.ty(), line);
+                return r.coerce_value(value.clone(), old.ty(), line);
             }
-            let now = swizzle.map_or(old, |s| s.of(&old));
+            let now = swizzle.map_or(old.clone(), |s| s.of(&old));
             let new = match operator.strip_suffix('=') {
-                Some("") | None => value,
-                Some(operator) => r.general_arith(operator, now, value, line)?,
+                Some("") | None => value.clone(),
+                Some(operator) => r.general_arith(operator, now.clone(), value.clone(), line)?,
             };
             let new = r.coerce_value(new, now.ty(), line)?;
             let Some(swizzle) = swizzle else {
@@ -426,29 +426,8 @@ impl<'a> Reader<'a> {
         };
         let operator = self.p.take()?;
         let line = operator.line;
-        if target.ty.array > 0 && matches!(target.base, Base::Variable(_)) {
-            if operator.text != "=" {
-                return Err(error(line, "unsupported operator for this type"));
-            }
-            let elements = self.array_operand(target.ty.element(), depth)?;
-            if elements.len() != target.ty.array {
-                return Err(error(line, "array sizes differ"));
-            }
-            let base = target.parts.clone();
-            let lanes = target.ty.element().lanes();
-            for (k, element) in elements.into_iter().enumerate() {
-                let one = Target {
-                    base: target.base.clone(),
-                    ty: target.ty.element(),
-                    parts: base.iter().map(|&(c, at)| (c, at + k * lanes)).collect(),
-                    swizzle: None,
-                };
-                self.store(&one, element, line)?;
-            }
-            return Ok(Some(Value::floats(0, 1)));
-        }
         let value = self.general_expr(0, depth + 1)?;
-        let new = self.operate(&target, operator.text, value, line)?;
+        let new = self.operate(&target, operator.text, value.clone(), line)?;
         Ok(Some(match (new, target.swizzle) {
             (Some(new), Some(swizzle)) => swizzle.of(&new),
             (Some(new), None) => new,
@@ -508,65 +487,59 @@ impl<'a> Reader<'a> {
         self.general_arith(if up { "+" } else { "-" }, value, one, line)
     }
 
-    /// The elements of an array expression. `T[n](..)` can have more elements
-    /// than a value.
-    pub(super) fn array_operand(&mut self, ty: Ty, depth: usize) -> Result<Vec<Value>> {
-        let t = self.p.current();
-        let next = self.p.tokens.get(self.p.at + 1).map_or("", |t| t.text);
-        if next == "[" && self.resolve_type(t.text).is_some() {
-            let (of, elements) = self.array_constructor(depth)?;
-            if of != ty {
-                return Err(error(t.line, "type mismatch"));
-            }
-            return Ok(elements);
-        }
-        if let Some(Root::Array(k)) = self.variable(t.text)
-            && !matches!(next, "[" | ".")
-        {
-            self.p.take()?;
-            let array = &self.local_arrays[k];
-            if array.ty().element() != ty {
-                return Err(error(t.line, "type mismatch"));
-            }
-            return Ok(array.elems.clone());
-        }
-        let value = self.general_expr(0, depth + 1)?;
-        if value.array == 0 || value.ty().element() != ty {
-            return Err(error(t.line, "type mismatch"));
-        }
-        Ok(split(&value))
-    }
-
-    /// `T[n](a, b)` or `T[](a, b)`.
-    pub(super) fn array_constructor(&mut self, depth: usize) -> Result<(Ty, Vec<Value>)> {
+    /// `T[n](a, b)` or `T[](a, b)`. The elements can be arrays, too.
+    pub(super) fn array_constructor(&mut self, depth: usize) -> Result<Value> {
         let t = self.p.take()?;
         let ty = self
             .resolve_type(t.text)
-            .ok_or(error(t.line, "unsupported element type"))?
-            .value(t.line)?;
-        let count = self.array_length()?;
+            .ok_or(error(t.line, "unsupported element type"))?;
+        let ty = self.array_of(ty, Lengths::NONE, t.line)?;
+        let (count, mut element) = (ty.array.outer(), ty.element());
         self.p.expect("(")?;
         let mut elements = Vec::new();
         loop {
             let value = self.general_expr(0, depth + 1)?;
-            elements.push(self.coerce_value(value, ty, t.line)?);
+            element = element.closed(&value);
+            elements.push(self.coerce_value(value, element, t.line)?);
             if !self.p.eat(",") {
                 break;
             }
         }
         self.p.expect(")")?;
-        if count.is_some_and(|n| n != 0 && n != elements.len()) {
+        if count != 0 && count != elements.len() {
             return Err(error(t.line, "wrong number of array elements"));
         }
-        Ok((ty, elements))
+        self.join(element, &elements, t.line)
+    }
+
+    /// All that is in brackets here, such as `[3][]`.
+    pub(super) fn lengths(&mut self) -> Result<Lengths> {
+        let line = self.p.current().line;
+        let mut lengths = Lengths::NONE;
+        while let Some(length) = self.length_up_to(MAX_ARRAY)? {
+            let more = Lengths::one(length).within(lengths);
+            lengths = more.ok_or(error(line, "too many arrays in arrays"))?;
+        }
+        Ok(lengths)
+    }
+
+    /// The type of a name, whose own lengths follow. Those behind the type are
+    /// `shared`: `float[2] a[3]` is an array of three arrays.
+    pub(super) fn array_of(&mut self, ty: Ty, shared: Lengths, line: usize) -> Result<Ty> {
+        let array = shared.within(self.lengths()?);
+        let array = array.ok_or(error(line, "too many arrays in arrays"))?;
+        let nested = array.list().len() > 1;
+        let modern = matches!(
+            self.language,
+            Language::Es(310..) | Language::Desktop(430..)
+        );
+        if nested && !modern && !self.translated {
+            return Err(error(line, "an array of arrays in this language"));
+        }
+        Ok(Ty { array, ..ty })
     }
 
     /// `[n]` as the length, `[]` as 0, or None if there is neither.
-    pub(super) fn array_length(&mut self) -> Result<Option<usize>> {
-        self.length_up_to(MAX_ARRAY)
-    }
-
-    /// The same for arrays that are not held in registers.
     pub(super) fn length_up_to(&mut self, most: u32) -> Result<Option<usize>> {
         if !self.p.eat("[") {
             return Ok(None);
@@ -595,25 +568,20 @@ impl<'a> Reader<'a> {
         line: usize,
         depth: usize,
     ) -> Result<()> {
-        let shared = self.array_length()?;
+        let shared = self.lengths()?;
         loop {
             let name = self.language.identifier(&mut self.p)?;
-            let own = self.array_length()?;
-            if shared.is_some() && own.is_some() {
-                return Err(error(line, "arrays of arrays unsupported"));
-            }
-            if let Some(length) = shared.or(own) {
-                let ty = ty.value(line)?;
+            let ty = self.array_of(ty, shared, line)?;
+            if ty.is_array() {
                 let elems = if self.p.eat("=") {
-                    self.array_operand(ty, depth)?
-                } else if constant || length == 0 {
+                    let value = self.general_expr(0, depth + 1)?;
+                    let ty = ty.closed(&value);
+                    split(&self.coerce_value(value, ty, line)?)
+                } else if constant || ty.array.is_open() {
                     return Err(error(line, "array requires an initializer"));
                 } else {
-                    vec![self.zero_value(ty, line)?; length]
+                    vec![self.zero_value(ty.element(), line)?; ty.array.outer()]
                 };
-                if length != 0 && elems.len() != length {
-                    return Err(error(line, "array sizes differ"));
-                }
                 self.local_arrays.push(LocalArray {
                     name,
                     elems,
@@ -636,7 +604,7 @@ impl<'a> Reader<'a> {
                         width: ty.width,
                         line,
                     },
-                    value,
+                    value.clone(),
                 )?;
                 self.general_locals[self.names.len() - 1] = !constant;
                 if constant && value.len == 1 && value.class.is_integer() {
@@ -654,7 +622,7 @@ impl<'a> Reader<'a> {
 /// The elements of an array value.
 pub(super) fn split(value: &Value) -> Vec<Value> {
     let element = value.ty().element();
-    (0..value.array)
+    (0..value.array.outer())
         .map(|k| value.part(k * element.lanes(), element))
         .collect()
 }

@@ -7668,6 +7668,7 @@ static void drawn_in_parts(int arg) {
 
 #include "images_gl.h"
 #include "blocks_gl.h"
+#include "colors_gl.h"
 
 // ---------------------------------------------------------------------- main
 
@@ -7866,6 +7867,7 @@ int main(int argc, char **argv) {
     add_signed();
     add_images();
     add_blocks();
+    add_colors();
     add(facing, 0, "sides");
     add(facing, 1, "sides-clockwise");
     add(facing, 2, "sides-point");

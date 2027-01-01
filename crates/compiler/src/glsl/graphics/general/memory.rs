@@ -677,7 +677,7 @@ impl<'a> Reader<'a> {
             }
         }
         if value.len == 1 {
-            value.idx = [value.idx[0]; MAX_LANES];
+            value.idx = Lanes::all(value.idx[0]);
         }
         Ok(value)
     }

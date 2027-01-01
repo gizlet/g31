@@ -211,10 +211,7 @@ impl<'a> Reader<'a> {
         let ty = self
             .resolve_type(t.text)
             .ok_or(error(line, "unsupported declaration type"))?;
-        let ty = match self.array_length()? {
-            Some(array) => Ty { array, ..ty },
-            None => ty,
-        };
+        let shared = self.lengths()?;
         if q.precision.is_none()
             && !self.default_precision
             && self.has_floats(ty)
@@ -225,13 +222,10 @@ impl<'a> Reader<'a> {
         let mut names = 0;
         loop {
             let name = self.language.identifier(&mut self.p)?;
-            let ty = match self.array_length()? {
-                Some(_) if ty.array > 0 => {
-                    return Err(error(line, "arrays of arrays unsupported"));
-                }
-                Some(array) => Ty { array, ..ty },
-                None => ty,
-            };
+            let ty = self.array_of(ty, shared, line)?;
+            if ty.array.is_open() || !q.uniform && ty.element().is_array() {
+                return Err(error(line, "unsupported array between the stages"));
+            }
             names += 1;
             if q.location.is_some() && names > 1 {
                 return Err(error(line, "one location for several names"));
@@ -297,7 +291,7 @@ impl<'a> Reader<'a> {
             None
         } else {
             let name = self.language.identifier(&mut self.p)?;
-            if self.array_length()?.is_some() {
+            if !self.lengths()?.is_empty() {
                 return Err(error(t.line, "arrays of interface blocks unsupported"));
             }
             self.p.expect(";")?;
@@ -436,7 +430,7 @@ impl<'a> Reader<'a> {
         if first + parts.len() > MAX_GENERAL_INTERFACE {
             return Err(error(item.line, "too many varyings"));
         }
-        if simple && item.ty.array == 0 && item.ty.struct_id.is_none() {
+        if simple && !item.ty.is_array() && item.ty.struct_id.is_none() {
             let base = usize::from(GENERAL_VARYING_BASE) + 4 * first;
             return self
                 .leaf_with_class(decl, 1, base, item.ty.class)
@@ -472,12 +466,12 @@ impl<'a> Reader<'a> {
             let mut value = Value::of(element);
             value.idx[..lanes.len()].copy_from_slice(lanes);
             if value.len == 1 {
-                value.idx = [lanes[0]; MAX_LANES];
+                value.idx = Lanes::all(lanes[0]);
             }
             elems.push(value);
         }
-        if item.ty.array == 0 {
-            return self.define_variable(item.name, elems[0], false, item.line);
+        if !item.ty.is_array() {
+            return self.define_variable(item.name, elems.remove(0), false, item.line);
         }
         self.local_arrays.push(LocalArray {
             name: item.name,
@@ -489,7 +483,7 @@ impl<'a> Reader<'a> {
     }
 
     fn attribute(&mut self, q: &Qualifiers, item: Item<'a>) -> Result<()> {
-        if item.ty.array > 0 || item.ty.struct_id.is_some() {
+        if item.ty.is_array() || item.ty.struct_id.is_some() {
             return Err(error(item.line, "unsupported vertex attribute type"));
         }
         if q.location
@@ -543,17 +537,17 @@ impl<'a> Reader<'a> {
             width: ty.width,
             line,
         };
-        if ty.array > 0 && q.location.is_none() {
+        if ty.is_array() && q.location.is_none() {
             return Err(error(line, "an array of outputs without a location"));
         }
-        for k in 0..ty.array.max(1) as u32 {
+        for k in 0..ty.array.all() as u32 {
             let location = q.location.map(|first| first + k);
             self.outputs.declare(decl, location, q.index)?;
         }
         if !q.input {
             return self.color_output(decl, ty, None);
         }
-        if integer || ty.array > 0 || q.location.unwrap_or(0) != 0 || q.index != 0 {
+        if integer || ty.is_array() || q.location.unwrap_or(0) != 0 || q.index != 0 {
             return Err(error(line, "framebuffer fetch requires location 0"));
         }
         if ty.width != 4 {
@@ -572,24 +566,15 @@ impl<'a> Reader<'a> {
         if ty.struct_id.is_some() || matches!(ty.class, Class::Sampler(..)) {
             return Err(error(line, "unsupported value of a uniform"));
         }
-        let element = ty.element().value(line)?;
-        let values = if ty.array > 0 {
-            self.array_operand(element, 0)?
-        } else {
-            let value = self.general_expr(0, 0)?;
-            vec![self.coerce_value(value, element, line)?]
-        };
-        if values.len() != ty.array.max(1) {
-            return Err(error(line, "array sizes differ"));
-        }
-        let word = |&node: &usize| match element.class {
+        let value = self.general_expr(0, 0)?;
+        let value = self.coerce_value(value, ty.value(line)?, line)?;
+        let word = |&node: &usize| match ty.class {
             Class::Float => self.const_f32(node).map(f32::to_bits),
             // The driver keeps them as numbers.
             Class::Bool => self.const_bool(node).map(|v| f32::from(v).to_bits()),
             _ => self.eval_const_u32(node, 0),
         };
-        let nodes = values.iter().flat_map(|v| &v.idx[..v.len]);
-        let words: Option<Vec<u32>> = nodes.map(word).collect();
+        let words: Option<Vec<u32>> = value.idx[..value.len].iter().map(word).collect();
         words.ok_or(error(line, "value of a uniform must be constant"))
     }
 
@@ -598,20 +583,21 @@ impl<'a> Reader<'a> {
         if self.variable(name).is_some() || self.general_uniforms.iter().any(|u| u.name == name) {
             return Err(error(line, "duplicate uniform declaration"));
         }
-        if ty.array > 4096 {
+        if ty.array.all() > 4096 {
             return Err(error(line, "unsupported uniform array length"));
         }
         self.blocks.default_uniform(name, line)?;
         let plain = ty.struct_id.is_none() && !matches!(ty.class, Class::Sampler(..));
-        if plain && ty.array > 1 {
+        if plain && ty.array.all() > 1 {
             // The buffer has its elements one after the other, so that any
             // subscript can select one.
-            let location = self.take_location(ty.array, line)?;
+            let location = self.take_location(ty.array.all(), line)?;
             self.general_uniforms.push(GeneralUniform {
                 name: Cow::Borrowed(name),
                 width: ty.width,
                 columns: ty.columns,
-                array_len: ty.array,
+                array_len: ty.array.all(),
+                lengths: ty.array,
                 line,
                 class: ty.class,
                 push_slot: None,
@@ -633,8 +619,8 @@ impl<'a> Reader<'a> {
         line: usize,
         lanes: &mut Vec<usize>,
     ) -> Result<()> {
-        if ty.array > 0 && (ty.struct_id.is_some() || matches!(ty.class, Class::Sampler(..))) {
-            for k in 0..ty.array {
+        if ty.is_array() && (ty.struct_id.is_some() || matches!(ty.class, Class::Sampler(..))) {
+            for k in 0..ty.array.outer() {
                 let name = Cow::Owned(format!("{name}[{k}]"));
                 self.uniform_lanes(name, ty.element(), line, lanes)?;
             }
@@ -674,15 +660,16 @@ impl<'a> Reader<'a> {
             Stage::Fragment => MAX_GENERAL_FS_PUSH_WORDS,
             Stage::Compute => MAX_GENERAL_CS_PUSH_WORDS,
         };
-        let push_slot = (ty.array <= 1 && self.uniform_words + ty.width <= budget)
+        let push_slot = (ty.array.all() == 1 && self.uniform_words + ty.width <= budget)
             .then_some((4 + self.uniform_words) as u8);
         let index = self.general_uniforms.len();
-        let location = self.take_location(ty.array.max(1), line)?;
+        let location = self.take_location(ty.array.all(), line)?;
         self.general_uniforms.push(GeneralUniform {
             name,
             width: ty.width,
             columns: ty.columns,
-            array_len: ty.array.max(1),
+            array_len: ty.array.all(),
+            lengths: ty.array,
             line,
             class: ty.class,
             push_slot,
@@ -743,37 +730,60 @@ impl<'a> Reader<'a> {
             return Ok(None);
         }
         let mut uniforms = self.general_uniforms.iter();
-        let Some(index) = uniforms.position(|u| u.array_len > 1 && u.name == t.text) else {
+        let Some(uniform) = uniforms.position(|u| u.array_len > 1 && u.name == t.text) else {
             return Ok(None);
         };
-        let u = &self.general_uniforms[index];
+        let u = &self.general_uniforms[uniform];
         let (width, count) = (u.width, u.array_len);
-        let ty = Ty::plain(u.class, width, u.columns);
+        let mut ty = Ty {
+            array: u.lengths,
+            ..Ty::plain(u.class, width, u.columns)
+        };
         self.p.take()?;
-        if self.eat_length() {
-            return self.signed_number(count, t.line).map(Some);
-        }
-        let one = self.p.eat("[");
-        let elements = if one {
+        // The number of the first element that the subscripts leave.
+        let mut first = None;
+        while ty.is_array() {
+            if self.eat_length() {
+                return self.signed_number(ty.array.outer(), t.line).map(Some);
+            }
+            if !self.p.eat("[") {
+                break;
+            }
             let subscript = self.general_expr(0, depth + 1)?;
             self.p.expect("]")?;
             if subscript.len != 1 || subscript.columns != 1 || !subscript.class.is_integer() {
                 return Err(error(t.line, "array index must be scalar integer"));
             }
-            vec![subscript.idx[0]]
-        } else {
-            Ty { array: count, ..ty }.value(t.line)?;
-            let numbers = (0..count as u32).map(|k| Expr::Literal(Type::U32, k));
-            let numbers = numbers.map(|k| self.p.push(k, t.line));
-            numbers.collect::<Result<_>>()?
-        };
-        let mut values = Vec::with_capacity(elements.len());
-        for element in elements.iter().copied() {
-            let mut value = Value::of(ty);
-            for (lane, dst) in value.idx.iter_mut().enumerate().take(width) {
-                *dst = self.p.push(
+            ty = ty.element();
+            let mut step = subscript.idx[0];
+            if ty.is_array() {
+                let inner = self.word(ty.array.all() as u32, t.line)?;
+                let product = Expr::IMul(step, inner).fold(&self.p.nodes);
+                step = self.p.push(product, t.line)?;
+            }
+            first = Some(match first {
+                Some(before) => {
+                    let sum = Expr::IAdd(before, step).fold(&self.p.nodes);
+                    self.p.push(sum, t.line)?
+                }
+                None => step,
+            });
+        }
+        let mut value = Value::of(ty.value(t.line)?);
+        for k in 0..ty.array.all() {
+            let element = match first {
+                Some(first) if k == 0 => first,
+                Some(first) => {
+                    let k = self.word(k as u32, t.line)?;
+                    let sum = Expr::IAdd(first, k).fold(&self.p.nodes);
+                    self.p.push(sum, t.line)?
+                }
+                None => self.word(k as u32, t.line)?,
+            };
+            for lane in 0..width {
+                value.idx[k * width + lane] = self.p.push(
                     Expr::UniformLoad {
-                        base_word: index as u16,
+                        base_word: uniform as u16,
                         dynamic_index: Some(element),
                         stride_words: width as u8,
                         lane: lane as u8,
@@ -782,12 +792,11 @@ impl<'a> Reader<'a> {
                     t.line,
                 )?;
             }
-            values.push(value);
         }
-        if one {
-            return Ok(values.pop());
+        if value.len == 1 {
+            value.idx = Lanes::all(value.idx[0]);
         }
-        self.join(ty, &values, t.line).map(Some)
+        Ok(Some(value))
     }
 
     /// A uniform that the driver sets for every draw.

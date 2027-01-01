@@ -20,6 +20,8 @@ pub struct Inputs {
     pub conversion: u32,
     /// The color in a tile without bytes, instead of `dst`.
     pub tile: Option<[f32; 4]>,
+    /// No other color can follow.
+    pub alone: bool,
 }
 
 impl Inputs {
@@ -80,6 +82,8 @@ impl Inputs {
                 assert_eq!(third, dst);
             }
             assert!(dst < 16, "clobbers high registers");
+            // Colors that follow can have values there.
+            assert!(self.alone || !(4..8).contains(&dst), "clobbers r{dst}");
             let arg = |n: u32| match n & 7 {
                 0 => regs[a as usize],
                 1 => regs[c as usize],

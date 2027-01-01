@@ -287,6 +287,8 @@ struct Stages {
 struct FastUniform {
     word: u16,
     array_len: u16,
+    /// Only these take several elements at once.
+    array: bool,
     components: u8,
     columns: u8,
     scalar: g31_compiler::graphics::blocks::Scalar,
@@ -726,6 +728,7 @@ impl Executable {
         let uniform_fast = uniforms.map(|u| FastUniform {
             word: u.word,
             array_len: u.array_len,
+            array: u.array,
             components: u.components,
             columns: u.columns,
             scalar: u.scalar,
@@ -2475,7 +2478,7 @@ impl Binding {
             || u.columns != 1
             || width != usize::from(u.components)
             || elem >= usize::from(u.array_len)
-            || (u.array_len == 1 && count != 1)
+            || (!u.array && count != 1)
         {
             return Err(INVALID_OPERATION);
         }
@@ -2526,7 +2529,7 @@ impl Binding {
         if u.builtin
             || u.scalar != g31_compiler::graphics::blocks::Scalar::Float
             || u.components != 16
-            || (count > 1 && u.array_len <= 1)
+            || (!u.array && count > 1)
             || elem >= usize::from(u.array_len)
         {
             return Err(INVALID_OPERATION);
@@ -2612,7 +2615,7 @@ impl Binding {
             || u.columns != 1
             || width != usize::from(u.components)
             || elem >= usize::from(u.array_len)
-            || (u.array_len == 1 && count != 1)
+            || (!u.array && count != 1)
         {
             return Err(INVALID_OPERATION);
         }

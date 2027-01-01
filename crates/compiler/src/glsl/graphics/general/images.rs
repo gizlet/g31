@@ -131,15 +131,14 @@ pub(super) struct Images<'a> {
     name: &'a str,
     /// Its images in the list of all.
     first: usize,
-    /// 0 if it is no array.
-    array: usize,
+    array: Lengths,
     reads: bool,
     writes: bool,
 }
 
 impl Images<'_> {
     fn elements(&self) -> std::ops::Range<usize> {
-        self.first..self.first + self.array.max(1)
+        self.first..self.first + self.array.all()
     }
 }
 
@@ -229,26 +228,20 @@ impl<'a> Reader<'a> {
         if reads && writes && !word && !self.translated {
             return Err(error(line, "an image that is not readonly or writeonly"));
         }
-        let common = self.array_length()?;
+        let common = self.lengths()?;
         loop {
             let name = self.language.identifier(&mut self.p)?;
-            let array = self.array_length()?;
-            if array.is_some() && common.is_some() {
-                return Err(error(line, "arrays of arrays unsupported"));
-            }
-            let array = array.or(common).unwrap_or(0);
+            let ty = self.array_of(Ty::plain(class.into(), 1, 1), common, line)?;
+            let array = ty.array;
             self.blocks.global(name, line)?;
             let first = self.compute.images.len();
-            for k in 0..array.max(1) {
+            for k in 0..array.all() {
                 if self.compute.images.len() >= MAX_IMAGES {
                     return Err(error(line, "too many images"));
                 }
                 let of = k as u32;
                 self.compute.images.push(Image {
-                    name: match array {
-                        0 => name.to_owned(),
-                        _ => format!("{name}[{k}]"),
-                    },
+                    name: format!("{name}{}", array.subscripts(k)),
                     binding: binding.unwrap_or(0) + of,
                     shape,
                     format,
@@ -281,19 +274,19 @@ impl<'a> Reader<'a> {
         let wrong = error(name.line, "expected an image");
         let mut known = self.compute.declared_images.iter();
         let images = known.find(|i| i.name == name.text).ok_or(wrong)?.clone();
-        let mut k = images.first;
-        if images.array > 0 {
+        let mut k = 0;
+        for &length in images.array.list() {
             self.p.expect("[")?;
             let index = self.general_expr(0, 0)?;
             self.p.expect("]")?;
             let index = (index.len == 1 && index.class.is_integer())
                 .then(|| self.eval_const_u32(index.idx[0], 0))
                 .flatten()
-                .filter(|&index| (index as usize) < images.array)
+                .filter(|&index| index < length.into())
                 .ok_or(error(name.line, "subscript of an image must be constant"))?;
-            k += index as usize;
+            k = k * usize::from(length) + index as usize;
         }
-        Ok((k, images.reads, images.writes))
+        Ok((images.first + k, images.reads, images.writes))
     }
 
     fn image_word(&mut self, image: usize, what: ImageWord, line: usize) -> Result<usize> {
@@ -379,7 +372,7 @@ impl<'a> Reader<'a> {
         self.p.expect(",")?;
         let at = self.general_expr(0, depth + 1)?;
         let axes = if shape == ImageShape::Flat { 2 } else { 3 };
-        if at.class != Class::Sint || at.len != axes || at.columns != 1 || at.array != 0 {
+        if at.class != Class::Sint || at.len != axes || at.columns != 1 || at.is_array() {
             return Err(error(line, "wrong coordinates of an image"));
         }
         let allowed = match call {

@@ -167,9 +167,9 @@ impl<'a> Reader<'a> {
         line: usize,
     ) -> Result<Value> {
         let wrong = error(line, "wrong arguments of a texture function");
-        let mut args = args.iter().copied();
+        let mut args = args.iter().cloned();
         let vector = |v: Option<Value>| {
-            v.filter(|v| v.columns == 1 && v.array == 0 && v.struct_id.is_none())
+            v.filter(|v| v.columns == 1 && !v.is_array() && v.struct_id.is_none())
                 .ok_or(wrong)
         };
         let position = vector(args.next())?;
@@ -278,10 +278,11 @@ impl<'a> Reader<'a> {
         let third = position.idx[2];
         let reference = kind.compares().then(|| position.idx[wanted - 1]);
         let cube = matches!(kind, SamplerKind::Cube | SamplerKind::CubeShadow);
+        let level = steps.is_none();
         if let Some([x, y]) = steps {
             let mut plane = [[x.idx[0], x.idx[1]], [y.idx[0], y.idx[1]]];
             if cube {
-                let steps = [x, y].map(|step| [step.idx[0], step.idx[1], step.idx[2]]);
+                let steps = [&x, &y].map(|step| [step.idx[0], step.idx[1], step.idx[2]]);
                 let direction = [position.idx[0], position.idx[1], third];
                 (uv, plane) = self.cube_position(direction, Some(steps), line)?;
             }
@@ -289,7 +290,7 @@ impl<'a> Reader<'a> {
             lod = ArrayLod::Steps(lookups::Steps { plane, z });
         }
         let floats = form.texels == TexelClass::Float;
-        let plain = offset.is_none() && steps.is_none() && floats;
+        let plain = offset.is_none() && level && floats;
         let kind = match (kind, lod) {
             (SamplerKind::Tex2D, ArrayLod::Implicit) if plain => LookupKind::Sample2D,
             (SamplerKind::Tex2D, ArrayLod::Bias(bias)) if plain => LookupKind::Bias { bias },
@@ -304,7 +305,7 @@ impl<'a> Reader<'a> {
             }
             (SamplerKind::Tex2DArray, lod) if plain => LookupKind::Array { layer: third, lod },
             _ if cube && offset.is_none() => {
-                if steps.is_none() {
+                if level {
                     let direction = [position.idx[0], position.idx[1], third];
                     (uv, _) = self.cube_position(direction, None, line)?;
                 }
@@ -353,8 +354,8 @@ impl<'a> Reader<'a> {
         line: usize,
     ) -> Result<Value> {
         let wrong = error(line, "wrong arguments of textureGather");
-        let mut args = args.iter().copied();
-        let mut next = || args.next().filter(|v| v.columns == 1 && v.array == 0);
+        let mut args = args.iter().cloned();
+        let mut next = || args.next().filter(|v| v.columns == 1 && !v.is_array());
         let coordinates = kind.coordinates();
         if kind == SamplerKind::Tex3D || position.len != coordinates {
             return Err(wrong);
@@ -386,7 +387,7 @@ impl<'a> Reader<'a> {
         if next().is_some() {
             return Err(wrong);
         }
-        let [x, y, third, ..] = position.idx;
+        let [x, y, third] = std::array::from_fn(|lane| position.idx[lane]);
         let uv = match cube {
             true => self.cube_position([x, y, third], None, line)?.0,
             false => [x, y],
@@ -404,7 +405,7 @@ impl<'a> Reader<'a> {
         // The texture unit goes through the texels row by row. The language
         // starts at (0, 1) and goes around them: (1, 1), (1, 0), (0, 0).
         let rows = self.emit_general_lookup(unit, uv, LookupKind::Any(access), line)?;
-        let mut around = rows;
+        let mut around = rows.clone();
         for (to, from) in around.idx.iter_mut().zip([2, 3, 1, 0]) {
             *to = rows.idx[from];
         }
@@ -429,7 +430,7 @@ impl<'a> Reader<'a> {
         if self.stage != Stage::Fragment {
             return Err(error(line, "only pixels have a level that fits"));
         }
-        let [x, y, third, ..] = position.idx;
+        let [x, y, third] = std::array::from_fn(|lane| position.idx[lane]);
         let uv = match cube {
             true => self.cube_position([x, y, third], None, line)?.0,
             false => [x, y],
@@ -494,7 +495,7 @@ impl<'a> Reader<'a> {
         if offset.len != axes || !offset.class.is_integer() || samples {
             return Err(error(line, "wrong type of a texel offset"));
         }
-        for (lane, by) in position.idx.iter_mut().zip(offset.idx).take(axes) {
+        for (lane, &by) in position.idx.iter_mut().zip(&offset.idx).take(axes) {
             let moved = Expr::IAdd(*lane, by).fold(&self.p.nodes);
             *lane = self.p.push(moved, line)?;
         }

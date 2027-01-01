@@ -116,25 +116,94 @@ impl Language {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+/// The nodes of the scalars that a value consists of. There are always as many
+/// as a matrix can have. Those of a scalar are all the same.
+#[derive(Clone, Debug)]
+struct Lanes {
+    few: [usize; Self::FEW],
+    /// All of them, if a structure or an array has more.
+    many: Vec<usize>,
+}
+
+impl Lanes {
+    const FEW: usize = 16;
+    fn all(node: usize) -> Self {
+        Self {
+            few: [node; Self::FEW],
+            many: Vec::new(),
+        }
+    }
+    fn room_for(count: usize) -> Self {
+        let many = match count {
+            0..=Self::FEW => Vec::new(),
+            _ => vec![0; count],
+        };
+        Self {
+            many,
+            ..Self::all(0)
+        }
+    }
+}
+
+impl std::ops::Deref for Lanes {
+    type Target = [usize];
+    fn deref(&self) -> &[usize] {
+        if self.many.is_empty() {
+            &self.few
+        } else {
+            &self.many
+        }
+    }
+}
+
+impl std::ops::DerefMut for Lanes {
+    fn deref_mut(&mut self) -> &mut [usize] {
+        if self.many.is_empty() {
+            &mut self.few
+        } else {
+            &mut self.many
+        }
+    }
+}
+
+impl<'l> IntoIterator for &'l Lanes {
+    type Item = &'l usize;
+    type IntoIter = std::slice::Iter<'l, usize>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+#[derive(Clone, Debug)]
 struct Value {
     // A raw integer texel can be swizzled or named, but must reach a
     // legal float conversion before any floating-point arithmetic.
     class: Class,
-    idx: [usize; 32],
+    idx: Lanes,
     len: usize,
     // One column for scalars and vectors. A mat2 and a vec4 both have
     // four scalar nodes, so length alone cannot describe an operand.
     columns: usize,
     struct_id: Option<u16>,
-    // Number of elements, or 0 for a value that is not an array.
-    array: usize,
+    array: general::Lengths,
 }
 
 /// Scalars that one value can have.
-const MAX_LANES: usize = 32;
+const MAX_LANES: usize = 4096;
 
 impl Value {
+    /// Stands for an argument that is not there.
+    const NONE: Self = Self {
+        class: Class::Float,
+        idx: Lanes {
+            few: [0; Lanes::FEW],
+            many: Vec::new(),
+        },
+        len: 0,
+        columns: 1,
+        struct_id: None,
+        array: general::Lengths::NONE,
+    };
     fn boolean(i: usize) -> Self {
         Self {
             class: Class::Bool,
@@ -144,21 +213,21 @@ impl Value {
     fn floats(len: usize, columns: usize) -> Self {
         Self {
             class: Class::Float,
-            idx: [0; MAX_LANES],
+            idx: Lanes::room_for(len),
             len,
             columns,
             struct_id: None,
-            array: 0,
+            array: general::Lengths::NONE,
         }
     }
     fn single(i: usize) -> Self {
         Self {
             class: Class::Float,
-            idx: [i; MAX_LANES],
+            idx: Lanes::all(i),
             len: 1,
             columns: 1,
             struct_id: None,
-            array: 0,
+            array: general::Lengths::NONE,
         }
     }
     /// A value of the type, without its scalars.
@@ -173,7 +242,7 @@ impl Value {
     fn ty(&self) -> general::Ty {
         general::Ty {
             class: self.class,
-            width: self.len / self.array.max(1),
+            width: self.len / self.array.all().max(1),
             columns: self.columns,
             struct_id: self.struct_id,
             array: self.array,
@@ -185,7 +254,10 @@ impl Value {
         part.idx[..part.len].copy_from_slice(&self.idx[first..first + part.len]);
         part
     }
-    fn component(self, lane: usize) -> usize {
+    fn is_array(&self) -> bool {
+        !self.array.is_empty()
+    }
+    fn component(&self, lane: usize) -> usize {
         self.idx[if self.len == 1 { 0 } else { lane }]
     }
 }
@@ -857,7 +929,7 @@ impl<'a> Reader<'a> {
         self.names
             .iter()
             .rev()
-            .find_map(|&(s, v)| (name == s).then_some(v))
+            .find_map(|(s, v)| (name == *s).then(|| v.clone()))
     }
 
     fn define(&mut self, d: Decl<'a>, value: Value) -> Result<()> {
@@ -875,7 +947,7 @@ impl<'a> Reader<'a> {
                 .p
                 .push(Expr::Input(Type::F32, (first + lane) as u16), d.line)?;
         }
-        self.define(d, v)?;
+        self.define(d, v.clone())?;
         Ok(v)
     }
 
@@ -1047,7 +1119,7 @@ impl<'a> Reader<'a> {
                     zero.class = v.class;
                     self.integer_binary("-", zero, v, t.line)?
                 } else {
-                    let mut result = v;
+                    let mut result = v.clone();
                     let minus_one = self
                         .p
                         .push(Expr::Literal(Type::F32, (-1.0f32).to_bits()), t.line)?;
@@ -1074,7 +1146,7 @@ impl<'a> Reader<'a> {
             if sw.text.len() > 4 || lhs.len == 1 || lhs.columns != 1 {
                 return Err(error(sw.line, "invalid swizzle size"));
             }
-            let before = lhs;
+            let before = lhs.clone();
             lhs.len = sw.text.len();
             for (i, c) in sw.text.chars().enumerate() {
                 let lane = alphabet.find(c).unwrap();
@@ -1120,7 +1192,7 @@ impl<'a> Reader<'a> {
             if lhs.len != 1 && rhs.len != 1 && (lhs.len, lhs.columns) != (rhs.len, rhs.columns) {
                 return Err(error(op.line, "incompatible vector widths"));
             }
-            let left = lhs;
+            let left = lhs.clone();
             lhs.len = left.len.max(rhs.len);
             lhs.columns = left.columns.max(rhs.columns);
             for i in 0..lhs.len {
@@ -1242,7 +1314,9 @@ impl<'a> Reader<'a> {
                 self.p.expect(",")?;
                 let z = self.expr(0, depth + 1)?;
                 self.p.expect(")")?;
-                if [x, y, z].iter().any(|v| v.class != Class::Float)
+                if [x.clone(), y.clone(), z.clone()]
+                    .iter()
+                    .any(|v| v.class != Class::Float)
                     || x.columns != 1
                     || y.columns != 1
                     || z.columns != 1
@@ -1251,7 +1325,7 @@ impl<'a> Reader<'a> {
                 {
                     return Err(error(t.line, "fma argument widths differ"));
                 }
-                let mut result = x;
+                let mut result = x.clone();
                 for i in 0..x.len {
                     result.idx[i] = self
                         .p
@@ -1406,7 +1480,7 @@ impl<'a> Reader<'a> {
         }
         self.p.expect(")")?;
         if v.len == 1 {
-            v.idx = [v.idx[0]; 32];
+            v.idx = Lanes::all(v.idx[0]);
             v.len = n;
         }
         if v.len != n {
@@ -1632,7 +1706,10 @@ impl<'a> Reader<'a> {
                 } else {
                     return Err(error(t.line, "assignment to undeclared shader output"));
                 };
-                if value.columns != 1 || value.len != expected || slot.replace(value).is_some() {
+                if value.columns != 1
+                    || value.len != expected
+                    || slot.replace(value.clone()).is_some()
+                {
                     return Err(error(t.line, "invalid or repeated output assignment"));
                 }
                 if target.text == "gl_PointSize" {
@@ -1654,7 +1731,7 @@ impl<'a> Reader<'a> {
             return Err(error(tail.line, "extra tokens after main"));
         }
         let main = main
-            .or_else(|| self.outputs.values().next())
+            .or_else(|| self.outputs.values().next().cloned())
             // Coverage is observable through depth and stencil even if
             // there is no color export. Keep the value empty.
             .or_else(|| (!discards.is_empty()).then_some(Value::floats(0, 1)))

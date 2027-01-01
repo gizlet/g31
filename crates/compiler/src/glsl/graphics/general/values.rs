@@ -26,15 +26,15 @@ impl<'a> Reader<'a> {
     }
 
     /// Everything that a statement can change, in a fixed order.
-    fn values(&self, scope: Scope, ret: Option<Value>) -> Vec<Option<Value>> {
-        let names = self.names[..scope.0].iter().map(|(_, v)| Some(*v));
+    fn values(&self, scope: Scope, ret: &Option<Value>) -> Vec<Option<Value>> {
+        let names = self.names[..scope.0].iter().map(|(_, v)| v);
         let elements = self.local_arrays[..scope.1].iter().flat_map(|a| &a.elems);
-        let elements = elements.map(|v| Some(*v));
-        names.chain(elements).chain([ret]).collect()
+        let known = names.chain(elements).cloned().map(Some);
+        known.chain([ret.clone()]).collect()
     }
 
-    fn set_values(&mut self, scope: Scope, ret: &mut Option<Value>, values: &[Option<Value>]) {
-        let mut values = values.iter().copied();
+    fn set_values(&mut self, scope: Scope, ret: &mut Option<Value>, values: Vec<Option<Value>>) {
+        let mut values = values.into_iter();
         let names = self.names[..scope.0].iter_mut().map(|(_, v)| v);
         let arrays = self.local_arrays[..scope.1].iter_mut();
         for v in names.chain(arrays.flat_map(|a| &mut a.elems)) {
@@ -49,14 +49,14 @@ impl<'a> Reader<'a> {
         cond: usize,
         scope: Scope,
         ret: &mut Option<Value>,
-        yes: &[Option<Value>],
+        yes: Vec<Option<Value>>,
         line: usize,
     ) -> Result<()> {
-        let mut values = self.values(scope, *ret);
-        for (value, &yes) in values.iter_mut().zip(yes) {
-            *value = self.merge_opt_value(cond, yes, *value, line)?;
+        let mut values = self.values(scope, ret);
+        for (value, yes) in values.iter_mut().zip(yes) {
+            *value = self.merge_opt_value(cond, yes, value.take(), line)?;
         }
-        self.set_values(scope, ret, &values);
+        self.set_values(scope, ret, values);
         Ok(())
     }
 
@@ -71,7 +71,7 @@ impl<'a> Reader<'a> {
     ) -> Result<()> {
         let scope = self.scope();
         let outer = self.cf;
-        let before = self.values(scope, *ret);
+        let before = self.values(scope, ret);
         let mut arm = |r: &mut Self, ret: &mut _, taken| {
             // Updates are not predicated on `cond`. Only `discard` and loops
             // have to know it.
@@ -83,13 +83,13 @@ impl<'a> Reader<'a> {
         };
         arm(self, ret, true)?;
         let left = self.cf;
-        let yes = self.values(scope, *ret);
-        self.set_values(scope, ret, &before);
+        let yes = self.values(scope, ret);
+        self.set_values(scope, ret, before);
         self.cf = outer;
         if self.p.eat("else") {
             arm(self, ret, false)?;
         }
-        self.select_values(cond, scope, ret, &yes, line)?;
+        self.select_values(cond, scope, ret, yes, line)?;
         let other = self.cf;
         self.cf = CtrlFlow {
             broken: self.merge_opt_pred(cond, left.broken, other.broken, line)?,
@@ -115,7 +115,7 @@ impl<'a> Reader<'a> {
             return run(self, ret).map(|_| ());
         };
         let scope = self.scope();
-        let before = self.values(scope, *ret);
+        let before = self.values(scope, ret);
         self.path_conds.push((active, true));
         self.cf = CtrlFlow {
             in_loop: outer.in_loop,
@@ -125,9 +125,9 @@ impl<'a> Reader<'a> {
         let kept = run(self, ret);
         self.path_conds.pop();
         if !kept? {
-            let after = self.values(scope, *ret);
-            self.set_values(scope, ret, &before);
-            self.select_values(active, scope, ret, &after, line)?;
+            let after = self.values(scope, ret);
+            self.set_values(scope, ret, before);
+            self.select_values(active, scope, ret, after, line)?;
         }
         let returned = self.cf.returned;
         self.cf = outer;

@@ -59,7 +59,7 @@ impl Request {
                     });
                     let ty = found.ty;
                     let shape = (scalar_of(ty.class, 1)?, ty.width / ty.columns, ty.columns);
-                    (words.collect(), shape, ty.array.max(1))
+                    (words.collect(), shape, ty.array.all())
                 }
             };
             let (scalar, rows, columns) = shape;
@@ -86,7 +86,7 @@ impl Request {
     pub(super) fn form(&self, vertex: &Shader<'_>) -> Result<Form> {
         let node = |word: Word| match word {
             Word::Lane(vector, lane) => {
-                let value = vertex.general_varyings_out[vector].value;
+                let value = vertex.general_varyings_out[vector].value.clone();
                 value.map(|v| v.idx[lane])
             }
             Word::Position(lane) => Some(vertex.main.idx[lane]),

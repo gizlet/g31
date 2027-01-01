@@ -144,6 +144,11 @@ pub struct Uniform {
     pub columns: u8,
     /// Array element count (`1` for non-array uniforms, `> 1` for uniform arrays).
     pub array_len: u16,
+    /// Whether it is an array, which can have only one element.
+    pub array: bool,
+    /// Lengths of the arrays around these elements. The innermost ones become
+    /// uniforms of their own at the end.
+    pub(super) around: super::general::Lengths,
     /// Uniform offset in the caller's packed 32-bit word input slice.
     pub word: u16,
     /// Element scalar type (`Float`, `Int`, or `Uint`).
@@ -428,7 +433,7 @@ pub(super) fn detect_affine_pos2d_with(
     if vertex.main.len < 4 {
         return None;
     }
-    let pos = vertex.main.idx;
+    let pos = vertex.main.idx.clone();
     let w = match vertex.nodes.get(pos[3])? {
         Expr::Literal(crate::Type::F32, bits) => f32::from_bits(*bits),
         _ => return None,
@@ -1906,7 +1911,7 @@ impl Emitter<'_> {
         let start = self.instructions.len();
         let words = self.slots.len();
         if self.shader.fast_opt {
-            let joint_ok = self.pack_joint(value).is_ok();
+            let joint_ok = self.pack_joint(value.clone()).is_ok();
             let joint_len = self.instructions.len() - start;
             if !joint_ok {
                 self.instructions.truncate(start);
@@ -1930,7 +1935,7 @@ impl Emitter<'_> {
             }
             return Ok(());
         }
-        match self.pack_separate(value) {
+        match self.pack_separate(value.clone()) {
             Err(err) if matches!(err.reason, Self::SCALAR_LIMIT | Self::CLAUSE_LIMIT) => {
                 self.instructions.truncate(start);
                 self.slots.truncate(words);
@@ -1965,7 +1970,7 @@ impl Emitter<'_> {
     fn fragment_value(&mut self, value: Value) -> Result<()> {
         // Each BLEND may overwrite every low general-purpose register.
         // Reload only the interpolants and texel needed by this export.
-        let inputs = self.value_inputs(value);
+        let inputs = self.value_inputs(value.clone());
         let direct = self.shader.sampler.is_some()
             && value.idx[..4]
                 .iter()
@@ -2113,7 +2118,8 @@ impl Emitter<'_> {
         {
             return Ok(false);
         }
-        let Some(value) = colors.primary[0].and_then(|i| self.shader.outputs.entries[i].value)
+        let Some(value) =
+            colors.primary[0].and_then(|i| self.shader.outputs.entries[i].value.clone())
         else {
             return Ok(false);
         };
@@ -2522,7 +2528,8 @@ impl Emitter<'_> {
         {
             return Ok(false);
         }
-        let Some(value) = colors.primary[0].and_then(|i| self.shader.outputs.entries[i].value)
+        let Some(value) =
+            colors.primary[0].and_then(|i| self.shader.outputs.entries[i].value.clone())
         else {
             return Ok(false);
         };
@@ -2625,7 +2632,7 @@ impl Emitter<'_> {
         let write_varying = varying.active;
         match self.shader.stage {
             Stage::Vertex => {
-                let reads_position = live_inputs(self.shader, varying.value) & 15 != 0;
+                let reads_position = live_inputs(self.shader, varying.value.as_ref()) & 15 != 0;
                 if self.shader.color.is_some() {
                     // The three attributes use distinct XYZ1, UV01 and
                     // RGBA descriptors. Preserve both varying exports
@@ -2662,7 +2669,7 @@ impl Emitter<'_> {
                         self.shader.clip[plane].ok_or(error(1, "missing clip output"))?;
                     group.len += 1;
                     if group.len == 4 || plane == 7 - clip.leading_zeros() as usize {
-                        self.pack_vector(group)?;
+                        self.pack_vector(group.clone())?;
                         self.emit(Op::VaryingAddress(slot))?;
                         self.emit(Op::StoreVarying)?;
                         group.len = 0;
@@ -2680,7 +2687,7 @@ impl Emitter<'_> {
                     self.emit(Op::StoreVaryingN(1))?;
                 }
                 self.cuts.point_end = self.instructions.len();
-                self.pack_vector(self.shader.main)?;
+                self.pack_vector(self.shader.main.clone())?;
                 self.cuts.position_raw = self.instructions.len();
                 let perspective = self.shader.nodes[self.shader.main.idx[3]]
                     != Expr::Literal(crate::Type::F32, 1f32.to_bits());
@@ -2708,9 +2715,10 @@ impl Emitter<'_> {
                 if let Some(i) = colors.secondary {
                     let secondary = self.shader.outputs.entries[i]
                         .value
+                        .clone()
                         .ok_or(error(1, "missing secondary color"))?;
-                    let primary =
-                        colors.primary[0].and_then(|i| self.shader.outputs.entries[i].value);
+                    let primary = colors.primary[0]
+                        .and_then(|i| self.shader.outputs.entries[i].value.clone());
                     return self.dual(primary, secondary);
                 }
                 if !self.shader.discards.is_empty() {
@@ -2719,7 +2727,7 @@ impl Emitter<'_> {
                     let first = colors
                         .iter()
                         .next()
-                        .and_then(|(_, i)| self.shader.outputs.entries[i].value)
+                        .and_then(|(_, i)| self.shader.outputs.entries[i].value.clone())
                         .map_or(0, |v| self.value_inputs(v));
                     self.before_export(first)?;
                 }
@@ -2737,6 +2745,7 @@ impl Emitter<'_> {
                 for (index, (location, i)) in colors.iter().enumerate() {
                     let value = self.shader.outputs.entries[i]
                         .value
+                        .clone()
                         .ok_or(error(1, "missing fragment output"))?;
                     if index == 0 && !self.shader.discards.is_empty() {
                         self.pack_vector(value)?;
@@ -2754,7 +2763,7 @@ impl Emitter<'_> {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Interpolant {
     active: bool,
     flat_integer: Option<super::integer::Expression>,
@@ -2762,11 +2771,11 @@ struct Interpolant {
     // graph. The separate attribute path forwards the two inputs directly.
     value: Option<Value>,
 }
-pub(super) fn live_inputs(shader: &Shader<'_>, varying: Option<Value>) -> u128 {
+pub(super) fn live_inputs(shader: &Shader<'_>, varying: Option<&Value>) -> u128 {
     mark_inputs(shader, varying, &mut [false; super::MAX_NODES])
 }
 
-fn mark_inputs(shader: &Shader<'_>, varying: Option<Value>, live: &mut [bool]) -> u128 {
+fn mark_inputs(shader: &Shader<'_>, varying: Option<&Value>, live: &mut [bool]) -> u128 {
     for &super::Predicate { left, right, .. } in &shader.discards {
         live[left] = true;
         live[right] = true;
@@ -2776,7 +2785,7 @@ fn mark_inputs(shader: &Shader<'_>, varying: Option<Value>, live: &mut [bool]) -
     for &root in shader.clip.iter().flatten().chain(shader.point_size.iter()) {
         live[root] = true;
     }
-    for root in [Some(shader.main), varying]
+    for root in [Some(&shader.main), varying]
         .into_iter()
         .flatten()
         .chain(shader.outputs.values())
@@ -2889,6 +2898,8 @@ fn prepare<'a>(
                 components: u.width as u8,
                 columns: if u.width == 16 { 4 } else { 1 },
                 array_len: 1,
+                array: false,
+                around: super::general::Lengths::NONE,
                 word,
                 scalar: super::blocks::Scalar::Float,
                 initial: Vec::new(),
@@ -3067,7 +3078,7 @@ fn build(
     code: &mut Vec<u8>,
 ) -> Result<StageCode> {
     let mut nodes = [false; super::MAX_NODES];
-    let live = mark_inputs(shader, varying.value, &mut nodes);
+    let live = mark_inputs(shader, varying.value.as_ref(), &mut nodes);
     let mut emitter = prepare(shader, uniforms, words, live, &nodes)?;
     if shader.stage == Stage::Fragment
         && let Some(op) = varying.flat_integer
@@ -3080,6 +3091,7 @@ fn build(
             return Err(error(1, "flat integer push limit"));
         }
     }
+    let mesh = varying.value.clone();
     emitter.stage(varying, clip, colors)?;
     if let Some(test) = shader.alpha_test {
         emitter.alpha_test(test, colors)?;
@@ -3087,9 +3099,9 @@ fn build(
     let mut idvs = None;
     if (shader.mesh_alu || (shader.fast_opt && shader.stage == Stage::Vertex))
         && clip == 0
-        && let Some(value) = varying.value
+        && let Some(value) = mesh
     {
-        emitter.compact_mesh(value);
+        emitter.compact_mesh(value.clone());
         if let Some((pos_ops, var_ops)) = emitter.idvs_split(value) {
             let mut idvs_code = Vec::new();
             let pos_ok =
@@ -3339,9 +3351,9 @@ fn link_bound(
     {
         let (output, value) = vertex
             .output
-            .map(|d| (d, vertex.varying))
+            .map(|d| (d, vertex.varying.clone()))
             .into_iter()
-            .chain(vertex.extra.iter().copied())
+            .chain(vertex.extra.iter().cloned())
             .find(|(d, _)| d.name == input.name)
             .ok_or(error(input.line, "fragment input has no producer"))?;
         if input.width != output.width || (value.is_none() && vertex.color.is_none()) {
@@ -3367,9 +3379,9 @@ fn link_bound(
         {
             let (d, value) = vertex
                 .output
-                .map(|d| (d, vertex.varying))
+                .map(|d| (d, vertex.varying.clone()))
                 .into_iter()
-                .chain(vertex.extra.iter().copied())
+                .chain(vertex.extra.iter().cloned())
                 .find(|(d, _)| d.name == input.name)
                 .ok_or(error(input.line, "missing packed varying"))?;
             if d.width != input.width
@@ -3403,7 +3415,7 @@ fn link_bound(
         {
             return Err(error(1, "unsupported four-attribute interface"));
         }
-        let live = live_inputs(vertex, interpolant.value);
+        let live = live_inputs(vertex, interpolant.value.as_ref());
         attributes
             .try_reserve_exact(4)
             .map_err(|_| error(1, "out of memory"))?;
@@ -3455,11 +3467,12 @@ fn link_bound(
     let mut code = Vec::new();
     let mut words = 0;
     let mut uniforms = reserve(112).map_err(|_| error(1, "out of memory"))?;
+    let position_inputs = live_inputs(vertex, interpolant.value.as_ref());
     let vs = build(
         vertex,
         &mut uniforms,
         &mut words,
-        interpolant,
+        interpolant.clone(),
         mask,
         colors,
         &mut code,
@@ -3618,7 +3631,7 @@ fn link_bound(
             .transpose()?,
         attribute: owned(position.name)?,
         attribute_active: !attributes.is_empty()
-            || live_inputs(vertex, interpolant.value) & ((1 << position.width) - 1) != 0,
+            || position_inputs & ((1 << position.width) - 1) != 0,
         attributes,
         general_attributes: Vec::new(),
         integer_inputs: Integers::default(),
@@ -3638,7 +3651,7 @@ fn link_bound(
         color,
         uv: vertex
             .uv
-            .filter(|_| vertex.color.is_some() || live_inputs(vertex, interpolant.value) & 12 != 0)
+            .filter(|_| vertex.color.is_some() || position_inputs & 12 != 0)
             .map(|d| owned(d.name))
             .transpose()?,
         targets,

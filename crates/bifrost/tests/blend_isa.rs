@@ -18,6 +18,7 @@ const RGBA8_SNORM: u32 = 123 << 12 | 1 << 24;
 const DATA: Inputs = Inputs {
     conversion: RGBA8,
     tile: None,
+    alone: false,
     src: [0.125, 0.28125, 0.6875, 0.625],
     secondary: [0.25, 0.5625, 0.875, 0.375],
     dst: [216, 33, 153, 121],
@@ -46,7 +47,11 @@ fn reject_reserved_compare_in_an_advanced_blend_instruction() {
             // cmpf=3 is reserved. GT and GE must not silently decode it.
             let corrupted = tuple | (3u128 << (43 + 12));
             code[start..start + 16].copy_from_slice(&corrupted.to_le_bytes());
-            DATA.run(&code);
+            let data = Inputs {
+                alone: true,
+                ..DATA
+            };
+            data.run(&code);
             return;
         }
         start += if tuple & 64 == 0 { 32 } else { 16 };
@@ -343,6 +348,7 @@ fn blending_into_raw_targets_has_the_limits_of_their_numbers() {
                         tile: Some(tile),
                         conversion,
                         sample: None,
+                        alone: a.uses_src1(),
                         ..DATA
                     };
                     let state = ColorState {
@@ -509,6 +515,7 @@ fn indexed_rgb_and_alpha_equations_with_secondary_sources_and_constants() {
                     } else {
                         ((i + j) % 8) as u8
                     },
+                    alone: a.uses_src1(),
                     ..DATA
                 };
                 let actual =
@@ -533,6 +540,7 @@ fn indexed_rgb_and_alpha_equations_with_secondary_sources_and_constants() {
     let data = Inputs {
         src: [-1., 2., 0.3, 0.7],
         secondary: [2., -1., 0.5, 0.1],
+        alone: true,
         ..DATA
     };
     for mask in 1..=15 {

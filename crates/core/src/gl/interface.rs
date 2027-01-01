@@ -246,7 +246,7 @@ pub(super) fn element(name: &str) -> Option<(&str, usize)> {
 pub(super) fn uniforms(p: &Program) -> impl Iterator<Item = Variable<'_>> {
     let numbers = p.public_uniforms().iter().enumerate();
     let numbers = numbers.map(|(index, u)| Variable {
-        name: if u.array_len > 1 {
+        name: if u.array {
             Cow::from(format!("{}[0]", u.name))
         } else {
             Cow::from(&u.name)

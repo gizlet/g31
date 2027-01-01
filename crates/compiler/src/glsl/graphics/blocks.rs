@@ -58,6 +58,9 @@ impl Precision {
 enum Packing {
     #[default]
     Shared,
+    /// Its members have the places that a shared block has. A program asks for
+    /// them, and none of them is left out.
+    Packed,
     Std140,
     Std430,
 }

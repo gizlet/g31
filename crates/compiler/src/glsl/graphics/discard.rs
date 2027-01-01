@@ -35,7 +35,7 @@ impl Reader<'_> {
         let a = self.expr(0, 0)?;
         let op = self.p.take()?;
         let b = self.expr(0, 0)?;
-        if [a, b]
+        if [a.clone(), b.clone()]
             .iter()
             .any(|v| v.class != Class::Float || v.len != 1 || v.columns != 1)
         {
