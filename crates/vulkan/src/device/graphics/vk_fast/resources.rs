@@ -264,7 +264,7 @@ impl Texture {
                 abi::SamplerDesc {
                     min_filter: s.min.as_raw() as u32,
                     mag_filter: s.mag.as_raw() as u32,
-                    mipmap_mode: s.mip.as_raw() as u32,
+                    mipmap_mode: s.mip.as_raw() as u32 | s.more,
                     address_u: u32::from(s.wrap[0]),
                     address_v: s.wrap[1],
                     address_w: if image.volume_depth.is_some() {

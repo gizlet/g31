@@ -565,14 +565,45 @@ fn negotiated_volume_sampler_keeps_wrap_w_and_depth_compare() {
         .address_mode_w(Wrap::MIRRORED_REPEAT)
         .compare_enable(true)
         .compare_op(vk::CompareOp::LESS_OR_EQUAL);
-    assert!(Settings::from_info(&info, false).is_err());
-    let settings = Settings::from_info(&info, true).unwrap();
+    assert!(Settings::from_info(&info, false, false).is_err());
+    let settings = Settings::from_info(&info, true, false).unwrap();
     assert_eq!(settings.wrap[2], Wrap::MIRRORED_REPEAT.as_raw() as u8);
     assert_eq!(
         settings.compare,
         Some(vk::CompareOp::LESS_OR_EQUAL.as_raw() as u8)
     );
-    assert!(Settings::from_info(&info.compare_op(vk::CompareOp::from_raw(8)), true).is_err());
-    let plain = Settings::from_info(&info.compare_enable(false), true).unwrap();
+    assert!(
+        Settings::from_info(&info.compare_op(vk::CompareOp::from_raw(8)), true, false).is_err()
+    );
+    let plain = Settings::from_info(&info.compare_enable(false), true, false).unwrap();
     assert!(plain.compare.is_none());
+}
+
+#[test]
+fn modern_cores_have_all_sampler_modes() {
+    use g31_abi::vk::{SAMPLER_ANISOTROPY, SAMPLER_IN_TEXELS};
+    let base = vk::SamplerCreateInfo::default();
+    let edge = Wrap::CLAMP_TO_EDGE;
+    let texels = base
+        .unnormalized_coordinates(true)
+        .address_mode_u(edge)
+        .address_mode_v(edge);
+    let steep = base.anisotropy_enable(true).max_anisotropy(7.5);
+    let mirrored = base.address_mode_v(Wrap::MIRROR_CLAMP_TO_EDGE);
+    for (info, more, wrap) in [
+        (base, 0, [0, 0, 0]),
+        (texels, SAMPLER_IN_TEXELS, [2, 2, 2]),
+        (steep, 7 << SAMPLER_ANISOTROPY, [0, 0, 0]),
+        (mirrored, 0, [0, 4, 0]),
+    ] {
+        let settings = Settings::from_info(&info, true, true).unwrap();
+        assert_eq!((settings.more, settings.wrap), (more, wrap));
+        assert_eq!(
+            Settings::from_info(&info, true, false).is_ok(),
+            wrap == [0; 3] && more == 0
+        );
+    }
+    for ratio in [0., 17., f32::NAN] {
+        assert!(Settings::from_info(&steep.max_anisotropy(ratio), true, true).is_err());
+    }
 }

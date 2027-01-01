@@ -52,6 +52,7 @@ pub(super) fn map_sampler(
             min_lod: params.min_lod.to_bits(),
             max_lod: params.max_lod.to_bits(),
             bias: params.bias.to_bits(),
+            more: 0,
             swizzle: tex.swizzle,
         };
         return Ok((sampler, params, key));
@@ -67,8 +68,19 @@ pub(super) fn map_sampler(
         1 => Ok(Wrap::Mirrored),
         2 => Ok(Wrap::Clamp),
         3 => Ok(Wrap::Border),
+        4 => Ok(Wrap::MirroredOnce),
         _ => Err(refused!()),
     };
+    let mode = s.mipmap_mode & 0xff;
+    let more = s.mipmap_mode & !0xff;
+    let in_texels = more & abi::SAMPLER_IN_TEXELS != 0;
+    let anisotropy = more >> abi::SAMPLER_ANISOTROPY;
+    if more & !(abi::SAMPLER_IN_TEXELS | 31 << abi::SAMPLER_ANISOTROPY) != 0
+        || anisotropy > 16
+        || in_texels && (tex.mip_count != 1 || tex.view_type != abi::VIEW_TYPE_2D)
+    {
+        return Err(refused!());
+    }
     let border = border(s.border_color).unwrap_or_default();
     let wrap_r = if tex.view_type == abi::VIEW_TYPE_3D {
         wrap(u32::from(s.address_w))?
@@ -86,7 +98,7 @@ pub(super) fn map_sampler(
     let sampler = Sampler {
         min: filter(s.min_filter)?,
         mag: filter(s.mag_filter)?,
-        mip: (tex.mip_count > 1).then_some(filter(s.mipmap_mode)?),
+        mip: (tex.mip_count > 1).then_some(filter(mode)?),
         wrap,
     };
     let border = if wrap.contains(&Wrap::Border) || wrap_r == Wrap::Border {
@@ -100,6 +112,8 @@ pub(super) fn map_sampler(
         max_lod: s.max_lod,
         bias: s.mip_lod_bias,
         border,
+        in_texels,
+        max_anisotropy: anisotropy.max(1) as u8,
         wrap_r,
         compare: compare.map(|v| map_compare(u32::from(v))),
         swizzle: tex.swizzle,
@@ -110,7 +124,7 @@ pub(super) fn map_sampler(
         min: s.min_filter as u8,
         mag: s.mag_filter as u8,
         mip: if sampler.mip.is_some() {
-            s.mipmap_mode as u8 + 1
+            mode as u8 + 1
         } else {
             0
         },
@@ -122,6 +136,7 @@ pub(super) fn map_sampler(
         min_lod: s.min_lod.to_bits(),
         max_lod: s.max_lod.to_bits(),
         bias: s.mip_lod_bias.to_bits(),
+        more,
         swizzle: tex.swizzle,
     };
     Ok((sampler, params, key))
@@ -1078,6 +1093,35 @@ mod tests {
             let (_, p, ge) = map_sampler(&texture).unwrap();
             assert_eq!(p.compare, Some(Compare::GreaterEqual));
             assert!(le != ge);
+        }
+    }
+
+    #[test]
+    fn samplers_count_texels_and_look_along_slopes() {
+        let mut texture = abi::BoundTexture {
+            format: VK_FMT_R8G8B8A8_UNORM,
+            view_type: abi::VIEW_TYPE_2D,
+            mip_count: 1,
+            has_sampler: 1,
+            ..Default::default()
+        };
+        let (_, params, plain) = map_sampler(&texture).unwrap();
+        assert!(!params.in_texels && params.max_anisotropy == 1);
+        texture.sampler.mipmap_mode = abi::SAMPLER_IN_TEXELS;
+        let (_, params, in_texels) = map_sampler(&texture).unwrap();
+        assert!(params.in_texels && params.max_anisotropy == 1);
+        assert!(plain != in_texels);
+        texture.mip_count = 3;
+        assert!(map_sampler(&texture).is_err());
+        texture.sampler.mipmap_mode = 1 | 8 << abi::SAMPLER_ANISOTROPY;
+        texture.sampler.address_u = 4;
+        let (sampler, params, _) = map_sampler(&texture).unwrap();
+        assert!(!params.in_texels && params.max_anisotropy == 8);
+        assert_eq!(sampler.mip, Some(Filter::Linear));
+        assert_eq!(sampler.wrap, [Wrap::MirroredOnce, Wrap::Repeat]);
+        for bad in [1 << 9, 17 << abi::SAMPLER_ANISOTROPY, 2, 1 << 31] {
+            texture.sampler.mipmap_mode = bad;
+            assert!(map_sampler(&texture).is_err(), "{bad:#x}");
         }
     }
 }

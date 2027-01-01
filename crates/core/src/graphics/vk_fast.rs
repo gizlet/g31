@@ -218,6 +218,8 @@ struct SamplerKey {
     min_lod: u32,
     max_lod: u32,
     bias: u32,
+    /// The bits behind the first byte of `SamplerDesc::mipmap_mode`.
+    more: u32,
     swizzle: [u8; 4],
 }
 
@@ -4559,6 +4561,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         min_lod: 0,
         max_lod: 0,
         bias: 0,
+        more: 0,
         swizzle: [0, 1, 2, 3],
     };
     let prog = copy_uv_shader()?;

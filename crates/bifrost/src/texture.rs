@@ -57,8 +57,7 @@ impl Default for Border {
     }
 }
 
-/// Extra state of a normalized sampler. LOD zero refers to the first
-/// visible level.
+/// Extra state of a sampler. LOD zero refers to the first visible level.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SamplerParams {
     pub min_lod: f32,
@@ -67,6 +66,8 @@ pub struct SamplerParams {
     pub border: Border,
     /// Lookups in an sRGB format find what memory has, and do not make it linear.
     pub encoded: bool,
+    /// The coordinates count texels. The image has one level then.
+    pub in_texels: bool,
     /// Post-sample RGBA channel swizzle (`0=R, 1=G, 2=B, 3=A, 4=0.0, 5=1.0`).
     pub swizzle: [u8; 4],
     /// Maximum hardware anisotropic filtering ratio (`1..=16`; `0` and `1` = isotropic).
@@ -85,6 +86,7 @@ impl Default for SamplerParams {
             bias: 0.0,
             border: Border::default(),
             encoded: false,
+            in_texels: false,
             swizzle: [0, 1, 2, 3],
             max_anisotropy: 1,
             wrap_r: Wrap::Clamp,
@@ -139,7 +141,7 @@ impl Sampler {
             | ((self.wrap[1] as u32) << 12)
             | ((self.wrap[0] as u32) << 16)
             | (u32::from(!min_nearest || !mag_nearest) << 21)
-            | (1 << 25)
+            | (u32::from(!params.in_texels) << 25)
             | (1 << 26)
             | (u32::from(min_nearest) << 27)
             | (u32::from(mag_nearest) << 28)

@@ -265,6 +265,7 @@ fn base_features(physical: Option<&Physical>) -> vk::PhysicalDeviceFeatures {
         .robust_buffer_access(physical.is_some())
         .dual_src_blend(physical.is_some_and(Physical::dual_src_blend))
         .occlusion_query_precise(physical.is_some_and(Physical::counts_samples))
+        .sampler_anisotropy(sampled && physical.is_some_and(Physical::vk_fast))
         .multi_draw_indirect(indirect)
         .draw_indirect_first_instance(indirect)
         .shader_int16(other_integers)
@@ -383,7 +384,7 @@ unsafe extern "system" fn properties(
         l.max_descriptor_set_sampled_images = 1;
         l.max_sampler_allocation_count = 4000;
         l.max_sampler_lod_bias = 16.;
-        l.max_sampler_anisotropy = 1.;
+        l.max_sampler_anisotropy = if device.vk_fast() { 16. } else { 1. };
         l.sampled_image_color_sample_counts = vk::SampleCountFlags::TYPE_1;
         // SAFETY: Physical owns the same core table throughout this call.
         if unsafe { device.render.api.graphics_indexed() }.is_some() {
@@ -700,6 +701,12 @@ unsafe extern "system" fn extensions(
         vk::KHR_DEDICATED_ALLOCATION_NAME,
         vk::KHR_DEDICATED_ALLOCATION_SPEC_VERSION,
     ));
+    if p.vk_fast() {
+        list.push(crate::wsi::properties(
+            vk::KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_NAME,
+            vk::KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_SPEC_VERSION,
+        ));
+    }
     unsafe { crate::wsi::enumerate(count, out, list.into_iter()) }
 }
 

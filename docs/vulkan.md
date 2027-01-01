@@ -1028,6 +1028,9 @@ seems to be complete, and gets a copy in tiles with the smallest texels that hav
 room for its colors. An image that only one command has written gets it at once.
 The next change of the image drops the copy.
 
+A sampler can take its coordinates in texels, look up to 16 times along the longer
+side of a pixel, and mirror a texture once. `vkcheck sampler-` tests these three.
+
 `sampler2DMS` reads single samples of a color target with four samples, which lie
 side by side in memory. Without a level of detail, such a lookup is
 [a fetch with the number of the sample](../crates/compiler/src/glsl/graphics/spirv_glsl.rs).

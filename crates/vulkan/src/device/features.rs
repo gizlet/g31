@@ -49,6 +49,7 @@ pub(super) struct Enabled {
     pub(super) etc2: bool,
     pub(super) astc: bool,
     pub(super) dual_src_blend: bool,
+    pub(super) anisotropy: bool,
     pub(super) precise_queries: bool,
     pub(super) synchronization2: bool,
     pub(super) dynamic_rendering: bool,
@@ -242,6 +243,9 @@ pub(super) unsafe fn requested(info: &vk::DeviceCreateInfo<'_>) -> Result<Enable
                 }
                 n if n == std::mem::offset_of!(vk::PhysicalDeviceFeatures, dual_src_blend) => {
                     enabled.dual_src_blend = true
+                }
+                n if n == std::mem::offset_of!(vk::PhysicalDeviceFeatures, sampler_anisotropy) => {
+                    enabled.anisotropy = true
                 }
                 n if n
                     == std::mem::offset_of!(

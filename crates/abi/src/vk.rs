@@ -131,13 +131,19 @@ pub struct KernelInfo {
     pub samplers: [SamplerBinding; MAX_SAMPLERS],
 }
 
+/// For `SamplerDesc::mipmap_mode`. A core without these refuses the sampler.
+pub const SAMPLER_IN_TEXELS: u32 = 1 << 8;
+pub const SAMPLER_ANISOTROPY: u32 = 16;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SamplerDesc {
     /// Vulkan `VkFilter` (`0 = NEAREST, 1 = LINEAR`).
     pub min_filter: u32,
     pub mag_filter: u32,
-    /// Vulkan `VkSamplerMipmapMode` (`0 = NEAREST, 1 = LINEAR`).
+    /// Vulkan `VkSamplerMipmapMode` (`0 = NEAREST, 1 = LINEAR`) in the first byte. With
+    /// `SAMPLER_IN_TEXELS` the coordinates count texels. The bits from
+    /// `SAMPLER_ANISOTROPY` on have the largest ratio of an anisotropic lookup, or zero.
     pub mipmap_mode: u32,
     /// Vulkan `VkSamplerAddressMode`.
     pub address_u: u32,
