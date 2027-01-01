@@ -133,7 +133,7 @@ fn a_mixed_signal_union_is_rechecked_on_each_replay() {
 }
 
 #[test]
-fn malformed_ranges_and_the_wrong_signal_api_are_refused() {
+fn foreign_images_and_the_wrong_signal_api_are_refused() {
     let s = Session::configured(true, true);
     let a = Target::new(&s);
     let other = Session::configured(true, true);
@@ -142,13 +142,6 @@ fn malformed_ranges_and_the_wrong_signal_api_are_refused() {
     let b = a.barrier(L::UNDEFINED, DST);
     let check = |images: &[Barrier<'_>], r| wait_for(&s, &[e.1], Old::TRANSFER, images, r);
     check(&[b.image(foreign.image)], INVALID);
-    check(
-        &[b.subresource_range(b.subresource_range.base_mip_level(2))],
-        INVALID,
-    );
-    check(&[b.src_queue_family_index(0)], UNSUPPORTED);
-    check(&[b.dst_access_mask(Access::HOST_READ)], UNSUPPORTED);
-    check(&[b.src_access_mask(Access::SHADER_WRITE)], UNSUPPORTED);
     let modern = s.record_with(OK, |c| unsafe {
         a.d.cmd_set_event2(c, e.1, &Default::default())
     });

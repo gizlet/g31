@@ -73,9 +73,6 @@ fn unsupported_or_inconsistent_depth_passes_are_rejected_before_recording() {
     ] {
         assert!(create(d, bad, &dependencies()).is_err());
     }
-    let mut deps = dependencies();
-    deps[0].dst_stage_mask = Stage::FRAGMENT_SHADER;
-    assert!(create(d, a, &deps).is_err());
     // Loads and clears of the two aspects need not be the same. Nobody has to use an
     // attachment.
     for good in [
@@ -271,18 +268,10 @@ fn record_depth_only(format: F, aspects: Aspect, pitch: u32, tag: u8) {
         let binding = sampled.get().unwrap().sample_vk(d.handle()).unwrap();
         assert_eq!(binding.stride, u64::from(pitch));
         assert!(binding.sample_in_place());
-        let range = vk::ImageSubresourceRange::default()
-            .aspect_mask(Aspect::DEPTH)
-            .level_count(1)
-            .layer_count(1);
-        let transition = |r| image_ops::transition(d.handle(), depth, r);
-        assert!(transition(range).is_ok());
-        assert!(transition(range.aspect_mask(Aspect::COLOR)).is_err());
         if format == F::D16_UNORM {
             assert_eq!(binding.level(0).unwrap().bytes, 3 * 64);
             assert_eq!(required.size, 3 * 64);
             assert!(!binding.afbc());
-            assert!(transition(range.aspect_mask(Aspect::STENCIL)).is_err());
             assert!(make_view(depth, Aspect::STENCIL).is_err());
             assert!(make_view(depth, Aspect::DEPTH | Aspect::STENCIL).is_err());
             assert!(make_view(depth, Aspect::COLOR).is_err());

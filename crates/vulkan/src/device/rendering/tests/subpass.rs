@@ -250,13 +250,6 @@ fn reads_previous_output_at_fragment_coordinates_and_loads_each_attachment_once(
             d.create_render_pass(&info.dependencies(&[dependency(0, 3)]), None)
                 .is_err()
         );
-        assert!(
-            d.create_render_pass(
-                &info.dependencies(&[dependency(0, 1).dst_stage_mask(Stage::VERTEX_SHADER)]),
-                None
-            )
-            .is_err()
-        );
         let pass = d.create_render_pass(&info, None).unwrap();
         let fb_info = vk::FramebufferCreateInfo::default()
             .width(SIZE.width)

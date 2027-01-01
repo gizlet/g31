@@ -48,19 +48,6 @@ fn planes(image: &Arc<Binding>, r: vk::ImageSubresourceLayers) -> Result<(Arc<Bi
     image.plane(r.mip_level, r.base_array_layer)
 }
 
-/// What an image is used for does not depend on its layout, so that a transition
-/// is a barrier like any other. An application that is wrong about the layout
-/// gets the right picture nevertheless.
-pub(super) unsafe fn transition(
-    device: vk::Device,
-    handle: vk::Image,
-    r: vk::ImageSubresourceRange,
-) -> Result<Arc<Binding>> {
-    let image = unsafe { handle.get()? }.binding(device, U::empty())?;
-    range(image, r)?;
-    Ok(image.clone())
-}
-
 type Spans = Vec<(u64, u64, u64)>;
 #[derive(Clone, Copy)]
 struct Plane {

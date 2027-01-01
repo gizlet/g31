@@ -221,17 +221,6 @@ unsafe fn record_timestamp(
             }
             // The entire preceding submission prefix retires before this
             // marker, even if the requested stage could execute earlier.
-            if !matches!(
-                stage,
-                // HOST needs no queue capability for timestamp commands.
-                // The marker still samples the device clock.
-                Stage::HOST
-                    | Stage::EARLY_FRAGMENT_TESTS
-                    | Stage::LATE_FRAGMENT_TESTS
-                    | Stage::INDEX_INPUT
-            ) {
-                barrier::queue_stages(stage)?;
-            }
             let dev = command.device.get()?;
             let pool = h.get()?.on(&dev.queue)?;
             match pool.kind {

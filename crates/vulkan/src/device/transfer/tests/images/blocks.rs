@@ -253,15 +253,6 @@ fn block_copies_validate_every_offset_footprint_and_non_edge_before_submission()
             .dst_subresource(layers())
             .extent(extent(20, 4));
         c.reject(|a, k| a.cmd_copy_image(k, img, READ, mismatch, WRITE, &[one]));
-        for (base, n) in [
-            (0, 0),
-            (5, 2),
-            (6, vk::REMAINING_MIP_LEVELS),
-            (u32::MAX, 1),
-            (3, u32::MAX - 1),
-        ] {
-            c.reject(|_, _| transition(&c, img, L::UNDEFINED, WRITE, base, n));
-        }
         assert!(c.trace().events.is_empty());
         c.begin();
         transition(&c, img, L::UNDEFINED, WRITE, 1, 1);

@@ -180,6 +180,11 @@ form, timestamps and events.
 [Queries that count samples](#queries-that-count-samples) wait only when a
 command copies their results.
 
+Barriers outside of render passes
+[do nothing](../crates/vulkan/src/device/command.rs), since the core knows these
+dependencies, and no image changes with its layout. So it does not matter either
+if an application is wrong about a stage, an access or a range.
+
 The end of a submission is a [mark](../crates/core/src/graphics/vk_fast/mark.rs),
 a list of the fences in flight at that moment. `GRAPHICS_VK_MARK` (bit 57)
 adds marks to the core's table. Asked too early, a mark arranges for a call

@@ -2,13 +2,11 @@ use super::*;
 use g31_execution::{Binary, Submit, Timeline, WaitMode};
 use std::time::{Duration, Instant};
 
-mod barrier;
 pub(crate) mod event;
 pub(crate) mod query;
 mod submit;
 #[cfg(test)]
 mod tests;
-pub(super) use barrier::{barrier_scope, family};
 
 // A live queue resides inside the parent device's stable slot. Store its
 // identity for validation, never a callback or a borrow of client memory.
@@ -291,7 +289,7 @@ unsafe extern "system" fn wait_points(
 
 pub(super) fn lookup(cmd: &[u8]) -> vk::PFN_vkVoidFunction {
     match cmd {
-        b"vkCmdPipelineBarrier2" => entry!(barrier::record, vk::PFN_vkCmdPipelineBarrier2),
+        b"vkCmdPipelineBarrier2" => entry!(command::barrier2, vk::PFN_vkCmdPipelineBarrier2),
         b"vkQueueSubmit" => entry!(submit::legacy, vk::PFN_vkQueueSubmit),
         b"vkQueueSubmit2" => entry!(submit::modern, vk::PFN_vkQueueSubmit2),
         b"vkQueueBindSparse" => entry!(submit::sparse, vk::PFN_vkQueueBindSparse),
