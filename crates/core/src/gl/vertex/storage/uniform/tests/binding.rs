@@ -40,7 +40,8 @@ fn mapped_ranges_reject_draws_and_only_flushed_bytes_reach_the_next_snapshot() {
             let read = |block, offsets: &[u32]| {
                 current(|c| Ok(Some(uniform_words(c, 0, block, offsets)))).unwrap()
             };
-            assert_eq!(read(20, &[0]), Err(INVALID_OPERATION));
+            // The last word of a block ends behind the range.
+            assert_eq!(read(20, &[0, 16]).unwrap(), [start[0], 0]);
             let prior = read(16, &[12, 0]).unwrap();
             let p = map(TARGET, 16, 16, 2 | 16).cast::<u32>();
             assert!(!p.is_null());
@@ -52,7 +53,7 @@ fn mapped_ranges_reject_draws_and_only_flushed_bytes_reach_the_next_snapshot() {
             assert_eq!(prior, [start[0]; 2]);
             assert_eq!(read(16, &[12, 0]).unwrap(), [0xffff0001, start[0]]);
             data(TARGET, 16, start.as_ptr().cast(), 0x88e8);
-            assert_eq!(read(16, &[0]), Err(INVALID_OPERATION));
+            assert_eq!(read(16, &[0]).unwrap(), [0]);
             attach(TARGET, 0, id);
             assert_eq!(read(16, &[12]).unwrap(), [start[0]]);
             assert_eq!(error(), 0);

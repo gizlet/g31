@@ -67,15 +67,24 @@ fn overlapping_blocks_coalesce_by_store_and_physical_word() {
     assert_eq!(captures, 1);
     assert_eq!(dst.map(f32::to_bits), [16, 36, 32, 32, (-1f32).to_bits()]);
 
-    // Keep the second logical block in bounds even when all its selected
-    // words are also reachable through a shorter alias of the same store.
-    lock(&store).resize(48).unwrap();
-    let before = dst;
-    assert_eq!(
-        gather_uniforms(&c, &inputs, &mut dst),
-        Err(INVALID_OPERATION)
-    );
-    assert_eq!(dst, before);
+    // What is not there is zero, and so is a block without a buffer.
+    {
+        let mut data = lock(&store);
+        data.resize(36).unwrap();
+        data.data.fill(9);
+    }
+    gather_uniforms(&c, &inputs, &mut dst).unwrap();
+    const NINES: u32 = 0x0909_0909;
+    let last = (-1f32).to_bits();
+    assert_eq!(dst.map(f32::to_bits), [NINES, 0, NINES, NINES, last]);
+    bind(&mut c, 1, 0, None).unwrap();
+    dst.fill(-1.);
+    let other = UniformRead {
+        lanes: &[1, 4],
+        ..inputs[1]
+    };
+    gather_uniforms(&c, &[inputs[0], other], &mut dst).unwrap();
+    assert_eq!(dst.map(f32::to_bits), [NINES, 0, NINES, NINES, 0]);
 }
 
 #[test]
@@ -101,11 +110,7 @@ fn invalid_second_input_prevents_wait_and_keeps_the_entire_result() {
         INVALID_VALUE,
     );
     for bad in [
-        UniformRead {
-            binding: 2,
-            ..second
-        },
-        UniformRead { size: 17, ..second },
+        UniformRead { size: 3, ..second },
         UniformRead {
             offsets: &[2],
             ..second
@@ -129,8 +134,6 @@ fn invalid_second_input_prevents_wait_and_keeps_the_entire_result() {
     ] {
         check(bad, INVALID_OPERATION);
     }
-    lock(&stores[1]).resize(8).unwrap();
-    check(second, INVALID_OPERATION);
 }
 
 #[test]

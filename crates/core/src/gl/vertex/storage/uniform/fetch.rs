@@ -1,5 +1,9 @@
 //! All active uniform blocks of a draw share a single capture boundary.
 //! Only CPU bytes and immutable producer identities survive the store locks.
+//!
+//! Programs bind buffers that are shorter than their block, because the size of a block is
+//! rounded up, or no buffer at all if the shader does not need the block in the end. What is
+//! not there is zero.
 use super::*;
 
 #[cfg(test)]
@@ -76,6 +80,12 @@ fn gather_with(
     if inline && !direct_inline {
         dst.copy_from_slice(&local[..dst.len()]);
     }
+    let used = |read: &&UniformRead<'_>| !inline && !read.lanes.is_empty();
+    for read in inputs.iter().filter(used) {
+        if c.inputs.uniform.source(read)?.is_none() {
+            read.lanes.iter().for_each(|&lane| dst[lane] = 0.);
+        }
+    }
     for snapshot in snapshots {
         snapshot.publish(dst);
     }
@@ -107,16 +117,17 @@ pub(super) fn uniform_words(
 struct Need<'a> {
     store: &'a Store,
     address: usize,
-    block_end: usize,
     lane: usize,
 }
+
+/// The address of all words behind the end of a bound range. No store has so many bytes.
+const NOWHERE: usize = usize::MAX / 2;
 
 fn same_store(a: &Need<'_>, b: &Need<'_>) -> bool {
     Arc::ptr_eq(a.store, b.store)
 }
 
 struct Snapshot {
-    block_end: usize,
     values: Vec<u32>,
     addresses: Vec<usize>,
     writes: Vec<Arc<Write>>,
@@ -131,21 +142,28 @@ fn reserved<T>(count: usize) -> Result<Vec<T>> {
 }
 
 impl Bindings {
-    fn source(&self, read: &UniformRead<'_>) -> Result<&Indexed> {
+    fn source(&self, read: &UniformRead<'_>) -> Result<Option<&Indexed>> {
         if !(4..=BLOCK_SIZE).contains(&read.size) {
             return Err(INVALID_OPERATION);
         }
-        self.slots
+        Ok(self
+            .slots
             .get(read.binding as usize)
-            .and_then(Option::as_ref)
-            .ok_or(INVALID_OPERATION)
+            .and_then(Option::as_ref))
     }
 
     fn host_words(&self, read: &UniformRead<'_>, words: &mut [f32]) -> Result<bool> {
         if read.offsets.len() != words.len() || !read.lanes.iter().copied().eq(0..words.len()) {
             return Ok(false);
         }
-        let source = self.source(read)?;
+        let wrong = |&offset: &u32| !offset.is_multiple_of(4) || offset as usize > read.size - 4;
+        let Some(source) = self.source(read)? else {
+            if read.offsets.iter().any(wrong) {
+                return Err(INVALID_OPERATION);
+            }
+            words.fill(0.);
+            return Ok(true);
+        };
         let store = lock(&source.store);
         // Leave every pending writer to the general snapshot, which will
         // revalidate after reacquiring the store. No bytes have been read.
@@ -155,8 +173,10 @@ impl Bindings {
         if store.mapping.is_some() {
             return Err(INVALID_OPERATION);
         }
-        let block = source.output(store.data.len(), read.size)?;
+        let block = source.part(store.data.len(), read.size);
+        let data = store.data.get(block).unwrap_or_default();
         if read.offsets.len() * 4 == read.size
+            && data.len() == read.size
             && read
                 .offsets
                 .iter()
@@ -164,24 +184,19 @@ impl Bindings {
                 .all(|(i, &off)| off == (i as u32) * 4)
         {
             // Fast contiguous block copy (e.g. 4 KiB std140 UBO): 1 memcpy instead of 1024 loops.
-            let bytes = read.size;
-            // SAFETY: `store.data` has at least `block.start + bytes` bytes and `words`
-            // has `bytes / 4` `f32` elements (`bytes` bytes) on little-endian host.
+            // SAFETY: `words` has as many bytes as `data`, on little-endian host.
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    store.data.as_ptr().add(block.start),
-                    words.as_mut_ptr().cast::<u8>(),
-                    bytes,
-                );
+                let to = words.as_mut_ptr().cast::<u8>();
+                std::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len());
             }
             return Ok(true);
         }
+        if read.offsets.iter().any(wrong) {
+            return Err(INVALID_OPERATION);
+        }
         for (&offset, word) in read.offsets.iter().zip(words) {
-            if !offset.is_multiple_of(4) || offset as usize > read.size - 4 {
-                return Err(INVALID_OPERATION);
-            }
-            let at = block.start + offset as usize;
-            *word = f32::from_ne_bytes(store.data[at..at + 4].try_into().unwrap());
+            let found = data.get(offset as usize..).and_then(<[u8]>::first_chunk);
+            *word = f32::from_ne_bytes(found.copied().unwrap_or_default());
         }
         Ok(true)
     }
@@ -196,9 +211,9 @@ impl Bindings {
                 continue;
             }
             let binding = self.source(read)?;
-            // Explicit ranges retain the bound size. Check the current
-            // allocation separately once every participating store is held.
-            let block = binding.output(usize::MAX, read.size)?;
+            // Explicit ranges retain the bound size. Look at the current
+            // allocation once every participating store is held.
+            let block = binding.map_or(0..0, |source| source.part(usize::MAX, read.size));
             needs
                 .try_reserve(read.offsets.len())
                 .map_err(|_| OUT_OF_MEMORY)?;
@@ -206,10 +221,14 @@ impl Bindings {
                 if !offset.is_multiple_of(4) || offset as usize > read.size - 4 || lane >= lanes {
                     return Err(INVALID_OPERATION);
                 }
+                let Some(Indexed { store, .. }) = binding else {
+                    continue;
+                };
+                let address = block.start + offset as usize;
+                let there = address.checked_add(4).is_some_and(|end| end <= block.end);
                 needs.push(Need {
-                    store: &binding.store,
-                    address: block.start + offset as usize,
-                    block_end: block.end,
+                    store,
+                    address: if there { address } else { NOWHERE },
                     lane,
                 });
             }
@@ -243,16 +262,13 @@ impl Snapshot {
     fn plan(group: &[Need<'_>]) -> Result<Self> {
         let mut routes = reserved(group.len())?;
         let mut addresses = reserved(group.len())?;
-        let mut block_end = 0;
         for word in group {
-            block_end = block_end.max(word.block_end);
             if addresses.last() != Some(&word.address) {
                 addresses.push(word.address);
             }
             routes.push((word.lane, addresses.len() - 1));
         }
         Ok(Self {
-            block_end,
             values: reserved(addresses.len())?,
             routes,
             addresses,
@@ -261,16 +277,13 @@ impl Snapshot {
         })
     }
     fn capture(&mut self, store: &Bytes) -> Result<()> {
-        if store.mapping.is_some()
-            || self.block_end > store.data.len()
-            || store.writes.len() > MAX_PENDING
-        {
+        if store.mapping.is_some() || store.writes.len() > MAX_PENDING {
             return Err(INVALID_OPERATION);
         }
         for &at in &self.addresses {
-            self.values.push(u32::from_ne_bytes(
-                store.data[at..at + 4].try_into().unwrap(),
-            ));
+            let found = store.data.get(at..).and_then(<[u8]>::first_chunk);
+            self.values
+                .push(u32::from_ne_bytes(found.copied().unwrap_or_default()));
         }
         for w in &store.writes {
             let first = self

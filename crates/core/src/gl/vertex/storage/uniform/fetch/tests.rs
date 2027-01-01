@@ -86,10 +86,8 @@ fn sparse_tail_is_captured_before_orphaning_and_range_resize() {
     bind(&mut c, 1, 11, Some((32, BLOCK_SIZE as isize))).unwrap();
     let memory = c.inputs.uniform.generic.clone().unwrap();
     let words = [16380, 0, 256, 0];
-    assert!(matches!(
-        c.inputs.uniform.capture(1, BLOCK_SIZE, &words),
-        Err(INVALID_OPERATION)
-    ));
+    let empty = c.inputs.uniform.capture(1, BLOCK_SIZE, &words).unwrap();
+    assert_eq!(empty.resolve().unwrap(), [0; 4]);
     lock(&memory).resize(BLOCK_SIZE + 32).unwrap();
     for (index, value) in [(0, 0x7fc12345u32), (16380, 0xffff0000), (256, 0x80000000)] {
         lock(&memory).data[32 + index..36 + index].copy_from_slice(&value.to_ne_bytes());
@@ -97,7 +95,8 @@ fn sparse_tail_is_captured_before_orphaning_and_range_resize() {
     let delayed = c.inputs.uniform.capture(1, BLOCK_SIZE, &words).unwrap();
     lock(&memory).data.fill(0xa9);
     lock(&memory).resize(64).unwrap();
-    assert!(c.inputs.uniform.capture(1, BLOCK_SIZE, &[0]).is_err());
+    let cut = c.inputs.uniform.capture(1, BLOCK_SIZE, &[32, 0]).unwrap();
+    assert_eq!(cut.resolve().unwrap(), [0, 0xa9a9a9a9]);
     assert!(c.inputs.uniform.capture(1, 32, &[32]).is_err());
     assert!(c.inputs.uniform.capture(1, 32, &[3]).is_err());
     assert_eq!(
@@ -238,7 +237,7 @@ fn a_snapshot_holds_no_store_or_namespace_lock_and_survives_rebinding() {
     assert_eq!(uniform_words(&c, 0, 32, &[12, 4]).unwrap(), [0x8f8f8f8f; 2]);
     bind(&mut c, 0, 0, None).unwrap();
     assert_eq!(captured.resolve().unwrap(), [0, 0]);
-    assert_eq!(uniform_words(&c, 0, 32, &[4]), Err(INVALID_OPERATION));
+    assert_eq!(uniform_words(&c, 0, 32, &[4]).unwrap(), [0]);
     assert_eq!(uniform_words(&c, 72, 32, &[4]), Err(INVALID_VALUE));
     c.inputs.storage.failed.store(true, Ordering::Release);
     assert_eq!(uniform_words(&c, 0, 32, &[4]), Err(CONTEXT_LOST));
