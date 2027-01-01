@@ -51,9 +51,9 @@ impl Depths {
         match (self, stencil) {
             (Self::Packed, false) => TextureFormat::Z24X8,
             (Self::Packed, true) => TextureFormat::Texel(TexelFormat::Rgba8Uint),
-            (Self::FloatStencil, false) => TextureFormat::Rg32Float,
+            (Self::FloatStencil, false) => TextureFormat::Z32X32,
             (Self::FloatStencil, true) => TextureFormat::Texel(TexelFormat::Rg32Uint),
-            (Self::Float, _) => TextureFormat::R32Float,
+            (Self::Float, _) => TextureFormat::Z32,
         }
     }
 

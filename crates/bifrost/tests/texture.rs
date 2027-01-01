@@ -654,10 +654,16 @@ fn shadow_compare_reverses_operands_and_preserves_lod_fields() {
         )
         .unwrap();
         assert_eq!(word(&b, 36), FOUR_LEVELS | encoded << 13);
-        assert_eq!(
-            mip_descriptor(Format::Rgba8, sampler, p),
-            Err(Error::InvalidSampler)
-        );
+        for format in [Format::Z32, Format::Z32X32] {
+            let b = mip_descriptor(format, sampler, p).unwrap();
+            assert_eq!(word(&b, 36), FOUR_LEVELS | encoded << 13);
+        }
+        for format in [Format::Rgba8, Format::R32Float, Format::Rg32Float] {
+            assert_eq!(
+                mip_descriptor(format, sampler, p),
+                Err(Error::InvalidSampler)
+            );
+        }
     }
 }
 
