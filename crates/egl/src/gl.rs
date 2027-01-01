@@ -214,7 +214,7 @@ draw_wrappers! {
         => b"glDrawRangeElementsBaseVertex" | b"glDrawRangeElementsBaseVertexEXT" | b"glDrawRangeElementsBaseVertexOES";
     multi_arrays(mode: u32, first: *const i32, count: *const i32, draws: i32)
         => b"glMultiDrawArrays";
-    multi_elements(mode: u32, count: i32, ty: u32, indices: *const Proc, draws: i32)
+    multi_elements(mode: u32, count: *const i32, ty: u32, indices: *const Proc, draws: i32)
         => b"glMultiDrawElements";
     multi_base(mode: u32, count: *const i32, ty: u32, indices: *const Proc, draws: i32, bases: *const i32)
         => b"glMultiDrawElementsBaseVertex";
