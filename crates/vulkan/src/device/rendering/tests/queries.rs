@@ -28,7 +28,7 @@ pub(super) struct Core {
 pub(super) enum From {
     Buffer(u64),
     Data(Vec<u8>),
-    Pattern([u32; 2]),
+    Pattern([u32; 4]),
 }
 
 impl Core {

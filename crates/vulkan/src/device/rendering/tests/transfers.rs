@@ -35,7 +35,7 @@ fn transfers_between_passes_wait_for_nobody() {
     // Everything is with the GPU, which has not even done the first pass.
     assert_eq!(test.core.passes.lock().unwrap().len(), 2);
     let all = std::mem::take(&mut *test.core.transfers.lock().unwrap());
-    let pattern = [0x0102_0304; 2];
+    let pattern = [0x0102_0304; 4];
     assert_eq!(
         all,
         [
@@ -45,7 +45,7 @@ fn transfers_between_passes_wait_for_nobody() {
                 (From::Buffer(2048), 2048 + 256, 32),
                 (From::Buffer(2048 + 64), 2048 + 304, 8),
             ],
-            vec![(From::Pattern([7; 2]), 2048, 4)],
+            vec![(From::Pattern([7; 4]), 2048, 4)],
         ]
     );
     test.core.finish();

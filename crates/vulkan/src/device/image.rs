@@ -31,6 +31,7 @@ const FORMATS: [F; 4] = [
 const BAD_FORMAT: vk::Result = vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
 
 mod format;
+pub(in crate::device) mod pack;
 pub(super) use format::{Block, aspects, packs_depth};
 pub(crate) use format::{
     ImageCaps, drawn_vk, formats, formats_vk, is_depth, properties, properties_vk, sampled,
