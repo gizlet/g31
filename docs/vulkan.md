@@ -197,12 +197,20 @@ of up to 4,096 draws, with the [encoder that OpenGL uses](architecture.md#whole-
 Vertices and indices stay where the application has them if a draw has a list
 of triangles, or a strip or fan without indices.
 
-Draws that follow each other without a change of the state are one item of the
-command buffer, with a list of their numbers. The core sees all of them, but
-only the first one is prepared in full. The next ones share its program,
-uniforms, textures and state, and their meshes are other parts of the same
-buffers. The core compares the descriptions of the draws, so this works too if
-the application binds the same things again.
+A draw in a command buffer is [a few numbers](../crates/vulkan/src/device/graphics/vk_fast/recorded.rs):
+those of its command, and the places of its state, its descriptors and its push
+constants in tables of the pass. The command buffer counts its changes, so that a
+draw knows whether it has to look at more than new push constants. If it does,
+the last eight entries of a table may already have what it needs. This is the
+case if an application binds the same things again, or takes turns between a few
+pipelines or materials.
+
+The submission passes these tables on. The
+[core](../crates/core/src/graphics/vk_fast/draws.rs) looks at each entry once: at a
+program with its raster state, at textures, and at the contents of uniform
+buffers. Draws from the same vertex buffers have a mesh in common, of which each
+takes a part. Only the words of the uniforms are apart for each draw that changes
+them.
 
 A pipeline layout can give each stage several ranges of push constants. For the
 shader they are uniforms: some are constants of the draw, the others are loaded
@@ -229,8 +237,9 @@ has, normalized, scaled or whole, and in those of 10 bits.
 Both stages can read textures. A texture that both read is one entry in the
 table of the draw. Only the encoder above has a table for vertex shaders.
 
-`vkcheck push indirect- depthbias- samples4- input- pulled- repeat-` tests this
-on a board, and `vkcheck -s` runs all checks in a single allocation.
+`vkcheck push indirect- depthbias- samples4- input- pulled- repeat- turns-` tests
+this on a board, and `vkcheck -s` runs all checks in a single allocation. In
+`turns-*` each of 600 draws comes behind a random change of the state.
 
 ### Shaders of these draws
 
@@ -265,7 +274,7 @@ G31_GLSLANG=/path/to/glslang G31_PROGRAMS=1000 cargo test --release \
 ### Secondary command buffers in passes
 
 Draws and clears of a secondary command buffer that continues a pass go into a
-[list of its own](../crates/vulkan/src/device/graphics/vk_fast.rs) (`Inside`). It
+[list of its own](../crates/vulkan/src/device/graphics/vk_fast/recorded.rs) (`Inside`). It
 knows the subpass, the formats and the number of samples from the render pass
 that the application names, but no image. `vkCmdExecuteCommands` adds this list
 to that of the pass, which has to be compatible, and limits the draws to the

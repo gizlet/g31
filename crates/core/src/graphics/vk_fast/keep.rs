@@ -77,9 +77,9 @@ pub(super) fn draw_bounds(
     size: [u32; 2],
     state: &RasterState,
     program: &Program,
-    coverage: Option<Coverage>,
+    coverage: Option<&Coverage>,
 ) -> Option<[i32; 4]> {
-    let Some(Coverage::Clip { slot, bounds }) = coverage else {
+    let Some(&Coverage::Clip { slot, bounds }) = coverage else {
         return state.scissor;
     };
     if state.primitive != Primitive::Triangles
@@ -188,18 +188,18 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            draw_bounds([128, 96], &state, &direct, coverage),
+            draw_bounds([128, 96], &state, &direct, coverage.as_ref()),
             Some([31, 47, 34, 26])
         );
         assert_eq!(
-            draw_bounds([64, 64], &state, &direct, coverage),
+            draw_bounds([64, 64], &state, &direct, coverage.as_ref()),
             Some([20, 31, 13, 18])
         );
         assert_eq!(state.scissor, Some([20, 15, 100, 70]));
         for primitive in [Primitive::Lines, Primitive::Points] {
             state.primitive = primitive;
             assert_eq!(
-                draw_bounds([128, 96], &state, &direct, coverage),
+                draw_bounds([128, 96], &state, &direct, coverage.as_ref()),
                 state.scissor
             );
         }
@@ -208,19 +208,19 @@ mod tests {
             assert_ne!(other.id(), direct.id());
             assert!(Coverage::from_mesh(&other, &raw).is_none());
             assert_eq!(
-                draw_bounds([128, 96], &state, &other, coverage),
+                draw_bounds([128, 96], &state, &other, coverage.as_ref()),
                 state.scissor
             );
         }
         state.viewport = Some([5, 2, 128, 96]);
         assert_eq!(
-            draw_bounds([128, 96], &state, &direct, coverage),
+            draw_bounds([128, 96], &state, &direct, coverage.as_ref()),
             state.scissor
         );
         state.viewport = None;
         state.flip_y = true;
         assert_eq!(
-            draw_bounds([128, 96], &state, &direct, coverage),
+            draw_bounds([128, 96], &state, &direct, coverage.as_ref()),
             state.scissor
         );
     }

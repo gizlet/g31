@@ -44,6 +44,7 @@ impl Allocation {
     }
 
     /// Copy out what the memory holds now.
+    #[cfg(test)]
     pub(super) fn read(&self, offset: u64, out: &mut [u8]) -> std::result::Result<(), Error> {
         let render = self.render.as_ref().ok_or(Error::DeviceLost)?;
         // SAFETY: the allocation owns the BO, and the core checks the range.

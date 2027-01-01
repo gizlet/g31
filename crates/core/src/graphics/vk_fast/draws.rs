@@ -1,0 +1,936 @@
+//! The draws of a pass and all that they need. What several of them have in
+//! common is there once: the state of a pipeline, the textures of a descriptor
+//! set, a mesh and the words of the uniforms. A draw refers to these by numbers,
+//! so that one after another with the same state costs little.
+use super::*;
+
+/// A pass as its caller describes it.
+pub(super) struct Pass<'a> {
+    pub desc: &'a abi::PassDesc,
+    /// What the steps refer to: draws and clears without numbers.
+    pub states: &'a [abi::DrawDesc],
+    pub steps: &'a [abi::Step],
+    pub lists: &'a [abi::Lists],
+    /// The push constants of all draws.
+    pub push: &'a [u8],
+    /// One for each state, if there are several samples.
+    pub coverage: Option<&'a [abi::Coverage4]>,
+    /// One for each state if some of them count samples, else none at all.
+    pub counters: &'a [Option<&'a Occlusion>],
+    pub clears: &'a [abi::DepthClear],
+    /// All bits of the colors to start with, if the caller has them.
+    pub colors: Option<[ClearColor; abi::MAX_COLOR_ATTACHMENTS]>,
+    pub resolve: Option<&'a abi::ColorAttachment>,
+}
+
+/// What the draws go to.
+pub(super) struct Targets<'a> {
+    pub size: [u32; 2],
+    pub colors: &'a [abi::ColorAttachment],
+    pub depth: Option<&'a abi::DepthAttachment>,
+    /// The color is one of the driver that nobody sees.
+    pub depth_only: bool,
+}
+
+/// What draws with the same state have in common.
+pub(super) struct Shared<'a> {
+    pub prog: &'a VkProgram,
+    pub blends: [BlendMode; 8],
+    pub masks: [u8; 8],
+    /// Where the samples are counted.
+    pub counter: Option<&'a Occlusion>,
+    /// The number of its raster state.
+    raster: u32,
+    /// The mesh of the first draw, if the GPU reads its vertices in place.
+    base: Option<Base>,
+}
+
+struct Base {
+    mesh: Arc<GeneralMesh>,
+    /// The first vertex in the buffers of the application.
+    vertex: i64,
+}
+
+/// An entry of a table, once a draw has asked for it.
+enum Entry<T> {
+    New,
+    Known(T),
+    /// Draws with it are left out.
+    Without,
+}
+
+/// The buffers and textures of some draws, for one program.
+struct Table<'a> {
+    prog: &'a VkProgram,
+    /// Where the words of the uniforms start, in which the push constants are
+    /// still missing.
+    words: usize,
+    textures: &'a [abi::BoundTexture],
+    /// The numbers of the views for the variants of the program so far.
+    views: Vec<u32>,
+}
+
+/// A fragment shader and the textures in the order that it has.
+struct View<'a> {
+    shader: &'a Program,
+    texture: Option<SampledImage>,
+}
+
+/// A mesh, and what is known of the area that it covers.
+struct Mesh {
+    mesh: Arc<GeneralMesh>,
+    coverage: Option<keep::Coverage>,
+}
+
+/// A draw by the numbers of its parts.
+#[derive(Clone, Copy)]
+struct Listed {
+    /// The number of its step.
+    ordinal: u32,
+    state: u32,
+    raster: u32,
+    view: u32,
+    mesh: u32,
+    /// Where its uniforms are, and how many words.
+    words: [u32; 2],
+}
+
+/// Stands for no mesh.
+const NONE: u32 = u32::MAX;
+
+/// The draws of a pass while they are collected, and after that.
+pub(super) struct Draws<'a> {
+    pass: &'a Pass<'a>,
+    states: Vec<Entry<Shared<'a>>>,
+    tables: Vec<Entry<Table<'a>>>,
+    raster: Vec<RasterState>,
+    views: Vec<View<'a>>,
+    meshes: Vec<Mesh>,
+    words: Vec<f32>,
+    listed: Vec<Listed>,
+    /// The clears between the draws.
+    pub clears: Vec<InlineClear>,
+    /// Images that the draws sample where they are, and what other memory they
+    /// read, by reservations.
+    pub sampled: Vec<(u64, Handle)>,
+    pub read: Vec<u64>,
+    pub tests_depth: bool,
+    pub writes_depth: bool,
+}
+
+/// A draw with references to all that it needs.
+pub(super) struct PreparedDraw<'a> {
+    pub ordinal: u32,
+    pub step: &'a abi::Step,
+    /// Without the numbers.
+    pub desc: &'a abi::DrawDesc,
+    pub shader: &'a Program,
+    pub uniforms: &'a [f32],
+    pub texture: Option<&'a SampledImage>,
+    pub state: &'a RasterState,
+    pub mesh: Option<&'a GeneralMesh>,
+    pub coverage: Option<&'a keep::Coverage>,
+    shared: &'a Shared<'a>,
+}
+
+impl<'a> std::ops::Deref for PreparedDraw<'a> {
+    type Target = Shared<'a>;
+    fn deref(&self) -> &Shared<'a> {
+        self.shared
+    }
+}
+
+/// The numbers of a draw in the place where older code looks for them.
+pub(super) fn with_numbers(desc: &abi::DrawDesc, step: &abi::Step) -> abi::DrawDesc {
+    abi::DrawDesc {
+        count: step.count,
+        instances: step.instances,
+        first: step.first,
+        vertex_offset: step.vertex_offset,
+        first_instance: step.first_instance,
+        ..*desc
+    }
+}
+
+fn numbers(step: &abi::Step) -> [u32; 5] {
+    let base = step.vertex_offset as u32;
+    [
+        step.count,
+        step.instances,
+        step.first,
+        base,
+        step.first_instance,
+    ]
+}
+
+/// The place of an entry, or an error for a number that names none.
+fn entry<T>(table: &mut [Entry<T>], number: u32) -> io::Result<&mut Entry<T>> {
+    table.get_mut(number as usize).ok_or_else(|| refused!())
+}
+
+/// The items that a caller lends.
+///
+/// # Safety
+/// They are there, unless there is none.
+unsafe fn lent<'a, T>(items: *const T, count: u32) -> io::Result<&'a [T]> {
+    match count {
+        0 => Ok(&[]),
+        _ if items.is_null() || !items.is_aligned() => Err(refused!()),
+        // SAFETY: just what the caller promises.
+        _ => Ok(unsafe { std::slice::from_raw_parts(items, count as usize) }),
+    }
+}
+
+impl<'a> Shared<'a> {
+    /// The state of `desc` without the number of the first instance.
+    fn of(
+        desc: &'a abi::DrawDesc,
+        targets: &Targets<'_>,
+        sample: Option<abi::Coverage4>,
+        counter: Option<&'a Occlusion>,
+        raster: u32,
+    ) -> io::Result<(Self, RasterState)> {
+        if desc.program.is_null()
+            || !desc.program.cast::<VkProgram>().is_aligned()
+            || targets.depth_only && desc.blend_count != 0
+        {
+            return Err(refused!());
+        }
+        // SAFETY: the caller keeps its programs for the time of the call.
+        let prog = unsafe { &*desc.program.cast::<VkProgram>() };
+        let with_depth = targets.depth.is_some();
+        let depth = (with_depth && desc.depth_test != 0).then(|| DepthTest {
+            compare: map_compare(desc.depth_compare),
+            write: desc.depth_write != 0,
+        });
+        let stencil = |s: abi::StencilDesc| StencilTest {
+            compare: map_compare(s.compare),
+            reference: s.reference,
+            compare_mask: s.compare_mask,
+            write_mask: s.write_mask,
+            fail: map_stencil_op(s.fail),
+            depth_fail: map_stencil_op(s.depth_fail),
+            pass: map_stencil_op(s.pass),
+        };
+        let stencils = (with_depth && desc.stencil_test != 0)
+            .then(|| (stencil(desc.stencil), stencil(desc.stencil_back)));
+        let mut blends = [BlendMode::Replace; 8];
+        let mut masks = [if targets.depth_only { 0 } else { 0xf }; 8];
+        for i in 0..(desc.blend_count as usize).min(8) {
+            let format = targets.colors.get(i);
+            let format = format.map_or(VK_FMT_R8G8B8A8_UNORM, |c| c.format);
+            let state = color_state(desc.blends[i], desc.blend_constants, format);
+            (blends[i], masks[i]) = (state.blend, state.mask);
+            // The blend unit has one constant for all targets.
+            let constants = desc.blend_constants.map(|v| v.clamp(0.0, 1.0));
+            if let Some(constant) = state.blend.unit_constant()
+                && let Some(first) = blends[..i].iter().find_map(|b| b.unit_constant())
+                && first != constant
+                && let Some(a) = arithmetic(desc.blends[i], constants)
+            {
+                let opaque = lacks_alpha(format);
+                blends[i] = BlendMode::Arithmetic(if opaque { a.for_opaque_target() } else { a });
+            }
+        }
+        if prog.inner.program.written_colors() == 0 {
+            masks = [0; 8];
+        }
+        let viewport = desc.viewport.map(|v| v.round() as i32);
+        let full = [0, 0, targets.size[0] as i32, targets.size[1] as i32];
+        let scissor = desc.scissor.map(|v| v.max(0));
+        let inside = scissor[0] > 0
+            || scissor[1] > 0
+            || scissor[0] + scissor[2] < full[2]
+            || scissor[1] + scissor[3] < full[3];
+        let state = RasterState {
+            primitive: primitive_of(desc.topology),
+            counter: counter.map_or(0, Occlusion::address),
+            flip_y: false,
+            front_ccw: desc.front_face == 0,
+            cull_front: (desc.cull_mode & 1) != 0,
+            cull_back: (desc.cull_mode & 2) != 0,
+            viewport: (viewport != full).then_some(viewport),
+            scissor: inside.then_some(scissor),
+            depth_range: [
+                desc.depth_range[0].clamp(0.0, 1.0),
+                desc.depth_range[1].clamp(0.0, 1.0),
+            ],
+            // It is only for polygons.
+            depth_bias: (desc.depth_bias_enable != 0 && desc.topology >= 3).then_some(DepthBias {
+                factor: desc.depth_bias[1],
+                units: desc.depth_bias[0],
+            }),
+            blend: blends[0],
+            color_mask: masks[0],
+            sample_mask: sample.map_or(u16::MAX, |s| u16::from(s.mask)),
+            alpha_to_coverage: sample.is_some_and(|s| s.alpha_to_coverage != 0),
+            depth,
+            stencil: stencils.map(|(front, _)| front),
+            stencil_back: stencils.and_then(|(front, back)| (back != front).then_some(back)),
+            first_provoking: true,
+            ..RasterState::default()
+        };
+        let shared = Self {
+            prog,
+            blends,
+            masks,
+            counter,
+            raster,
+            base: None,
+        };
+        Ok((shared, state))
+    }
+}
+
+/// Fill in the words of a program that come from push constants. Those that
+/// nobody has given stay zero.
+fn push_into(copies: &[SpirvUniformCopy], push: &[u8], words: &mut [f32]) -> io::Result<()> {
+    for copy in copies {
+        let bytes = push.get(copy.src_word as usize * 4..).unwrap_or_default();
+        let to = copy.dst_word as usize;
+        let words = words.get_mut(to..to + copy.words as usize);
+        let words = words.ok_or_else(|| refused!())?;
+        for (word, &value) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *word = f32::from_bits(u32::from_le_bytes(value));
+        }
+    }
+    Ok(())
+}
+
+/// Who collects the draws, and for what.
+struct Collector<'a, 's> {
+    session: &'s VkSession,
+    st: &'s mut SessionState,
+    targets: Targets<'a>,
+    /// Whether the encoder for whole passes is in use.
+    whole: bool,
+    /// Whether another encoder can take meshes, as far as the targets go.
+    packs: bool,
+    out: Draws<'a>,
+}
+
+/// Find all that the draws of a pass need. A draw that fails is left out,
+/// unless more memory can help: `again` marks the attempt after that.
+pub(super) fn collect<'a>(
+    session: &VkSession,
+    st: &mut SessionState,
+    pass: &'a Pass<'a>,
+    targets: Targets<'a>,
+    again: bool,
+) -> io::Result<Draws<'a>> {
+    let one = matches!(targets.colors, [c] if c.format != VK_FMT_R16G16_SFLOAT);
+    let packs = pass.clears.is_empty()
+        && one
+        && (pass.coverage.is_none()
+            || (targets.colors[0].load_op != abi::LOAD_OP_LOAD
+                && targets.depth.is_none_or(|d| {
+                    d.load_op != abi::LOAD_OP_LOAD && d.stencil_load_op != abi::LOAD_OP_LOAD
+                })));
+    let whole = Whole::enabled(&session.pooled_fpk);
+    let mut collector = Collector {
+        session,
+        st,
+        targets,
+        whole,
+        packs,
+        out: Draws {
+            pass,
+            states: pass.states.iter().map(|_| Entry::New).collect(),
+            tables: pass.lists.iter().map(|_| Entry::New).collect(),
+            raster: Vec::with_capacity(pass.states.len()),
+            views: Vec::with_capacity(pass.lists.len()),
+            meshes: Vec::new(),
+            words: Vec::new(),
+            listed: Vec::with_capacity(pass.steps.len()),
+            clears: Vec::new(),
+            sampled: Vec::new(),
+            read: Vec::new(),
+            tests_depth: false,
+            writes_depth: false,
+        },
+    };
+    for (index, step) in pass.steps.iter().enumerate() {
+        match collector.step(index as u32, step) {
+            Ok(()) => (),
+            Err(e) if !again && out_of_memory(&e) => return Err(e),
+            Err(e) => report(format_args!("a draw was left out: {e}")),
+        }
+    }
+    Ok(collector.out)
+}
+
+impl<'a> Collector<'a, '_> {
+    fn step(&mut self, ordinal: u32, step: &'a abi::Step) -> io::Result<()> {
+        let pass = self.out.pass;
+        let desc = pass.states.get(step.state as usize);
+        let desc = desc.ok_or_else(|| refused!())?;
+        if desc.program.is_null() && desc.topology == INLINE_CLEAR_TOPOLOGY {
+            self.clear(ordinal, desc);
+            return Ok(());
+        }
+        let corners = primitive_of(desc.topology).vertices();
+        if step.instances == 0 || (step.count as usize) < corners {
+            return Ok(());
+        }
+        let last = self.out.listed.last().copied();
+        let before = last.map(|last| (last, &pass.steps[last.ordinal as usize]));
+        let like = before.filter(|(_, old)| old.state == step.state);
+        if like.is_none() && !self.state(step, desc)? {
+            return Ok(());
+        }
+        let Entry::Known(shared) = &self.out.states[step.state as usize] else {
+            return Ok(());
+        };
+        let (prog, raster) = (shared.prog, shared.raster);
+        let [view, start, len] = match like {
+            Some((last, old))
+                if old.lists == step.lists && (old.push == step.push || prog.push.is_empty()) =>
+            {
+                [last.view, last.words[0], last.words[1]]
+            }
+            _ => match self.uniforms(prog, step)? {
+                Some(found) => found,
+                None => return Ok(()),
+            },
+        };
+        let mesh = if self.whole || self.packs && desc.topology >= 3 && !self.starts_cleared() {
+            match like {
+                Some((last, old)) if numbers(old) == numbers(step) => last.mesh,
+                _ => self.mesh(step, desc)?,
+            }
+        } else {
+            NONE
+        };
+        // The hardware counts the instances of a mesh from zero.
+        let reads = self.out.views[view as usize].shader.reads_instance_id();
+        let first = if reads { step.first_instance } else { 0 };
+        let states = &mut self.out.raster;
+        let mut same = like
+            .map(|(last, _)| last.raster)
+            .into_iter()
+            .chain([raster]);
+        let raster = match same.find(|&n| states[n as usize].instance_id == first) {
+            Some(number) => number,
+            None => {
+                states.push(RasterState {
+                    instance_id: first,
+                    ..states[raster as usize]
+                });
+                states.len() as u32 - 1
+            }
+        };
+        self.out.listed.push(Listed {
+            ordinal,
+            state: step.state,
+            raster,
+            view,
+            mesh,
+            words: [start, len],
+        });
+        Ok(())
+    }
+
+    /// Whether a pass with several samples has had a clear already, for which
+    /// it needs another way.
+    fn starts_cleared(&self) -> bool {
+        self.out.pass.coverage.is_some() && !self.out.clears.is_empty()
+    }
+
+    fn clear(&mut self, ordinal: u32, desc: &abi::DrawDesc) {
+        let color = desc.blends[0];
+        let (slot, color, color_mask) = if desc.blend_count > 0 && color.enable != 0 {
+            let words = match color.enable {
+                abi::CLEAR_WORDS => ClearColor::words(desc.blend_constants.map(f32::to_bits)),
+                _ => [color.src_rgb, color.dst_rgb, color.op_rgb, color.src_a].into(),
+            };
+            (Some(color.dst_a), words, color.mask & 0xf)
+        } else {
+            (None, ClearColor::default(), 0)
+        };
+        let depth = (desc.depth_write != 0).then_some(desc.depth_range[0].clamp(0.0, 1.0));
+        let stencil =
+            (desc.stencil_test != 0).then_some((desc.stencil.reference, desc.stencil.write_mask));
+        if depth.is_some() || stencil.is_some() {
+            self.out.tests_depth = true;
+            self.out.writes_depth = true;
+        }
+        let clear = RectClear {
+            color,
+            color_mask,
+            scissor: Some(desc.scissor),
+            depth,
+            stencil,
+            ..Default::default()
+        };
+        self.out.clears.push((ordinal, slot, clear));
+    }
+
+    /// Look at the state of a draw, if it is a new one. False if there is
+    /// nothing to draw with it.
+    fn state(&mut self, step: &abi::Step, desc: &'a abi::DrawDesc) -> io::Result<bool> {
+        let number = step.state as usize;
+        match self.out.states[number] {
+            Entry::New => (),
+            Entry::Known(_) => return Ok(true),
+            Entry::Without => return Ok(false),
+        }
+        self.out.states[number] = Entry::Without;
+        let pass = self.out.pass;
+        let sample = match pass.coverage {
+            Some(all) => Some(*all.get(number).ok_or_else(|| refused!())?),
+            None => None,
+        };
+        if sample.is_some_and(|s| s.mask == 0) {
+            return Ok(false);
+        }
+        let counter = pass.counters.get(number).copied().flatten();
+        let raster = self.out.raster.len() as u32;
+        let (shared, state) = Shared::of(desc, &self.targets, sample, counter, raster)?;
+        self.out.tests_depth |= state.depth.is_some() || state.stencil.is_some();
+        self.out.writes_depth |= state.depth.is_some_and(|depth| depth.write)
+            || state.stencil.is_some()
+                && [desc.stencil, desc.stencil_back].iter().any(|s| {
+                    s.write_mask != 0 && (s.fail != 0 || s.depth_fail != 0 || s.pass != 0)
+                });
+        self.out.raster.push(state);
+        self.out.states[number] = Entry::Known(shared);
+        Ok(true)
+    }
+
+    /// The number of the view and the words of a draw. None if its buffers or
+    /// textures have failed before.
+    fn uniforms(&mut self, prog: &'a VkProgram, step: &abi::Step) -> io::Result<Option<[u32; 3]>> {
+        let number = step.lists;
+        let known = match entry(&mut self.out.tables, number)? {
+            Entry::Known(table) => std::ptr::eq(table.prog, prog),
+            Entry::New => false,
+            Entry::Without => return Ok(None),
+        };
+        if !known {
+            self.out.tables[number as usize] = Entry::Without;
+            let table = self.table(prog, number)?;
+            self.out.tables[number as usize] = Entry::Known(table);
+        }
+        let Entry::Known(table) = &mut self.out.tables[number as usize] else {
+            return Ok(None);
+        };
+        let from = table.words..table.words + prog.inner.program.uniform_words();
+        let words = &mut self.out.words;
+        let start = words.len();
+        words.extend_from_within(from);
+        let pass = self.out.pass;
+        let push = pass.push.get(step.push as usize..);
+        push_into(&prog.push, push.unwrap_or_default(), &mut words[start..])?;
+        let (shader, map, len) = prog.inner.select_fragment_in_place(&mut words[start..]);
+        words.truncate(start + len);
+        let views = &mut self.out.views;
+        let same = |&&n: &&u32| std::ptr::eq(views[n as usize].shader, shader);
+        let view = match table.views.iter().find(same) {
+            Some(&view) => view,
+            None => {
+                let texture = resolve_draw_texture(
+                    &self.session.device,
+                    &self.session.budget,
+                    self.st,
+                    table.textures,
+                    &mut self.out.sampled,
+                    map,
+                )?;
+                views.push(View { shader, texture });
+                table.views.push(views.len() as u32 - 1);
+                views.len() as u32 - 1
+            }
+        };
+        Ok(Some([view, start as u32, len as u32]))
+    }
+
+    /// Read the buffers that the program gets with these lists.
+    fn table(&mut self, prog: &'a VkProgram, number: u32) -> io::Result<Table<'a>> {
+        let lists = self.out.pass.lists[number as usize];
+        // SAFETY: the caller lends them for the time of the call.
+        let (ubos, textures) = unsafe {
+            (
+                lent(lists.ubos, lists.ubo_count)?,
+                lent(lists.textures, lists.texture_count)?,
+            )
+        };
+        let start = self.out.words.len();
+        let count = prog.inner.program.uniform_words();
+        self.out.words.resize(start + count, 0.0);
+        let words = &mut self.out.words[start..];
+        build_uniforms(prog, ubos, self.st, words)?;
+        let program = &prog.inner;
+        put_sizes(&program.texture_sizes, &program.samplers, textures, words);
+        // The last ones are there for their size only.
+        let count = program.program.sampler_count().min(textures.len());
+        let textures = &textures[..count];
+        for texture in textures {
+            if !texture.bo.is_null() && samples_blocks(texture) {
+                // SAFETY: the caller keeps the buffer.
+                let reservation = unsafe { &*texture.bo.cast::<Buffer>() }
+                    .mapping()
+                    .reservation;
+                if !self.out.read.contains(&reservation) {
+                    self.out.read.push(reservation);
+                }
+            }
+        }
+        Ok(Table {
+            prog,
+            words: start,
+            textures,
+            views: Vec::with_capacity(1),
+        })
+    }
+
+    /// The number of the mesh of a draw, `NONE` if it cannot have one.
+    fn mesh(&mut self, step: &abi::Step, desc: &'a abi::DrawDesc) -> io::Result<u32> {
+        let Entry::Known(shared) = &mut self.out.states[step.state as usize] else {
+            return Ok(NONE);
+        };
+        let near = match &shared.base {
+            Some(base) => mesh_like(self.st, base, desc, step)?,
+            None => None,
+        };
+        let mesh = if let Some(mesh) = near {
+            Mesh {
+                mesh,
+                coverage: None,
+            }
+        } else {
+            // The first draw may cover all of a picture that would be read back,
+            // or tell which part of it is drawn at all. To find that out takes a
+            // look at the vertices, which pays for a few of a flat drawing.
+            let covers = self.packs
+                && self.out.pass.coverage.is_none()
+                && desc.topology >= 3
+                && self.out.listed.is_empty()
+                && self.targets.colors[0].load_op == abi::LOAD_OP_LOAD
+                && step.count <= 96
+                && shared.prog.inner.program.affine_pos2d().is_some();
+            let (device, id) = (&self.session.device, self.out.pass.desc.submit_id);
+            let whole = with_numbers(desc, step);
+            let found = build_or_get_mesh(self.st, device, id, shared.prog, &whole, covers)?;
+            let Some((mesh, coverage)) = found else {
+                return Ok(NONE);
+            };
+            if shared.base.is_none() && mesh.is_direct() && step.instances == 1 {
+                let vertex = match desc.ib_bo.is_null() {
+                    true => i64::from(step.first),
+                    false => i64::from(step.vertex_offset) + i64::from(mesh.first_index()),
+                };
+                shared.base = Some(Base {
+                    mesh: mesh.clone(),
+                    vertex,
+                });
+            }
+            Mesh { mesh, coverage }
+        };
+        self.out.meshes.push(mesh);
+        Ok(self.out.meshes.len() as u32 - 1)
+    }
+}
+
+impl Draws<'_> {
+    pub fn prepared(&self) -> Vec<PreparedDraw<'_>> {
+        let prepared = |draw: &Listed| {
+            let step = &self.pass.steps[draw.ordinal as usize];
+            let Entry::Known(shared) = &self.states[draw.state as usize] else {
+                unreachable!("a draw has its state");
+            };
+            let view = &self.views[draw.view as usize];
+            let mesh = self.meshes.get(draw.mesh as usize);
+            let [start, len] = draw.words.map(|n| n as usize);
+            PreparedDraw {
+                ordinal: draw.ordinal,
+                step,
+                desc: &self.pass.states[draw.state as usize],
+                shader: view.shader,
+                uniforms: &self.words[start..start + len],
+                texture: view.texture.as_ref(),
+                state: &self.raster[draw.raster as usize],
+                mesh: mesh.map(|m| &*m.mesh),
+                coverage: mesh.and_then(|m| m.coverage.as_ref()),
+                shared,
+            }
+        };
+        self.listed.iter().map(prepared).collect()
+    }
+}
+
+fn read_bound(bound: &abi::BoundUbo, out: &mut [u8], st: &mut SessionState) -> io::Result<()> {
+    let len = out
+        .len()
+        .min(usize::try_from(bound.range).unwrap_or(usize::MAX));
+    if bound.bo.is_null() || !bound.bo.cast::<Buffer>().is_aligned() {
+        return Err(refused!());
+    }
+    // SAFETY: caller keeps BO live during submission.
+    let bo = unsafe { &*bound.bo.cast::<Buffer>() };
+    let len = len.min(bo.size().saturating_sub(bound.offset) as usize);
+    if len != 0 {
+        st.read_uniforms(bo, bound.offset, &mut out[..len])?;
+    }
+    Ok(())
+}
+
+/// The words of a program that come from uniform buffers. Those of the push
+/// constants stay as they are.
+fn build_uniforms(
+    prog: &VkProgram,
+    ubos: &[abi::BoundUbo],
+    st: &mut SessionState,
+    words: &mut [f32],
+) -> io::Result<()> {
+    // Read each buffer once, up to the last byte that the program needs.
+    // Most programs need little enough for the stack.
+    let total: usize = prog.ubos.iter().map(|ubo| ubo.bytes).sum();
+    if total == 0 {
+        return Ok(());
+    }
+    let mut small = [0u8; 512];
+    let mut large = Vec::new();
+    let bytes = if total <= small.len() {
+        &mut small[..total]
+    } else {
+        large = std::mem::take(&mut st.scratch);
+        large.clear();
+        large.resize(total, 0);
+        &mut large[..]
+    };
+    let mut starts = [0usize; abi::MAX_UBOS];
+    let mut at = 0;
+    let mut read = Ok(());
+    for (ubo, start) in prog.ubos.iter().zip(&mut starts) {
+        *start = at;
+        if ubo.bytes == 0 {
+            continue;
+        }
+        let of = |u: &&abi::BoundUbo| (u.set, u.binding) == ubo.place;
+        read = match ubos.iter().find(of) {
+            Some(bound) => read_bound(bound, &mut bytes[at..at + ubo.bytes], st),
+            None => Err(refused!()),
+        };
+        if read.is_err() {
+            break;
+        }
+        at += ubo.bytes;
+    }
+    if read.is_ok() {
+        // The copies are in the order of their buffers.
+        let mut i = 0;
+        for copy in &prog.inner.uniform_copies {
+            let place = (copy.set, copy.binding);
+            if copy.set == PUSH_SET {
+                continue;
+            }
+            if prog.ubos[i].place != place {
+                let of = |ubo: &UboUse| ubo.place == place;
+                i = prog.ubos.iter().position(of).expect("a buffer per copy");
+            }
+            let from = starts[i] + copy.src_word as usize * 4;
+            let to = copy.dst_word as usize;
+            let len = copy.words as usize;
+            let words = words.get_mut(to..to + len).ok_or_else(|| refused!())?;
+            let (values, _) = bytes[from..from + len * 4].as_chunks::<4>();
+            for (word, &value) in words.iter_mut().zip(values) {
+                *word = f32::from_bits(u32::from_le_bytes(value));
+            }
+        }
+    }
+    if total > small.len() {
+        st.scratch = large;
+    }
+    read
+}
+
+/// The sizes of textures that a shader asks for.
+pub(super) fn put_sizes(
+    sizes: &[SpirvTextureSize],
+    samplers: &[SpirvSampler],
+    textures: &[abi::BoundTexture],
+    uniforms: &mut [f32],
+) {
+    for size in sizes {
+        let image = |s: &SpirvSampler| (s.img_set, s.img_binding);
+        let slot = samplers
+            .iter()
+            .position(|s| image(s) == (size.img_set, size.img_binding));
+        let Some(t) = slot.and_then(|slot| textures.get(slot)) else {
+            continue;
+        };
+        let dims = match size.levels {
+            true => [t.mip_count; 3],
+            false => [t.width, t.height, t.layer_count.max(1)],
+        };
+        let to = uniforms.iter_mut().skip(size.dst_word as usize);
+        for (to, dim) in to.zip(dims).take(size.components.into()) {
+            *to = f32::from_bits(dim);
+        }
+    }
+}
+
+/// The smallest and the largest index.
+pub(super) fn index_range(kind: IndexType, bytes: &[u8]) -> Option<(usize, usize)> {
+    let of = |(lo, hi): (u32, u32)| (lo as usize, hi as usize);
+    let ends = |(lo, hi): (u32, u32), v: u32| (lo.min(v), hi.max(v));
+    let start = (u32::MAX, 0);
+    match kind {
+        IndexType::U8 => {
+            let (mut lo, mut hi) = (u8::MAX, 0);
+            for &v in bytes {
+                (lo, hi) = (lo.min(v), hi.max(v));
+            }
+            Some((usize::from(lo), usize::from(hi)))
+        }
+        IndexType::U16 => {
+            let (mut lo, mut hi) = (u16::MAX, 0);
+            for &v in bytes.as_chunks::<2>().0 {
+                let v = u16::from_le_bytes(v);
+                (lo, hi) = (lo.min(v), hi.max(v));
+            }
+            Some((usize::from(lo), usize::from(hi)))
+        }
+        IndexType::U32 => {
+            let words = bytes.as_chunks::<4>().0.iter();
+            Some(of(words.fold(start, |r, &v| ends(r, u32::from_le_bytes(v)))))
+        }
+        IndexType::None => None,
+    }
+}
+
+/// Vertices of a direct mesh whose indices have this width.
+pub(super) fn most_vertices(kind: IndexType) -> usize {
+    match kind {
+        IndexType::U8 => usize::from(u8::MAX) + 1,
+        IndexType::U16 => usize::from(u16::MAX),
+        IndexType::U32 | IndexType::None => 6 * g31_linux::MAX_MESH_PASS_TRIANGLES,
+    }
+}
+
+/// Which vertices and indices of the buffers of another draw a draw reads.
+#[derive(Debug, PartialEq, Eq)]
+struct Part {
+    /// Vertices from the first one of the other draw to the first one here.
+    by: i32,
+    vertices: usize,
+    /// The number of the first vertex in the indices, and where these start.
+    first: u32,
+    at: u64,
+    indices: usize,
+}
+
+/// The draw has the state of one that starts at `vertex` and whose indices are
+/// of this `kind`, in a buffer of `size` bytes. `range` finds the ends of them.
+/// None if the draw takes a closer look.
+fn part_of(
+    desc: &abi::DrawDesc,
+    step: &abi::Step,
+    vertex: i64,
+    kind: IndexType,
+    size: u64,
+    range: impl FnOnce(u64, usize) -> io::Result<Option<(usize, usize)>>,
+) -> io::Result<Option<Part>> {
+    let corners = primitive_of(desc.topology).vertices();
+    if step.instances != 1 {
+        return Ok(None);
+    }
+    let count = step.count as usize;
+    let (vertices, start, first, at, indices) = if !desc.ib_bo.is_null() {
+        let width = kind.byte_width();
+        let count = count / corners * corners;
+        let at = desc.ib_offset + u64::from(step.first) * width as u64;
+        let len = count * width;
+        if count == 0 || at + len as u64 > desc.ib_end.min(size) {
+            return Ok(None);
+        }
+        let Some((lo, hi)) = range(at, len)? else {
+            return Ok(None);
+        };
+        let first = lo.min((hi + 1).saturating_sub(corners));
+        let vertices = (hi - first + 1).max(corners);
+        if vertices > most_vertices(kind) || GeneralMesh::is_sparse(hi - lo + 1, count, 1) {
+            return Ok(None);
+        }
+        let start = i64::from(step.vertex_offset) + first as i64;
+        (vertices, start, first as u32, at, count)
+    } else if matches!(desc.topology, 2 | 4 | 5) {
+        let indices = corners * (count + 1).saturating_sub(corners);
+        if count > ASSEMBLED_VERTICES {
+            return Ok(None);
+        }
+        (count, i64::from(step.first), 0, 0, indices)
+    } else {
+        let vertices = count / corners * corners;
+        if vertices > most_vertices(IndexType::None) {
+            return Ok(None);
+        }
+        (vertices, i64::from(step.first), 0, 0, 0)
+    };
+    if vertices == 0 || start < 0 {
+        return Ok(None);
+    }
+    // A vertex at the very end of its buffer can be shorter than the others.
+    let end = |vb: &abi::BoundVb| {
+        let bytes = (start + vertices as i64).checked_mul(vb.stride.into())?;
+        vb.offset.checked_add_signed(bytes)
+    };
+    let used = &desc.vbs[..(desc.vb_count as usize).min(abi::MAX_VERTEX_BINDINGS)];
+    if !used
+        .iter()
+        .all(|vb| end(vb).is_some_and(|end| end <= vb.end))
+    {
+        return Ok(None);
+    }
+    Ok(i32::try_from(start - vertex).ok().map(|by| Part {
+        by,
+        vertices,
+        first,
+        at,
+        indices,
+    }))
+}
+
+/// The mesh of a draw that has the state of the draw of `base`. None if that
+/// takes a closer look.
+fn mesh_like(
+    st: &mut SessionState,
+    base: &Base,
+    desc: &abi::DrawDesc,
+    step: &abi::Step,
+) -> io::Result<Option<Arc<GeneralMesh>>> {
+    let kind = base.mesh.index_type();
+    // SAFETY: the mesh of `base` has the same buffer with indices, if there is
+    // one, and the caller keeps it.
+    let buffer = unsafe { desc.ib_bo.cast::<Buffer>().as_ref() };
+    let size = buffer.map_or(0, Buffer::size);
+    let range = |at, len| {
+        let buffer = buffer.ok_or_else(|| refused!())?;
+        let bytes = InlineBuf::read_from(buffer, at, len, st)?;
+        Ok(index_range(kind, bytes.as_slice()))
+    };
+    let Some(part) = part_of(desc, step, base.vertex, kind, size, range)? else {
+        return Ok(None);
+    };
+    let Part {
+        by,
+        vertices,
+        first,
+        at,
+        indices,
+    } = part;
+    let part = g31_linux::MeshPart {
+        primitive: base.mesh.primitive(),
+        by,
+        vertices,
+        indices: (indices != 0).then_some(g31_linux::PartIndices {
+            offset: at,
+            count: indices,
+            first,
+        }),
+    };
+    Ok(GeneralMesh::shifted(&base.mesh, part).map(Arc::new))
+}
+
+#[cfg(test)]
+mod tests;

@@ -77,12 +77,16 @@ pub(crate) fn kernels(render: &Render) -> Option<&'static g31_abi::GraphicsVkKer
     unsafe { render.api.graphics_vk_kernels() }
 }
 
+/// The general shaders and passes, which need everything up to the newest table.
 pub(crate) fn vk_table(render: &Render) -> Option<&'static g31_abi::GraphicsVk> {
     if render.device.is_null() {
         return None;
     }
     // SAFETY: a matching core retains its immutable ABI for process life.
-    unsafe { render.api.graphics_vk() }
+    unsafe {
+        render.api.graphics_vk_steps()?;
+        render.api.graphics_vk()
+    }
 }
 
 // A recorder's device token has no native Device behind it.
@@ -145,65 +149,53 @@ pub(super) struct Pipeline {
 
 /// The push constants of the graphics stages.
 pub(super) struct Push {
-    bytes: [u8; pipeline::MAX_PUSH],
-    /// What the draws since the last change share.
-    shared: Option<Arc<[u8]>>,
+    bytes: [u8; Self::ROOM],
+    /// How often they have changed.
+    changes: u64,
 }
 
 impl Default for Push {
     fn default() -> Self {
         Self {
-            bytes: [0; pipeline::MAX_PUSH],
-            shared: None,
+            bytes: [0; Self::ROOM],
+            changes: 0,
         }
     }
 }
 
 impl Push {
+    /// Shaders read whole vectors.
+    const VECTOR: usize = 16;
+    const ROOM: usize = pipeline::MAX_PUSH.next_multiple_of(Self::VECTOR);
+
     pub(super) fn write(&mut self, start: usize, values: &[u8]) {
         let bytes = &mut self.bytes[start..start + values.len()];
         if *bytes != *values {
             bytes.copy_from_slice(values);
-            self.shared = None;
+            self.changes += 1;
         }
     }
 
-    pub(super) fn share(&mut self, layout: &pipeline::PipelineLayout) -> Arc<[u8]> {
-        let len = 4 * (64 - layout.graphics_push.leading_zeros() as usize);
-        match &self.shared {
-            Some(bytes) if bytes.len() == len => bytes.clone(),
-            _ => self.shared.insert(self.bytes[..len].into()).clone(),
-        }
+    /// How many bytes from the start the shaders can read with this layout.
+    fn reach(layout: &pipeline::PipelineLayout) -> usize {
+        let words = 64 - layout.graphics_push.leading_zeros() as usize;
+        (4 * words).next_multiple_of(Self::VECTOR)
     }
-}
 
-#[test]
-fn draws_share_push_constants_until_they_change() {
-    let layout = |graphics_push| pipeline::PipelineLayout {
-        robust: false,
-        device: vk::Device::null(),
-        sets: Vec::new(),
-        push: 0,
-        push_words: 0,
-        graphics_push,
-    };
-    let (all, few) = (layout(0b1111), layout(0b11));
-    let mut push = Push::default();
-    push.write(4, &[1, 2, 3, 4]);
-    let first = push.share(&all);
-    assert_eq!(first[..], [0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
-    push.write(4, &[1, 2, 3, 4]);
-    assert!(Arc::ptr_eq(&first, &push.share(&all)));
-    assert_eq!(push.share(&few).len(), 8);
-    push.write(0, &[9; 4]);
-    assert_eq!(push.share(&all)[..8], [9, 9, 9, 9, 1, 2, 3, 4]);
-    assert_eq!(first[0], 0);
-    assert!(push.share(&layout(0)).is_empty());
+    fn bytes(&self, count: usize) -> &[u8] {
+        &self.bytes[..count]
+    }
+
+    fn changes(&self) -> u64 {
+        self.changes
+    }
 }
 
 #[derive(Default)]
 pub(super) struct State {
     pub(super) push: Push,
+    /// What else has changed how often.
+    pub(super) changes: vk_fast::Changes,
     pipeline: Weak<Pipeline>,
     pub(super) vk_pipeline: Weak<vk_fast::VkPipeline>,
     pub(super) sets: [Option<binding::Bound>; pipeline::MAX_SETS],

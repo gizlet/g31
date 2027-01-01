@@ -476,6 +476,13 @@ pub(super) enum Place<'a> {
     Any(&'a mut Inside),
 }
 impl<'a> Place<'a> {
+    /// What the pass has so far, if it is one for general draws.
+    pub(super) fn list(&mut self) -> Option<&mut Inside> {
+        match self {
+            Self::Pass(scope) => scope.vk.as_mut().map(|vk| &mut vk.inside),
+            Self::Any(inside) => Some(inside),
+        }
+    }
     /// With the part of the targets that can change.
     pub(super) fn open(self) -> Result<(&'a mut Inside, [u32; 4])> {
         const EVERYWHERE: [u32; 4] = [0, 0, i32::MAX as u32, i32::MAX as u32];

@@ -381,6 +381,14 @@ pub struct DrawDesc {
     pub blend_constants: [f32; 4],
 }
 
+impl Default for DrawDesc {
+    /// A draw of nothing.
+    fn default() -> Self {
+        // SAFETY: zero is a value of every field, for pointers it is null.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
 /// Ordered depth-only rectangles in framebuffer coordinates. A clear at
 /// `draw_count` runs after the final draw. Equal positions keep array order.
 #[repr(C)]
@@ -418,6 +426,70 @@ pub struct PassDesc {
     /// Null when the pass has no depth/stencil attachment.
     pub depth: *const DepthAttachment,
     pub draws: *const DrawDesc,
+}
+
+/// A draw of [`Steps`]. Draws that have something in common name the same
+/// entries of its tables.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Step {
+    /// The number of its state: a description without numbers and lists.
+    pub state: u32,
+    /// The number of its buffers and textures.
+    pub lists: u32,
+    /// Where its push constants start, in bytes.
+    pub push: u32,
+    pub count: u32,
+    pub instances: u32,
+    /// The first vertex or index.
+    pub first: u32,
+    pub vertex_offset: i32,
+    pub first_instance: u32,
+}
+
+/// What shaders read beside vertices and push constants.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Lists {
+    pub ubos: *const BoundUbo,
+    pub textures: *const BoundTexture,
+    pub ubo_count: u32,
+    pub texture_count: u32,
+}
+
+/// A pass whose draws lie apart from what they have in common.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Steps {
+    /// `draws` has the states here, those of clears as well.
+    pub pass: *const PassDesc,
+    /// The draws and clears in their order.
+    pub steps: *const Step,
+    pub lists: *const Lists,
+    /// The push constants of all draws, for each of them whole vectors.
+    pub push: *const u8,
+    pub step_count: u32,
+    pub list_count: u32,
+    pub push_bytes: u32,
+    pub clear_count: u32,
+    /// One for each state. Null in a pass without samples.
+    pub coverage: *const Coverage4,
+    /// One for each state, which can be null, or null for all of them.
+    pub counters: *const Handle,
+    /// `before_draw` is the number of a step.
+    pub clears: *const DepthClear,
+    /// All bits of the colors that the attachments start with, or null.
+    pub colors: *const [u32; 4],
+    /// Where the GPU may put the average of the samples at once, or null.
+    pub resolve: *const ColorAttachment,
+}
+
+impl Default for Steps {
+    /// Nothing at all, not even a pass.
+    fn default() -> Self {
+        // SAFETY: zero is a value of every field, for pointers it is null.
+        unsafe { std::mem::zeroed() }
+    }
 }
 
 #[repr(C)]

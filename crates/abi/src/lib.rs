@@ -129,6 +129,8 @@ pub const GRAPHICS_VK_COUNT: u64 = 1 << 58;
 pub const GRAPHICS_VK_CLEAR_WORDS: u64 = 1 << 59;
 /// The Vulkan table appends compute shaders of the general compiler.
 pub const GRAPHICS_VK_KERNELS: u64 = 1 << 60;
+/// The Vulkan table appends passes whose draws refer to tables.
+pub const GRAPHICS_VK_STEPS: u64 = 1 << 61;
 /// No binding change or submission. Use the ordinary vendor flush and bind.
 pub const FRAME_DECLINED: i32 = 1;
 /// Sentinel target for `FrameHandoff::try_bind` requesting an asynchronous
@@ -605,7 +607,28 @@ pub struct GraphicsVkKernels {
     ) -> i32,
 }
 
+/// Passes of all kinds, with draws that have their states, buffers and textures
+/// in common.
+#[repr(C)]
+pub struct GraphicsVkSteps {
+    pub base: GraphicsVkKernels,
+    /// 0, `VK_RESOLVE_LAYERED` if the samples are still to be resolved, or a
+    /// negative number without a device.
+    pub submit_vk_steps: unsafe extern "C" fn(session: Handle, pass: *const vk::Steps) -> i32,
+}
+
 impl Api {
+    /// # Safety
+    /// The provider holds a valid table for every negotiated feature.
+    pub unsafe fn graphics_vk_steps(&self) -> Option<&GraphicsVkSteps> {
+        unsafe { self.graphics_vk_kernels()? };
+        if self.header.features & GRAPHICS_VK_STEPS == 0 {
+            return None;
+        }
+        // SAFETY: the check above covers the alignment and the prefix.
+        unsafe { (self.graphics)().cast::<GraphicsVkSteps>().as_ref() }
+    }
+
     /// # Safety
     /// The provider holds a valid table for every negotiated feature.
     pub unsafe fn graphics_vk_kernels(&self) -> Option<&GraphicsVkKernels> {

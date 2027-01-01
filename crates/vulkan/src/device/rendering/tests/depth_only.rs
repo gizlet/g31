@@ -1,5 +1,5 @@
 //! Host-only D16 and D24S8 pass recording. No queue submission or GPU allocation.
-use super::subpass::{recorder, recorder_with_d16};
+use super::subpass::recorder;
 use super::*;
 use g31_abi::vk as abi;
 use vk::{AccessFlags as Access, ImageAspectFlags as Aspect, PipelineStageFlags as Stage};
@@ -433,27 +433,6 @@ fn record_depth_only(format: F, aspects: Aspect, pitch: u32, tag: u8) {
         d.destroy_image(shifted, None);
         d.free_memory(memory, None);
         d.destroy_render_pass(rp, None);
-    }
-}
-
-#[test]
-fn older_vulkan_provider_keeps_d16_sampling_and_d24s8_attachments() {
-    let app = recorder_with_d16(false);
-    let d = &app.api;
-    assert!(create(d, attachment_depth().format(F::D16_UNORM), &dependencies()).is_err());
-    let img = image(F::D16_UNORM).tiling(vk::ImageTiling::OPTIMAL);
-    // SAFETY: valid near-current ABI fixture, recording without a GPU.
-    unsafe {
-        let z = d
-            .create_image(&img.usage(U::SAMPLED | U::TRANSFER_DST), None)
-            .unwrap();
-        d.destroy_image(z, None);
-        assert!(
-            d.create_image(&img.usage(U::SAMPLED | U::DEPTH_STENCIL_ATTACHMENT), None)
-                .is_err()
-        );
-        let pass = create(d, attachment_depth(), &dependencies()).unwrap();
-        d.destroy_render_pass(pass, None);
     }
 }
 

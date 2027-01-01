@@ -274,7 +274,21 @@ pub(super) unsafe fn record_op(
     }
 }
 
+/// A command that may change the state of the next draws.
 pub(super) unsafe fn record_graphics(
+    cmd: vk::CommandBuffer,
+    f: impl FnOnce(&queue::Buffer, &mut graphics::State, Option<rendering::Place<'_>>) -> Result,
+) {
+    unsafe {
+        record_draw(cmd, |stream, state, place| {
+            state.changes.state += 1;
+            f(stream, state, place)
+        })
+    }
+}
+
+/// A command that leaves the state of the next draws as it is.
+pub(super) unsafe fn record_draw(
     cmd: vk::CommandBuffer,
     f: impl FnOnce(&queue::Buffer, &mut graphics::State, Option<rendering::Place<'_>>) -> Result,
 ) {
@@ -360,6 +374,7 @@ unsafe extern "system" fn bind_pipeline(
         record(cmd, |_, state| {
             let d = cmd.get()?.device;
             let pipeline = pipeline.get()?;
+            state.graphics.changes.state += 1;
             match (point, pipeline) {
                 (vk::PipelineBindPoint::COMPUTE, _) if pipeline.for_dispatches() == Some(d) => {
                     state.compute = Some(pipeline.clone());
@@ -393,7 +408,10 @@ unsafe extern "system" fn bind_sets(
             let first = first as usize;
             let bindings = match point {
                 vk::PipelineBindPoint::COMPUTE => &mut state.sets,
-                vk::PipelineBindPoint::GRAPHICS => &mut state.graphics.sets,
+                vk::PipelineBindPoint::GRAPHICS => {
+                    state.graphics.changes.sets += 1;
+                    &mut state.graphics.sets
+                }
                 _ => return Err(UNSUPPORTED),
             };
             if layout.device != cmd.get()?.device
