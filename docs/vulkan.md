@@ -244,6 +244,9 @@ that if the allocation has nothing else in it.
 
 Pipelines can have a depth bias, fixed or dynamic, without the clamp.
 
+Lines are rectangles around the ideal line (`strictLines`), not the diamonds of
+OpenGL.
+
 Vertices can come in all formats of 8, 16 and 32 bits per component that Vulkan
 has, normalized, scaled or whole, and in those of 10 bits.
 

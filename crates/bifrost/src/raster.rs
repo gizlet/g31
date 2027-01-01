@@ -1302,6 +1302,9 @@ pub struct RasterState {
     /// GL-space point sprite origin before the framebuffer Y transform.
     pub point_coord_lower_left: bool,
     pub first_provoking: bool,
+    /// Lines are rectangles, as Vulkan has them, and as all with several samples are. The
+    /// others follow the diamonds of GL.
+    pub rectangular_lines: bool,
     pub depth_bias: Option<DepthBias>,
     /// Window-space [x,y,width,height], with increasing y in storage order.
     pub viewport: Option<[i32; 4]>,
@@ -1350,6 +1353,7 @@ impl Default for RasterState {
             programmable_point_size: false,
             point_coord_lower_left: false,
             first_provoking: false,
+            rectangular_lines: false,
             depth_bias: None,
             viewport: None,
             flip_y: false,
