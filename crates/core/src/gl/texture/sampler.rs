@@ -231,7 +231,7 @@ unsafe extern "C" fn delete(n: i32, names: *const u32) {
                 continue;
             };
             deleted_any = true;
-            for slot in &mut c.textures.samplers {
+            for slot in c.textures.samplers.iter_mut() {
                 if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &object)) {
                     *slot = None;
                 }

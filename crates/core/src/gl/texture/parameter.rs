@@ -18,6 +18,9 @@ pub(super) const SWIZZLE_B: u32 = 0x8e44;
 pub(super) const SWIZZLE_A: u32 = 0x8e45;
 pub(super) const SWIZZLE_RGBA: u32 = 0x8e46;
 pub(super) const MAX_ANISOTROPY: u32 = 0x84fe;
+/// Which part of a texture with depth and stencil a lookup finds.
+pub(super) const DEPTH_STENCIL_MODE: u32 = 0x90ea;
+const STENCIL_INDEX: i32 = 0x1901;
 
 fn gl_to_swizzle(v: i32) -> Result<u8> {
     Ok(match v {
@@ -113,6 +116,8 @@ pub(super) struct Params {
     pub base_level: i32,
     pub max_level: i32,
     pub swizzle: [u8; 4],
+    /// Lookups find the stencil if there is one, and not the depth.
+    pub stencil: bool,
 }
 impl Default for Params {
     fn default() -> Self {
@@ -121,6 +126,7 @@ impl Default for Params {
             base_level: 0,
             max_level: 1000,
             swizzle: [0, 1, 2, 3],
+            stencil: false,
         }
     }
 }
@@ -152,6 +158,13 @@ impl Params {
             }
             self.swizzle = next;
             Ok(())
+        } else if p == DEPTH_STENCIL_MODE && client == Client::Es {
+            self.stencil = match value.integer()? {
+                STENCIL_INDEX => true,
+                v if v == DEPTH_COMPONENT as i32 => false,
+                _ => return Err(INVALID_ENUM),
+            };
+            Ok(())
         } else {
             self.sampling.set(client, p, value)
         };
@@ -159,6 +172,7 @@ impl Params {
             self.base_level != prev.base_level
                 || self.max_level != prev.max_level
                 || self.swizzle != prev.swizzle
+                || self.stencil != prev.stencil
                 || !self.sampling.same_key(&prev.sampling)
         })
     }
@@ -212,6 +226,11 @@ fn query<const OBJECT: bool>(c: &Binding, name: u32, p: u32) -> Result<Value> {
             texture.params.swizzle[(p - SWIZZLE_R) as usize],
         )),
         SWIZZLE_RGBA => Value::Swizzle(texture.params.swizzle.map(swizzle_to_gl)),
+        DEPTH_STENCIL_MODE if c.client == Client::Es => Value::Integer(if texture.params.stencil {
+            STENCIL_INDEX
+        } else {
+            DEPTH_COMPONENT as i32
+        }),
         0x912f => Value::Integer(i32::from(texture.immutable)),
         0x82df => Value::Integer(texture.immutable_levels() as i32),
         0x90c7 if c.client == Client::Es => Value::Integer(0x90c8),

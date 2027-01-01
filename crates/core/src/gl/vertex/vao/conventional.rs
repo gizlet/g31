@@ -3,7 +3,7 @@
 use super::*;
 use crate::gl::{
     legacy,
-    texture::{UNIT0, UNITS},
+    texture::{OLD_UNITS, UNIT0},
 };
 
 pub(super) const VERTEX: u32 = 0x8074;
@@ -43,7 +43,7 @@ extern "C" fn client_texture(unit: u32) {
             return Err(INVALID_OPERATION);
         }
         let unit = unit.wrapping_sub(UNIT0);
-        if unit as usize >= UNITS {
+        if unit as usize >= OLD_UNITS {
             return Err(INVALID_ENUM);
         }
         c.inputs.client_unit = unit;

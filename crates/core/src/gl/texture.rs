@@ -23,6 +23,7 @@ mod parameter;
 pub(super) mod readback;
 mod sampler;
 mod srgb;
+mod stencil;
 mod ten;
 pub(super) mod texels;
 use super::framebuffer::{Plane, synchronize};
@@ -56,7 +57,36 @@ const TEXTURE_2D_ARRAY: u32 = 0x8c1a;
 const TEXTURE_3D: u32 = 0x806f;
 const MAX_3D: i32 = 2048;
 pub(super) const UNIT0: u32 = 0x84c0;
-pub(super) const UNITS: usize = 32;
+pub(super) const UNITS: usize = 48;
+/// Those of desktop OpenGL, whose old functions have a bit for each.
+pub(super) const OLD_UNITS: usize = 32;
+/// One of something for each unit.
+struct Each<T>([T; UNITS]);
+impl<T: Default> Default for Each<T> {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| T::default()))
+    }
+}
+impl<T> std::ops::Deref for Each<T> {
+    type Target = [T; UNITS];
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl<T> std::ops::DerefMut for Each<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+/// How many of them a client has.
+fn units(client: Client) -> usize {
+    match client {
+        Client::Es => UNITS,
+        Client::Desktop => OLD_UNITS,
+    }
+}
 const RGBA: u32 = 0x1908;
 const RGBA8: u32 = 0x8058;
 pub(super) const R32I: u32 = 0x8235;
@@ -450,6 +480,8 @@ pub(super) struct SampleInner {
     chain: Option<Arc<Mips>>,
     /// Set for a texture with several images. `level` is the first of them.
     stack: Option<Arc<layers::Stack>>,
+    /// Lookups find the stencil, not the depth.
+    stencil: bool,
     sampler: Sampler,
     params: SamplerParams,
     cached_host: Option<std::sync::OnceLock<(u64, blocks::gpu::View<SampledImage>)>>,
@@ -552,6 +584,7 @@ impl Sample {
         }
         let mut inner = plain_sample(self.level.clone(), false);
         inner.params.swizzle = swizzle;
+        inner.stencil = self.stencil;
         Self::from_inner(inner)
     }
     #[inline]
@@ -560,6 +593,7 @@ impl Sample {
             return self.stack.is_none();
         }
         self.utiled == other.utiled
+            && self.stencil == other.stencil
             && self.texels == other.texels
             && self.sampler == other.sampler
             && self.params == other.params
@@ -785,12 +819,13 @@ impl Sample {
                 blocks::gpu::select(spec, self.sampler, caps)
             })
             .transpose()?;
+        let key = format.or(self.stencil.then_some(stencil::FORMAT));
         let page = device.info().page_size;
         // The recording already owns its levels. Only this generation's
         // descriptor cache is locked here. No texture name or shared GL
         // object lock survives into upload or the subsequent fence wait.
         lock(cache).resolve(
-            (device.id(), format, self.utiled),
+            (device.id(), key, self.utiled),
             page,
             self.sampler,
             self.params,
@@ -912,7 +947,7 @@ impl Sample {
                         &src[..levels.len()],
                         self.sampler,
                         self.params,
-                        g31_linux::TextureFormat::Z24X8,
+                        self.depth_format(),
                         false,
                     );
                 }
@@ -966,13 +1001,16 @@ impl Sample {
                     params,
                 );
             }
+            Source::Rendered(p) if self.stencil && p.samples == 0 => {
+                return self.rendered_stencil(device, levels);
+            }
             Source::Rendered(p) if p.samples != 0 => {
                 let local = p.local(device);
                 let local = local.map_err(|_| std::io::ErrorKind::InvalidInput)?;
                 use g31_linux::TextureFormat;
                 // Colors without alpha have some in memory.
                 let format = match level.internal {
-                    format if is_depth_format(format) => TextureFormat::Z24X8,
+                    format if is_depth_format(format) => self.depth_format(),
                     RGB10_A2 => TextureFormat::Rgb10A2Unorm,
                     _ if local.opaque() => TextureFormat::Rgbx8,
                     _ => TextureFormat::Rgba8,
@@ -1287,8 +1325,10 @@ impl Texture {
         let Some(base_ref) = self.at(first) else {
             return Ok(None);
         };
+        let stencil = self.shows_stencil(base_ref);
         if let Some((c_samp, c_swiz, c_first, c_last, c_utiled, c_sample)) = &self.cached_sample
             && *c_first == first
+            && c_sample.stencil == stencil
             && *c_last == last
             && *c_utiled == allow_utiled
             && *c_swiz == self.params.swizzle
@@ -1306,7 +1346,12 @@ impl Texture {
             return Ok(Some(c_sample.clone()));
         }
         let base = base_ref.clone();
-        if base.size.contains(&0) || !sampling.fits(base.internal) {
+        let texels = if stencil {
+            stencil::TEXELS
+        } else {
+            base.internal
+        };
+        if base.size.contains(&0) || !sampling.fits(texels) {
             return Ok(None);
         }
         if base.source.buffer().is_some_and(|b| b.image_failed()) {
@@ -1340,7 +1385,9 @@ impl Texture {
                 }
                 levels.push(level.clone());
             }
-            let shared_rendered_mips = self.is_shared_rendered_mips(first, n);
+            // The GPU reads the stencil where passes have left it.
+            let shared_rendered_mips = self.is_shared_rendered_mips(first, n)
+                || stencil && stencil::in_one_buffer(&levels);
             if !shared_rendered_mips {
                 for level in &mut levels {
                     if !matches!(level.source, Source::Owned(_) | Source::Blocks(_)) {
@@ -1365,6 +1412,9 @@ impl Texture {
         let mut params = sampling.params()?;
         params.swizzle = self.params.swizzle;
         params.border = base.border(params.border);
+        if stencil {
+            params.swizzle = stencil::channels(params.swizzle);
+        }
         let external = matches!(base.source, Source::External(_));
         let level = chain
             .as_ref()
@@ -1376,6 +1426,7 @@ impl Texture {
             level,
             chain,
             stack: None,
+            stencil,
             sampler: sampling.sampler(mip),
             params,
             cached_host: None,
@@ -1694,6 +1745,7 @@ fn plain_sample(level: Arc<Level>, linear: bool) -> SampleInner {
         level,
         chain: None,
         stack: None,
+        stencil: false,
         sampler: Sampler {
             min: filter,
             mag: filter,
@@ -2543,10 +2595,10 @@ pub(super) struct Units {
     pub(super) utiled: bool,
     images: [image::Unit; image::LIMIT as usize],
     active: usize,
-    ids: [u32; UNITS],
-    cube_ids: [u32; UNITS],
-    array_ids: [u32; UNITS],
-    samplers: [Option<Arc<sampler::Object>>; UNITS],
+    ids: Each<u32>,
+    cube_ids: Each<u32>,
+    array_ids: Each<u32>,
+    samplers: Each<Option<Arc<sampler::Object>>>,
     /// What a lookup without a texture finds, as floats and as integers with
     /// and without a sign.
     black: [std::sync::OnceLock<Arc<Level>>; 3],
@@ -2556,14 +2608,14 @@ pub(super) struct Units {
     default_cube: layers::NoCube,
     default_array: Slot,
     default_volume: Slot,
-    volumes: [Option<Slot>; UNITS],
-    multisampled: [Option<Slot>; UNITS],
+    volumes: Each<Option<Slot>>,
+    multisampled: Each<Option<Slot>>,
     default_multisampled: Slot,
-    textures: [Option<Slot>; UNITS],
-    cubes: [Option<Slot>; UNITS],
-    cube_faces: [Option<layers::Images>; UNITS],
-    arrays: [Option<Slot>; UNITS],
-    buffers: [Option<Slot>; UNITS],
+    textures: Each<Option<Slot>>,
+    cubes: Each<Option<Slot>>,
+    cube_faces: Each<Option<layers::Images>>,
+    arrays: Each<Option<Slot>>,
+    buffers: Each<Option<Slot>>,
     default_buffer: std::sync::OnceLock<Slot>,
     unpack: Unpack,
     tex2d_cache: Vec<(u32, Option<Slot>)>,
@@ -2883,6 +2935,7 @@ impl Units {
                     level: sample.level.clone(),
                     chain: sample.chain.clone(),
                     stack: None,
+                    stencil: false,
                     sampler: sample.sampler,
                     params,
                     cached_host: None,
@@ -2956,7 +3009,7 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
                     c.frames.forget_texture(slot);
                     c.textures.forget_image(slot);
                 }
-                for slot in &mut c.textures.buffers {
+                for slot in c.textures.buffers.iter_mut() {
                     if slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &tex)) {
                         *slot = None;
                     }
@@ -2978,7 +3031,11 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
                     }
                 }
                 let units = &mut c.textures;
-                for slot in units.volumes.iter_mut().chain(&mut units.multisampled) {
+                for slot in units
+                    .volumes
+                    .iter_mut()
+                    .chain(units.multisampled.iter_mut())
+                {
                     if slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &tex)) {
                         *slot = None;
                     }
@@ -3166,7 +3223,7 @@ pub(super) fn bind_name(c: &mut Binding, target: u32, id: u32) -> Result<()> {
 }
 pub(super) fn select(c: &mut Binding, unit: u32) -> Result<()> {
     let id = unit.wrapping_sub(UNIT0) as usize;
-    if id >= UNITS {
+    if id >= units(c.client) {
         return Err(INVALID_ENUM);
     }
     c.textures.active = id;
@@ -3228,6 +3285,7 @@ fn param(target: u32, p: u32, v: i32) {
     current(|c| parameter(c, target, p, Value::Integer(v)))
 }
 pub(super) fn integer(c: &Binding, p: u32) -> Result<i32> {
+    let most = units(c.client);
     let units = &c.textures;
     let active = units.active;
     Ok(match p {
@@ -3238,7 +3296,7 @@ pub(super) fn integer(c: &Binding, p: u32) -> Result<i32> {
         0x806d => units.unpack.skip_images as i32,
         0x806e => units.unpack.image_height as i32,
         0x0d33 => 16384,
-        0x8b4d => UNITS as i32,
+        0x8b4d => most as i32,
         0x84e0 => (UNIT0 + active as u32) as i32,
         0x8069 => units.ids[active] as i32,
         0x806a => name(units.volume_unit(active)) as i32,
@@ -4825,7 +4883,7 @@ mod tests {
                 )
             }
         }
-        active(UNIT0 + 32); // invalid, must not change unit 1
+        active(UNIT0 + UNITS as u32); // invalid, must not change unit 1
         param(TARGET, MAG_FILTER, NEAREST);
         current(|c| {
             let a = c.textures.capture(0)?;
@@ -4835,7 +4893,7 @@ mod tests {
             assert_eq!(a.sampler.mag, Filter::Linear);
             assert_eq!(b.sampler.mag, Filter::Nearest);
             assert!(c.textures.capture(-1).is_err());
-            assert!(c.textures.capture(32).is_err());
+            assert!(c.textures.capture(UNITS as i32).is_err());
             Ok(())
         });
     }

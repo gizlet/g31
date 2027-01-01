@@ -458,7 +458,7 @@ fn limits_are_constants() {
         "const int UNITS = gl_MaxVertexTextureImageUnits; float list[UNITS];
         color = vec4(list.length(), gl_MaxCombinedTextureImageUnits,
             gl_MinProgramTexelOffset, gl_MaxProgramTexelOffset);",
-        [16., 32., -8., 7.],
+        [16., 48., -8., 7.],
     );
 }
 

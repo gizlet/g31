@@ -1677,6 +1677,17 @@ compare every bit of what programs upload, draw, clear, copy, blend and read wit
 model on the CPU, and `signed-*` do so for signed bytes, with all pairs of blend
 factors.
 
+### The stencil of a texture
+
+A texture with both depth and stencil gives its shaders the depth, or the stencil
+with `GL_DEPTH_STENCIL_TEXTURE_MODE`. Each texel is one word with the stencil in its
+upper byte. For [lookups in the stencil](../crates/core/src/gl/texture/stencil.rs)
+the GPU reads this word as four bytes, and the channels that the application has
+chosen are taken from the last of them. The levels stay where they are, also those
+that passes have drawn and that are compressed. The sampler has to be one for
+unsigned integers. The checks `stencil-lookup-*` of `glcheck` cover textures with
+levels, arrays and cube maps, from uploads and from passes.
+
 ### Framebuffer copies to textures
 
 The [copy path](../crates/core/src/gl/framebuffer/blit/copy.rs) resolves

@@ -58,7 +58,7 @@ impl Default for Stack {
 pub(super) struct Stacks {
     active: usize,
     stacks: [Stack; 2],
-    textures: [Stack; super::UNITS],
+    textures: [Stack; super::OLD_UNITS],
     pub(super) unit: usize,
 }
 

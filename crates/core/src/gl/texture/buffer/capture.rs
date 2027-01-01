@@ -122,6 +122,7 @@ pub(in crate::gl) fn capture_texels(c: &Binding, unit: i32, class: TexelClass) -
         texels: Some(texels),
         chain: None,
         stack: None,
+        stencil: false,
         sampler: Sampler::NEAREST,
         params: SamplerParams::default(),
         cached_host: None,

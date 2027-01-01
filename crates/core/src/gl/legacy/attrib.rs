@@ -13,7 +13,7 @@ const STACK_UNDERFLOW: u32 = 0x504;
 pub(super) struct Saved {
     mask: u32,
     current: Vertex,
-    extra: [[f32; 4]; UNITS - 1],
+    extra: [[f32; 4]; OLD_UNITS - 1],
     generic: CurrentValues,
     raster: raster::State,
     textures: u32,
