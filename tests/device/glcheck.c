@@ -78,7 +78,7 @@
     X(glCopyTexSubImage3D, COPYTEXSUBIMAGE3D) X(glFramebufferTextureLayer, FRAMEBUFFERTEXTURELAYER) \
     X(glFramebufferParameteri, FRAMEBUFFERPARAMETERI) X(glGetFramebufferParameteriv, GETFRAMEBUFFERPARAMETERIV) \
     X(glGetFramebufferAttachmentParameteriv, GETFRAMEBUFFERATTACHMENTPARAMETERIV) X(glGetIntegerv, GETINTEGERV) \
-    X(glGetMultisamplefv, GETMULTISAMPLEFV) X(glGetTexLevelParameteriv, GETTEXLEVELPARAMETERIV) \
+    X(glGetAttachedShaders, GETATTACHEDSHADERS) X(glGetMultisamplefv, GETMULTISAMPLEFV) X(glGetTexLevelParameteriv, GETTEXLEVELPARAMETERIV) \
     X(glRenderbufferStorageMultisample, RENDERBUFFERSTORAGEMULTISAMPLE) X(glSampleMaski, SAMPLEMASKI) \
     X(glTexStorage2DMultisample, TEXSTORAGE2DMULTISAMPLE) \
     X(glBeginTransformFeedback, BEGINTRANSFORMFEEDBACK) X(glBindAttribLocation, BINDATTRIBLOCATION) X(glBindTransformFeedback, BINDTRANSFORMFEEDBACK) \
@@ -7771,6 +7771,7 @@ static void drawn_in_parts(int arg) {
 #include "copies_gl.h"
 #include "depths_gl.h"
 #include "samples_gl.h"
+#include "programs_gl.h"
 
 // ---------------------------------------------------------------------- main
 
@@ -7978,6 +7979,7 @@ int main(int argc, char **argv) {
     add_copies();
     add_depths();
     add_raw_samples();
+    add_programs();
     add(facing, 0, "sides");
     add(facing, 1, "sides-clockwise");
     add(facing, 2, "sides-point");

@@ -640,7 +640,7 @@ unsafe extern "C" fn attached_shaders(p: u32, capacity: i32, count: *mut i32, ob
     })
 }
 extern "C" fn use_program(p: u32) {
-    current(|c| c.use_program(p))
+    within(|c| c.use_program(p))
 }
 extern "C" fn uniform1f(i: i32, x: f32) {
     within(|c| c.uniform(i, &[x]))

@@ -1150,21 +1150,29 @@ fn recv_ioctl_msg<T>(
     }
 }
 
-fn take_pending_buf() -> Vec<Packet> {
-    PENDING_POOL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .pop()
-        .unwrap_or_default()
+/// Passes with more draws than this have lists of their own kind, of which fewer
+/// are kept.
+const MANY_DRAWS: usize = 256;
+
+/// An empty list for the draws of a pass that follows one with `draws` of them.
+fn take_pending_buf(draws: usize) -> Vec<Packet> {
+    let mut pool = PENDING_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let wanted = |v: &Vec<Packet>| (v.capacity() > MANY_DRAWS) == (draws > MANY_DRAWS);
+    let at = pool.iter().rposition(wanted);
+    let at = at.or(pool.len().checked_sub(1));
+    at.map(|at| pool.swap_remove(at)).unwrap_or_default()
 }
 
 fn put_pending_buf(mut v: Vec<Packet>) {
     v.clear();
-    if v.capacity() > 0 && v.capacity() <= 256 {
-        let mut pool = PENDING_POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if pool.len() < 8 {
-            pool.push(v);
-        }
+    if v.capacity() == 0 || v.capacity() > 4 * MANY_DRAWS {
+        return;
+    }
+    let many = v.capacity() > MANY_DRAWS;
+    let mut pool = PENDING_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let alike = pool.iter().filter(|v| (v.capacity() > MANY_DRAWS) == many);
+    if alike.count() < if many { 2 } else { 8 } {
+        pool.push(v);
     }
 }
 
@@ -1191,7 +1199,7 @@ fn take_rasters_buf(needed: usize) -> Option<stream::Rasters> {
 
 fn put_rasters_buf(mut v: stream::Rasters) {
     v.clear();
-    if v.capacity() > 0 && v.capacity() <= 256 {
+    if v.is_worth_keeping() {
         let kept = TLS_RASTERS_POOL
             .try_with(|cell| {
                 let mut tls = cell.borrow_mut();
@@ -5326,7 +5334,8 @@ fn try_submit_offload(
     let discard_zs = c.inputs.discard_zs;
     let dirties_stencil = c.inputs.dirties_stencil();
     let bytes = c.inputs.packet_bytes();
-    let pending = std::mem::replace(&mut c.inputs.pending, take_pending_buf());
+    let empty = take_pending_buf(c.inputs.pending.len());
+    let pending = std::mem::replace(&mut c.inputs.pending, empty);
     let clears = std::mem::take(&mut c.inputs.clears);
     c.inputs.submitted(true);
     let (token, done) = running::Running::pair_completion();
@@ -5717,7 +5726,8 @@ fn try_submit_mrt_offload(
     };
     let clear = c.inputs.clear;
     let dirties_stencil = c.inputs.dirties_stencil();
-    let pending = std::mem::replace(&mut c.inputs.pending, take_pending_buf());
+    let empty = take_pending_buf(c.inputs.pending.len());
+    let pending = std::mem::replace(&mut c.inputs.pending, empty);
     let clears = std::mem::take(&mut c.inputs.clears);
     c.inputs.submitted(true);
     let (token, done) = running::Running::pair_completion();

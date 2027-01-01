@@ -80,6 +80,11 @@ impl Rasters {
     pub fn capacity(&self) -> usize {
         self.of.capacity()
     }
+    /// Whether another pass should have this list. Draws are numbers here, so that
+    /// only many different states make it large.
+    pub fn is_worth_keeping(&self) -> bool {
+        (1..=1024).contains(&self.capacity()) && self.states.capacity() <= 256
+    }
     pub fn try_reserve(&mut self, draws: usize) -> bool {
         self.of.try_reserve(draws).is_ok()
     }

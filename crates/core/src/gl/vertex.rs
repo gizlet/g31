@@ -495,6 +495,8 @@ pub(super) struct Inputs {
     facts: Facts,
     pipeline_splits: u8,
     pipeline_split_fbo: u32,
+    /// The target of the pass is no small one, as far as anyone has asked.
+    large_target: bool,
     barriers: Vec<usize>,
     /// Optional off-FBO `glCopyImageSubData` destination coalescing into `pending`.
     pub(super) copy_target: Option<(super::texture::Slot, i32)>,
@@ -527,6 +529,7 @@ struct Recording {
     facts: Facts,
     pipeline_splits: u8,
     pipeline_split_fbo: u32,
+    large_target: bool,
 }
 impl Inputs {
     /// Exchange what is recorded. Barriers cannot wait, see `can_defer_blit`.
@@ -545,6 +548,7 @@ impl Inputs {
         swap(&mut self.facts, &mut r.facts);
         swap(&mut self.pipeline_splits, &mut r.pipeline_splits);
         swap(&mut self.pipeline_split_fbo, &mut r.pipeline_split_fbo);
+        swap(&mut self.large_target, &mut r.large_target);
     }
 }
 struct FullscreenGridEntry {
@@ -1818,24 +1822,29 @@ fn split_mesh_prefix(
     // >4-attribute GeneralMesh cannot fall back to unpacked inline storage.
     let incompatible = (queued > g31_linux::MAX_PACKED_PASS_TRIANGLES || i.any(Fact::Wide))
         && !g31_linux::is_packable_program(program);
-    if !near_limit && !incompatible && i.pending.len() < 124 {
+    let draws = i.pending.len();
+    let full = draws >= g31_linux::MAX_PACKED_DRAWS - 4;
+    // The size of the target takes a while to find out, but stays for the pass.
+    let ask = draws >= 124 && !i.large_target;
+    let heavy = draws >= 140 && queued >= 4_500;
+    if !(near_limit || incompatible || full || ask || heavy) {
         return Ok(());
     }
-    let fbo_pixels = c
-        .frames
-        .draw_color_size()
-        .map_or(0u64, |[w, h]| u64::from(w) * u64::from(h));
     // Small FBOs (e.g. PSP 480x272 = 130K px, ~1 MiB reload) keep the compact
     // 124-draw split so passes never spill past STACK_DRAWS=128 and overlap
     // worker encoding early. Large FBOs (e.g. 1024x768 = 786K px, ~12 MiB
     // reload) use decaying 260/180/140 splits (max 3) to minimize LPDDR3
     // color+depth reload bandwidth.
-    let small_fbo = fbo_pixels > 0 && fbo_pixels <= 262_144;
-    let near_draws = if small_fbo {
-        i.pending.len() >= 124
-    } else {
-        i.pending.len() >= g31_linux::MAX_PACKED_DRAWS - 4
+    let small_fbo = ask && {
+        let size = c.frames.draw_color_size();
+        let pixels = size.map_or(0, |[w, h]| u64::from(w) * u64::from(h));
+        (1..=262_144).contains(&pixels)
     };
+    if ask {
+        c.inputs.large_target = !small_fbo;
+    }
+    let i = &c.inputs;
+    let near_draws = full || small_fbo;
     let fbo_name = c.frames.draw_name();
     let split_threshold = if small_fbo {
         None
@@ -1852,8 +1861,8 @@ fn split_mesh_prefix(
     };
     let pipeline_split = !indexed::strict_audit()
         && handoff::mt_app_heavy()
-        && split_threshold.is_some_and(|t| i.pending.len() >= t)
-        && queued >= 4_500;
+        && heavy
+        && split_threshold.is_some_and(|t| draws >= t);
     if !(near_limit || near_draws || incompatible || pipeline_split)
         || c.frames.draw_name() == 0
         || c.frames.draw_slots() != 1
@@ -2478,13 +2487,13 @@ impl Draw {
         Self::complete(c, old, plan, &order, n / instances)
     }
 
-    /// Record a draw that differs from the last one only in its vertices and
-    /// uniforms. False if it has to be recorded in the ordinary way.
+    /// Record a draw that differs from the last one of its program only in its
+    /// vertices and uniforms. False if it has to be recorded in the ordinary way.
     ///
     /// # Safety
     /// The same as for `record`.
     unsafe fn record_again(&self, c: &mut Binding, mode: u32) -> Result<bool> {
-        let Some(mut last) = c.repeat.take() else {
+        let Some(mut last) = c.last_of_program() else {
             return Ok(false);
         };
         // SAFETY: the caller has made the same promise.
@@ -3139,6 +3148,7 @@ impl Inputs {
         self.clear = None;
         self.pipeline_splits = 0;
         self.pipeline_split_fbo = 0;
+        self.large_target = false;
         self.copy_target = None;
         self.load_dirty = false;
         self.reset_zs = false;
