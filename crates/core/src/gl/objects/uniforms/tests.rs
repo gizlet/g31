@@ -25,17 +25,21 @@ impl Binding {
     fn executable(&self) -> &Executable {
         self.bound.as_ref().unwrap().1.graphics().unwrap()
     }
-    fn location(&self, name: &str) -> i32 {
+    fn index(&self, name: &str) -> usize {
         let program = &self.executable().program;
         let uniforms = program.uniforms();
         let samplers = (0..program.sampler_count()).map(|i| program.sampler_at(i).unwrap());
         let mut names = uniforms.iter().map(|u| &u.name[..]).chain(samplers);
-        names.position(|n| n == name).unwrap() as i32
+        names.position(|n| n == name).unwrap()
+    }
+    fn location(&self, name: &str) -> i32 {
+        let bin = self.executable();
+        bin.places.public(self.index(name) as i32)
     }
     /// The words of a uniform.
     fn words(&self, name: &str) -> Vec<u32> {
         let bin = self.executable();
-        let u = &bin.program.uniforms()[self.location(name) as usize];
+        let u = &bin.program.uniforms()[self.index(name)];
         let count = usize::from(u.components) * usize::from(u.array_len);
         let values = lock(&bin.values);
         let words = &values.numeric[usize::from(u.word)..][..count];
@@ -90,7 +94,7 @@ fn every_type_takes_the_functions_that_belong_to_it() {
             color += texture(images[1], color.xy) + texture(other, color.xy);
         }",
     );
-    let at = |name: &str, element: i32| gl.location(name) | element << 16;
+    let at = |name: &str, element: i32| gl.location(name) + element;
     let wrong = |result: Result<()>| assert_eq!(result, Err(INVALID_OPERATION));
 
     gl.set_integers(at("cell", 0), 3, true, &[1, 2, !0])
@@ -105,7 +109,7 @@ fn every_type_takes_the_functions_that_belong_to_it() {
     gl.set_integers(at("bits", 1), 2, false, &[5, 6, 7, 8, 9, 10])
         .unwrap();
     assert_eq!(gl.words("bits"), [0, 0, 5, 6, 7, 8]);
-    wrong(gl.set_integers(at("bits", 3), 2, false, &[1, 2]));
+    wrong(gl.set_integers(1000, 2, false, &[1, 2]));
 
     for (signed, words) in [(true, [7, 0]), (false, [0, 7])] {
         gl.set_integers(at("flags", 0), 2, signed, &words).unwrap();
@@ -135,6 +139,65 @@ fn every_type_takes_the_functions_that_belong_to_it() {
     wrong(gl.set_integers(at("other", 0), 1, true, &[1, 2]));
     wrong(gl.set_integers(first, 1, false, &[1]));
     gl.set_integers(-1, 1, true, &[1]).unwrap();
+}
+
+#[test]
+fn elements_of_an_array_have_locations_in_a_row() {
+    for head in ["", "layout(location = 5) uniform float named;"] {
+        let gl = using(
+            Client::Es,
+            "#version 310 es\nprecision highp float; precision highp int; ",
+            &format!(
+                "{head} uniform vec2 first; uniform mat2 list[4]; uniform ivec2 last;
+                uniform sampler2D images[3]; uniform sampler2D other; out vec4 color;
+                void main() {{
+                    color = vec4(first, last) * list[last.x][1].xyxy + texture(images[2], first);
+                    color += texture(other, first);
+                }}"
+            ),
+        );
+        let link = |name: &[u8]| {
+            let table = lock(&gl.objects);
+            let link = table.program(gl.current()).unwrap();
+            crate::gl::dispatch::uniform_location_of(link, name).unwrap()
+        };
+        let first = link(b"first").unwrap();
+        let expected: [(&[u8], i32); 9] = [
+            (b"list", 1),
+            (b"list[0]", 1),
+            (b"list[1]", 2),
+            (b"list[3]", 4),
+            (b"last", 5),
+            (b"images", 6),
+            (b"images[1]", 7),
+            (b"images[2]", 8),
+            (b"other", 9),
+        ];
+        for (name, place) in expected {
+            assert_eq!(link(name), Some(first + place), "{name:?}");
+        }
+        for name in [
+            &b"list[4]"[..],
+            b"list[01]",
+            b"list[+1]",
+            b"list[]",
+            b"last[0]",
+        ] {
+            assert_eq!(link(name), None, "{name:?}");
+        }
+        gl.set_matrices(first + 3, [2, 2], false, &[1., 2., 3., 4., 5., 6., 7., 8.])
+            .unwrap();
+        assert_eq!(gl.numbers("list")[..8], [0.0; 8]);
+        assert_eq!(gl.numbers("list")[8..], [1., 2., 3., 4., 5., 6., 7., 8.]);
+        gl.set_integers(first + 5, 2, true, &[3, 4]).unwrap();
+        assert_eq!(gl.words("last"), [3, 4]);
+        gl.set_integers(first + 7, 1, true, &[8, 9]).unwrap();
+        assert_eq!(lock(&gl.executable().values).samplers[..4], [0, 8, 9, 0]);
+        assert_eq!(
+            gl.set_integers(first + 10, 1, true, &[1]),
+            Err(INVALID_OPERATION)
+        );
+    }
 }
 
 #[test]

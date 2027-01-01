@@ -67,6 +67,30 @@ fn arrays_of_counters_take_any_subscript() {
     assert_eq!(found[1], [100, 103, 104, 105, 106, 105, 106, 107]);
 }
 
+#[test]
+fn arrays_can_have_arrays_of_counters() {
+    let source = "layout(binding = 1, offset = 8) uniform atomic_uint list[2][3];
+        uint sum(atomic_uint all[2][3], uint i, uint k) { return atomicCounter(all[1][k]) + atomicCounter(all[i][2]); }
+        void main() {
+            uint i = gl_GlobalInvocationID.x;
+            v[i] = atomicCounterIncrement(list[i / 3u][i % 3u]);
+            barrier();
+            v[4u + i] = atomicCounter(list[1][i % 3u]);
+            v[8u + i] = sum(list, i & 1u, 1u);
+        }";
+    let scene = Scene {
+        groups: [1; 3],
+        ..scene()
+    };
+    let found = dispatched(&format!("{HEAD}{source}"), &scene);
+    assert_eq!(found[0][..8], [102, 103, 104, 105, 106, 106, 107, 106]);
+    assert_eq!(
+        found[0][8..12],
+        [106 + 105, 106 + 107, 106 + 105, 106 + 107]
+    );
+    assert_eq!(found[1], [100, 101, 103, 104, 105, 106, 106, 107]);
+}
+
 fn compiled(declarations: &str, body: &str) -> Result<Program> {
     let source = format!("#version 310 es\n{HEAD}{declarations} void main() {{ {body} }}");
     link_compute(&compile_general_shader(Stage::Compute, &source)?)
@@ -79,9 +103,10 @@ fn a_program_says_where_its_counters_are() {
         layout(binding = 6, offset = 0) uniform atomic_uint;
         layout(binding = 6) uniform atomic_uint first, unused;
         layout(offset = 100, binding = 2) uniform highp atomic_uint far;
-        layout(binding = 4) uniform atomic_uint nothing[2];",
+        layout(binding = 4) uniform atomic_uint nothing[2];
+        layout(binding = 5) uniform atomic_uint deep[2][3];",
         "v[0] = atomicCounter(a) + atomicCounterIncrement(b[1]) + atomicCounter(first)
-            + atomicCounter(far);",
+            + atomicCounter(far) + atomicCounter(deep[1][1]);",
     );
     let program = program.unwrap();
     let kernel = program.kernel().unwrap();
@@ -96,6 +121,15 @@ fn a_program_says_where_its_counters_are() {
             size: 104,
             changed: false,
             counters: vec![counter("far", 100, None)],
+        },
+        CounterBuffer {
+            binding: 5,
+            size: 24,
+            changed: false,
+            counters: vec![
+                counter("deep[0]", 0, Some(3)),
+                counter("deep[1]", 12, Some(3)),
+            ],
         },
         CounterBuffer {
             binding: 6,
@@ -116,7 +150,7 @@ fn a_program_says_where_its_counters_are() {
     });
     let mut numbers: Vec<_> = numbers.collect();
     numbers.sort_unstable();
-    assert_eq!(numbers, [0, 1, 2]);
+    assert_eq!(numbers, [0, 1, 2, 3]);
 }
 
 #[test]

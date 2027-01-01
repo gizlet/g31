@@ -186,8 +186,13 @@ impl<'a> Reader<'a> {
         let mut parts = Vec::new();
         self.vectors(value.ty(), 0, &mut parts);
         let first = first + element * parts.len();
-        for (part, slot) in parts.iter().zip(&mut self.general_varyings_out[first..]) {
-            slot.value = Some(value.part(part.first, part.ty));
+        for (k, part) in parts.iter().enumerate() {
+            let value = value.part(part.first, part.ty);
+            let mut scalars = value.idx[..value.len].iter();
+            let written = scalars.any(|&n| !self.is_undefined(n));
+            let slot = &mut self.general_varyings_out[first + k];
+            slot.value = Some(value);
+            slot.written = written;
         }
     }
 }

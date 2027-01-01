@@ -147,6 +147,7 @@ pub fn link_compute(shader: &Shader<'_>) -> Result<Program> {
         sampler_kinds: samplers.kinds,
         sampler_places: samplers.places,
         uniform_locations: shader.uniform_locations,
+        inputs: shader.thread_inputs(),
         ubuf_vertex_uniforms: loaded,
         kernel: Some(Box::new(Kernel {
             local_size,

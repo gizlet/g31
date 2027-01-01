@@ -934,6 +934,22 @@ unsafe extern "C" fn get_uniform<const INTEGER: bool>(p: u32, location: i32, out
     })
 }
 
+/// The location of a uniform outside of blocks, or of an element of one.
+pub(super) fn uniform_location_of(link: &Link, name: &[u8]) -> Result<Option<i32>> {
+    let program = link.binary()?;
+    if let Some(var) = interface::find_uniform(program, name) {
+        return Ok(Some(link.public_location(var)));
+    }
+    let element = std::str::from_utf8(name).ok().and_then(interface::element);
+    let Some((array, element)) = element else {
+        return Ok(None);
+    };
+    let mut uniforms = program.public_uniforms().iter();
+    let index =
+        uniforms.position(|u| u.array && u.name == array && element < usize::from(u.array_len));
+    Ok(index.map(|index| link.public_location(index as i32 | (element as i32) << 16)))
+}
+
 fn location(p: u32, name: *const c_char, uniform: bool) -> i32 {
     current::<Option<i32>>(|c| {
         if c.legacy.in_begin() {
@@ -954,26 +970,7 @@ fn location(p: u32, name: *const c_char, uniform: bool) -> i32 {
             return Ok(None);
         }
         if uniform {
-            let prog = link.binary()?;
-            if let Some(var) = interface::find_uniform(prog, name) {
-                return Ok(Some(link.public_location(var)));
-            }
-            if let Some(base) = name.strip_suffix(b"]")
-                && let Some(bracket) = base.iter().rposition(|&b| b == b'[')
-                && let Ok(elem_str) = std::str::from_utf8(&base[bracket + 1..])
-                && let Ok(elem) = elem_str.parse::<usize>()
-            {
-                let stem = &base[..bracket];
-                return Ok(prog
-                    .public_uniforms()
-                    .iter()
-                    .enumerate()
-                    .find(|(_, u)| {
-                        u.array && u.name.as_bytes() == stem && elem < usize::from(u.array_len)
-                    })
-                    .map(|(idx, _)| link.public_location((idx as i32) | ((elem as i32) << 16))));
-            }
-            Ok(None)
+            uniform_location_of(link, name)
         } else {
             link.attribute(name)
         }

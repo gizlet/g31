@@ -1,7 +1,8 @@
 //! Color outputs are assigned independently of vertex attributes, varyings
 //! and FBO attachment numbers. Save declaration order until after linking.
-use super::{Decl, Result, Value, error};
+use super::{Class, Decl, Result, StageVariable, Value, blocks::Shape, error, scalar_of};
 use g31_bifrost::blend::Advanced;
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Builtin {
@@ -11,13 +12,54 @@ pub(super) enum Builtin {
 
 #[derive(Debug, Clone)]
 pub(super) struct Output<'a> {
+    /// The declared variable.
     pub name: Option<&'a str>,
+    /// Its number in an array, and how many that has.
+    element: Option<(u8, u8)>,
     location: Option<u8>,
     pub index: u8,
     line: usize,
+    class: Class,
     /// Number of components in the shader. The value always has four.
     pub width: usize,
     pub value: Option<Value>,
+}
+
+impl<'a> Output<'a> {
+    fn builtin(slot: u8, index: u8, line: usize, value: Value) -> Self {
+        Self {
+            name: None,
+            element: None,
+            location: Some(slot),
+            index,
+            line,
+            class: Class::Float,
+            width: 4,
+            value: Some(value),
+        }
+    }
+
+    /// The name with the number of the element.
+    pub fn full_name(&self) -> Option<Cow<'a, str>> {
+        let name = self.name?;
+        Some(match self.element {
+            Some((number, _)) => format!("{name}[{number}]").into(),
+            None => name.into(),
+        })
+    }
+
+    /// The location and the index that `binding` has for it, or for the array it is in.
+    fn bound(&self, binding: impl Fn(&str) -> Option<(u32, u32)>) -> Option<(u32, u32)> {
+        let name = self.name?;
+        let Some((number, _)) = self.element else {
+            return binding(name);
+        };
+        let first = || binding(name).or_else(|| binding(&format!("{name}[0]")));
+        binding(&format!("{name}[{number}]")).or_else(|| {
+            let (location, index) = first()?;
+            Some((location + u32::from(number), index))
+        })
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -30,47 +72,46 @@ pub(super) struct Outputs<'a> {
 }
 
 impl<'a> Outputs<'a> {
-    fn add(
-        &mut self,
-        name: Option<&'a str>,
-        location: Option<u8>,
-        index: u8,
-        line: usize,
-        width: usize,
-        value: Option<Value>,
-    ) -> Result<()> {
+    fn add(&mut self, output: Output<'a>) -> Result<()> {
         if self.entries.len() >= 8 {
-            return Err(error(line, "fragment output limit is eight"));
+            return Err(error(output.line, "fragment output limit is eight"));
         }
         self.entries
             .try_reserve(1)
-            .map_err(|_| error(line, "out of memory"))?;
-        self.entries.push(Output {
-            name,
-            location,
-            index,
-            line,
-            width,
-            value,
-        });
+            .map_err(|_| error(output.line, "out of memory"))?;
+        self.entries.push(output);
         Ok(())
     }
 
     pub fn declare(&mut self, decl: Decl<'a>, location: Option<u32>, index: u8) -> Result<()> {
+        self.declare_element(decl, Class::Float, None, location, index)
+    }
+
+    /// Declare an output, or an element with its number and that of all in the array.
+    pub fn declare_element(
+        &mut self,
+        decl: Decl<'a>,
+        class: Class,
+        element: Option<(u8, u8)>,
+        location: Option<u32>,
+        index: u8,
+    ) -> Result<()> {
         if !(1..=4).contains(&decl.width) || location.is_some_and(|i| i >= 8) {
             return Err(error(
                 decl.line,
                 "expected fragment output with up to four components at location 0..7",
             ));
         }
-        self.add(
-            Some(decl.name),
-            location.map(|i| i as u8),
+        self.add(Output {
+            name: Some(decl.name),
+            element,
+            location: location.map(|i| i as u8),
             index,
-            decl.line,
-            decl.width,
-            None,
-        )
+            line: decl.line,
+            class,
+            width: decl.width,
+            value: None,
+        })
     }
 
     pub fn assign(&mut self, name: &str, value: Value, line: usize) -> Result<()> {
@@ -119,7 +160,7 @@ impl<'a> Outputs<'a> {
             return Err(error(line, "repeated fragment output assignment"));
         }
         self.builtin = Some(kind);
-        self.add(None, Some(slot), 0, line, 4, Some(value))
+        self.add(Output::builtin(slot, 0, line, value))
     }
 
     pub fn assign_secondary_builtin(&mut self, value: Value, line: usize) -> Result<()> {
@@ -142,7 +183,7 @@ impl<'a> Outputs<'a> {
             return Err(error(line, "repeated secondary fragment output assignment"));
         }
         self.builtin = Some(Builtin::Color);
-        self.add(None, Some(0), 1, line, 4, Some(value))
+        self.add(Output::builtin(0, 1, line, value))
     }
 
     /// GLSL ES 3.00 through 3.20 require every fragment location in
@@ -150,7 +191,9 @@ impl<'a> Outputs<'a> {
     /// unless `GL_EXT_blend_func_extended` allows link-time binding via
     /// `glBindFragDataLocationIndexedEXT`.
     pub fn validate_es(&self, allow_unlocated: bool) -> Result<()> {
-        if self.entries.len() > 1 {
+        // An array is one of them.
+        let first = |output: &&Output<'_>| output.element.is_none_or(|(number, _)| number == 0);
+        if self.entries.iter().filter(first).count() > 1 {
             let mut reserved = 0u16;
             for output in &self.entries {
                 let Some(location) = output.location else {
@@ -177,7 +220,7 @@ impl<'a> Outputs<'a> {
     pub fn without_color(&mut self, any: Value, line: usize) -> Result<()> {
         self.entries.clear();
         self.colorless = true;
-        self.add(None, Some(0), 0, line, 4, Some(any))
+        self.add(Output::builtin(0, 0, line, any))
     }
 
     pub fn values(&self) -> impl Iterator<Item = &Value> {
@@ -196,7 +239,7 @@ impl<'a> Outputs<'a> {
             let requested = output
                 .location
                 .map(|loc| (u32::from(loc), u32::from(output.index)))
-                .or_else(|| output.name.and_then(&binding));
+                .or_else(|| output.bound(&binding));
             if let Some((location, index)) = requested {
                 let place = match (index, location) {
                     (0, 0..=7) => &mut slots.primary[location as usize],
@@ -215,15 +258,22 @@ impl<'a> Outputs<'a> {
                 automatic[i] = true;
             }
         }
-        for (i, needed) in automatic.into_iter().enumerate() {
-            if needed {
-                let slot = slots
-                    .primary
-                    .iter_mut()
-                    .find(|v| v.is_none())
+        let mut taken = slots.primary.map(|slot| slot.is_some());
+        let mut i = 0;
+        while let Some(output) = self.entries.get(i) {
+            // The elements of an array follow each other, also those without a value.
+            let count = output.element.map_or(1, |(_, count)| usize::from(count));
+            if automatic[i..i + count].contains(&true) {
+                let free = taken
+                    .windows(count)
+                    .position(|slots| !slots.contains(&true))
                     .ok_or(error(1, "fragment output limit is eight"))?;
-                *slot = Some(i);
+                taken[free..free + count].fill(true);
+                for k in (0..count).filter(|k| automatic[i + k]) {
+                    slots.primary[free + k] = Some(i + k);
+                }
             }
+            i += count;
         }
         if let Some(i) = slots.secondary
             && slots.primary[1..].iter().any(Option::is_some)
@@ -234,6 +284,36 @@ impl<'a> Outputs<'a> {
             ));
         }
         Ok(slots)
+    }
+}
+
+impl Outputs<'_> {
+    /// The declared outputs of which the shader writes something.
+    pub fn variables(&self, slots: &Slots) -> Result<Vec<StageVariable>> {
+        let mut names = Vec::new();
+        let mut all = Vec::new();
+        let primary = slots.iter().map(|(slot, i)| (slot, 0, i));
+        for (slot, index, i) in primary.chain(slots.secondary.map(|i| (0, 1, i))) {
+            let output = &self.entries[i];
+            let Some(name) = output.name.filter(|name| !names.contains(name)) else {
+                continue;
+            };
+            names.push(name);
+            let (number, count) = output.element.unwrap_or((0, 1));
+            let array = if output.element.is_some() { "[0]" } else { "" };
+            all.push(StageVariable {
+                name: format!("{name}{array}"),
+                shape: Shape {
+                    scalar: scalar_of(output.class, output.line)?,
+                    columns: 1,
+                    rows: output.width as u8,
+                },
+                count: count.into(),
+                location: Some(slot - number),
+                index,
+            });
+        }
+        Ok(all)
     }
 }
 

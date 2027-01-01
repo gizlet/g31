@@ -611,7 +611,7 @@ impl<'a> Module<'a> {
             general_attrs: Vec::new(),
             general_varyings_in: Vec::new(),
             general_varyings_out: Vec::new(),
-            exports: Default::default(),
+            exchange: Default::default(),
             general_samplers: Vec::new(),
             general_uniforms: Vec::new(),
             uniform_locations: false,

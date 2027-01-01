@@ -50,7 +50,7 @@ impl Request {
                     (vec![Word::Size], (float, 1, 1), 1)
                 }
                 _ => {
-                    let found = vertex.exports.find(name);
+                    let found = vertex.exchange.find(name);
                     let found = found.ok_or(error(1, "unknown varying for transform feedback"))?;
                     let (first, count) = found.vectors;
                     let vectors = vertex.general_varyings_out[first..][..count].iter();

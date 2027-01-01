@@ -31,36 +31,57 @@ pub(super) fn texture_sizes(program: &Program) -> Box<[TextureSize]> {
         .collect()
 }
 
-/// The locations of the application. If the shaders name some, those are not
-/// the numbers that the driver works with, and all others get this bit.
+/// The locations of the application, where the elements of an array follow each other.
+/// The driver works with the number of a uniform and that of an element. None if both
+/// are the same for all uniforms.
 #[derive(Default)]
-pub(super) struct Places(Option<Box<[i32]>>);
+pub(super) struct Places(Option<Box<Table>>);
+struct Table {
+    /// What the shaders have named a location for.
+    named: Vec<i32>,
+    others: Vec<i32>,
+    /// In the locations of these others, if the shaders name any. None that they name
+    /// can have it.
+    bit: i32,
+}
 const UNNAMED: i32 = 1 << 30;
 /// Nothing that is in use has this location.
 const UNUSED: i32 = -1;
+/// No uniform has this number.
+const UNKNOWN: i32 = i32::MAX;
 
 impl Places {
     pub fn new(program: &Program) -> Self {
-        if !program.uniform_locations() {
-            return Self(None);
-        }
         let uniforms = program.public_uniforms().iter();
         let uniforms = uniforms.map(|u| (u.location, u.array_len));
         let samplers = (0..program.sampler_count()).map(|i| (program.sampler_place(i).location, 1));
         let images = crate::gl::interface::images(program).iter();
         let images = images.map(|image| (image.location.filter(|_| image.used), 1));
-        let mut own = Vec::new();
+        let mut table = Table {
+            named: Vec::new(),
+            others: Vec::new(),
+            bit: if program.uniform_locations() {
+                UNNAMED
+            } else {
+                0
+            },
+        };
         for (index, (location, count)) in uniforms.chain(samplers).chain(images).enumerate() {
+            let elements = (0..i32::from(count)).map(|element| index as i32 | element << 16);
             let Some(first) = location.map(usize::from) else {
+                table.others.extend(elements);
                 continue;
             };
             let end = first + usize::from(count);
-            own.resize(own.len().max(end), UNUSED);
-            for (element, place) in own[first..end].iter_mut().enumerate() {
-                *place = (index | element << 16) as i32;
+            table.named.resize(table.named.len().max(end), UNUSED);
+            for (place, own) in table.named[first..end].iter_mut().zip(elements) {
+                *place = own;
             }
         }
-        Self(Some(own.into()))
+        let same = (0..)
+            .zip(&table.others)
+            .all(|(location, &own)| own == location);
+        Self((!same || table.bit != 0).then(|| Box::new(table)))
     }
 
     /// The number of the driver. None for a uniform that the shaders do not
@@ -68,20 +89,31 @@ impl Places {
     #[inline]
     pub fn own(&self, location: i32) -> Option<i32> {
         match &self.0 {
-            None => Some(location),
-            Some(_) if location < 0 => Some(location),
-            Some(_) if location & UNNAMED != 0 => Some(location ^ UNNAMED),
-            Some(own) => own.get(location as usize).copied().filter(|&n| n != UNUSED),
+            Some(table) if location >= 0 => table.own(location),
+            _ => Some(location),
         }
     }
 
     /// The location of the element of a uniform with this number.
     pub fn public(&self, own: i32) -> i32 {
-        let named = |all: &[i32]| all.iter().position(|&n| n == own);
-        match &self.0 {
-            None => own,
-            Some(all) => named(all).map_or(own | UNNAMED, |location| location as i32),
+        let Some(table) = &self.0 else {
+            return own;
+        };
+        let find = |all: &[i32]| all.iter().position(|&n| n == own).map(|n| n as i32);
+        let others = || find(&table.others).map(|n| n | table.bit);
+        find(&table.named).or_else(others).unwrap_or(UNUSED)
+    }
+}
+
+impl Table {
+    #[inline]
+    fn own(&self, location: i32) -> Option<i32> {
+        if location & self.bit != self.bit {
+            let own = self.named.get(location as usize).copied();
+            return own.filter(|&own| own != UNUSED);
         }
+        let own = self.others.get((location ^ self.bit) as usize);
+        Some(own.copied().unwrap_or(UNKNOWN))
     }
 }
 

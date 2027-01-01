@@ -337,9 +337,7 @@ impl<'a> Reader<'a> {
         let (fields, interpolations): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
         let ty = self.add_struct("", fields);
         let first = self.varyings(q).len();
-        if q.output {
-            self.exports.add(t.text, ty, first);
-        }
+        self.exchange.add(t.text, ty, first);
         let item = Item {
             name,
             block: t.text,
@@ -378,9 +376,7 @@ impl<'a> Reader<'a> {
             (Stage::Vertex, true, _) => self.attribute(q, item),
             (Stage::Vertex, ..) | (Stage::Fragment, true, false) => {
                 let first = self.varyings(q).len();
-                if q.output {
-                    self.exports.add(item.name, item.ty, first);
-                }
+                self.exchange.add(item.name, item.ty, first);
                 self.varying(q, &item)?;
                 self.check_varyings(q, first, item.line)
             }
@@ -430,6 +426,7 @@ impl<'a> Reader<'a> {
                 location: q.location.map(|n| (n + k as u32) as u8),
                 coarse: coarse && part.ty.class == Class::Float,
                 value: None,
+                written: false,
             };
             self.varyings(q).push(varying);
         }
@@ -558,12 +555,13 @@ impl<'a> Reader<'a> {
             width: ty.width,
             line,
         };
-        if ty.is_array() && q.location.is_none() {
-            return Err(error(line, "an array of outputs without a location"));
-        }
-        for k in 0..ty.array.all() as u32 {
-            let location = q.location.map(|first| first + k);
-            self.outputs.declare(decl, location, q.index)?;
+        let count = u8::try_from(ty.array.all());
+        let count = count.map_err(|_| error(line, "fragment output limit is eight"))?;
+        for k in 0..count {
+            let element = ty.is_array().then_some((k, count));
+            let location = q.location.map(|first| first + u32::from(k));
+            self.outputs
+                .declare_element(decl, ty.class, element, location, q.index)?;
         }
         if !q.input {
             return self.color_output(decl, ty, None);

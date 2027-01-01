@@ -17,6 +17,17 @@ pub(super) fn referenced(link: &Link, stage: Stage, index: usize) -> Result<bool
     // Padding contains no live word. The next member bounds this member
     // even for a strided matrix, nested record or array.
     let first = &interface.blocks[member.block];
+    if program.is_general() {
+        // These programs know no more than which blocks a stage uses.
+        let mut same = interface
+            .blocks
+            .iter()
+            .filter(|b| b.members == first.members);
+        return Ok(same.any(|block| match stage {
+            Stage::Fragment => block.fragment,
+            _ => block.vertex,
+        }));
+    }
     let end = if local + 1 < first.members.end {
         interface.uniforms[local + 1].offset
     } else {

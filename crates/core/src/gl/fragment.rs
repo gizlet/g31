@@ -96,13 +96,8 @@ unsafe extern "C" fn location<const INDEX: bool>(program: u32, name: *const c_ch
         let binary = link.binary()?;
         // SAFETY: a GL name remains live for the duration of this query.
         let name = unsafe { CStr::from_ptr(name) }.to_bytes();
-        Ok(binary.indexed_targets().find_map(|(slot, index, n)| {
-            (n.as_bytes() == name).then_some(if INDEX {
-                i32::from(index)
-            } else {
-                i32::from(slot)
-            })
-        }))
+        let color = super::interface::color(binary, name);
+        Ok(color.map(|(slot, index)| if INDEX { index } else { slot }))
     })
     .unwrap_or(-1)
 }

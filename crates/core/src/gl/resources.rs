@@ -9,7 +9,7 @@ use super::{
     objects::*,
 };
 use g31_compiler::graphics::{
-    CounterBuffer, Stage,
+    CounterBuffer, Stage, StageVariable,
     blocks::{Buffer, BufferVariable},
 };
 use std::{
@@ -73,6 +73,20 @@ impl<'a> Interface<'a> {
         let start = self.parts().take_while(|v| !same(v)).count();
         start..start + self.parts().filter(same).count()
     }
+    /// The outputs of a program, or the inputs that are no attributes.
+    fn stage_variables(&self) -> &'a [StageVariable] {
+        match (self.link.binary().ok(), self.kind) {
+            (Some(program), OUTPUT) => program.outputs(),
+            (Some(program), INPUT) if self.first_stage() != Stage::Vertex => program.inputs(),
+            _ => &[],
+        }
+    }
+    fn first_stage(&self) -> Stage {
+        self.link.alone().unwrap_or(Stage::Vertex)
+    }
+    fn last_stage(&self) -> Stage {
+        self.link.alone().unwrap_or(Stage::Fragment)
+    }
     fn variables(&self) -> impl Iterator<Item = Variable<'a>> {
         let link = self.link;
         let graphics = link.binary().ok();
@@ -119,18 +133,10 @@ impl<'a> Interface<'a> {
                 index,
             });
         let inputs = graphics
-            .filter(|_| self.kind == INPUT)
+            .filter(|_| self.kind == INPUT && self.first_stage() == Stage::Vertex)
             .into_iter()
             .flat_map(interface::attributes);
-        let output = graphics
-            .filter(|_| self.kind == OUTPUT)
-            .into_iter()
-            .flat_map(|p| p.indexed_targets())
-            .map(|(slot, _, name)| Variable {
-                name: name.into(),
-                ty: 0x8b52,
-                index: usize::from(slot),
-            });
+        let exchanged = interface::exchanged(self.stage_variables());
         let storage = compute
             .and_then(|p| p.storage())
             .map(|p| (&p.block, &p.member, p.member_type))
@@ -164,7 +170,7 @@ impl<'a> Interface<'a> {
         uniforms
             .chain(blocks)
             .chain(inputs)
-            .chain(output)
+            .chain(exchanged)
             .chain(storage)
             .chain(buffers)
             .chain(counters)
@@ -191,14 +197,15 @@ impl<'a> Interface<'a> {
     }
     fn location(&self, var: &Variable<'_>) -> Result<i32> {
         match self.kind {
-            INPUT => self
-                .link
-                .attribute(var.name.as_bytes())?
-                .ok_or(INVALID_OPERATION),
+            INPUT | OUTPUT if !self.stage_variables().is_empty() => {
+                let location = self.stage_variables()[var.index].location;
+                Ok(location.map_or(-1, i32::from))
+            }
+            // The built-in ones have none.
+            INPUT => Ok(self.link.attribute(var.name.as_bytes())?.unwrap_or(-1)),
             UNIFORM if self.link.member(var.index).is_some() => Ok(-1),
             UNIFORM if interface::counter_at(self.link, var).is_some() => Ok(-1),
             UNIFORM => Ok(self.link.public_location(var.index as i32)),
-            OUTPUT => Ok(var.index as i32),
             _ => Err(INVALID_OPERATION),
         }
     }
@@ -287,6 +294,10 @@ impl<'a> Interface<'a> {
             0x92fb if kind == FEEDBACK => super::feedback_program::varyings(self.link)[var.index]
                 .size
                 .into(),
+            0x92fb if matches!(kind, INPUT | OUTPUT) => self
+                .stage_variables()
+                .get(var.index)
+                .map_or(1, |v| v.count.into()),
             0x92fb if !matches!(kind, BLOCK | UNIFORM_BLOCK) => i32::from(!array),
             0x92fc if kind == UNIFORM => uniform::property(self.link, var, 0x8a3b)?,
             0x92fd if kind == UNIFORM => uniform::property(self.link, var, 0x8a3a)?,
@@ -330,7 +341,10 @@ impl<'a> Interface<'a> {
                     .into(),
                 (0x930b, _) => computes.into(),
                 (0x9306 | 0x930a, UNIFORM_BLOCK) if computes => 0,
-                (0x9306, INPUT) | (0x930a, OUTPUT) => 1,
+                (0x9306, INPUT) => (self.first_stage() == Stage::Vertex).into(),
+                (0x930a, INPUT) => (self.first_stage() == Stage::Fragment).into(),
+                (0x9306, OUTPUT) => (self.last_stage() == Stage::Vertex).into(),
+                (0x930a, OUTPUT) => (self.last_stage() == Stage::Fragment).into(),
                 (0x9306, UNIFORM_BLOCK) => self.link.blocks()[var.index].vertex.into(),
                 (0x930a, UNIFORM_BLOCK) => self.link.blocks()[var.index].fragment.into(),
                 (0x9306 | 0x930a, UNIFORM) if !computes => {
@@ -401,6 +415,18 @@ unsafe extern "C" fn resource_location(p: u32, kind: u32, name: *const c_char) -
         let name = unsafe { CStr::from_ptr(name) }.to_bytes();
         if name.starts_with(b"gl_") {
             return Ok(None);
+        }
+        // An element of an array has a location, but is no resource of its own.
+        let text = std::str::from_utf8(name).unwrap_or("");
+        let element = list.stage_variables().iter().find_map(|v| {
+            let element = v.element(text)?;
+            Some((v.location?, element))
+        });
+        if let Some((first, element)) = element {
+            return Ok(Some(i32::from(first) + i32::from(element)));
+        }
+        if kind == UNIFORM && list.link.special().is_none() {
+            return super::dispatch::uniform_location_of(list.link, name);
         }
         list.find(name)?.map(|(_, v)| list.location(&v)).transpose()
     })

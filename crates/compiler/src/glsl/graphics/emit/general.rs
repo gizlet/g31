@@ -22,7 +22,7 @@ use crate::glsl::graphics::{
         MAX_DECLARED_ATTRIBUTES, MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS, MAX_SAMPLERS,
         MAX_VARYINGS, Varying,
     },
-    lookups,
+    lookups, scalar_of,
     terms::Terms,
 };
 use g31_bifrost::isa::schedule::general as sched;
@@ -4550,6 +4550,50 @@ impl Samplers {
     }
 }
 
+/// What a fragment shader really reads from outside.
+pub(in crate::glsl::graphics) struct UsedInputs {
+    /// How many lanes of each varying matter.
+    pub lanes: Vec<u8>,
+    pub place: bool,
+    pub side: bool,
+    pub point: bool,
+    pub coverage: bool,
+}
+
+pub(in crate::glsl::graphics) fn used_inputs(fragment: &Shader<'_>) -> UsedInputs {
+    let (live, ..) = mark_general_live_roots(fragment, false, &[], false);
+    inputs_of(fragment, &live)
+}
+
+fn inputs_of(fragment: &Shader<'_>, live: &[bool]) -> UsedInputs {
+    let mut used = UsedInputs {
+        lanes: vec![0; fragment.general_varyings_in.len()],
+        place: false,
+        side: false,
+        point: false,
+        coverage: false,
+    };
+    for (&e, _) in fragment.nodes.iter().zip(live).filter(|&(_, &live)| live) {
+        let Expr::Input(_, slot) = e else {
+            continue;
+        };
+        match slot {
+            GENERAL_VARYING_BASE..GENERAL_LOOKUP_BASE => {
+                let lane = usize::from(slot - GENERAL_VARYING_BASE);
+                if let Some(lanes) = used.lanes.get_mut(lane / 4) {
+                    *lanes = (*lanes).max(lane as u8 % 4 + 1);
+                }
+            }
+            GENERAL_FRAG_COORD_X..=GENERAL_FRAG_COORD_W => used.place = true,
+            GENERAL_FACING => used.side = true,
+            GENERAL_POINT_COORD..GENERAL_INSTANCE_ID => used.point = true,
+            GENERAL_COVERAGE => used.coverage = true,
+            _ => {}
+        }
+    }
+    used
+}
+
 /// The nodes that a shader, or the part of a vertex shader, exports.
 fn general_roots(
     shader: &Shader<'_>,
@@ -4724,17 +4768,6 @@ fn mark_general_live_roots(
         }
     }
     (live, live_lookups, rem_uses)
-}
-
-fn scalar_of(class: super::super::Class, line: usize) -> Result<blocks::Scalar> {
-    use super::super::Class;
-    Ok(match class {
-        Class::Float => blocks::Scalar::Float,
-        Class::Sint => blocks::Scalar::Int,
-        Class::Uint => blocks::Scalar::Uint,
-        Class::Bool => blocks::Scalar::Bool,
-        _ => return Err(error(line, "sampler in place of a number")),
-    })
 }
 
 fn allocate_linked_uniform(
@@ -7158,37 +7191,25 @@ pub(super) fn link_general(
     }
     let mut targets = reserve(8).map_err(|_| error(1, "out of memory"))?;
     for (location, i) in colors.iter() {
-        if let Some(name) = fragment.outputs.entries[i].name {
-            targets.push((location, 0, owned(name)?));
+        if let Some(name) = fragment.outputs.entries[i].full_name() {
+            targets.push((location, 0, owned(&name)?));
         }
     }
     if let Some(sec_i) = colors.secondary
-        && let Some(name) = fragment.outputs.entries[sec_i].name
+        && let Some(name) = fragment.outputs.entries[sec_i].full_name()
     {
-        targets.push((0, 1, owned(name)?));
+        targets.push((0, 1, owned(&name)?));
     }
+    let outputs = fragment.colors(&colors)?;
 
     // 3. Fragment liveness -> active varyings & active samplers.
     let (fs_live, fs_live_lookups, fs_rem_uses) =
         mark_general_live_roots(fragment, false, &[], false);
-    // How many lanes of each varying are in use.
-    let mut fs_var_used = vec![0u8; fragment.general_varyings_in.len()];
-    let mut fs_point_coord = false;
-    for (i, &e) in fragment.nodes.iter().enumerate() {
-        if !fs_live[i] {
-            continue;
-        }
-        if let Expr::Input(_, slot) = e {
-            if (GENERAL_VARYING_BASE..GENERAL_LOOKUP_BASE).contains(&slot) {
-                let lane = usize::from(slot - GENERAL_VARYING_BASE);
-                if let Some(used) = fs_var_used.get_mut(lane / 4) {
-                    *used = (*used).max(lane as u8 % 4 + 1);
-                }
-            } else if (GENERAL_POINT_COORD..GENERAL_POINT_COORD + 2).contains(&slot) {
-                fs_point_coord = true;
-            }
-        }
-    }
+    let UsedInputs {
+        lanes: fs_var_used,
+        point: fs_point_coord,
+        ..
+    } = inputs_of(fragment, &fs_live);
 
     // Several short varyings can share a vector, as a vec3 and a float do.
     let varyings = varyings::Packed::new(vertex, fragment, &fs_var_used)?;
@@ -7216,6 +7237,14 @@ pub(super) fn link_general(
     let lookup_unit = samplers.add(fragment, &fs_live_lookups)?;
     let vs_lookup_unit = samplers.add(vertex, &vs_used_lookups)?;
     let vertex_samples = vs_live_lookups.contains(&true);
+    let users = |units: &[Option<u8>], live: &[bool]| {
+        let used = units.iter().zip(live).filter(|&(_, &live)| live);
+        used.fold(0u32, |all, (unit, _)| {
+            all | unit.map_or(0, |unit| 1 << unit)
+        })
+    };
+    let vertex_samplers = users(&vs_lookup_unit, &vs_used_lookups);
+    let fragment_samplers = users(&lookup_unit, &fs_live_lookups);
     let Samplers {
         names: samplers,
         kinds: sampler_kinds,
@@ -7487,6 +7516,8 @@ pub(super) fn link_general(
         samplers,
         sampler_kinds,
         sampler_places,
+        vertex_samplers,
+        fragment_samplers,
         uniform_locations: vertex.uniform_locations || fragment.uniform_locations,
         ubuf_vertex_uniforms,
         ubuf_fragment_uniforms,
@@ -7497,6 +7528,8 @@ pub(super) fn link_general(
         tile_position,
         locations: [None; 3],
         color: None,
+        inputs: Vec::new(),
+        outputs,
         targets,
         blend_returns: fs_built.returns,
         output_mask: colors.mask(),
