@@ -272,7 +272,7 @@ impl Machine<'_, '_> {
             Expr::IAdd(a, b) | Expr::SAdd(a, b) => self.node(a).wrapping_add(self.node(b)),
             Expr::ISub(a, b) | Expr::SSub(a, b) => self.node(a).wrapping_sub(self.node(b)),
             Expr::IMul(a, b) | Expr::SMul(a, b) => self.node(a).wrapping_mul(self.node(b)),
-            Expr::ToSigned(a) | Expr::ToUnsigned(a) => self.node(a),
+            Expr::ToSigned(a) | Expr::ToUnsigned(a) | Expr::Exact(a) => self.node(a),
             Expr::Bitwise(op, a, b) => {
                 let (a, b) = (self.node(a), self.node(b));
                 match op {

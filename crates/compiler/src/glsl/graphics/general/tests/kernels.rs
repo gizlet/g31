@@ -254,6 +254,28 @@ fn floats(values: impl IntoIterator<Item = f32>) -> Vec<u32> {
 }
 
 #[test]
+fn exact_operations_round_one_by_one() {
+    let numbers = [3, 800, 4095, 8190].map(|d| {
+        let d = d as f32 / 16_777_216.;
+        [1. + 2. * d, 1. - d, 7000., -2.]
+    });
+    let scene = Scene {
+        groups: [1, 1, 1],
+        buffers: vec![floats(numbers.into_iter().flatten())],
+        ..Default::default()
+    };
+    for name in ["EXACT_CS", "EXACT_CSS"] {
+        let words = crate::glsl::graphics::spirv_glsl::tests::stored(name);
+        let out = &dispatch_module(&words, &scene, &[0, 10]).unwrap()[0];
+        for (found, [x, y, z, _]) in out.chunks(4).zip(numbers) {
+            let expected = [x * y - 1., (z + x) - z, x * 3. * 0.333_333_34];
+            assert_eq!(found[..3], expected.map(f32::to_bits), "{name}: {x}");
+            assert_ne!(expected[0], x.mul_add(y, -1.));
+        }
+    }
+}
+
+#[test]
 fn each_thread_finds_its_own_numbers() {
     let source = "layout(local_size_x = 4, local_size_y = 3, local_size_z = 2) in;
         layout(std430, binding = 0) buffer Out { uvec4 v[]; } o;

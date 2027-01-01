@@ -282,6 +282,10 @@ follow the merge blocks of SPIR-V:
   column of a matrix, or several variables with a few components each. The vertex
   shader fills the vectors at its end, and the fragment shader takes them apart at
   its start.
+- A module can forbid that an operation becomes one with others
+  (`NoContraction`, which is `precise` in GLSL). In the text such an operation stands
+  in `_exact()`, which [stays in the graph](../crates/compiler/src/lib.rs) as
+  `Expr::Exact`, so that it rounds its own result.
 
 [glslang](https://github.com/KhronosGroup/glslang) can check all of this with
 random programs. The test compares the results with a model of their source code,

@@ -221,6 +221,8 @@ struct Decs {
     flat: bool,
     /// The medium precision is enough.
     relaxed: bool,
+    /// The operation rounds its result, and no other one takes it in.
+    exact: bool,
     block: bool,
     /// A block that shaders can change, in the way of SPIR-V 1.0.
     buffer: bool,
@@ -442,6 +444,7 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                     31 if a.len() >= 3 => d.component = Some(a[2]),
                     32 if a.len() >= 3 => d.index = Some(a[2]),
                     33 if a.len() >= 3 => d.binding = Some(a[2]),
+                    42 => d.exact = true,
                     34 if a.len() >= 3 => d.set = Some(a[2]),
                     43 if a.len() == 3 => d.input_attachment = Some(a[2]),
                     _ => {}
@@ -3804,6 +3807,13 @@ impl<'a> Emitter<'a> {
             209 | 212 | 215 => format!("fwidth({})", self.val_expr(w[2], env)?.0),
             other => return Err(error(other as usize, "unsupported SPIR-V opcode")),
         };
+        // The only operations that have a product or a sum at their end.
+        let expr = match ins.op {
+            129 | 131 | 133 | 142..=148 if self.m.decs.get(&res).is_some_and(|d| d.exact) => {
+                format!("{}({expr})", super::general::EXACT)
+            }
+            _ => expr,
+        };
         Ok((ty_id, res, expr))
     }
 
@@ -4315,4 +4325,4 @@ pub fn link_spirv_general(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

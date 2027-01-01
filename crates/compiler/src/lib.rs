@@ -127,6 +127,9 @@ pub enum Expr {
     FLogD(usize),
     /// Bifrost hardware `*FADD.f32 dst, src.abs, #0.neg` (`abs(x)`).
     FAbs(usize),
+    /// The same float. Between two operations it keeps them from becoming one, which would
+    /// round in another way.
+    Exact(usize),
     /// What the hardware finds in the bits of a word.
     Bits(isa::Bits, usize),
     /// A float times two to the power of a signed integer.
@@ -167,7 +170,8 @@ impl Expr {
             | FExp { .. }
             | FAddLScale(..)
             | FLogD(_)
-            | FAbs(_) => Type::F32,
+            | FAbs(_)
+            | Exact(_) => Type::F32,
             FAdd(..)
             | FSub(..)
             | FMul(..)
@@ -210,6 +214,7 @@ impl Expr {
             | FrexpeLog(input)
             | FLogD(input)
             | FAbs(input)
+            | Exact(input)
             | Bits(_, input)
             | ClampIndex { input, .. }
             | Reciprocal(input)
@@ -288,6 +293,7 @@ impl Expr {
             FAddLScale(a, b) => FAddLScale(map[a], map[b]),
             FLogD(a) => FLogD(map[a]),
             FAbs(a) => FAbs(map[a]),
+            Exact(a) => Exact(map[a]),
             Bits(bits, a) => Bits(bits, map[a]),
             Scale(a, b) => Scale(map[a], map[b]),
             ClampIndex { input, limit } => ClampIndex {
@@ -694,6 +700,7 @@ fn emit(
             | Expr::FAddLScale(..)
             | Expr::FLogD(_)
             | Expr::FAbs(_)
+            | Expr::Exact(_)
             | Expr::Bits(..)
             | Expr::Scale(..)
             | Expr::ClampIndex { .. }
