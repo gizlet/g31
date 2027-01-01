@@ -1374,6 +1374,7 @@ pub(super) enum UniformValue {
 
 #[derive(Default)]
 pub struct Objects {
+    pub(super) labels: super::debug::Labels,
     pub(super) lists: super::legacy::Lists,
     pub(super) buffers: super::vertex::Names,
     pub(super) textures: super::texture::Names,
@@ -1758,6 +1759,11 @@ pub struct Binding {
     pub(super) clip_mask: u8,
     pub(super) clear_color: [f32; 4],
     pub(super) hints: super::queries::Hints,
+    pub(super) debug: super::debug::State,
+    /// `GL_CONTEXT_FLAGS`
+    pub(super) flags: u32,
+    /// Whether `glGetGraphicsResetStatus` says that the context is lost.
+    pub(super) reports_resets: bool,
     pub objects: Group,
     pub client: Client,
     pub(super) patch_vertices: u32,
@@ -2205,6 +2211,9 @@ impl Binding {
             clip_mask: 0,
             clear_color: [0.; 4],
             hints: Default::default(),
+            debug: Default::default(),
+            flags: 0,
+            reports_resets: false,
             patch_vertices: 3,
             client,
             objects,

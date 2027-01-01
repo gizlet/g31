@@ -20,6 +20,7 @@ const ES: &[&CStr] = &[
     c"GL_EXT_compressed_ETC1_RGB8_sub_texture",
     c"GL_EXT_conservative_depth",
     c"GL_EXT_copy_image",
+    c"GL_EXT_debug_label",
     c"GL_EXT_discard_framebuffer",
     c"GL_EXT_draw_buffers",
     c"GL_EXT_draw_buffers_indexed",
@@ -34,6 +35,7 @@ const ES: &[&CStr] = &[
     c"GL_EXT_primitive_bounding_box",
     c"GL_EXT_read_format_bgra",
     c"GL_EXT_render_snorm",
+    c"GL_EXT_robustness",
     c"GL_EXT_sRGB",
     c"GL_EXT_separate_shader_objects",
     c"GL_EXT_shader_framebuffer_fetch",
@@ -59,8 +61,11 @@ const ES: &[&CStr] = &[
     c"GL_EXT_unpack_subimage",
     c"GL_KHR_blend_equation_advanced",
     c"GL_KHR_context_flush_control",
+    c"GL_KHR_debug",
     c"GL_KHR_no_error",
     c"GL_KHR_parallel_shader_compile",
+    c"GL_KHR_robust_buffer_access_behavior",
+    c"GL_KHR_robustness",
     c"GL_NV_draw_buffers",
     c"GL_NV_fbo_color_attachments",
     c"GL_NV_generate_mipmap_sRGB",
@@ -107,6 +112,7 @@ const DESKTOP: &[&CStr] = &[
     c"GL_EXT_texture_compression_dxt1",
     c"GL_EXT_texture_compression_s3tc",
     c"GL_EXT_texture_filter_anisotropic",
+    c"GL_KHR_debug",
     c"GL_OES_EGL_image",
 ];
 
@@ -193,7 +199,12 @@ mod tests {
     #[test]
     fn second_names_find_the_commands_of_the_core() {
         // These belong to the window system.
-        let elsewhere = |name: &CStr| name.to_bytes().ends_with(b"Sync") || name == c"glGetSynciv";
+        let elsewhere = |name: &CStr| {
+            name.to_bytes().ends_with(b"Sync")
+                || name.to_bytes().ends_with(b"PtrLabel")
+                || name == c"glGetSynciv"
+                || name == c"glReadnPixels"
+        };
         // SAFETY: the table is a static, and the names end with a zero.
         let find = |name: &CStr| unsafe { ((*crate::gl::table()).get_proc)(name.as_ptr()) };
         for (second, core) in g31_abi::commands::second_names() {

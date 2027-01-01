@@ -364,6 +364,7 @@ impl Context {
         major: i32,
         minor: i32,
         config_id: i32,
+        wishes: u32,
         share: Option<&Arc<Mutex<Self>>>,
     ) -> Result<Self> {
         let table = dispatch()?;
@@ -377,7 +378,7 @@ impl Context {
             .map_or(null_mut(), |s| s.handle);
         let selector = g31_abi::context_selector(client, major as u32, minor as u32);
         // SAFETY: display and optional share token stay borrowed through create.
-        let handle = unsafe { (table.create)(selector, other) };
+        let handle = unsafe { (table.create)(selector | wishes, other) };
         if handle.is_null() {
             return Err(BAD_ALLOC);
         }

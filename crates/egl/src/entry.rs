@@ -2,12 +2,14 @@
 //! original widths. Never reinterpret an EXT list as an EGL 1.5 list.
 use super::state::{self as st, display, lock};
 use super::*;
+use g31_abi::{CONTEXT_DEBUG, CONTEXT_NO_ERROR, CONTEXT_RESETS, CONTEXT_ROBUST};
 use std::{
     ffi::CStr,
     sync::{Arc, Mutex},
 };
 type Bool = u32;
 const WIDTH: i32 = 0x3057;
+const NO_RESETS: i32 = 0x31be;
 const HEIGHT: i32 = 0x3056;
 const CONFIG_ID: i32 = 0x3028;
 const RENDERABLE: i32 = 0x3040;
@@ -94,7 +96,7 @@ pub(super) fn query(d: P, name: i32) -> *const c_char {
         Ok(match name {
             0x3053 => c"G31".as_ptr(),
             0x3054 => c"1.0 G31 development".as_ptr(),
-            EXTENSIONS if s.diagnostic=>c"EGL_KHR_create_context EGL_KHR_no_config_context EGL_KHR_surfaceless_context EGL_KHR_image_base EGL_EXT_image_dma_buf_import EGL_EXT_image_dma_buf_import_modifiers EGL_MESA_image_dma_buf_export EGL_KHR_fence_sync EGL_ANDROID_native_fence_sync EGL_KHR_wait_sync".as_ptr(),
+            EXTENSIONS if s.diagnostic=>c"EGL_KHR_create_context EGL_KHR_no_config_context EGL_KHR_surfaceless_context EGL_KHR_image_base EGL_EXT_image_dma_buf_import EGL_EXT_image_dma_buf_import_modifiers EGL_MESA_image_dma_buf_export EGL_KHR_fence_sync EGL_ANDROID_native_fence_sync EGL_KHR_wait_sync EGL_EXT_create_context_robustness EGL_KHR_create_context_no_error EGL_KHR_get_all_proc_addresses".as_ptr(),
             0x308d if s.diagnostic=>c"OpenGL OpenGL_ES".as_ptr(),
             EXTENSIONS | 0x308d => c"".as_ptr(),
             _ => return Err(BAD_PARAMETER),
@@ -307,6 +309,16 @@ unsafe extern "C" fn create_context(d: P, c: P, share: P, p: *const i32) -> P {
         let mut minor = 0;
         let mut profile = 0;
         let mut flags = 0;
+        // Of OpenGL ES, and the ones that came with EGL 1.5.
+        let mut wishes = 0;
+        let mut wish = |what: u32, v: i32| {
+            wishes = wishes & !what | if v != 0 { what } else { 0 };
+            if matches!(v, 0 | 1) {
+                Ok(())
+            } else {
+                Err(BAD_ATTRIBUTE)
+            }
+        };
         // SAFETY: caller supplies a terminated EGLint attribute array.
         unsafe {
             attrs(p, |k, v| match k {
@@ -326,14 +338,21 @@ unsafe extern "C" fn create_context(d: P, c: P, share: P, p: *const i32) -> P {
                     flags = v;
                     Ok(())
                 }
-                // EGL_NO_RESET_NOTIFICATION_KHR is what every context does.
-                0x31bd if client == 0x30a2 && v == 0x31be => Ok(()),
-                0x31bd if client == 0x30a2 && v == 0x31bf => Err(BAD_MATCH),
+                0x31bd if client == 0x30a2 => wish(CONTEXT_RESETS, v.wrapping_sub(NO_RESETS)),
+                0x3138 if client == 0x30a0 => wish(CONTEXT_RESETS, v.wrapping_sub(NO_RESETS)),
+                0x30bf => wish(CONTEXT_ROBUST, v),
+                0x31b0 => wish(CONTEXT_DEBUG, v),
+                0x31b1 if client == 0x30a2 => Ok(()),
+                0x31b2 => wish(CONTEXT_ROBUST, v),
+                0x31b3 => wish(CONTEXT_NO_ERROR, v),
                 _ => Err(BAD_ATTRIBUTE),
             })?
         }
         requested(client, major, minor, profile)?;
-        context_flags(client, major, flags)?;
+        let wishes = wishes | context_flags(client, major, flags)?;
+        if wishes & CONTEXT_NO_ERROR != 0 && wishes & (CONTEXT_DEBUG | CONTEXT_ROBUST) != 0 {
+            return Err(BAD_MATCH);
+        }
         let key = st::id()?;
         s.contexts.try_reserve(1).map_err(|_| BAD_ALLOC)?;
         let context = st::Context::new(
@@ -341,6 +360,7 @@ unsafe extern "C" fn create_context(d: P, c: P, share: P, p: *const i32) -> P {
             major,
             minor,
             config_id,
+            wishes,
             s.contexts.get(&(share as usize)),
         )?;
         s.contexts.insert(key, Arc::new(Mutex::new(context)));
@@ -367,9 +387,9 @@ fn requested(client: u32, major: i32, minor: i32, profile: i32) -> st::Result<()
         _ => Err(BAD_MATCH),
     }
 }
-/// The bits of EGL_CONTEXT_FLAGS_KHR. A debug context may be like any other,
-/// and one that is not forward compatible may leave out nothing.
-fn context_flags(client: u32, major: i32, flags: i32) -> st::Result<()> {
+/// The bits of EGL_CONTEXT_FLAGS_KHR. One that is not forward compatible may leave out
+/// nothing.
+fn context_flags(client: u32, major: i32, flags: i32) -> st::Result<u32> {
     const DEBUG: i32 = 1;
     const FORWARD_COMPATIBLE: i32 = 2;
     const ROBUST_ACCESS: i32 = 4;
@@ -377,13 +397,11 @@ fn context_flags(client: u32, major: i32, flags: i32) -> st::Result<()> {
         return Err(BAD_ATTRIBUTE);
     }
     // Forward compatibility came with OpenGL 3.0, and does not exist in ES.
-    // There is no context with robust buffer access.
-    if flags & FORWARD_COMPATIBLE != 0 && (client != 0x30a2 || major < 3)
-        || flags & ROBUST_ACCESS != 0
-    {
+    if flags & FORWARD_COMPATIBLE != 0 && (client != 0x30a2 || major < 3) {
         return Err(BAD_MATCH);
     }
-    Ok(())
+    let wish = |bit, what| if flags & bit != 0 { what } else { 0 };
+    Ok(wish(DEBUG, CONTEXT_DEBUG) | wish(ROBUST_ACCESS, CONTEXT_ROBUST))
 }
 extern "C" fn query_context(d: P, ctx: P, key: i32, out: *mut i32) -> Bool {
     integer(
@@ -543,17 +561,17 @@ mod qualification {
     }
 
     #[test]
-    fn context_flags_are_hints_or_impossible_requests() {
+    fn context_flags_are_wishes_or_impossible_requests() {
         const GL: u32 = 0x30a2;
         const ES: u32 = 0x30a0;
         for (client, major, flags, expected) in [
-            (GL, 3, 0, Ok(())),
-            (GL, 3, 1 | 2, Ok(())),
-            (ES, 3, 1, Ok(())),
+            (GL, 3, 0, Ok(0)),
+            (GL, 3, 1 | 2, Ok(CONTEXT_DEBUG)),
+            (ES, 3, 1, Ok(CONTEXT_DEBUG)),
             (GL, 2, 2, Err(BAD_MATCH)),
             (ES, 3, 2, Err(BAD_MATCH)),
-            (GL, 3, 4, Err(BAD_MATCH)),
-            (ES, 3, 4, Err(BAD_MATCH)),
+            (GL, 3, 4, Ok(CONTEXT_ROBUST)),
+            (ES, 3, 4 | 1, Ok(CONTEXT_ROBUST | CONTEXT_DEBUG)),
             (GL, 3, 8, Err(BAD_ATTRIBUTE)),
         ] {
             assert_eq!(context_flags(client, major, flags), expected);

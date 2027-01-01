@@ -1054,6 +1054,11 @@ fn capability(c: &mut Binding, cap: u32, update: Option<bool>) -> Result<bool> {
     if matches!(cap, super::legacy::RASTERIZER_DISCARD | 0x8f9d | 0x8d69) {
         return c.inputs.feedback_flag(c.client, cap, update);
     }
+    if matches!(cap, super::debug::OUTPUT | super::debug::SYNCHRONOUS) {
+        let flag = c.debug.flag(cap);
+        *flag = update.unwrap_or(*flag);
+        return Ok(*flag);
+    }
     if cap == DITHER {
         if let Some(v) = update {
             ColorUpdate::Enable(DITHER, v).issue(c, None)?;

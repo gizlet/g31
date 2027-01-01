@@ -191,6 +191,13 @@ pub const GRAPHICS_TABLE_FEATURES: u64 =
     GRAPHICS | GRAPHICS_MSAA4 | GRAPHICS_RESOLVE_REGIONS | GRAPHICS_SAMPLED | GRAPHICS_REVISION;
 /// Private selector for legacy desktop state. Do not pass to EGL.
 pub const DESKTOP_COMPAT: u32 = 0x10030a2;
+/// What a program asks for when it makes a context, added to the selector of the client:
+/// messages about errors from the start, robust accesses, to hear of resets, and no errors.
+pub const CONTEXT_DEBUG: u32 = 1 << 28;
+pub const CONTEXT_ROBUST: u32 = 1 << 29;
+pub const CONTEXT_RESETS: u32 = 1 << 30;
+pub const CONTEXT_NO_ERROR: u32 = 1 << 31;
+pub const CONTEXT_WISHES: u32 = 15 << 28;
 
 /// Select state after validating the requested API, version, profile and flags.
 /// A plain 3.1 request (including Xwayland's first attempt) uses Core state.
