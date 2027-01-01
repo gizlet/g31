@@ -373,7 +373,7 @@ pub struct SampleAlu {
 /// the render device. An absent table keeps all lookups on the GPU.
 pub type TrigTable = std::sync::Arc<[[u32; 2]; 64]>;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Shader<'a> {
     stage: Stage,
     language: Language,
@@ -604,7 +604,7 @@ const SIZE_INPUT: u16 = 73;
 // Four vertex attributes use disjoint liveness bits, never FAU slots.
 const ATTRIBUTE_BASE: u16 = 80;
 const ATTRIBUTE_WIDTHS: [usize; 4] = [3, 3, 4, 4];
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Table {
     output: usize,
     index: usize,

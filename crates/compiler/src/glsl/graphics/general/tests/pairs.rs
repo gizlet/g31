@@ -390,6 +390,78 @@ fn a_pixel_runs_only_the_arms_that_it_needs() {
 }
 
 #[test]
+fn lookups_share_the_words_of_their_levels_and_layers() {
+    let vertex = "#version 300 es
+        in vec2 at; out vec2 uv; out float far;
+        void main() { uv = at; far = at.x * 9.0 - 3.0; gl_Position = vec4(at, 0.0, 1.0); }";
+    for (lookups, conversions) in [
+        ("textureLod(image, uv, far)", 1),
+        (
+            "textureLod(image, uv, far) + textureLod(image, uv.yx, far) + textureLod(image, uv * 0.5, far)",
+            1,
+        ),
+        (
+            "textureLod(image, uv, far) + textureLod(image, uv.yx, far * 0.5)",
+            2,
+        ),
+        (
+            "textureLod(image, uv, 1.5) + textureLod(image, uv.yx, 1.5)",
+            0,
+        ),
+        (
+            "textureLod(layers, vec3(uv, far), 2.0) + textureLod(layers, vec3(uv.yx, far), 1.0)",
+            1,
+        ),
+        (
+            "textureLod(layers, vec3(uv, far), far) + textureLod(layers, vec3(uv.yx, far), far)",
+            2,
+        ),
+        (
+            "texelFetch(image, ivec2(uv * 4.0), 0) + texelFetch(image, ivec2(uv * 3.0), 0)",
+            4,
+        ),
+    ] {
+        let fragment = format!(
+            "#version 300 es
+            precision highp float; precision highp sampler2DArray;
+            in vec2 uv; in float far;
+            uniform sampler2D image; uniform sampler2DArray layers;
+            out vec4 color;
+            void main() {{ color = ({lookups}) * 0.25; }}"
+        );
+        // The graphs know no layers.
+        let known = !lookups.contains("layers");
+        if let Err(why) = known.then(|| check(vertex, &fragment, 16)).transpose() {
+            panic!("{why}\n{fragment}");
+        }
+        let shaders = [(Stage::Vertex, vertex), (Stage::Fragment, &fragment[..])];
+        let [vertex, fragment] = shaders.map(|(stage, source)| {
+            let mut shader = compile_general_shader(stage, source).unwrap();
+            shader.enable_fast_opt();
+            shader
+        });
+        emit::VERSIONS.take();
+        link(&vertex, &fragment).unwrap();
+        for version in emit::VERSIONS.take() {
+            if version.stage == Stage::Fragment {
+                let whole = |op: &&Op| {
+                    use g31_bifrost::isa::Alu::FloatToInt;
+                    matches!(
+                        op,
+                        Op::Arithmetic {
+                            op: FloatToInt { .. },
+                            ..
+                        }
+                    )
+                };
+                let found = version.ops.iter().filter(whole).count();
+                assert_eq!(found, conversions, "{lookups}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_color_does_not_change_what_the_others_need() {
     let vertex = "#version 300 es
         in vec4 place; in vec4 a; in vec4 b; in vec4 c; in vec4 d;

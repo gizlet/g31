@@ -36,6 +36,17 @@ impl Steps {
     }
 }
 
+/// What has to become of a number before the texture unit takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum Form {
+    /// A level as fixed point with eight bits behind the point.
+    Level,
+    /// The level of a texel, in the same place.
+    Texel,
+    /// A layer, from the nearest number.
+    Layer,
+}
+
 /// What the texture unit does at a position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Task {
@@ -105,6 +116,43 @@ pub(super) struct Access {
     pub cube: bool,
     /// What the registers get.
     pub texels: TexelClass,
+}
+impl LookupKind {
+    /// The same with a field for everything.
+    pub fn access(self) -> Access {
+        let plain = Access::PLAIN;
+        match self {
+            Self::Sample2D => plain,
+            Self::Volume { z } => Access {
+                z: Some(z),
+                ..plain
+            },
+            Self::Shadow { reference } => Access {
+                reference: Some(reference),
+                ..plain
+            },
+            Self::Bias { bias } => Access {
+                lod: ArrayLod::Bias(bias),
+                ..plain
+            },
+            Self::Lod { lod } => Access {
+                lod: ArrayLod::Explicit(lod),
+                ..plain
+            },
+            Self::Fetch { lod, layer } => Access {
+                lod: ArrayLod::Explicit(lod),
+                layer,
+                task: Task::Fetch,
+                ..plain
+            },
+            Self::Array { layer, lod } => Access {
+                layer: Some(layer),
+                lod,
+                ..plain
+            },
+            Self::Any(access) => access,
+        }
+    }
 }
 impl Access {
     /// Nothing but two coordinates.
@@ -345,6 +393,28 @@ impl Lookup {
             LookupKind::Any(access) => access.nodes().for_each(|n| *n = f(*n)),
         }
     }
+    /// The level and the layer, as far as the texture unit takes another number.
+    pub fn for_each_form(&mut self, mut f: impl FnMut(&mut usize, Form)) {
+        let (lod, layer, fetch) = match &mut self.kind {
+            LookupKind::Bias { bias } => return f(bias, Form::Level),
+            LookupKind::Lod { lod } => return f(lod, Form::Level),
+            LookupKind::Fetch { lod, .. } => return f(lod, Form::Texel),
+            LookupKind::Array { layer, lod } => (lod, Some(layer), false),
+            LookupKind::Any(access) => {
+                let fetch = access.task == Task::Fetch;
+                (&mut access.lod, access.layer.as_mut(), fetch)
+            }
+            LookupKind::Sample2D | LookupKind::Volume { .. } | LookupKind::Shadow { .. } => return,
+        };
+        if let ArrayLod::Bias(level) | ArrayLod::Explicit(level) = lod {
+            f(level, if fetch { Form::Texel } else { Form::Level });
+        }
+        // The layer of a texel is an integer already.
+        if let Some(layer) = layer.filter(|_| !fetch) {
+            f(layer, Form::Layer);
+        }
+    }
+
     pub fn result(self, i: usize) -> Option<u8> {
         i.checked_sub(self.first)
             .filter(|n| *n < 4)
