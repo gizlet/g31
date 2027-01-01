@@ -727,6 +727,13 @@ impl MrtPass<'_> {
     }
 }
 
+/// Take the tiler out of a frame that was encoded for one. Without draws, the pass
+/// only gives its images the values that they are cleared to.
+pub fn leave_out_tiler(frame: &mut [u8]) -> Result<(), Error> {
+    frame.get_mut(120..128).ok_or(Error::Truncated)?.fill(0);
+    Ok(())
+}
+
 /// Bifrost v7 Transaction Elimination (CRC) + Empty Tile Elimination binding
 /// for RT0 inside a single-RT depth framebuffer descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

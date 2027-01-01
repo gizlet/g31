@@ -762,6 +762,9 @@ struct FboWork {
     clear_rgba: ClearColor,
     clear_depth: f32,
     clear_stencil: u8,
+    /// Nothing happens but the clear at the start. `clears` has a single pixel then,
+    /// for passes that cannot go without a draw.
+    only_clears: bool,
     layout: stream::Layout,
     rasters: stream::Rasters,
     pending: Vec<Packet>,
@@ -1483,6 +1486,13 @@ fn prepare_fbo_work(
         allow_crc: !work.keep_color && !work.full_zs_restore && work.clears.is_empty(),
         tile_bounds: tile_clip.map(|(_, tb)| tb),
     };
+    if work.only_clears && work.layout.attached == ds.is_some() {
+        let offset = u64::from(work.dst.offset);
+        let prepared = pooled.prepare_clear(work.clear_rgba, target, offset, ds, opts)?;
+        if let Some(prepared) = prepared {
+            return Ok(Some((images, prepared)));
+        }
+    }
     let draws = work
         .layout
         .list_draws(
@@ -4423,9 +4433,10 @@ pub(in crate::gl) fn submit_switch(
     if msaa && !msaa_detachable(c, colors, depth) {
         return g31_abi::FRAME_DECLINED;
     }
-    if c.inputs.pending.is_empty() && c.inputs.clears.is_empty() {
-        // The pass only clears, but a list of draws cannot be empty. Clear
-        // one pixel twice.
+    let only_clears = c.inputs.pending.is_empty() && c.inputs.clears.is_empty();
+    if only_clears {
+        // A list of draws cannot be empty. Clear one pixel twice, unless the pass can
+        // go to a worker, who knows a shorter way.
         let Some(color) = c.inputs.clear else {
             return g31_abi::FRAME_DECLINED;
         };
@@ -4487,8 +4498,14 @@ pub(in crate::gl) fn submit_switch(
     }
     if !several
         && colors[0].as_ref().is_some_and(|p| !p.rg16f())
-        && let Some(code) =
-            try_submit_offload(c, device, colors, depth, if switching { next } else { 0 })
+        && let Some(code) = try_submit_offload(
+            c,
+            device,
+            colors,
+            depth,
+            if switching { next } else { 0 },
+            only_clears,
+        )
     {
         return code;
     }
@@ -4809,6 +4826,7 @@ fn try_submit_offload(
     colors: &Colors,
     depth: Option<&Plane>,
     next: u32,
+    only_clears: bool,
 ) -> Option<i32> {
     if cfg!(any(test, debug_assertions))
         || !matches!(c.fbo_handoff, Mode::Pair | Mode::Batch)
@@ -4821,7 +4839,7 @@ fn try_submit_offload(
         || lost(c)
         || c.inputs.observed()
         || c.inputs.is_oversized()
-        || c.inputs.pending.is_empty()
+        || c.inputs.pending.is_empty() && !only_clears
         || c.inputs.pending.len() + c.inputs.clears.len() > g31_linux::MAX_PACKED_DRAWS
         || !c.inputs.barriers.is_empty()
     {
@@ -4863,7 +4881,10 @@ fn try_submit_offload(
         operations: 0,
     };
     let cont_active = c.inputs.detached.1.is_active();
-    let may_cont = next != 0 && (cont_active || depth.is_some() || mt_heavy);
+    if only_clears && next != 0 && cont_active {
+        return None;
+    }
+    let may_cont = next != 0 && !only_clears && (cont_active || depth.is_some() || mt_heavy);
     let mut rasters = take_rasters_buf(c.inputs.pending.len())?;
     let mut any_uses_zs = false;
     let mut any_writes_zs_or_stencil = false;
@@ -4984,6 +5005,7 @@ fn try_submit_offload(
     if ops + preload_extra * 2 > g31_linux::MAX_MESH_PASS_TRIANGLES
         || total_jobs + preload_extra > g31_linux::MAX_PACKED_DRAWS
         || (!arrays_ok
+            && !only_clears
             && !c.inputs.prepare_arrays(
                 ops + c.inputs.clears.len(),
                 c.mesh_lists,
@@ -5368,6 +5390,7 @@ fn try_submit_offload(
         clear_rgba,
         clear_depth,
         clear_stencil,
+        only_clears: only_clears && !keep_color && !restore_zs,
         layout,
         rasters,
         pending,

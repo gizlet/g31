@@ -831,11 +831,13 @@ impl FastPlan<'_> {
         meshes: MeshBuffers,
     ) -> BufferLists<'b> {
         // Minimal VT handles on stack (no sort needed for panfrost submit).
-        let [geometry, _, code, heap] = scratch;
+        let [geometry, fragment, code, heap] = scratch;
         let mut vt_handles = [0u32; MAX_VT_BUFFERS];
         let mut vt_len = 0usize;
-        for bo in [geometry, code, heap]
+        let of_draws = (self.count != 0).then_some([geometry, code, heap]);
+        for bo in of_draws
             .into_iter()
+            .flatten()
             .chain(meshes.main.iter().flatten())
             .chain(&meshes.extra)
         {
@@ -848,7 +850,10 @@ impl FastPlan<'_> {
 
         // Sorted/deduped FS buffers (sort required for AB-BA bo.lock() order).
         let mut fs_buffers: Vec<Buffer> = crate::submit::take_buffer_vec(18);
-        fs_buffers.extend(scratch.into_iter().cloned());
+        match of_draws {
+            Some(_) => fs_buffers.extend(scratch.into_iter().cloned()),
+            None => fs_buffers.push(fragment.clone()),
+        }
         fs_buffers.push(dst.clone());
         fs_buffers.extend(depth.cloned());
         let mut sampled_planes = [dst; MAX_SAMPLED_PLANES];
@@ -1178,7 +1183,6 @@ impl<'a> FastPlan<'a> {
         allow_in_audit: bool,
     ) -> io::Result<Option<Self>> {
         if (!allow_in_audit && strict_audit())
-            || draws.is_empty()
             || draws.len() > MAX_FAST_DRAWS
             || device.1.trace.is_some()
             || dst.size != size
@@ -1328,7 +1332,8 @@ impl<'a> FastPlan<'a> {
         } else {
             None
         };
-        let Ok(geom_bytes) = u32::try_from(total_geom) else {
+        // A pass that only clears has neither vertices nor a tiler.
+        let Ok(geom_bytes) = u32::try_from(total_geom.max(GEOMETRY_BYTES)) else {
             return Ok(None);
         };
 
@@ -1339,8 +1344,12 @@ impl<'a> FastPlan<'a> {
         let mut code_progs: [Option<&'a Program>; MAX_FAST_DRAWS] = [None, None, None];
         let mut code_prog_count = 0usize;
         let mut code_len = 0usize;
-        if draws.len() == 1 {
-            let p0 = parsed[0].as_ref().unwrap().program;
+        if draws.len() <= 1 {
+            let p0 = match &parsed[0] {
+                Some(draw) => draw.program,
+                // Nothing runs, but the buffers of a pass belong together.
+                None => packed::clear_quad_program()?,
+            };
             code_ids[0] = p0.id();
             code_progs[0] = Some(p0);
             code_prog_count = 1;
@@ -1421,7 +1430,7 @@ impl<'a> FastPlan<'a> {
             return Ok(None);
         }
 
-        let heap_bytes = packed::heap_bytes(size, std::iter::once((true, total_tris)))?;
+        let heap_bytes = packed::heap_bytes(size, std::iter::once((true, total_tris.max(1))))?;
         let frag_bytes = if depth.is_some() && opts.store_zs {
             576
         } else {
@@ -1575,6 +1584,9 @@ impl<'a> FastPlan<'a> {
         let mut rec = [0u8; GEOMETRY_BYTES];
         let pass = self.records(features);
         self.encode_frame(dst_slice, frag_buf, addresses)?;
+        if self.count == 0 {
+            g31_bifrost::leave_out_tiler(frag_buf).map_err(io::Error::other)?;
+        }
 
         for i in 0..self.count {
             let d = self.draws[i].as_ref().unwrap();
@@ -1799,6 +1811,19 @@ impl Device {
         self.prepare_fast_draws_inner(size, stride, clear, draws, dst, offset, depth, opts, false)
     }
 
+    /// The same for a pass that only clears its images. One job does that.
+    pub fn prepare_clear(
+        &self,
+        clear: ClearColor,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        depth: Option<DepthStencil<'_>>,
+        opts: packed::ListSubmitOpts,
+    ) -> io::Result<Option<PreparedFastSubmit>> {
+        let (size, stride) = (dst.size, dst.stride);
+        self.prepare_fast_draws_inner(size, stride, clear, &[], dst, offset, depth, opts, false)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare_fast_draws_inner(
         &self,
@@ -1957,7 +1982,7 @@ impl Device {
         deferred_owned: Option<&std::sync::Mutex<Vec<crate::ImageWrite>>>,
         opts: packed::ListSubmitOpts,
     ) -> io::Result<Option<Fence>> {
-        if inputs.len() > 4 {
+        if inputs.len() > 4 || draws.is_empty() {
             return Ok(None);
         }
         let Some(plan) = FastPlan::try_build(
@@ -2117,6 +2142,92 @@ mod tests {
         triangle::raster::{Plane, SampledImage, TextureSource},
     };
     use g31_bifrost::texture::Format;
+
+    #[test]
+    fn a_pass_that_only_clears_has_one_job_without_a_tiler() {
+        use g31_bifrost::{ClearPass, Color, Depth, Layout, Samples, Surface, Target};
+        let device = faults::fixture();
+        let bo = |handle| Buffer::batch_fixture(&device, handle, MemoryKind::Data, 64 * 64 * 4);
+        let (color, depth) = (bo(10), bo(11));
+        let scratch = [bo(12), bo(13), bo(14), bo(15)];
+        let dst = ColorAttachment {
+            buffer: &color,
+            size: [64, 64],
+            stride: 256,
+            bgra: false,
+        };
+        let ds = DepthStencil {
+            format: DepthFormat::D24S8,
+            offset: 0,
+            buffer: &depth,
+            stride: 256,
+            clear_depth: 0.5,
+            clear_stencil: 7,
+        };
+        let addresses = Addresses {
+            geometry: 0x0200_0000,
+            fragment: 0x0300_0000,
+            code: 0x0400_0000,
+            heap: 0x0500_0000,
+            target: color.gpu_va(),
+        };
+        let rows = |gpu| Surface {
+            gpu,
+            bytes: 64 * 256,
+            layout: Layout::Linear { pitch: 256 },
+        };
+        for ds in [None, Some(ds)] {
+            let opts = packed::ListSubmitOpts {
+                store_zs: true,
+                allow_crc: false,
+                tile_bounds: None,
+            };
+            let clear = [10, 20, 30, 255].into();
+            let plan = FastPlan::try_build(
+                &device,
+                dst.size,
+                dst.stride,
+                clear,
+                &[],
+                dst,
+                0,
+                ds,
+                opts,
+                true,
+            );
+            let plan = plan.unwrap().unwrap();
+            let mut geometry = vec![0; plan.geom_bytes as usize];
+            let mut frame = [0; 576];
+            plan.encode_into_slice(&mut geometry, &mut frame, addresses, 0x209, [None; 3])
+                .unwrap();
+            let pass = ClearPass {
+                extent: dst.size,
+                samples: Samples::One,
+                colors: &[Target {
+                    surface: rows(color.gpu_va()),
+                    clear: Color::Rgba8([10, 20, 30, 255]),
+                    resolve: false,
+                }],
+                depth: ds.map(|_| (rows(depth.gpu_va()), Depth::D24S8(0.5, 7))),
+            };
+            let mut alone = [0; 576];
+            let bytes = pass.encode(addresses.fragment, &mut alone).unwrap();
+            assert_eq!(bytes, plan.frag_bytes);
+            assert_eq!(frame[..bytes], alone[..bytes]);
+            assert!(geometry.iter().all(|&byte| byte == 0));
+            // Its buffers are those of one job.
+            let lists = plan.buffer_lists(
+                scratch.each_ref(),
+                &color,
+                ds.map(|ds| ds.buffer),
+                MeshBuffers::default(),
+            );
+            assert_eq!(lists.vt_len, 0);
+            let all = [color.handle(), depth.handle(), scratch[1].handle()];
+            let all = all.iter().filter(|&&h| ds.is_some() || h != depth.handle());
+            assert!(lists.fs_stack[..lists.fs_len].iter().eq(all));
+        }
+    }
 
     #[test]
     fn fast_pass_matches_prepared_lists_bit_for_bit() {
