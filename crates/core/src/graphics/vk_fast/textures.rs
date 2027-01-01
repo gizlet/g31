@@ -113,11 +113,11 @@ pub(super) fn map_sampler(
     } else {
         Wrap::Clamp
     };
+    // There is nothing to compare in an image that has no depths.
+    let depths = tex.view_type != abi::VIEW_TYPE_3D && has_depth(tex.format);
     let compare = match s.compare_enable {
         0 => None,
-        1 if s.compare_op <= 7 && tex.view_type != abi::VIEW_TYPE_3D && has_depth(tex.format) => {
-            Some(s.compare_op)
-        }
+        1 if s.compare_op <= 7 => depths.then_some(s.compare_op),
         _ => return Err(refused!()),
     };
     let wrap = [wrap(s.address_u)?, wrap(u32::from(s.address_v))?];
@@ -1114,9 +1114,9 @@ mod tests {
         assert!(repeat != clamp);
         texture.sampler.compare_enable = 1;
         texture.sampler.compare_op = 3;
-        assert!(map_sampler(&texture).is_err());
+        assert_eq!(map_sampler(&texture).unwrap().1.compare, None);
         texture.view_type = abi::VIEW_TYPE_2D;
-        assert!(map_sampler(&texture).is_err());
+        assert_eq!(map_sampler(&texture).unwrap().1.compare, None);
         for fmt in [VK_FMT_D16_UNORM, VK_FMT_D24_UNORM_S8_UINT] {
             texture.format = fmt;
             texture.sampler.compare_op = 3;

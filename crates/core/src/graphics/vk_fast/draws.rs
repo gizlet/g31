@@ -319,7 +319,8 @@ impl<'a> Shared<'a> {
             // It is only for polygons.
             depth_bias: (desc.depth_bias_enable != 0 && desc.topology >= 3).then_some(DepthBias {
                 factor: desc.depth_bias[1],
-                units: desc.depth_bias[0],
+                // OpenGL's units are two steps of the depths, those of Vulkan one.
+                units: desc.depth_bias[0] / 2.,
             }),
             blend: blends[0],
             color_mask: masks[0],

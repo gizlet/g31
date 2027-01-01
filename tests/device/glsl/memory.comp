@@ -1,0 +1,9 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "memory.inc"
+layout(local_size_x = 8) in;
+layout(std430, set = 0, binding = 0) buffer Results { int found[]; };
+void main() {
+    int n = int(gl_GlobalInvocationID.x);
+    found[n] = shuffled(n) ^ carried(n);
+}

@@ -10,7 +10,10 @@ use super::{
 };
 use ash::vk::{self, Handle};
 use std::sync::Arc;
-use std::{ffi::c_char, ptr};
+use std::{
+    ffi::{CStr, c_char},
+    ptr,
+};
 
 #[repr(C)]
 pub(super) struct Physical {
@@ -293,16 +296,14 @@ unsafe extern "system" fn features2(
     };
     let physical = unsafe { get(device) };
     out.features = base_features(physical);
-    unsafe {
-        super::device::features::report(
-            out.p_next,
-            physical.is_some(),
-            physical.is_some_and(Physical::graphics),
-            physical.is_some_and(Physical::workgroup),
-            physical.is_some_and(Physical::draw_parameters),
-            physical.is_some_and(Physical::indirect_count),
-        )
-    };
+    let has = physical.map(|p| super::device::features::Has {
+        graphics: p.graphics(),
+        pipelines: p.vk_fast(),
+        workgroup: p.workgroup(),
+        draw_parameters: p.draw_parameters(),
+        draw_count: p.indirect_count(),
+    });
+    unsafe { super::device::features::report(out.p_next, has) };
 }
 
 unsafe extern "system" fn properties(
@@ -697,28 +698,53 @@ unsafe extern "system" fn extensions(
     let Some(p) = (unsafe { get(d) }) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let mut list = Vec::with_capacity(3);
-    if p.wsi {
-        list.push(crate::wsi::properties(
-            vk::KHR_SWAPCHAIN_NAME,
-            vk::KHR_SWAPCHAIN_SPEC_VERSION,
-        ));
-    }
-    list.push(crate::wsi::properties(
-        vk::KHR_GET_MEMORY_REQUIREMENTS2_NAME,
-        vk::KHR_GET_MEMORY_REQUIREMENTS2_SPEC_VERSION,
-    ));
-    list.push(crate::wsi::properties(
-        vk::KHR_DEDICATED_ALLOCATION_NAME,
-        vk::KHR_DEDICATED_ALLOCATION_SPEC_VERSION,
-    ));
-    if p.vk_fast() {
-        list.push(crate::wsi::properties(
-            vk::KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_NAME,
-            vk::KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_SPEC_VERSION,
-        ));
-    }
+    let list: Vec<_> = EXTENSIONS
+        .iter()
+        .filter(|e| (e.fits)(p))
+        .map(|e| crate::wsi::properties(e.name, e.version))
+        .collect();
     unsafe { crate::wsi::enumerate(count, out, list.into_iter()) }
+}
+
+struct Extension {
+    name: &'static CStr,
+    version: u32,
+    fits: fn(&Physical) -> bool,
+}
+
+/// What a device can have beyond Vulkan 1.0.
+const EXTENSIONS: [Extension; 5] = [
+    Extension {
+        name: vk::KHR_SWAPCHAIN_NAME,
+        version: vk::KHR_SWAPCHAIN_SPEC_VERSION,
+        fits: |p| p.wsi,
+    },
+    Extension {
+        name: vk::KHR_GET_MEMORY_REQUIREMENTS2_NAME,
+        version: vk::KHR_GET_MEMORY_REQUIREMENTS2_SPEC_VERSION,
+        fits: |_| true,
+    },
+    Extension {
+        name: vk::KHR_DEDICATED_ALLOCATION_NAME,
+        version: vk::KHR_DEDICATED_ALLOCATION_SPEC_VERSION,
+        fits: |_| true,
+    },
+    Extension {
+        name: vk::KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_NAME,
+        version: vk::KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_SPEC_VERSION,
+        fits: Physical::vk_fast,
+    },
+    Extension {
+        name: vk::KHR_SHADER_TERMINATE_INVOCATION_NAME,
+        version: vk::KHR_SHADER_TERMINATE_INVOCATION_SPEC_VERSION,
+        fits: Physical::vk_fast,
+    },
+];
+
+/// Whether `physical` has the extension of this name.
+pub(super) fn has_extension(physical: &Physical, name: &CStr) -> bool {
+    let known = EXTENSIONS.iter().find(|e| e.name == name);
+    known.is_some_and(|e| (e.fits)(physical))
 }
 
 #[cfg(test)]

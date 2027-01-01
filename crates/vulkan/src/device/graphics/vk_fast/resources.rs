@@ -180,7 +180,6 @@ impl<'a> Sets<'a> {
                     abi::KIND_SAMPLES | abi::KIND_INPUT_SAMPLES | abi::KIND_SAMPLES_ARRAY
                 )
             || (compares && (!view.is_depth || view.is_stencil()))
-            || compares != sampler.is_some_and(|s| s.compare.is_some())
         {
             return Err(Error::InvalidRange);
         }

@@ -302,10 +302,12 @@ pub(crate) fn formats_vk(format: F, caps: ImageCaps) -> vk::FormatProperties {
             }
         }
         result.optimal_tiling_features = features;
-    }
-    result.linear_tiling_features = formats(format).linear_tiling_features;
-    if format == F::A8B8G8R8_UNORM_PACK32 {
-        result.linear_tiling_features = formats(F::R8G8B8A8_UNORM).linear_tiling_features;
+        // Images with colors are always rows of texels, unless they are compressed.
+        let plain = Block::of_vk(format).is_ok_and(|block| block.width == 1);
+        if plain && !is_depth(format) {
+            let stores = Feature::STORAGE_IMAGE | Feature::STORAGE_IMAGE_ATOMIC;
+            result.linear_tiling_features = features & !stores;
+        }
     }
     if feeds_vertices(format) {
         result.buffer_features |= Feature::VERTEX_BUFFER;
