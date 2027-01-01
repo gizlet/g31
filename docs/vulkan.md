@@ -180,6 +180,11 @@ form, timestamps and events.
 [Queries that count samples](#queries-that-count-samples) wait only when a
 command copies their results.
 
+Barriers outside of render passes
+[do nothing](../crates/vulkan/src/device/command.rs), since the core knows these
+dependencies, and no image changes with its layout. So it does not matter either
+if an application is wrong about a stage, an access or a range.
+
 The end of a submission is a [mark](../crates/core/src/graphics/vk_fast/mark.rs),
 a list of the fences in flight at that moment. `GRAPHICS_VK_MARK` (bit 57)
 adds marks to the core's table. Asked too early, a mark arranges for a call
@@ -239,6 +244,9 @@ that if the allocation has nothing else in it.
 
 Pipelines can have a depth bias, fixed or dynamic, without the clamp.
 
+Lines are rectangles around the ideal line (`strictLines`), not the diamonds of
+OpenGL.
+
 Vertices can come in all formats of 8, 16 and 32 bits per component that Vulkan
 has, normalized, scaled or whole, and in those of 10 bits.
 
@@ -277,6 +285,10 @@ follow the merge blocks of SPIR-V:
   column of a matrix, or several variables with a few components each. The vertex
   shader fills the vectors at its end, and the fragment shader takes them apart at
   its start.
+- A module can forbid that an operation becomes one with others
+  (`NoContraction`, which is `precise` in GLSL). In the text such an operation stands
+  in `_exact()`, which [stays in the graph](../crates/compiler/src/lib.rs) as
+  `Expr::Exact`, so that it rounds its own result.
 
 [glslang](https://github.com/KhronosGroup/glslang) can check all of this with
 random programs. The test compares the results with a model of their source code,
@@ -1020,6 +1032,10 @@ half floats, shared exponents and depths, and all compressed formats that the GP
 knows. Images can have one, two or three dimensions, 256 layers and all their
 levels, and views can be cubes.
 
+An image with `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` can have views in all formats
+with texels of the same size, for lookups and for passes. Each of them is an
+[image of its own](../crates/vulkan/src/device/image.rs) that shares the memory.
+
 Shaders read the texels
 [where the application has them](../crates/core/src/graphics/vk_fast/textures.rs):
 the descriptor names the rows of each level, layer and slice. Nobody waits for the
@@ -1028,6 +1044,12 @@ though. If an image in a format of eight bits has been the same for four passes,
 seems to be complete, and gets a copy in tiles with the smallest texels that have
 room for its colors. An image that only one command has written gets it at once.
 The next change of the image drops the copy.
+
+Images in RGBA8 and depths with 24 bits are compressed if nothing speaks against
+it. Lookups read them like that. If such an image turns out to need rows, for views
+in another format for example, the GPU
+[takes it apart](../crates/core/src/graphics/vk_fast.rs) behind all commands that
+have used it so far (`image_to_rows`).
 
 A sampler can take its coordinates in texels, look up to 16 times along the longer
 side of a pixel, and mirror a texture once. `vkcheck sampler-` tests these three.

@@ -2,6 +2,9 @@
 //! has those that need an instruction or an approximation of their own.
 use super::*;
 
+/// Translated text has this function around an operation that no other one may take in.
+pub(in super::super) const EXACT: &str = "_exact";
+
 /// The functions here, with the number of their arguments and how many further
 /// results they have.
 fn arguments(name: &str) -> Option<(usize, usize)> {
@@ -11,6 +14,7 @@ fn arguments(name: &str) -> Option<(usize, usize)> {
         | "packSnorm2x16" | "unpackSnorm2x16" | "packHalf2x16" | "unpackHalf2x16" | "transpose"
         | "determinant" | "inverse" => (1, 0),
         "modf" => (1, 1),
+        EXACT => (1, 0),
         "reflect" | "matrixCompMult" | "outerProduct" => (2, 0),
         "faceforward" | "refract" => (3, 0),
         _ => return None,
@@ -57,9 +61,8 @@ impl<'a> Reader<'a> {
     pub(super) fn builtin(&mut self, depth: usize) -> Result<Option<Value>> {
         let name = self.p.current();
         let next = self.p.tokens.get(self.p.at + 1);
-        let Some((inputs, outputs)) =
-            arguments(name.text).filter(|_| next.is_some_and(|t| t.text == "("))
-        else {
+        let known = next.is_some_and(|t| t.text == "(") && (self.translated || name.text != EXACT);
+        let Some((inputs, outputs)) = arguments(name.text).filter(|_| known) else {
             return Ok(None);
         };
         let line = name.line;
@@ -107,6 +110,16 @@ impl<'a> Reader<'a> {
             return Err(wrong);
         }
         let vector = |v: &Value| v.class == Class::Float && v.columns == 1 && !v.is_array();
+        if name == EXACT {
+            let mut out = a;
+            for v in &mut out.idx[..out.len] {
+                *v = self.p.push(Expr::Exact(*v), line)?;
+            }
+            if out.len == 1 {
+                out.idx = Lanes::all(out.idx[0]);
+            }
+            return Ok(out);
+        }
         match name {
             "transpose" | "determinant" | "inverse" | "matrixCompMult" => {
                 if a.columns == 1 {

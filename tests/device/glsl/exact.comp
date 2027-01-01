@@ -1,0 +1,10 @@
+#version 450
+// Results that change if one operation takes in another or if their order changes.
+layout(local_size_x = 4) in;
+layout(std430, binding = 0) buffer Numbers { vec4 at[]; };
+void main() {
+    uint n = gl_GlobalInvocationID.x;
+    vec4 v = at[n];
+    precise vec4 r = vec4(v.x * v.y - 1.0, (v.z + v.x) - v.z, v.x * 3.0 * 0.333333343, dot(v.xy, v.yx) + v.w);
+    at[n] = r;
+}

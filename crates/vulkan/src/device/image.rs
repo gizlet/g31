@@ -32,7 +32,7 @@ const BAD_FORMAT: vk::Result = vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
 
 mod format;
 pub(in crate::device) mod pack;
-pub(super) use format::{Block, aspects, packs_depth};
+pub(super) use format::{Block, aspects, is_compatible, packs_depth};
 pub(crate) use format::{
     ImageCaps, drawn_vk, formats, formats_vk, is_depth, properties, properties_vk, sampled,
     sampled_vk, stored,
@@ -94,9 +94,9 @@ pub(crate) struct Binding {
     pub(crate) usage: Usage,
     pub(crate) backing: Arc<Backing>,
     chain: Vec<Level>,
-    /// The image that this is a part of.
+    /// The image that this is a part of, or that has the same texels in another format.
     whole: Option<Weak<Binding>>,
-    singles: Mutex<Vec<(u32, Arc<Binding>)>>,
+    others: Mutex<Vec<(Other, Arc<Binding>)>>,
     pub(crate) size: [u32; 2],
     pub(crate) stride: u64,
     pub(crate) format: F,
@@ -117,28 +117,27 @@ pub(crate) struct Binding {
     afbc: AtomicBool,
     pub(crate) total_bytes: u64,
 }
+
+/// What of an image is an image of its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Other {
+    /// A level of a layer or slice.
+    Part(u32),
+    /// All of it in another format.
+    Format(F),
+}
+
 impl Binding {
     /// Whether the GPU keeps the pixels compressed, all of them together.
     pub(crate) fn afbc(&self) -> bool {
         self.afbc.load(Ordering::Acquire)
     }
 
-    /// Passes over a part of a compressed image cannot be, so it has rows from now on. That
-    /// has to be before anything is in it.
-    pub(super) fn keep_in_rows(&self) -> Result {
-        if !self.afbc() {
-            return Ok(());
+    /// Passes over a part of a compressed image cannot be, so it has rows from now on.
+    pub(super) fn keep_in_rows(self: &Arc<Self>, queue: &crate::queue::Queue) -> Result {
+        if self.afbc.swap(false, Ordering::AcqRel) {
+            queue.to_rows(self.clone()).map_err(error)?;
         }
-        let memory = &self.backing.memory;
-        // SAFETY: the core keeps its immutable table for process life.
-        let steps = memory.render.as_ref();
-        let steps = steps.and_then(|r| unsafe { r.api.graphics_vk_steps() });
-        let steps = steps.filter(|_| self.writes() == 0).ok_or(UNSUPPORTED)?;
-        // SAFETY: the memory keeps its buffer.
-        if unsafe { (steps.mark_image_rows)(memory.bo) } != 0 {
-            return Err(UNSUPPORTED);
-        }
-        self.afbc.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -198,6 +197,47 @@ impl Binding {
         level.offset + u64::from(layer) * apart
     }
 
+    fn other(&self, which: Other, make: impl FnOnce() -> Result<Arc<Self>>) -> Result<Arc<Self>> {
+        let mut others = self.others.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, other)) = others.iter().find(|(old, _)| *old == which) {
+            return Ok(other.clone());
+        }
+        let other = make()?;
+        others.try_reserve(1).map_err(|_| OOM)?;
+        others.push((which, other.clone()));
+        Ok(other)
+    }
+
+    /// The image that all its parts and formats tell about a change.
+    fn root(self: &Arc<Self>) -> Weak<Self> {
+        self.whole.clone().unwrap_or_else(|| Arc::downgrade(self))
+    }
+
+    /// The image with texels of another format that are as large.
+    pub(super) fn in_format(self: &Arc<Self>, format: F) -> Result<Arc<Self>> {
+        if format == self.format {
+            return Ok(self.clone());
+        }
+        if !is_compatible(self.format, format) {
+            return Err(INVALID);
+        }
+        self.other(Other::Format(format), || {
+            Ok(Arc::new(Self {
+                live: AtomicBool::new(true),
+                backing: self.backing.clone(),
+                chain: self.chain.clone(),
+                whole: Some(self.root()),
+                others: Mutex::default(),
+                format,
+                uid: NEXT_IMAGE_UID.fetch_add(1, Ordering::Relaxed),
+                generation: AtomicU64::new(0),
+                blit_destination: AtomicBool::new(false),
+                afbc: AtomicBool::new(false),
+                ..**self
+            }))
+        })
+    }
+
     /// One level of one layer or slice, as an image of its own.
     pub(crate) fn single(self: &Arc<Self>, level: u32, layer: u32) -> Result<Arc<Self>> {
         let place = self.level(level)?;
@@ -207,44 +247,31 @@ impl Binding {
         if self.parts() == 1 {
             return Ok(self.clone());
         }
-        let part = layer * self.levels() + level;
-        let mut singles = self.singles.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, single)) = singles.iter().find(|(old, _)| *old == part) {
-            return Ok(single.clone());
-        }
-        let offset = self.offset_of(place, layer);
-        let single = Arc::new(Self {
-            live: AtomicBool::new(true),
-            samples: self.samples,
-            usage: self.usage,
-            backing: self.backing.at(offset),
-            chain: vec![Level {
-                depth: 1,
-                offset: 0,
-                ..place
-            }],
-            whole: Some(Arc::downgrade(self)),
-            singles: Mutex::default(),
-            size: place.size,
-            stride: place.stride,
-            format: self.format,
-            view_format: self.view_format,
-            uid: NEXT_IMAGE_UID.fetch_add(1, Ordering::Relaxed),
-            generation: AtomicU64::new(0),
-            blit_destination: AtomicBool::new(false),
-            mapped: self.mapped,
-            array_layers: 1,
-            volume_depth: None,
-            line: self.line,
-            layer_stride: 0,
-            cube_compatible: false,
-            vk_fast: self.vk_fast,
-            afbc: AtomicBool::new(false),
-            total_bytes: place.bytes,
-        });
-        singles.try_reserve(1).map_err(|_| OOM)?;
-        singles.push((part, single.clone()));
-        Ok(single)
+        self.other(Other::Part(layer * self.levels() + level), || {
+            Ok(Arc::new(Self {
+                live: AtomicBool::new(true),
+                backing: self.backing.at(self.offset_of(place, layer)),
+                chain: vec![Level {
+                    depth: 1,
+                    offset: 0,
+                    ..place
+                }],
+                whole: Some(self.root()),
+                others: Mutex::default(),
+                size: place.size,
+                stride: place.stride,
+                uid: NEXT_IMAGE_UID.fetch_add(1, Ordering::Relaxed),
+                generation: AtomicU64::new(0),
+                blit_destination: AtomicBool::new(false),
+                array_layers: 1,
+                volume_depth: None,
+                layer_stride: 0,
+                cube_compatible: false,
+                afbc: AtomicBool::new(false),
+                total_bytes: place.bytes,
+                ..**self
+            }))
+        })
     }
 
     /// Let the core sample compatible live planes and include their reservation
@@ -258,7 +285,8 @@ impl Binding {
                 | Usage::DEPTH_STENCIL_ATTACHMENT
                 | Usage::INPUT_ATTACHMENT,
         );
-        drawn || self.mapped || self.blit_destination.load(Ordering::Acquire)
+        let of_blit = |image: &Self| image.blit_destination.load(Ordering::Acquire);
+        drawn || self.mapped || of_blit(self) || (self.whole()).is_some_and(|whole| of_blit(&whole))
     }
     pub(crate) fn live(&self) -> bool {
         let live = self.live.load(Ordering::Acquire) && self.backing.memory.live();
@@ -368,7 +396,7 @@ impl Image {
                 bytes: image.bytes,
             }],
             whole: None,
-            singles: Mutex::default(),
+            others: Mutex::default(),
         });
         image.bound.set(binding).map_err(|_| INVALID)?;
         Ok(image)
@@ -447,7 +475,7 @@ impl Image {
             backing,
             chain,
             whole: None,
-            singles: Mutex::default(),
+            others: Mutex::default(),
             size: self.size,
             stride: self.stride,
             format: self.format,
@@ -511,7 +539,10 @@ impl Image {
         if info.s_type != vk::StructureType::IMAGE_CREATE_INFO {
             return Err(INVALID);
         }
-        let view_format = unsafe { view_format(info.format, info.p_next)? };
+        let view_format = match info.flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT) {
+            true => None,
+            false => unsafe { view_format(info.format, info.p_next)? },
+        };
         let d = unsafe { device.get()? };
         let vk_fast = d.vk_fast;
         let max_layers = if vk_fast && info.tiling == vk::ImageTiling::OPTIMAL {
@@ -640,7 +671,8 @@ impl Image {
             && info.samples == vk::SampleCountFlags::TYPE_1
             && info.mip_levels == 1
             && info.array_layers == 1
-            && !cube_compatible
+            && info.image_type == vk::ImageType::TYPE_2D
+            && info.flags.is_empty()
             && !info.usage.contains(Usage::STORAGE)
             && info
                 .usage

@@ -29,6 +29,7 @@ mod places;
 mod qualifiers;
 mod textures;
 pub(super) use acts::{Act, Deed, GENERAL_ACT_BASE};
+pub(super) use builtins::EXACT;
 pub(super) use counters::FIRST as FIRST_COUNTERS;
 pub use counters::{COUNTER_BUFFERS, COUNTER_BYTES, Counter, CounterBuffer, MAX_COUNTERS};
 pub(super) use exchange::Exchange;

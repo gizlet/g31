@@ -15,11 +15,10 @@ pub(super) struct ImageScope {
 impl ImageScope {
     pub(super) unsafe fn copy(device: vk::Device, b: &vk::ImageMemoryBarrier2<'_>) -> Result<Self> {
         let r = b.subresource_range;
-        // SAFETY: the borrowed handle and range are checked by the same
-        // path used by pipeline barriers.
-        let image = unsafe { image_ops::transition(device, b.image, r)? };
+        // SAFETY: the handle is borrowed for this call.
+        let image = unsafe { b.image.get()? }.binding(device, vk::ImageUsageFlags::empty())?;
         Ok(Self {
-            image: Resource(Arc::downgrade(&image)),
+            image: Resource(Arc::downgrade(image)),
             family: [b.src_queue_family_index, b.dst_queue_family_index],
             range: [
                 r.aspect_mask.as_raw(),

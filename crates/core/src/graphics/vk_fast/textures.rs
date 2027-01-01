@@ -19,6 +19,32 @@ fn levels_for(size: [u32; 2]) -> u32 {
     size[0].max(size[1]).checked_ilog2().map_or(0, |n| n + 1)
 }
 
+/// How many of the four channels the texels of a format have.
+fn channels(format: u32) -> usize {
+    match format {
+        9..=15 | 70..=76 | 98..=100 | 124..=130 | 139 | 140 | 153 | 154 => 1,
+        1 | 16..=22 | 77..=83 | 101..=103 | 141 | 142 | 155 | 156 => 2,
+        4 | 5 | 23..=36 | 84..=90 | 104..=106 | 122 | 123 | 131 | 132 | 143 | 144 | 147 | 148 => 3,
+        _ => 4,
+    }
+}
+
+/// What shaders find at a border: the channels that texels do not have are as they are
+/// inside of the image.
+fn border_of(format: u32, color: Border) -> Border {
+    let missing = channels(format)..4;
+    match color {
+        Border::Float(mut color) => {
+            missing.for_each(|i| color[i] = if i == 3 { 1. } else { 0. });
+            Border::Float(color)
+        }
+        Border::Integer(mut color) => {
+            missing.for_each(|i| color[i] = u32::from(i == 3));
+            Border::Integer(color)
+        }
+    }
+}
+
 pub(super) fn map_sampler(
     tex: &abi::BoundTexture,
 ) -> io::Result<(Sampler, SamplerParams, SamplerKey)> {
@@ -81,7 +107,7 @@ pub(super) fn map_sampler(
     {
         return Err(refused!());
     }
-    let border = border(s.border_color).unwrap_or_default();
+    let border = border_of(tex.format, border(s.border_color).unwrap_or_default());
     let wrap_r = if tex.view_type == abi::VIEW_TYPE_3D {
         wrap(u32::from(s.address_w))?
     } else {
@@ -465,7 +491,14 @@ fn in_place(
         abi::VIEW_TYPE_BUFFER => None,
         _ => layers_of(tex)?,
     };
-    let plane = plane_format(tex.format).filter(|_| {
+    let plane = match tex.format {
+        // The words of depths with a stencil, for a lookup that finds the latter.
+        VK_FMT_R8G8B8A8_UINT if bo.is_afbc() => {
+            Some(g31_linux::raw_fourcc(g31_linux::RawFormat::Rgba8Uint))
+        }
+        format => plane_format(format),
+    };
+    let plane = plane.filter(|_| {
         // Only these can be compressed.
         count == 1 && layers.is_none() && tex.view_type != abi::VIEW_TYPE_BUFFER
     });

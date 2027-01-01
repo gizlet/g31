@@ -253,9 +253,6 @@ fn invalid_stages_zero_wait_and_disabled_sync2_invalidate_the_recording() {
                 &vk::DependencyInfo::default(),
             )
         });
-        s.record_with(UNSUPPORTED, |cmd| {
-            resolve!(d, c"vkCmdSetEvent", PFN_vkCmdSetEvent)(cmd, e.1, Old::HOST)
-        });
         s.record_with(INVALID, |cmd| {
             resolve!(d, c"vkCmdResetEvent", PFN_vkCmdResetEvent)(cmd, e.1, Old::empty())
         });

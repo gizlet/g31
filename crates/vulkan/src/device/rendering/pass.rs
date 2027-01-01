@@ -120,22 +120,11 @@ fn dependency(dep: &vk::SubpassDependency, sync2: bool, count: u32) -> Result {
     }
     // One of a subpass on itself allows barriers inside. All others say what the core
     // finds out: it knows who has written to the memory that a pass reads.
-    if !vk::DependencyFlags::BY_REGION.contains(dep.dependency_flags) {
-        return Err(UNSUPPORTED);
+    let stages = [dep.src_stage_mask, dep.dst_stage_mask];
+    match !sync2 && stages.iter().any(|stage| stage.is_empty()) {
+        true => Err(INVALID),
+        false => Ok(()),
     }
-    for (stage, access) in [
-        (dep.src_stage_mask, dep.src_access_mask),
-        (dep.dst_stage_mask, dep.dst_access_mask),
-    ] {
-        if !sync2 && stage.is_empty() {
-            return Err(INVALID);
-        }
-        sync::barrier_scope(
-            vk::PipelineStageFlags2::from_raw(stage.as_raw().into()),
-            vk::AccessFlags2::from_raw(access.as_raw().into()),
-        )?;
-    }
-    Ok(())
 }
 
 fn subpass(

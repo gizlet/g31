@@ -519,6 +519,7 @@ fn raster_limits(l: &mut vk::PhysicalDeviceLimits) {
     // Without the features largePoints and wideLines.
     l.point_size_range = [1.; 2];
     l.line_width_range = [1.; 2];
+    l.strict_lines = vk::TRUE;
     l.discrete_queue_priorities = 2;
     // A cache line.
     l.min_texel_buffer_offset_alignment = crate::device::texels::ALIGNMENT;

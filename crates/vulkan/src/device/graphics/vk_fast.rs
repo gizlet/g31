@@ -157,6 +157,27 @@ impl Session {
         }
     }
 
+    /// Take back the compression of an image. What is in it stays.
+    pub(crate) fn to_rows(&self, image: &image::Binding) -> std::result::Result<(), Error> {
+        let rows = abi::Rows {
+            bo: image.backing.memory.bo,
+            format: image.format.as_raw() as u32,
+            width: image.size[0],
+            height: image.size[1],
+            stride: image.stride as u32,
+        };
+        // Nothing has to be copied if nobody has written to the image.
+        let session = match image.writes() {
+            0 => ptr::null_mut(),
+            _ => self.raw,
+        };
+        // SAFETY: the session and the memory of the image are live.
+        match unsafe { (self.steps.image_to_rows)(session, &rows) } {
+            0 => Ok(()),
+            _ => Err(Error::DeviceLost),
+        }
+    }
+
     pub(crate) fn blit(&self, desc: &abi::BlitDesc) -> std::result::Result<(), Error> {
         let rc = unsafe { (self.ops.blit_vk_image)(self.raw, desc) };
         if rc == 0 {

@@ -12,9 +12,8 @@ pub(super) unsafe fn copy(
     buffers: &[vk::BufferMemoryBarrier<'_>],
     images: &[vk::ImageMemoryBarrier<'_>],
 ) -> Result<Dependency> {
-    // SAFETY: all arrays and handles live throughout command recording.
-    unsafe {
-        command::validate_legacy(device, sync2, src, dst, memory, buffers, images)?;
+    if !sync2 && (src.is_empty() || dst.is_empty()) {
+        return Err(INVALID);
     }
     let mut scopes = Vec::new();
     scopes

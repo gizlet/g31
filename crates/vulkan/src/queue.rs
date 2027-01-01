@@ -257,25 +257,37 @@ impl Queue {
         {
             return Err(Error::ForeignFile);
         }
+        let ticket = self.stage(batch.work, submit)?;
+        for buffer in batch.buffers {
+            buffer.data.lock().unwrap().pending.push(ticket.clone());
+        }
+        Ok(ticket)
+    }
+
+    /// The caller has locked the domain.
+    fn stage(&self, work: Vec<Work>, submit: Submit) -> Result<Ticket> {
         let cancel = self.service.cancellation();
         let submit_id = self.submit_seq.fetch_add(1, Ordering::Relaxed);
-        let light = Work::light(&batch.work, self.vk_session.is_some());
+        let light = Work::light(&work, self.vk_session.is_some());
         let vk_session = self.vk_session.clone();
         let handover = render::Handover::default();
         let handed = handover.clone();
         let waker = self.service.waker();
         // Even without any work, waits hold back all that follows, and the
         // ticket follows all that came before.
-        let ticket = self.service.submit_staged(
+        self.service.submit_staged(
             submit,
             light,
-            move || render::encode(batch.work, cancel, submit_id, vk_session, handover),
+            move || render::encode(work, cancel, submit_id, vk_session, handover),
             move || Ok(render::finish(&handed, waker)),
-        )?;
-        for buffer in batch.buffers {
-            buffer.data.lock().unwrap().pending.push(ticket.clone());
-        }
-        Ok(ticket)
+        )
+    }
+
+    /// Take back the compression of an image, behind everything that has been submitted.
+    pub(crate) fn to_rows(&self, image: Arc<crate::device::image::Binding>) -> Result<()> {
+        let _lock = self.domain.lock().unwrap();
+        self.stage(vec![Work::VkRows(image)], Submit::default())?;
+        Ok(())
     }
 }
 

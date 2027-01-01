@@ -334,37 +334,6 @@ fn wait_and_render_consumer_reject_replaced_view_before_publishing_any_event() {
 }
 
 #[test]
-fn invalid_shapes_fail_at_record_time() {
-    let s = Session::configured(true, true);
-    let a = Image::new(&s);
-    let e = Event::new(s.d, false);
-    let b = a.barrier(L::UNDEFINED, WRITE);
-    for invalid in [
-        b.subresource_range(b.subresource_range.base_mip_level(3)),
-        b.subresource_range(b.subresource_range.level_count(u32::MAX - 1)),
-        b.subresource_range(b.subresource_range.layer_count(2)),
-        b.subresource_range(b.subresource_range.aspect_mask(vk::ImageAspectFlags::DEPTH)),
-    ] {
-        s.record_with(INVALID, |cmd| unsafe {
-            a.d.cmd_set_event2(
-                cmd,
-                e.1,
-                &vk::DependencyInfo::default().image_memory_barriers(&[invalid]),
-            );
-        });
-    }
-    for unsupported in [b.dst_access_mask(A::HOST_READ), b.dst_queue_family_index(1)] {
-        s.record_with(UNSUPPORTED, |cmd| unsafe {
-            a.d.cmd_wait_events2(
-                cmd,
-                &[e.1],
-                &[vk::DependencyInfo::default().image_memory_barriers(&[unsupported])],
-            );
-        });
-    }
-}
-
-#[test]
 fn full_queue_discards_image_and_signal_reservations_then_replay_can_succeed() {
     let mut s = Session::configured(true, true);
     let gate = s.sem(Some(0));

@@ -21,22 +21,18 @@ impl Spec {
     unsafe fn parse(
         slot: &vk::FramebufferAttachmentImageInfo<'_>,
         size: [u32; 2],
+        layers: u32,
         format: F,
     ) -> Result<Self> {
         if slot.s_type != vk::StructureType::FRAMEBUFFER_ATTACHMENT_IMAGE_INFO
             || !slot
                 .usage
                 .intersects(U::COLOR_ATTACHMENT | U::INPUT_ATTACHMENT | U::DEPTH_STENCIL_ATTACHMENT)
-            || slot.layer_count == 0
+            || slot.layer_count < layers
             || slot.width < size[0]
             || slot.height < size[1]
         {
             return Err(INVALID);
-        }
-        // The current target and image paths only support complete
-        // 2D surfaces, one array layer and empty image creation flags.
-        if !slot.flags.is_empty() || slot.layer_count != 1 || [slot.width, slot.height] != size {
-            return Err(UNSUPPORTED);
         }
         let formats = unsafe { items(slot.p_view_formats, slot.view_format_count)? };
         if formats.contains(&F::UNDEFINED) || !formats.contains(&format) {
@@ -107,8 +103,12 @@ impl Framebuffer {
             return Err(INVALID);
         }
         // SAFETY: the framebuffer belongs to a device that is there.
-        if image.size != self.size && !unsafe { self.device.get()? }.vk_fast {
-            return Err(UNSUPPORTED);
+        let device = unsafe { self.device.get()? };
+        if image.size != self.size {
+            if !device.vk_fast {
+                return Err(UNSUPPORTED);
+            }
+            image.keep_in_rows(&device.queue.backend)?;
         }
         if let Attachments::Imageless(specs) = &self.attachments {
             let slot = specs.get(index).ok_or(INVALID)?;
@@ -174,7 +174,7 @@ pub(super) unsafe extern "system" fn create_framebuffer(
             let mut slots = Vec::new();
             slots.try_reserve_exact(entries.len()).map_err(|_| OOM)?;
             for (entry, &(format, _)) in entries.iter().zip(&pass.compatible.attachments) {
-                slots.push(Spec::parse(entry, size, format)?);
+                slots.push(Spec::parse(entry, size, info.layers, format)?);
             }
             // pAttachments is ignored for IMAGELESS, including non-null values.
             Attachments::Imageless(slots)
@@ -192,7 +192,7 @@ pub(super) unsafe extern "system" fn create_framebuffer(
             pass.validate_framebuffer(&fb, bound)?;
             for image in pass.images(&fb, bound) {
                 if image.size != fb.size {
-                    image.keep_in_rows()?;
+                    image.keep_in_rows(&d.get()?.queue.backend)?;
                 }
             }
         }

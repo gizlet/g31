@@ -219,7 +219,7 @@ impl RasterState {
         word(b, 540, 0);
         let flags = (get(b, 548) & 0x0fff_ffff)
             | ((u32::from(self.depth_bias.is_some()) * 3) << 28)
-            | (u32::from(line && !msaa) << 30);
+            | (u32::from(line && !msaa && !self.rectangular_lines) << 30);
         word(b, 548, flags);
         b[531] = (b[531] & !8) | (u8::from(self.point_origin_max_y()) << 3);
         self.patch_window(b, size);

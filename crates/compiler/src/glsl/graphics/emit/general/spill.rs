@@ -292,7 +292,9 @@ impl GenEmitter<'_> {
                 dst,
                 inputs: [a, b, c].map(reg),
             },
-            Expr::ToSigned(x) | Expr::ToUnsigned(x) => Op::Move { dst, src: reg(x) },
+            Expr::ToSigned(x) | Expr::ToUnsigned(x) | Expr::Exact(x) => {
+                Op::Move { dst, src: reg(x) }
+            }
             _ => Op::Arithmetic {
                 dst,
                 op: joint::instruction(&self.shader.nodes, node, reg, line)?,

@@ -508,7 +508,7 @@ fn copy_rejects_union_overlap_wrong_usage_foreign_devices_and_unbound_views() {
 }
 
 #[test]
-fn word_alignment_size_limits_and_barrier_scopes_fail_at_end_recording() {
+fn word_alignment_and_size_limits_fail_at_end_recording() {
     let mut c = Client::new(true);
     let a = c.bound(65539, DST, 0);
     let b = c.bound(64, SRC, 0);
@@ -529,15 +529,6 @@ fn word_alignment_size_limits_and_barrier_scopes_fail_at_end_recording() {
         c.reject(|api, cmd| api.cmd_update_buffer(cmd, a, 0, &[]));
         c.reject(|api, cmd| api.cmd_update_buffer(cmd, a, 0, &vec![0; 65540]));
         c.reject(|api, cmd| (api.fp_v1_0().cmd_update_buffer)(cmd, a, 0, 4, ptr::null()));
-        c.reject(|api, cmd| barrier(api, cmd, a, 0, 4, vk::PipelineStageFlags::HOST));
-        for (at, size) in [
-            (0, 0),
-            (65539, vk::WHOLE_SIZE),
-            (65538, 2),
-            (1, u64::MAX - 1),
-        ] {
-            c.reject(|api, cmd| barrier(api, cmd, a, at, size, vk::PipelineStageFlags::TRANSFER));
-        }
         c.begin();
         c.api.cmd_fill_buffer(c.cmd, a, 65536, vk::WHOLE_SIZE, 7);
         c.api.cmd_update_buffer(c.cmd, a, 0, &vec![0x8e; 65536]);

@@ -114,9 +114,6 @@ impl Dependency {
         setter: bool,
         remaining: usize,
     ) -> Result<Self> {
-        if !info.dependency_flags.is_empty() {
-            return Err(UNSUPPORTED);
-        }
         let count = info.memory_barrier_count as usize
             + info.buffer_memory_barrier_count as usize
             + info.image_memory_barrier_count as usize;
@@ -127,7 +124,9 @@ impl Dependency {
         // SAFETY: only copy the declared public arrays; no pointer fields or
         // pNext nodes survive recording.
         unsafe {
-            barrier::validate(device, info)?;
+            if info.s_type != vk::StructureType::DEPENDENCY_INFO {
+                return Err(INVALID);
+            }
             let mem = items(info.p_memory_barriers, info.memory_barrier_count)?;
             let bufs = items(
                 info.p_buffer_memory_barriers,
@@ -228,7 +227,7 @@ fn device_stage(stage: Stage, sync2: bool) -> Result {
     if !sync2 && stage.is_empty() {
         return Err(INVALID);
     }
-    barrier::queue_stages(stage)
+    Ok(())
 }
 
 unsafe extern "system" fn cmd_set(cmd: vk::CommandBuffer, event: vk::Event, stage: Stages) {

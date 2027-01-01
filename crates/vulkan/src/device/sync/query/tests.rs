@@ -222,12 +222,7 @@ fn writes_require_a_single_supported_stage_and_the_enabled_command_form() {
     let c = Client::new(64);
     let d = &c.d;
     let p = c.pool;
-    for stage in [
-        Stage::empty(),
-        Stage::TOP_OF_PIPE | Stage::BOTTOM_OF_PIPE,
-        Stage::RAY_TRACING_SHADER_KHR,
-        Stage::from_raw(1u64 << 63),
-    ] {
+    for stage in [Stage::empty(), Stage::TOP_OF_PIPE | Stage::BOTTOM_OF_PIPE] {
         assert!(
             c.encode(false, |cmd| unsafe {
                 d.cmd_write_timestamp2(cmd, stage, p, 1)

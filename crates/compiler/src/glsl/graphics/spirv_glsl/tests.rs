@@ -28,7 +28,7 @@ const VARYING_POINTER: u32 = 17;
 const FREE: u32 = 20;
 
 /// The words of a module that the device checks have as well.
-fn stored(name: &str) -> Vec<u32> {
+pub(crate) fn stored(name: &str) -> Vec<u32> {
     let text = include_str!("../../../../../../tests/device/modules.h");
     let start = text.find(&format!(" {name}[")).unwrap();
     let (_, words) = text[start..].split_once('{').unwrap();

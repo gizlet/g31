@@ -649,98 +649,19 @@ unsafe extern "system" fn execute(
     }
 }
 
-// Pipeline barriers and event waits have the same legacy public fields,
-// but only a pipeline barrier can record an immediate layout operation.
-pub(super) unsafe fn validate_legacy(
-    device: vk::Device,
-    sync2: bool,
-    src: vk::PipelineStageFlags,
-    dst: vk::PipelineStageFlags,
-    memory: &[vk::MemoryBarrier<'_>],
-    buffers: &[vk::BufferMemoryBarrier<'_>],
-    images: &[vk::ImageMemoryBarrier<'_>],
-) -> Result {
-    if !sync2 && (src.is_empty() || dst.is_empty()) {
-        return Err(INVALID);
-    }
-    let source = vk::PipelineStageFlags2::from_raw(u64::from(src.as_raw()));
-    let target = vk::PipelineStageFlags2::from_raw(u64::from(dst.as_raw()));
-    let scopes = |read: vk::AccessFlags, write: vk::AccessFlags| {
-        sync::barrier_scope(source, vk::AccessFlags2::from_raw(u64::from(read.as_raw())))?;
-        sync::barrier_scope(
-            target,
-            vk::AccessFlags2::from_raw(u64::from(write.as_raw())),
-        )
-    };
-    scopes(vk::AccessFlags::empty(), vk::AccessFlags::empty())?;
-    for m in memory {
-        if m.s_type != vk::StructureType::MEMORY_BARRIER {
-            return Err(INVALID);
-        }
-        scopes(m.src_access_mask, m.dst_access_mask)?;
-    }
-    for m in buffers {
-        if m.s_type != vk::StructureType::BUFFER_MEMORY_BARRIER {
-            return Err(INVALID);
-        }
-        scopes(m.src_access_mask, m.dst_access_mask)?;
-        sync::family(m.src_queue_family_index, m.dst_queue_family_index)?;
-        let buffer = unsafe { m.buffer.get()? };
-        if buffer.device != device {
-            return Err(INVALID);
-        }
-        buffer.validate_barrier(m.offset, m.size)?;
-    }
-    for m in images {
-        if m.s_type != vk::StructureType::IMAGE_MEMORY_BARRIER {
-            return Err(INVALID);
-        }
-        scopes(m.src_access_mask, m.dst_access_mask)?;
-        sync::family(m.src_queue_family_index, m.dst_queue_family_index)?;
-    }
-    Ok(())
-}
-
-pub(super) unsafe extern "system" fn barrier(
-    cmd: vk::CommandBuffer,
-    src: vk::PipelineStageFlags,
-    dst: vk::PipelineStageFlags,
-    flags: vk::DependencyFlags,
-    n: u32,
-    mem: *const vk::MemoryBarrier<'_>,
-    b: u32,
-    buffers: *const vk::BufferMemoryBarrier<'_>,
-    img: u32,
-    images: *const vk::ImageMemoryBarrier<'_>,
-) {
-    // The queue retires each job before it submits the next one. Both
-    // barrier APIs share validation for the scopes actually implemented.
+/// The core orders everything by the memory that it reads and writes, and no image changes
+/// with its layout. So nothing depends on what a barrier says, and an application that is
+/// wrong about it gets the right picture nevertheless. Only inside of a pass a barrier can be
+/// for shaders that read what the pass has drawn.
+unsafe fn split(cmd: vk::CommandBuffer, sync2: bool) {
     unsafe {
         record(cmd, |stream, state| {
             if !stream.is_recording() {
                 return Err(INVALID);
             }
-            if !vk::DependencyFlags::BY_REGION.contains(flags) {
+            if sync2 && !cmd.get()?.synchronization2 {
                 return Err(UNSUPPORTED);
             }
-            let (device, sync2) = {
-                let cmd = cmd.get()?;
-                (cmd.device, cmd.synchronization2)
-            };
-            let barriers = items(images, img)?;
-            validate_legacy(
-                device,
-                sync2,
-                src,
-                dst,
-                items(mem, n)?,
-                items(buffers, b)?,
-                barriers,
-            )?;
-            for m in barriers {
-                image_ops::transition(device, m.image, m.subresource_range)?;
-            }
-            // Inside of a pass what shaders read can be what it has drawn.
             let scope = state.scope.as_mut().and_then(|scope| scope.vk.as_mut());
             let inside = scope.map(|scope| &mut scope.inside);
             if let Some(inside) = inside.or(state.continued.as_mut()) {
@@ -749,6 +670,28 @@ pub(super) unsafe extern "system" fn barrier(
             Ok(())
         })
     }
+}
+
+pub(super) unsafe extern "system" fn barrier(
+    cmd: vk::CommandBuffer,
+    _src: vk::PipelineStageFlags,
+    _dst: vk::PipelineStageFlags,
+    _flags: vk::DependencyFlags,
+    _n: u32,
+    _memory: *const vk::MemoryBarrier<'_>,
+    _b: u32,
+    _buffers: *const vk::BufferMemoryBarrier<'_>,
+    _i: u32,
+    _images: *const vk::ImageMemoryBarrier<'_>,
+) {
+    unsafe { split(cmd, false) }
+}
+
+pub(super) unsafe extern "system" fn barrier2(
+    cmd: vk::CommandBuffer,
+    _info: *const vk::DependencyInfo<'_>,
+) {
+    unsafe { split(cmd, true) }
 }
 
 pub(super) fn lookup(cmd: &[u8]) -> vk::PFN_vkVoidFunction {

@@ -57,7 +57,7 @@ enum Place {
 
 fn weight(node: Expr) -> u32 {
     match node {
-        Expr::Literal(..) | Expr::ToSigned(_) | Expr::ToUnsigned(_) => 0,
+        Expr::Literal(..) | Expr::ToSigned(_) | Expr::ToUnsigned(_) | Expr::Exact(_) => 0,
         Expr::Input(_, 4..=59) => 0,
         // Lookups and loops count as a whole.
         Expr::Input(_, GENERAL_LOOKUP_BASE..) => 0,

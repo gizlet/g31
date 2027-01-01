@@ -517,8 +517,44 @@ static void kernel_command(int way) {
     expect(b, words, want, "the buffer at the end");
 }
 
+// Operations that the shader wants to round one by one. The sum of two products can be fused
+// with the number that follows, so it has two right results.
+#define STORAGE_TYPE VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+static void kernel_exact(int small) {
+    enum { COUNT = 1024 };
+    static float v[COUNT][4];
+    unsigned seed = 7;
+    for (int i = 0; i < COUNT; i++) {
+        seed = seed * 1103515245 + 12345;
+        float d = (float)(seed / 65536 % 8191 + 1) / (1 << 24);
+        v[i][0] = 1 + 2 * d, v[i][1] = 1 - d, v[i][2] = (float)(seed / 65536 % 1000 * 1000), v[i][3] = -2;
+    }
+    VkDescriptorSetLayout l = set_layout(1, STORAGE_TYPE, VK_SHADER_STAGE_COMPUTE_BIT);
+    VkDescriptorSet set = descriptors(l, 1, STORAGE_TYPE);
+    struct buffer b = buffer(sizeof v, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, v);
+    describe(set, 0, STORAGE_TYPE, &b);
+    VkPipelineLayout pl = layout(l);
+    VkPipeline p = small ? special_kernel(EXACT_CSS, sizeof EXACT_CSS, pl, 0) : special_kernel(EXACT_CS, sizeof EXACT_CS, pl, 0);
+    begin();
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set, 0, 0);
+    vkCmdDispatch(cmd, COUNT / 4, 1, 1);
+    sync_all();
+    run();
+    const float (*got)[4] = b.map;
+    for (int i = 0; i < COUNT; i++) {
+        volatile float product = v[i][0] * v[i][1], sum = v[i][2] + v[i][0], third = v[i][0] * 3;
+        float want[3] = {product - 1, sum - v[i][2], third * 0.333333343f};
+        for (int k = 0; k < 3; k++)
+            if (got[i][k] != want[k]) fail("number %d of thread %d is %a, not %a", k, i, (double)got[i][k], (double)want[k]);
+        if (!(fabsf(got[i][3] - (2 * v[i][0] * v[i][1] - 2)) < 1e-6f)) fail("the last number of thread %d is %a", i, (double)got[i][3]);
+    }
+}
+
 static void add_compute(void) {
     add_kernels();
+    add(kernel_exact, 0, "compute-exact");
+    add(kernel_exact, 1, "compute-exact-small");
     for (int i = 0; i < KERNEL_DRAWS; i++) add(kernel_drawn, i, "compute-drawn-%s", kernel_draws[i]);
     add(kernel_between, 0, "compute-between");
     add(kernel_between, 1, "compute-between-elements");

@@ -225,7 +225,9 @@ impl RecordedPass {
                         .ok_or(Error::StaleObject)?;
                     let image = view.input_attachment(p.device);
                     let image = image.map_err(|_| Error::StaleObject)?;
-                    if !Arc::ptr_eq(&image, target) {
+                    // The view can be another one than that of the framebuffer.
+                    let (own, other) = (&image.backing, &target.backing);
+                    if !Arc::ptr_eq(&own.memory, &other.memory) || own.offset != other.offset {
                         return Err(Error::InvalidRange);
                     }
                     Ok(image)
@@ -517,8 +519,11 @@ impl ResolvedPass {
             step: all.steps.len() as u32,
             clear: all.clears.len() as u32,
         };
-        let mut from = Split { step: 0, clear: 0 };
+        let mut from = Split::START;
         for (part, &to) in all.splits.iter().chain([&end]).enumerate() {
+            if part != 0 && from == to {
+                continue;
+            }
             let steps = &all.steps[from.step as usize..to.step as usize];
             let clears = &all.clears[from.clear as usize..to.clear as usize];
             let moved: Vec<_>;

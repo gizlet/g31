@@ -268,6 +268,7 @@ impl<'a> Shared<'a> {
             stencil: stencils.map(|(front, _)| front),
             stencil_back: stencils.and_then(|(front, back)| (back != front).then_some(back)),
             first_provoking: true,
+            rectangular_lines: true,
             ..RasterState::default()
         };
         let shared = Self {

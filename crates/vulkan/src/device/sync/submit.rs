@@ -1,7 +1,6 @@
 //! Both Vulkan submission ABIs are converted to the same owned queue input.
 //! Decode the whole call before reserving the first semaphore or fence.
 use super::*;
-use vk::PipelineStageFlags2 as Stage;
 
 #[derive(Default)]
 struct Batch {
@@ -121,7 +120,6 @@ unsafe fn copy_legacy(
             if stages[i].is_empty() && !queue.synchronization2 {
                 return Err(INVALID);
             }
-            barrier::queue_stages(Stage::from_raw(stages[i].as_raw().into()))?;
             b.point(queue, sem, waits.get(i).copied(), false)?;
         }
         for (i, &sem) in items(info.p_signal_semaphores, info.signal_semaphore_count)?
@@ -175,7 +173,6 @@ unsafe fn copy_modern(
                 if p.s_type != vk::StructureType::SEMAPHORE_SUBMIT_INFO || p.device_index != 0 {
                     return Err(INVALID);
                 }
-                barrier::queue_stages(p.stage_mask)?;
                 b.point(queue, p.semaphore, Some(p.value), signal)?;
             }
         }

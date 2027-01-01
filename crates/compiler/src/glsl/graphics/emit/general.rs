@@ -3834,7 +3834,7 @@ impl<'a> GenEmitter<'a> {
                     inputs: [lookup_reg(a), lookup_reg(b), lookup_reg(c)],
                 })?;
             }
-            Expr::ToSigned(x) | Expr::ToUnsigned(x) => {
+            Expr::ToSigned(x) | Expr::ToUnsigned(x) | Expr::Exact(x) => {
                 let src = lookup_reg(x);
                 if dst != src {
                     self.emit(Op::Move { dst, src })?;
