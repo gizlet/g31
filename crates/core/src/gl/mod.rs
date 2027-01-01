@@ -52,6 +52,7 @@ pub(in crate::gl) type U32BuildHasher = std::hash::BuildHasherDefault<U32Hasher>
 pub(in crate::gl) type FastMap<V> = std::collections::HashMap<u32, V, U32BuildHasher>;
 
 mod compute;
+mod debug;
 mod dispatch;
 mod extensions;
 mod feedback_program;
@@ -65,6 +66,7 @@ mod pack;
 mod queries;
 mod raster;
 mod resources;
+mod robust;
 mod texture;
 mod vertex;
 pub use dispatch::table;

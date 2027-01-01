@@ -136,7 +136,7 @@ unsafe extern "C" fn binary(
     _format: *mut u32,
     _data: *mut c_void,
 ) {
-    current::<()>(|c| {
+    current::<(), _>(|c| {
         lock(&c.objects).program(program)?;
         if !length.is_null() {
             // SAFETY: one integer of the caller.
@@ -147,7 +147,7 @@ unsafe extern "C" fn binary(
     })
 }
 extern "C" fn load_binary(program: u32, _format: u32, _data: *const c_void, _length: i32) {
-    current::<()>(|c| {
+    current::<(), _>(|c| {
         lock(&c.objects).program(program)?;
         Err(INVALID_ENUM)
     })

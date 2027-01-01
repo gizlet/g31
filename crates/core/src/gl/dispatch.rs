@@ -151,6 +151,8 @@ unsafe extern "C" fn create(client: u32, share: Handle) -> Handle {
 }
 
 unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Handle {
+    let wishes = client & g31_abi::CONTEXT_WISHES;
+    let client = client & !g31_abi::CONTEXT_WISHES;
     let compatibility = client == g31_abi::DESKTOP_COMPAT;
     let client = match client {
         0x30a0 => Client::Es,
@@ -168,6 +170,12 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
     };
     let mut binding = Binding::new(client, group.clone());
     binding.compatibility = compatibility;
+    let wishes = |what: u32| wishes & what != 0;
+    *binding.debug.flag(super::debug::OUTPUT) = wishes(g31_abi::CONTEXT_DEBUG);
+    binding.reports_resets = wishes(g31_abi::CONTEXT_RESETS);
+    binding.flags = u32::from(wishes(g31_abi::CONTEXT_DEBUG)) << 1
+        | u32::from(wishes(g31_abi::CONTEXT_ROBUST)) << 2
+        | u32::from(wishes(g31_abi::CONTEXT_NO_ERROR)) << 3;
     binding.prune_atomic_copies =
         std::env::var_os("G31_GL_ATOMIC_COPY").as_deref() == Some(std::ffi::OsStr::new("prune"));
     binding.general_ubo_gather =
@@ -345,17 +353,23 @@ unsafe extern "C" fn bind(ctx: Handle) -> bool {
 }
 /// Run a command on the current context.
 #[inline(always)]
-pub(super) fn current<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>) -> T {
-    within(|c| {
+pub(super) fn current<T: Default, F: FnOnce(&mut Binding) -> Result<T>>(call: F) -> T {
+    let inner = |c: &mut Binding| {
         c.repeat.forget();
         call(c)
-    })
+    };
+    run(inner, std::any::type_name::<F>)
 }
 /// The same for draws and for commands that change nothing for them but their
 /// vertices, the buffers of those, uniforms and textures. The next draw can then
 /// take over everything else from the last one.
 #[inline(always)]
-pub(super) fn within<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>) -> T {
+pub(super) fn within<T: Default, F: FnOnce(&mut Binding) -> Result<T>>(call: F) -> T {
+    run(call, std::any::type_name::<F>)
+}
+/// `place` tells in which function of this crate the command is.
+#[inline(always)]
+fn run<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>, place: fn() -> &'static str) -> T {
     let ptr = CURRENT_STATE.replace(null_mut());
     if ptr.is_null() {
         return T::default();
@@ -367,7 +381,7 @@ pub(super) fn within<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>) -
             CURRENT_STATE.set(self.0);
         }
     }
-    let _restore = Restore(ptr);
+    let restore = Restore(ptr);
     // SAFETY: `CURRENT_STATE` is non-null only while this thread holds
     // exclusive ownership via `Session::owner`, and swapping to null prevents
     // re-entrant aliasing (restored on normal return or unwind by `Restore`).
@@ -375,17 +389,27 @@ pub(super) fn within<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>) -
     match call(&mut state.binding) {
         Ok(v) => v,
         Err(error) => {
-            // A read-only sampling call can observe a failed writer
-            // before it has a mutable binding to retire its token.
-            if error == 0x507 && super::vertex::handoff::pending(&state.binding) {
-                super::vertex::lose(&mut state.binding);
-            }
-            if state.error == 0 {
-                state.error = error;
+            if failed(state, error, place) {
+                drop(restore);
+                super::debug::deliver();
             }
             T::default()
         }
     }
+}
+/// True if the program wants to hear of it.
+#[cold]
+#[inline(never)]
+fn failed(state: &mut State, error: u32, place: fn() -> &'static str) -> bool {
+    // A read-only sampling call can observe a failed writer
+    // before it has a mutable binding to retire its token.
+    if error == 0x507 && super::vertex::handoff::pending(&state.binding) {
+        super::vertex::lose(&mut state.binding);
+    }
+    if state.error == 0 {
+        state.error = error;
+    }
+    state.binding.debug.failed(error, place)
 }
 /// A list retains its original session and program counter while a vendor
 /// resolves the current read surface. It never lends a GL state lock to
@@ -483,7 +507,7 @@ pub(super) fn playback(
 }
 
 pub(super) extern "C" fn record_error(error: u32) {
-    current::<()>(|_| Err(error))
+    current::<(), _>(|_| Err(error))
 }
 extern "C" fn get_error() -> u32 {
     let ptr = CURRENT_STATE.replace(null_mut());
@@ -954,7 +978,7 @@ pub(super) fn uniform_location_of(link: &Link, name: &[u8]) -> Result<Option<i32
 }
 
 fn location(p: u32, name: *const c_char, uniform: bool) -> i32 {
-    current::<Option<i32>>(|c| {
+    current::<Option<i32>, _>(|c| {
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
@@ -1207,7 +1231,7 @@ unsafe extern "C" fn get_integer(name: u32, out: *mut i32) {
         Ok(())
     })
 }
-unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
+pub(super) unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
     if name.is_null() {
         return null();
     }
@@ -1228,6 +1252,12 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
     let program = program::lookup(name);
     if !program.is_null() {
         return program;
+    }
+    for lookup in [super::debug::lookup, super::robust::lookup] {
+        let found = lookup(name);
+        if !found.is_null() {
+            return found;
+        }
     }
     let legacy = super::legacy::lookup(name);
     if !legacy.is_null() {

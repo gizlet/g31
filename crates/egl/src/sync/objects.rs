@@ -17,6 +17,8 @@ struct Fence {
     /// None if all commands before it were done when it was made.
     sync: Option<Arc<Sync>>,
     context: Weak<Mutex<state::Context>>,
+    /// The name that the program gives it.
+    label: Mutex<String>,
 }
 impl Fence {
     /// Behind all commands of the current context. These go to the GPU now, so
@@ -50,6 +52,7 @@ impl Fence {
         Ok(Self {
             sync,
             context: Arc::downgrade(&context),
+            label: Mutex::default(),
         })
     }
     fn wait(&self, nanoseconds: u64) -> Result<bool> {
@@ -164,8 +167,50 @@ unsafe extern "C" fn query(name: P, what: u32, capacity: i32, length: *mut i32, 
     }
 }
 
+unsafe extern "C" fn label(name: P, length: i32, text: *const std::ffi::c_char) {
+    const MOST: usize = 256;
+    let Some(fence) = get(name) else {
+        return report(INVALID_VALUE);
+    };
+    let mut label = String::new();
+    if !text.is_null() {
+        // SAFETY: the text has this length, or ends with a zero.
+        let text = unsafe {
+            match usize::try_from(length) {
+                Ok(length) => std::slice::from_raw_parts(text.cast(), length),
+                Err(_) => std::ffi::CStr::from_ptr(text).to_bytes(),
+            }
+        };
+        if text.len() >= MOST {
+            return report(INVALID_VALUE);
+        }
+        label = String::from_utf8_lossy(text).into_owned();
+    }
+    *lock(&fence.label) = label;
+}
+unsafe extern "C" fn get_label(name: P, size: i32, length: *mut i32, out: *mut std::ffi::c_char) {
+    let Some(fence) = get(name).filter(|_| size >= 0) else {
+        return report(INVALID_VALUE);
+    };
+    let label = lock(&fence.label);
+    let mut written = label.len();
+    // SAFETY: the caller has room for so many bytes, and for the length.
+    unsafe {
+        if !out.is_null() && size > 0 {
+            written = written.min(size as usize - 1);
+            out.copy_from_nonoverlapping(label.as_ptr().cast(), written);
+            out.add(written).write(0);
+        }
+        if !length.is_null() {
+            length.write(written as i32);
+        }
+    }
+}
+
 pub fn proc(name: &[u8]) -> Proc {
     match name {
+        b"glObjectPtrLabel" => label as Proc,
+        b"glGetObjectPtrLabel" => get_label as Proc,
         b"glFenceSync" => create as Proc,
         b"glIsSync" => is_sync as Proc,
         b"glDeleteSync" => delete as Proc,
@@ -195,6 +240,7 @@ mod tests {
         let name = keep(Fence {
             sync: None,
             context,
+            label: Mutex::default(),
         });
         let state = |what| {
             let (mut length, mut value) = (-1, -1);
@@ -208,6 +254,17 @@ mod tests {
         assert_eq!(state(0x9114), (1, 0x9119));
         assert_eq!(client_wait(name, 1, 0), ALREADY_SIGNALED);
         assert_eq!(client_wait(name, 2, 0), WAIT_FAILED);
+        let mut text = [b'x' as _; 4];
+        let mut length = -1;
+        // SAFETY: room for the text and its length.
+        unsafe {
+            label(name, -1, c"Frame".as_ptr());
+            get_label(name, 4, &mut length, text.as_mut_ptr());
+            assert_eq!((length, text), (3, [b'F', b'r', b'a', 0].map(|b| b as _)));
+            label(name, 2, c"Frame".as_ptr());
+            get_label(name, 0, &mut length, null_mut());
+            assert_eq!(length, 2);
+        }
         delete(null_mut());
         delete(name);
         assert_eq!(is_sync(name), 0);
@@ -224,6 +281,7 @@ mod tests {
         let name = keep(Fence {
             sync: Some(failed_dependency(table)),
             context: Weak::new(),
+            label: Mutex::default(),
         });
         assert_eq!(client_wait(name, 1, u64::MAX), WAIT_FAILED);
         let mut value = -1;

@@ -135,6 +135,14 @@ pub(in crate::gl::vertex) fn integer(c: &Binding, name: u32) -> Result<i32> {
 }
 unsafe extern "C" fn get_pointer(name: u32, out: *mut *const c_void) {
     command(|c| {
+        if let Some(pointer) = c.debug.pointer(name) {
+            if out.is_null() {
+                return Err(INVALID_VALUE);
+            }
+            // SAFETY: one writable GLvoid* supplied by the caller.
+            unsafe { out.write_unaligned(pointer) };
+            return Ok(());
+        }
         if !c.compatibility {
             return Err(INVALID_OPERATION);
         }

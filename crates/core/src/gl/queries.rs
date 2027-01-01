@@ -105,11 +105,24 @@ pub(super) fn answer(c: &Binding, name: u32) -> Result<Option<Answer>> {
             0x0c22 => Some(Answer::normalized(c.clear_color)),
             0x80aa => Some(Answer::numbers([c.raster.samples.value])),
             0x91b0 => Some(Answer::numbers([c.hints.threads])),
+            0x821e => Some(Answer::numbers([c.flags])),
+            // What is kept of a lost context, and how a program hears of it.
+            0x8256 => Some(Answer::numbers([if c.reports_resets {
+                0x8252u32
+            } else {
+                0x8261
+            }])),
+            0x90f3 => Some(Answer::numbers([c.flags >> 2 & 1])),
             0x92be if c.client == Client::Es => Some(Answer::numbers(c.hints.bounds)),
             0x0d52..=0x0d57 => Some(Answer::numbers([c.frames.bits(name - 0x0d52)?])),
-            _ => Hints::slot(c.client, name)
-                .ok()
-                .map(|slot| Answer::numbers([c.hints.modes[slot]])),
+            _ => c
+                .debug
+                .integer(name)
+                .map(|n| Answer::numbers([n]))
+                .or_else(|| {
+                    let slot = Hints::slot(c.client, name).ok()?;
+                    Some(Answer::numbers([c.hints.modes[slot]]))
+                }),
         },
     };
     if answer.is_some() && c.legacy.in_begin() {
@@ -156,12 +169,9 @@ fn limit(c: &Binding, name: u32) -> Option<Answer> {
             0x0c32 => one(1),
             // Stereo, byte orders, one-dimensional and rectangular textures,
             // flags of the context, quads and the clamping of colors.
-            0x0c33 | 0x0cf0 | 0x0cf1 | 0x0d00 | 0x0d01 | 0x806b | 0x806c | 0x821e | 0x8e4c => {
-                one(0)
-            }
+            0x0c33 | 0x0cf0 | 0x0cf1 | 0x0d00 | 0x0d01 | 0x806b | 0x806c | 0x8e4c => one(0),
             0x0d32 => one(8),
             0x84f8 => one(MAX_SIZE),
-            0x8256 => one(0x8261),
             0x891c => one(0x891d),
             0x9126 => one(if c.compatibility { 2 } else { 1 }),
             _ => None,
