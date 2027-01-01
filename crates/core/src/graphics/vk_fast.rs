@@ -5208,8 +5208,7 @@ fn sampler_binding(s: &SpirvSampler) -> abi::SamplerBinding {
         SamplerKind::Tex2DArrayShadow => 6,
         SamplerKind::CubeShadow => 7,
         SamplerKind::Buffer => abi::KIND_TEXEL_BUFFER,
-        // No shader that has been compiled has one.
-        SamplerKind::Tex2DMS => u32::MAX,
+        SamplerKind::Tex2DMS => abi::KIND_SAMPLES,
     };
     abi::SamplerBinding {
         img_set: s.img_set,

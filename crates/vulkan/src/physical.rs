@@ -415,6 +415,8 @@ unsafe extern "system" fn properties(
             l.max_per_stage_descriptor_storage_buffers = 4;
             l.max_descriptor_set_storage_buffers = 4;
             l.max_per_stage_resources = 48;
+            l.sampled_image_color_sample_counts =
+                vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4;
             l.max_image_array_layers = image::MAX_LAYERS;
             l.max_image_dimension1_d = l.max_image_dimension2_d;
             l.max_image_dimension_cube = l.max_image_dimension2_d;

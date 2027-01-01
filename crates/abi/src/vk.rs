@@ -13,6 +13,9 @@ pub const KIND_INPUT_ATTACHMENT: u32 = 5;
 /// A row of texels in a buffer, `VIEW_TYPE_BUFFER`. No sampler. A core without
 /// them compiles no program that has any.
 pub const KIND_TEXEL_BUFFER: u32 = 8;
+/// An image with four samples, one layer for each in the order of the samples. The
+/// shader reads single ones.
+pub const KIND_SAMPLES: u32 = 9;
 pub const MAX_MIPS: usize = 15;
 
 /// The set of the push constants in `UboBinding` and `BoundUbo`, with the

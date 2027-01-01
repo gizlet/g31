@@ -584,6 +584,8 @@ const STEP_3: u32 = 44;
 #[test]
 fn lookups_have_all_of_their_operands() {
     let (flat, layers, volume, cube) = ([1, 0], [1, 1], [2, 0], [3, 0]);
+    // Images with one dimension are those with a single row.
+    let (line, lines) = ([0, 0], [0, 1]);
     // The steps of a flat lookup, and those with three coordinates.
     let steps = [101, 101];
     for (image, op, operands, expected) in [
@@ -721,6 +723,43 @@ fn lookups_have_all_of_their_operands() {
         ),
         (cube, 96, &[COMPONENT], "textureGather(S, (P).xyz, 2)"),
         (cube, 97, &[HALF], "textureGather(S, (P).xyz, (0.5))"),
+        (line, 87, &[], "texture(S, vec2((P).x, 0.5))"),
+        (line, 87, &[1, HALF], "texture(S, vec2((P).x, 0.5), 0.5)"),
+        (
+            line,
+            87,
+            &[8, 30],
+            "textureOffset(S, vec2((P).x, 0.5), ivec2(1, 0))",
+        ),
+        (line, 88, &[2, HALF], "textureLod(S, vec2((P).x, 0.5), 0.5)"),
+        (
+            line,
+            88,
+            &[4, HALF, ZERO],
+            "textureGrad(S, vec2((P).x, 0.5), vec2(0.5, 0.0), vec2(0.0, 0.0))",
+        ),
+        (
+            line,
+            89,
+            &[HALF],
+            "texture(S, vec3(vec2((P).x, 0.5), (0.5)))",
+        ),
+        (line, 91, &[], "texture(S, vec2(((P).x / (P).y), 0.5))"),
+        (lines, 87, &[], "texture(S, vec3((P).xy, 0.5).xzy)"),
+        (
+            lines,
+            88,
+            &[10, HALF, 30],
+            "textureLodOffset(S, vec3((P).xy, 0.5).xzy, 0.5, ivec2(1, 0))",
+        ),
+        (
+            lines,
+            89,
+            &[HALF],
+            "texture(S, vec4(vec3((P).xy, 0.5).xzy, (0.5)))",
+        ),
+        (line, 105, &[], "textureQueryLod(S, vec2((P).x, 0.5))"),
+        (lines, 105, &[], "textureQueryLod(S, vec2((P).x, 0.5))"),
         (flat, 105, &[], "textureQueryLod(S, (P).xy)"),
         (layers, 105, &[], "textureQueryLod(S, (P).xy)"),
         (volume, 105, &[], "textureQueryLod(S, (P).xyz)"),
@@ -783,4 +822,122 @@ fn a_shader_can_ask_for_the_number_of_levels() {
     assert_eq!((levels.img_set, levels.img_binding), (1, 2));
     assert_eq!(program.samplers.len(), 1);
     assert_eq!(program.samplers[0].kind, SamplerKind::Cube);
+}
+
+/// A shader that reads one texel of an image without a sampler. `image` has the
+/// dimension, whether there are layers and whether there are several samples.
+/// Returns the call and the size of the image as the shader sees it.
+fn fetch(image: [u32; 3], at: &[u32], operands: &[u32]) -> Result<(SpirvProgram, String)> {
+    const IMAGE: u32 = FREE;
+    const POINTER: u32 = FREE + 1;
+    const PICTURE: u32 = FREE + 2;
+    const PLACE: u32 = FREE + 3;
+    let [dimension, layers, samples] = image;
+    let place = match at.len() {
+        1 => INT,
+        2 => IVEC2,
+        _ => 41,
+    };
+    let values = [&[place, PLACE], at].concat();
+    let mut constants: Vec<(u32, &[u32])> = vec![
+        (23, &[41, INT, 3]),
+        (43, &[INT, 30, 5]),
+        (43, &[INT, 31, 7]),
+        (43, &[INT, 32, 3]),
+    ];
+    let picture = [IMAGE, FLOAT, dimension, 0, layers, samples, 1, 0];
+    constants.push((25, &picture));
+    constants.push((32, &[POINTER, 0, IMAGE]));
+    constants.push((59, &[POINTER, PICTURE, 0]));
+    if at.len() > 1 {
+        constants.push((44, &values));
+    }
+    let place = if at.len() > 1 { PLACE } else { at[0] };
+    let names: Code = &[(71, &[PICTURE, 34, 0]), (71, &[PICTURE, 33, 2])];
+    let texel = [&[VEC4, 101, 100, place], operands].concat();
+    // The number of samples, or the size of the first level.
+    let (query, size) = match samples {
+        0 => (103, [INT, 102, 100, 32]),
+        _ => (107, [INT, 102, 100, 0]),
+    };
+    let size = &size[..if samples == 0 { 4 } else { 3 }];
+    let mut body: Vec<(u32, &[u32])> = vec![(61, &[IMAGE, 100, PICTURE]), (95, &texel)];
+    if layers == 0 && (samples != 0 || dimension == 0) {
+        body.push((query, size));
+        body.push((111, &[FLOAT, 103, 102]));
+        body.push((142, &[VEC4, 104, 101, 103]));
+    } else {
+        body.push((83, &[VEC4, 104, 101]));
+    }
+    body.push((62, &[OUTPUT, 104]));
+    let code = module(Stage::Fragment, None, names, &constants, &body);
+    let program = link_spirv_general(&vertex(None), "main", &code, "main")?;
+    let source = &program.fragment_glsl;
+    let call = source.lines().find_map(|l| {
+        let (_, call) = l.split_once(" = ")?;
+        call.starts_with("texel").then_some(call)
+    });
+    let call = call.unwrap_or_else(|| panic!("no fetch:\n{source}"));
+    let (_, rest) = call.split_once(", ").unwrap();
+    let call = rest.trim_end_matches(';').to_owned();
+    Ok((program, call))
+}
+
+#[test]
+fn a_shader_can_read_single_samples_and_rows() {
+    use SamplerKind::{Tex2D, Tex2DArray, Tex2DMS};
+    for (image, at, operands, kind, expected) in [
+        (
+            [1, 0, 0],
+            &[30, 31][..],
+            &[2, 32][..],
+            Tex2D,
+            "ivec2(5, 7), 3)",
+        ),
+        (
+            [1, 0, 1],
+            &[30, 31],
+            &[0x40, 32],
+            Tex2DMS,
+            "ivec2(5, 7), 3)",
+        ),
+        ([0, 0, 0], &[30], &[2, 32], Tex2D, "ivec2(5, 0), 3)"),
+        (
+            [0, 0, 0],
+            &[30],
+            &[10, 32, 31],
+            Tex2D,
+            "ivec2(5, 0), 3, ivec2(7, 0))",
+        ),
+        (
+            [0, 1, 0],
+            &[30, 31],
+            &[2, 32],
+            Tex2DArray,
+            "ivec3((ivec2(5, 7)).x, 0, (ivec2(5, 7)).y), 3)",
+        ),
+    ] {
+        let (program, call) = fetch(image, at, operands).unwrap();
+        assert_eq!(call, expected, "{image:?}");
+        let [sampler] = &program.samplers[..] else {
+            panic!("{:?}", program.samplers);
+        };
+        assert_eq!((sampler.kind, sampler.has_sampler), (kind, false));
+        // All images with several samples have four.
+        let asks = [image[1], image[2]] == [0, 0] && image[0] == 0;
+        assert_eq!(program.texture_sizes.len(), usize::from(asks));
+    }
+    for (image, at, operands) in [
+        // The sample is missing, or there is a level, an offset or a layer.
+        ([1, 0, 1], &[30, 31][..], &[][..]),
+        ([1, 0, 1], &[30, 31], &[2, 32]),
+        ([1, 0, 1], &[30, 31], &[0x48, 31, 32]),
+        ([1, 1, 1], &[30, 31, 32], &[0x40, 32]),
+        ([1, 0, 0], &[30, 31], &[0x40, 32]),
+    ] {
+        assert!(
+            fetch(image, at, operands).is_err(),
+            "{image:?} {operands:?}"
+        );
+    }
 }

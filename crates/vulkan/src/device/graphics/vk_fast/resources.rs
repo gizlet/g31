@@ -117,9 +117,12 @@ impl<'a> Sets<'a> {
             4 => (vk::ImageViewType::TYPE_2D, true),
             6 => (vk::ImageViewType::TYPE_2D_ARRAY, true),
             7 => (vk::ImageViewType::CUBE, true),
+            abi::KIND_SAMPLES => (vk::ImageViewType::TYPE_2D, false),
             _ => return Err(Error::InvalidRange),
         };
+        let samples = image.samples != vk::SampleCountFlags::TYPE_1;
         if shape != expected
+            || samples != (s.kind == abi::KIND_SAMPLES)
             || (compares && !view.is_depth)
             || compares != sampler.is_some_and(|s| s.compare.is_some())
         {
@@ -192,6 +195,8 @@ impl Texture {
             mip_offsets[i] = start + lvl.offset;
             mip_pitches[i] = lvl.stride as u32;
         }
+        // The samples follow each other, as layers do.
+        let samples = image.samples.as_raw();
         let (has_sampler, sampler) = match sampler {
             Some(s) => (
                 1u32,
@@ -225,13 +230,15 @@ impl Texture {
             height: base_size[1],
             mip_count: cnt as u32,
             base_layer,
-            layer_count: image
-                .volume_depth
-                .map_or(view.layer_count, |_| base_lvl.depth),
+            layer_count: match image.volume_depth {
+                Some(_) => base_lvl.depth,
+                None => view.layer_count * samples,
+            },
             format: image.format.as_raw() as u32,
             view_type: match view.view_type {
                 vk::ImageViewType::TYPE_1D => abi::VIEW_TYPE_2D,
                 vk::ImageViewType::TYPE_1D_ARRAY => abi::VIEW_TYPE_2D_ARRAY,
+                _ if samples != 1 => abi::VIEW_TYPE_2D_ARRAY,
                 other => other.as_raw() as u32,
             },
             is_render_target: u32::from(image.sample_in_place()),
@@ -239,6 +246,7 @@ impl Texture {
             has_sampler,
             layer_stride: match image.volume_depth {
                 Some(_) => base_lvl.bytes,
+                None if samples != 1 => base_lvl.bytes / u64::from(samples),
                 None => image.layer_stride,
             },
             mip_offsets,

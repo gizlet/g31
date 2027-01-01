@@ -1100,6 +1100,11 @@ impl SpvModule {
                 ms: false,
             }) => Ok(SamplerKind::Tex2DArray),
             Some(Ty::Image {
+                dim: 1,
+                arrayed: false,
+                ms: true,
+            }) => Ok(SamplerKind::Tex2DMS),
+            Some(Ty::Image {
                 dim: 2,
                 arrayed: false,
                 ms: false,
@@ -1243,6 +1248,7 @@ const LOD: u32 = 0x2;
 const GRAD: u32 = 0x4;
 const CONST_OFFSET: u32 = 0x8;
 const OFFSET: u32 = 0x10;
+const SAMPLE: u32 = 0x40;
 /// How an integer of the image extends to that of the result. All have 32 bits.
 const EXTENDS: u32 = 0x3000;
 
@@ -2608,6 +2614,18 @@ impl<'a> Emitter<'a> {
                     let expr = format!("{ty}(_tl{set}_{binding})");
                     ctx.env.insert(res, Val::Expr(expr, ty_id));
                 }
+                107 if w.len() == 3 => {
+                    // OpImageQuerySamples. Every image with several has four.
+                    let image = self.resolve_val(w[2], &ctx.env)?;
+                    let (Val::Image { kind, .. } | Val::Sampled { kind, .. }) = image else {
+                        return Err(error(1, "expected image in OpImageQuerySamples"));
+                    };
+                    if kind != SamplerKind::Tex2DMS {
+                        return Err(error(1, "an image without several samples"));
+                    }
+                    let ty = self.m.glsl_type(w[0], &mut self.structs)?;
+                    ctx.env.insert(w[1], Val::Expr(format!("{ty}(4)"), w[0]));
+                }
                 98 if w.len() == 4 || (w.len() == 5 && w[4] == 0) => {
                     // OpImageRead on a single-sample SubpassData image uses the
                     // current framebuffer pixel plus a mandatory zero coordinate.
@@ -2665,10 +2683,16 @@ impl<'a> Emitter<'a> {
                         _ if line => format!("ivec2({coord}, 0)"),
                         _ => coord,
                     };
-                    // A level, and texels that never change.
+                    // A level or a sample, and texels that never change.
+                    let samples = kind == SamplerKind::Tex2DMS;
                     let mut operands = ImageOperands::new(&w[4..]);
                     let (lod, offset) = (operands.one(LOD)?, operands.one(CONST_OFFSET)?);
+                    let sample = operands.one(SAMPLE)?;
                     operands.end("OpImageFetch")?;
+                    if samples != sample.is_some() || samples && (lod.or(offset)).is_some() {
+                        return Err(error(1, "operands that do not fit the image"));
+                    }
+                    let lod = lod.or(sample);
                     let lod = match lod {
                         Some(id) => self.val_expr(id, &ctx.env)?.0,
                         None => "0".into(),

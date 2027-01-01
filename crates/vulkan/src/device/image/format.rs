@@ -353,8 +353,8 @@ pub(crate) fn properties_vk(
     let height = (max_size / ALIGNMENT * u64::from(block.height)).min(dimension.into()) as u32;
     let mut samples = vk::SampleCountFlags::TYPE_1;
     let layered_color = color && matches!(format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM);
-    // D24S8 multisampling is attachment-only. No depth resolve, sampled
-    // multisample or multisample depth transfers are exposed.
+    // D24S8 multisampling is attachment-only. No depth resolve, and no samples of
+    // depths for shaders or transfers.
     let layered_depth = msaa
         && format == F::D24_UNORM_S8_UINT
         && usage.contains(Usage::DEPTH_STENCIL_ATTACHMENT)
@@ -362,7 +362,6 @@ pub(crate) fn properties_vk(
     if optimal
         && (layered_color || layered_depth)
         && !input
-        && !usage.contains(Usage::SAMPLED)
         && flags.is_empty()
         && max_size >= 4 * ALIGNMENT
     {

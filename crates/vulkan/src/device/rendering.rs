@@ -172,7 +172,6 @@ impl View {
         if self.device != device
             || (self.is_depth && self.aspects != vk::ImageAspectFlags::DEPTH)
             || !image.usage.contains(U::SAMPLED)
-            || image.samples != Samples::TYPE_1
             || !image::sampled_vk(image.format)
         {
             return Err(INVALID);
