@@ -55,6 +55,26 @@ pub(super) fn builtin(name: &str) -> bool {
     )
 }
 
+/// Whether a number is zero or more, if it is one.
+fn never_negative(nodes: &[Expr], id: usize, depth: u8) -> bool {
+    let Some(depth) = depth.checked_sub(1) else {
+        return false;
+    };
+    let fine = |id: usize| never_negative(nodes, id, depth);
+    match nodes[id] {
+        Expr::Literal(Type::F32, bits) => f32::from_bits(bits) >= 0.,
+        Expr::FAbs(_) | Expr::FExp { .. } | Expr::ReciprocalSqrt(_) => true,
+        Expr::IntegerToFloat { signed, .. } => !signed,
+        Expr::Reciprocal(a) | Expr::Floor(a) | Expr::RoundEven(a) => fine(a),
+        Expr::FMul(a, b) => a == b || fine(a) && fine(b),
+        Expr::Fma(a, b, c) => (a == b || fine(a) && fine(b)) && fine(c),
+        Expr::FAdd(a, b) | Expr::FMin(a, b) => fine(a) && fine(b),
+        Expr::FMax(a, b) => fine(a) || fine(b),
+        Expr::FSelect { yes, no, .. } => fine(yes) && fine(no),
+        _ => false,
+    }
+}
+
 impl Reader<'_> {
     pub(super) fn assign_local(&mut self, locals: &[bool; MAX_NAMES]) -> Result<bool> {
         let token = self.p.current();
@@ -606,6 +626,20 @@ impl Reader<'_> {
         if self.profile != Profile::General {
             return Err(error(line, "mod requires a power-of-two literal divisor"));
         }
+        let literal = match self.p.nodes[y] {
+            Expr::Literal(Type::F32, bits) => Some(f32::from_bits(bits)),
+            _ => None,
+        };
+        if let Some(y) = literal.filter(|&y| y < 0.) {
+            // The same as the remainder of the opposite numbers.
+            let minus = self.literal(-1., line)?;
+            let (x, y) = (
+                self.p.push(Expr::FMul(x, minus), line)?,
+                self.literal(-y, line)?,
+            );
+            let r = self.modulo(x, y, line)?;
+            return self.p.push(Expr::FMul(r, minus), line);
+        }
         let (scaled, nonneg_r) = if let Expr::Literal(Type::F32, bits) = self.p.nodes[y] {
             let scale = f32::from_bits(bits);
             if scale > 0.0 && scale.is_normal() {
@@ -661,8 +695,17 @@ impl Reader<'_> {
         };
         let floor = self.p.push(Expr::Floor(scaled), line)?;
         let mut r = self.p.push(Expr::FNma(y, floor, x), line)?;
-        // Correct 1-ULP reciprocal boundary wrap so `mod(k * y, y) == 0.0`.
-        let ge = self.p.push(Expr::FCompare(FloatCmp::Ge, r, y), line)?;
+        // Correct 1-ULP reciprocal boundary wrap so `mod(k * y, y) == 0.0`. The remainder
+        // has the sign of the divisor.
+        let positive = literal.is_some() || never_negative(&self.p.nodes, y, 8);
+        let (size, all) = match positive {
+            true => (r, y),
+            false => (
+                self.p.push(Expr::FAbs(r), line)?,
+                self.p.push(Expr::FAbs(y), line)?,
+            ),
+        };
+        let ge = self.p.push(Expr::FCompare(FloatCmp::Ge, size, all), line)?;
         let r_sub = self.p.push(Expr::FSub(r, y), line)?;
         r = self.p.push(
             Expr::FSelect {
@@ -676,7 +719,13 @@ impl Reader<'_> {
             return Ok(r);
         }
         let zero = self.literal(0.0, line)?;
-        let lt = self.p.push(Expr::FCompare(FloatCmp::Gt, zero, r), line)?;
+        let side = match positive {
+            true => r,
+            false => self.p.push(Expr::FMul(r, y), line)?,
+        };
+        let lt = self
+            .p
+            .push(Expr::FCompare(FloatCmp::Gt, zero, side), line)?;
         let r_add = self.p.push(Expr::FAdd(r, y), line)?;
         self.p.push(
             Expr::FSelect {

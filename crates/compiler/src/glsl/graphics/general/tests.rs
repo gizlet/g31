@@ -514,6 +514,60 @@ fn a_tile_of_an_atlas_needs_one_product() {
 }
 
 #[test]
+fn a_remainder_has_the_sign_of_its_divisor() {
+    let source = |y: &str| {
+        format!("{HEAD} uniform vec4 rows[2]; void main() {{ color = vec4(mod(rows[0].x, {y})); }}")
+    };
+    for y in [0.7f32, 1., 2., 3., -0.7, -1., -2., -3., 1e-3, -1e6] {
+        for text in [format!("float({y:?})"), "rows[1].y".to_owned()] {
+            let source = source(&text);
+            let shader = compile_general_shader(Stage::Fragment, &source).unwrap();
+            let fast = opt::optimize(&shader).unwrap();
+            for x in [
+                0., -0., 0.5, -0.5, 1., -1., 2.1, -2.1, 5.6, -5.6, 21., -21., 1234.5,
+            ] {
+                let mut env = env(0., 0);
+                let bits = [x, 0., 0., 0., 0., y, 0., 0.].map(f32::to_bits);
+                env.named.insert("rows", bits.to_vec());
+                let exact = f64::from(x) - f64::from(y) * (f64::from(x) / f64::from(y)).floor();
+                for shader in [&shader, &fast] {
+                    let got =
+                        f64::from(f32::from_bits(interp::run(shader, &env).values.unwrap()[0]));
+                    // Near a multiple of the divisor both ends are fine.
+                    let y = f64::from(y);
+                    let apart = [0., y, -y].map(|turn| (got + turn - exact).abs());
+                    let near = apart.into_iter().fold(f64::INFINITY, f64::min);
+                    assert!(
+                        near <= 1e-6 * y.abs().max(f64::from(x).abs()),
+                        "{x} {text}: {got}"
+                    );
+                    assert!(got * y >= 0. && got.abs() <= y.abs(), "{x} {text}: {got}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_remainder_looks_at_signs_only_if_the_divisor_can_be_negative() {
+    for (divisor, signs) in [
+        ("p.y", 2),
+        ("3.0", 0),
+        ("p.y * p.y", 0),
+        ("exp2(p.y)", 0),
+        ("max(p.y, 1.0)", 0),
+        ("float(uint(p.y) + 1u)", 0),
+        ("min(p.y, 1.0)", 2),
+    ] {
+        let code = format!("color = vec4(mod(p.x, {divisor}));");
+        let source = format!("{HEAD} uniform vec4 p; void main() {{ {code} }}");
+        let shader = compile_general_shader(Stage::Fragment, &source).unwrap();
+        let sizes = shader.nodes.iter().filter(|n| matches!(n, Expr::FAbs(_)));
+        assert_eq!(sizes.count(), signs, "{divisor}");
+    }
+}
+
+#[test]
 fn outputs_may_have_fewer_components_or_be_missing() {
     let shader = |code: &str| {
         let source = format!("#version 330 core\nin vec2 uv; uniform float k; {code}");
