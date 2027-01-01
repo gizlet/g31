@@ -2093,7 +2093,7 @@ fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>, mode: ChangeM
     Ok(())
 }
 /// Whether the texture is attached to the framebuffer that draws go to.
-fn draws_to(c: &Binding, slot: &Slot, level: Option<i32>) -> Result<bool> {
+pub(super) fn draws_to(c: &Binding, slot: &Slot, level: Option<i32>) -> Result<bool> {
     if c.frames.draw == 0 {
         return Ok(false);
     }

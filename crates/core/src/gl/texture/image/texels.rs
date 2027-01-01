@@ -63,12 +63,36 @@ impl Whole {
                 images.iter().take(count).cloned().collect()
             }
         };
+        let levels = {
+            let first = images.first().filter(|_| own.images.is_some()).map(lock);
+            let first = first.as_deref().unwrap_or(&*own);
+            (0..).take_while(|&level| first.at(level).is_some()).count()
+        };
         Self {
             texture: texture.clone(),
             target: own.target,
             images,
-            levels: own.immutable_levels(),
+            levels,
         }
+    }
+
+    /// Whether the images belong together and can move.
+    fn is_movable(&self) -> bool {
+        let Some(layers) = self.layers().filter(|_| !self.images.is_empty()) else {
+            return false;
+        };
+        let level = |image: usize, level: usize| lock(&self.images[image]).at(level).cloned();
+        let Some(base) = level(0, 0) else {
+            return false;
+        };
+        let movable = |found: &Level, level: usize| {
+            found.fits(&base, level)
+                && plane_format(found.internal).is_some()
+                && matches!(found.source, Source::Owned(_) | Source::Rendered(_))
+                && !found.size.contains(&0)
+        };
+        layers::order(layers, self.levels)
+            .all(|(i, k)| level(i, k).is_some_and(|found| movable(&found, k)))
     }
 
     fn layers(&self) -> Option<Layers> {
@@ -106,10 +130,8 @@ impl Whole {
     }
 
     /// Give the images new memory in one piece. Draws that are recorded already
-    /// keep the old one.
-    fn move_together(&self, c: &mut Binding, device: &Device) -> Result<()> {
-        // Passes that draw into the images are submitted, but may still run.
-        vertex::handoff::join(c)?;
+    /// keep the old one. Nothing may draw into the images any more.
+    fn move_together(&self, c: &Binding, device: &Device) -> Result<()> {
         let old = |image: usize, level: usize| lock(&self.images[image]).at(level).cloned();
         let base = old(0, 0).ok_or(INVALID_OPERATION)?;
         let (size, internal) = (base.size, base.internal);
@@ -203,6 +225,22 @@ fn fill(device: &Device, old: &Level, to: &Plane) -> Result<()> {
     }
 }
 
+/// Put the images of a texture that passes draw into again and again where draws can
+/// read them. All passes have to be complete. Textures that cannot move stay as they
+/// are, and so do those of which the current framebuffer has an image.
+pub(in crate::gl) fn share(c: &Binding, texture: &Slot) -> Result<()> {
+    let whole = Whole::new(texture);
+    for image in &whole.images {
+        if framebuffer::draws_to(c, image, None)? {
+            return Ok(());
+        }
+    }
+    match &c.frames.device {
+        Some(device) if whole.is_movable() => whole.move_together(c, device),
+        _ => Ok(()),
+    }
+}
+
 /// What a shader finds in the unit of an image, before a dispatch that does not
 /// run beside a recorded pass. None if there is nothing that it can use.
 pub(in crate::gl) fn find(
@@ -260,6 +298,8 @@ pub(in crate::gl) fn find(
         !image.changed || !vertex::handoff::is_recorded(c, res)
     });
     if known.is_none() {
+        // Passes that draw into the images are submitted, but may still run.
+        vertex::handoff::join(c)?;
         whole.move_together(c, device)?;
     } else if image.changed {
         whole.forget_copies();

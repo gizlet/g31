@@ -61,7 +61,7 @@ pub(super) struct Stack {
 }
 
 /// The image or slice, and the level, of all that a stack has, in its order.
-fn order(layers: Layers, levels: usize) -> impl Iterator<Item = (usize, usize)> {
+pub(super) fn order(layers: Layers, levels: usize) -> impl Iterator<Item = (usize, usize)> {
     let volume = matches!(layers, Layers::Volume(_));
     let outer = if volume { levels } else { layers.surfaces() };
     (0..outer).flat_map(move |i| {
@@ -479,6 +479,10 @@ impl Texture {
         }
         let mut params = sampling.params()?;
         params.swizzle = self.params.swizzle;
+        if stack.rows && matches!(texels, RGB | RGB8) {
+            // Nobody has to write an alpha that the format does not have.
+            params.swizzle = params.swizzle.map(|from| if from == 3 { 5 } else { from });
+        }
         params.border = stack.images[0].border(params.border);
         if let Some(depths) = Depths::of(stack.images[0].internal) {
             params.swizzle = depths.channels(stack.stencil, params.swizzle);
@@ -512,18 +516,25 @@ impl Units {
         })
     }
 
-    /// Whether `capture_stack` reads images back that passes have written.
-    pub(in crate::gl) fn needs_stack_sync(&self, unit: i32, kind: SamplerKind) -> bool {
-        let Some((slot, target)) = self.stacked(unit, kind) else {
-            return false;
-        };
-        let texture = lock(slot);
+    /// The texture of `capture_stack` if that reads images back that passes have
+    /// written, and how often it has been so.
+    pub(in crate::gl) fn needs_stack_sync(
+        &self,
+        unit: i32,
+        kind: SamplerKind,
+    ) -> Option<(Slot, u32)> {
+        let (slot, target) = self.stacked(unit, kind)?;
+        let mut texture = lock(slot);
         let changes = texture.changes.as_ref().map(|n| n.load(Ordering::Acquire));
         let known = texture.stack.as_ref().map(|(count, ..)| *count);
-        let images = texture.images.iter().flat_map(|images| images.iter());
-        (known.is_none() || known != changes)
-            && images.into_iter().any(|i| lock(i).reads_back())
-            && texture.in_rows(target, true).is_none()
+        let mut images = texture.images.iter().flat_map(|images| images.iter());
+        let needed = (known.is_none() || known != changes)
+            && images.any(|i| lock(i).reads_back())
+            && texture.in_rows(target, true).is_none();
+        needed.then(|| {
+            texture.read_backs = texture.read_backs.saturating_add(1);
+            (slot.clone(), texture.read_backs)
+        })
     }
 
     pub(super) fn capture_stack(

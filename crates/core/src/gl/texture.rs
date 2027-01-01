@@ -1181,6 +1181,8 @@ pub(super) struct Texture {
     /// Copies in the memory of the CPU of levels that the GPU has written, for
     /// an image of such a texture.
     copies: Vec<(usize, Arc<Level>)>,
+    /// How often the CPU has read such images back for a draw.
+    read_backs: u32,
     /// Set on a texture with several samples. `level` is a view of that image.
     samples: Option<super::framebuffer::Multisampled>,
     immutable: bool,
