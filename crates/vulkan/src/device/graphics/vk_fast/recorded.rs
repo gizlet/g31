@@ -629,8 +629,13 @@ impl ScopeData {
         self.inside.drawn.states.iter().filter_map(clear).collect()
     }
 
+    /// Whether the pass does anything. Without any command it may leave its images as they are.
     pub(in crate::device) fn should_emit(&self) -> bool {
-        self.inside.used || self.required
+        let loads = |op: u32| op == abi::LOAD_OP_LOAD;
+        let keeps = (self.colors.iter().flatten()).all(|c| loads(c.load_op))
+            && (self.depth.iter())
+                .all(|d| loads(d.load_op) && d.stencil_load_op != abi::LOAD_OP_CLEAR);
+        self.inside.used || self.required && !keeps
     }
 
     #[cfg(test)]

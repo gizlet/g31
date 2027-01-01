@@ -327,15 +327,17 @@ fn finish_subpass(
     if state.query.as_ref().is_some_and(|query| query.in_pass) {
         return Err(INVALID);
     }
-    if let Some(vk_scope) = scope.vk.take().filter(|v| v.should_emit()) {
-        for pass in vk_scope.finish()? {
-            stream.vk_pass(pass).map_err(error)?;
+    match scope.vk.take() {
+        Some(vk_scope) if vk_scope.should_emit() => {
+            for pass in vk_scope.finish()? {
+                stream.vk_pass(pass).map_err(error)?;
+            }
         }
-    } else {
+        Some(vk_scope) if vk_scope.required => (),
         // Also retain empty LOAD passes for object lifetime validation.
-        stream
+        _ => stream
             .graphics(graphics::Recorded::finish(&scope)?)
-            .map_err(error)?;
+            .map_err(error)?,
     }
     scope.end(stream)
 }
