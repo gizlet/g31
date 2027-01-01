@@ -20,7 +20,7 @@ unsafe fn target(
         // pipeline must never lose its attachment tests on this path.
         if request.logical.vk_fast
             && unsafe { rendering::pass_vk_info(request.device, info.render_pass, info.subpass)? }
-                .1
+                .depth
                 .is_some()
         {
             return Err(UNSUPPORTED);

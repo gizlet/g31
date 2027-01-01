@@ -8,16 +8,17 @@ use vk::{
     SampleCountFlags as Samples,
 };
 
-// Independent limits apply to color outputs, input slots and depth/stencil.
-const MAX_ATTACHMENTS: usize =
-    g31_abi::vk::MAX_COLOR_ATTACHMENTS + g31_abi::vk::MAX_INPUT_ATTACHMENTS as usize + 1;
+/// Of a render pass. The subpasses can have different ones.
+const MAX_ATTACHMENTS: usize = 64;
+/// Of a framebuffer.
+pub(crate) const MAX_LAYERS: u32 = 256;
 
 mod clear;
 mod framebuffer;
 mod pass;
 #[cfg(test)]
 mod tests;
-use framebuffer::{Attachments, create_framebuffer};
+use framebuffer::{Attachments, Views, create_framebuffer};
 pub(super) use graphics::vk_fast::Inside;
 use pass::Pass;
 pub(super) use pass::{Slot, continued, known};
@@ -92,11 +93,10 @@ fn clear_word(value: vk::ClearValue) -> u32 {
     u32::from_le_bytes(rgba.map(|v| (v.clamp(0., 1.) * 255.).round_ties_even() as u8))
 }
 
-fn render_area(area: vk::Rect2D, target: &image::Binding) -> Result<[u32; 4]> {
+fn render_area(area: vk::Rect2D, size: [u32; 2]) -> Result<[u32; 4]> {
     let rect = graphics::scissor(&area)?;
-    g31_abi::rect_fits(rect, target.size)
-        .then_some(rect)
-        .ok_or(INVALID)
+    let fits = g31_abi::rect_fits(rect, size);
+    fits.then_some(rect).ok_or(INVALID)
 }
 
 unsafe fn prepare<H: Handle>(device: vk::Device, out: *mut H) -> Result {
@@ -139,7 +139,7 @@ impl View {
             || !image.usage.contains(U::STORAGE)
             || image.samples != Samples::TYPE_1
             || image.format != F::R8G8B8A8_UNORM
-            || image.afbc
+            || image.afbc()
         {
             return Err(INVALID);
         }
@@ -153,7 +153,7 @@ impl View {
             || !image.usage.contains(U::STORAGE)
             || image.samples != Samples::TYPE_1
             || !image::stored(image.format)
-            || image.afbc
+            || image.afbc()
         {
             return Err(INVALID);
         }
@@ -174,7 +174,7 @@ impl View {
     pub(super) fn sample_vk(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
         let image = self.image.upgrade().filter(|i| i.live()).ok_or(INVALID)?;
         if self.device != device
-            || (self.is_depth && self.aspects != vk::ImageAspectFlags::DEPTH)
+            || !self.has_one_aspect()
             || !image.usage.contains(U::SAMPLED)
             || !image::sampled_vk(image.format)
         {
@@ -182,45 +182,52 @@ impl View {
         }
         Ok(image)
     }
+    /// Shaders read the depth or the stencil through a view, not both.
+    fn has_one_aspect(&self) -> bool {
+        self.aspects.as_raw().is_power_of_two()
+    }
+    pub(super) fn is_stencil(&self) -> bool {
+        self.aspects == vk::ImageAspectFlags::STENCIL
+    }
+    /// What shaders read as an input attachment.
     pub(super) fn input_attachment(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
-        let image = self.image.upgrade().filter(|i| i.live()).ok_or(INVALID)?;
-        if self.device != device
-            || self.is_depth
-            || self.view_type != vk::ImageViewType::TYPE_2D
-            || self.count != 1
-            || self.layer_count != 1
-            || self.swizzle != [0, 1, 2, 3]
-            || image.samples != Samples::TYPE_1
-            || !image.usage.contains(U::INPUT_ATTACHMENT)
-        {
+        if !self.has_one_aspect() {
             return Err(INVALID);
         }
-        color_format_vk(image.format)?;
-        image.single(self.first, self.base_layer)
+        self.attachment(device, U::INPUT_ATTACHMENT, 0)
     }
+    /// The color that a pass draws into, which has a single layer.
     pub(super) fn binding(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
-        self.attachment(device, false, U::COLOR_ATTACHMENT)
+        if self.layer_count != 1 {
+            return Err(INVALID);
+        }
+        self.attachment(device, U::COLOR_ATTACHMENT, 0)
     }
-    pub(super) fn binding_depth(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
-        self.attachment(device, true, U::DEPTH_STENCIL_ATTACHMENT)
-    }
-    /// The level and the layer that a pass draws into.
-    fn attachment(
+    /// What a pass draws into or reads, by what it is for the pass. Layers count from the
+    /// first one of the view.
+    pub(super) fn attachment(
         &self,
         device: vk::Device,
-        is_depth: bool,
-        usage: U,
+        role: U,
+        layer: u32,
     ) -> Result<Arc<image::Binding>> {
+        let fits = match role {
+            U::COLOR_ATTACHMENT => !self.is_depth,
+            U::DEPTH_STENCIL_ATTACHMENT => self.is_depth,
+            _ => true,
+        };
         if self.device != device
-            || self.is_depth != is_depth
+            || !fits
             || self.count != 1
-            || self.layer_count != 1
+            || layer >= self.layer_count
+            || self.swizzle != [0, 1, 2, 3]
         {
             return Err(INVALID);
         }
         let image = self.image.upgrade();
-        let image = image.filter(|i| i.live() && i.usage.contains(usage));
-        image.ok_or(INVALID)?.single(self.first, self.base_layer)
+        let image = image.filter(|i| i.live() && i.usage.contains(role));
+        let image = image.ok_or(INVALID)?;
+        image.single(self.first, self.base_layer + layer)
     }
 }
 
@@ -367,6 +374,8 @@ unsafe extern "system" fn create_view(
 pub(super) struct Framebuffer {
     pub(super) device: vk::Device,
     size: [u32; 2],
+    /// Draws go to the first one. Loads and clears concern all of them.
+    layers: u32,
     compatible: Arc<pass::Compatibility>,
     attachments: Attachments,
 }
@@ -380,12 +389,8 @@ pub(super) unsafe fn pass_format(d: vk::Device, pass: vk::RenderPass) -> Result<
         return Err(INVALID);
     }
     // The legacy graphics pipeline always writes a color target.
-    Ok(pass.subpasses[0]
-        .colors
-        .first()
-        .ok_or(UNSUPPORTED)?
-        .description
-        .format)
+    let color = pass.subpasses[0].first().ok_or(UNSUPPORTED)?;
+    Ok(color.description.format)
 }
 
 pub(super) unsafe fn pass_samples(d: vk::Device, pass: vk::RenderPass) -> Result<Samples> {
@@ -397,28 +402,49 @@ pub(super) unsafe fn pass_samples(d: vk::Device, pass: vk::RenderPass) -> Result
     if pass.slot(0)?.split() {
         return Err(UNSUPPORTED);
     }
-    Ok(pass.subpasses[0].primary()?.description.samples)
+    Ok(pass.subpasses[0].samples)
+}
+
+/// What a pipeline has to know of a subpass.
+pub(super) struct PassInfo {
+    /// None for a slot that is empty.
+    pub colors: Vec<Option<F>>,
+    pub depth: Option<F>,
+    /// None if there is no image at all.
+    pub samples: Option<Samples>,
+    pub slot: Slot,
 }
 
 pub(super) unsafe fn pass_vk_info(
     d: vk::Device,
     pass: vk::RenderPass,
     index: u32,
-) -> Result<(Vec<F>, Option<F>, Samples, Slot)> {
+) -> Result<PassInfo> {
     let pass = unsafe { pass.get()? };
     if pass.device != d {
         return Err(INVALID);
     }
     let slot = pass.slot(index as usize)?;
     let pass = &pass.subpasses[index as usize];
-    let colors = pass.colors.iter().map(|c| c.description.format).collect();
-    let depth = pass.depth.as_ref().map(|z| z.description.format);
-    Ok((colors, depth, pass.primary()?.description.samples, slot))
+    let format = |a: &pass::Attachment| a.description.format;
+    let colors: Vec<_> = pass.colors.iter().map(|c| c.as_ref().map(format)).collect();
+    let depth = pass.depth.as_ref().map(format);
+    let nothing = depth.is_none() && colors.iter().all(Option::is_none);
+    Ok(PassInfo {
+        colors,
+        depth,
+        samples: (!nothing).then_some(pass.samples),
+        slot,
+    })
 }
 
+/// A layer of a view that a pass draws into or reads.
 #[derive(Clone)]
 pub(crate) struct Target {
     view: Weak<View>,
+    /// One usage, which says how.
+    role: U,
+    layer: u32,
     traditional: Option<(Weak<Pass>, Weak<Framebuffer>)>,
 }
 impl Target {
@@ -429,34 +455,28 @@ impl Target {
             return Err(Error::StaleObject);
         }
         let view = self.view.upgrade().ok_or(Error::StaleObject)?;
-        view.binding(view.device).map_err(|_| Error::StaleObject)
+        let image = view.attachment(view.device, self.role, self.layer);
+        image.map_err(|_| Error::StaleObject)
     }
-    pub(in crate::device) fn resolve_input(
-        &self,
-    ) -> std::result::Result<Arc<image::Binding>, Error> {
-        let view = self.view.upgrade().ok_or(Error::StaleObject)?;
-        view.input_attachment(view.device)
-            .map_err(|_| Error::StaleObject)
-    }
-    pub(crate) fn resolve_depth(&self) -> std::result::Result<Arc<image::Binding>, Error> {
-        if let Some((pass, fb)) = &self.traditional
-            && (pass.strong_count() == 0 || fb.strong_count() == 0)
-        {
-            return Err(Error::StaleObject);
+    /// The same for another layer.
+    pub(super) fn at_layer(&self, layer: u32) -> Self {
+        Self {
+            layer,
+            ..self.clone()
         }
-        let view = self.view.upgrade().ok_or(Error::StaleObject)?;
-        view.binding_depth(view.device)
-            .map_err(|_| Error::StaleObject)
     }
 }
 
 pub(super) struct Scope {
     pub area: [u32; 4],
-    pub target: Arc<image::Binding>,
+    pub size: [u32; 2],
+    pub samples: Samples,
+    /// The first color, if there is one. The older paths draw into it.
+    pub target: Option<(Arc<image::Binding>, Target)>,
     pub clear: Option<u32>,
     pub dynamic: bool,
-    references: Target,
-    resolve: Option<Target>,
+    /// Colors with several samples, and where these go at the end.
+    resolves: Vec<[Target; 2]>,
     pub(super) vk: Option<graphics::vk_fast::ScopeData>,
     // Fully captured at begin, so vkCmdNextSubpass borrows no caller arrays.
     pub(super) remaining: std::collections::VecDeque<Scope>,
@@ -493,7 +513,11 @@ impl<'a> Place<'a> {
 
 impl Scope {
     fn partial(&self) -> bool {
-        self.area != [0, 0, self.target.size[0], self.target.size[1]]
+        self.area != [0, 0, self.size[0], self.size[1]]
+    }
+    /// The image of the first color.
+    pub(super) fn image(&self) -> Result<&Arc<image::Binding>> {
+        Ok(&self.target.as_ref().ok_or(UNSUPPORTED)?.0)
     }
     // In a partial pass the pending load must not be folded into a
     // full-target draw. Emit it independently, including on empty passes.
@@ -516,40 +540,34 @@ impl Scope {
             let op = g31_abi::AttachmentClear {
                 rect: self.area,
                 color: word.to_le_bytes(),
-                samples: self.target.samples.as_raw(),
+                samples: self.samples.as_raw(),
             };
-            stream
-                .graphics(graphics::Recorded::attachment_clear(self, op))
-                .map_err(error)?;
+            let clear = graphics::Recorded::attachment_clear(self, op)?;
+            stream.graphics(clear).map_err(error)?;
         }
         Ok(())
     }
     pub(super) fn flush_load(&mut self, stream: &queue::Buffer) -> Result {
         if self.clear.is_some() {
             stream
-                .graphics(graphics::Recorded::finish(self))
+                .graphics(graphics::Recorded::finish(self)?)
                 .map_err(error)?;
             self.clear = None;
         }
         Ok(())
     }
 
-    pub fn capture(&self) -> Target {
-        self.references.clone()
+    pub fn capture(&self) -> Result<Target> {
+        Ok(self.target.as_ref().ok_or(UNSUPPORTED)?.1.clone())
     }
-    pub fn end(&self, stream: &queue::Buffer) -> Result {
-        let Some(resolve) = &self.resolve else {
-            return Ok(());
-        };
-        // command::end_render already emitted finish(), including the
-        // deferred load-op clear of an otherwise empty render pass.
-        stream
-            .graphics(graphics::Recorded::resolve_color(
-                self.capture(),
-                resolve.clone(),
-                self.partial().then_some(self.area),
-            ))
-            .map_err(error)
+    /// What comes behind the draws.
+    pub fn end(self, stream: &queue::Buffer) -> Result {
+        let area = self.partial().then_some(self.area);
+        for [from, to] in self.resolves {
+            let resolve = graphics::Recorded::resolve_color(from, to, area);
+            stream.graphics(resolve).map_err(error)?;
+        }
+        Ok(())
     }
 }
 
@@ -593,34 +611,35 @@ unsafe fn dynamic_scope(
     load_store(a.load_op, a.store_op)?;
     let view = unsafe { a.image_view.get()? };
     let target = view.binding(cmd.device)?;
-    let area = render_area(info.render_area, &target)?;
+    let area = render_area(info.render_area, target.size)?;
     if !matches!(target.samples, Samples::TYPE_1 | Samples::TYPE_4) {
         return Err(UNSUPPORTED);
     }
-    let resolve = match a.resolve_mode {
+    let of = |view| Target {
+        view: Arc::downgrade(view),
+        role: U::COLOR_ATTACHMENT,
+        layer: 0,
+        traditional: None,
+    };
+    let resolves = match a.resolve_mode {
         // The resolve view and layout are ignored for NONE.
-        vk::ResolveModeFlags::NONE => None,
+        vk::ResolveModeFlags::NONE => Vec::new(),
         vk::ResolveModeFlags::AVERAGE => {
-            let view = unsafe { a.resolve_image_view.get()? };
-            resolve_pair(&target, &*view.binding(cmd.device)?)?;
-            Some(Target {
-                view: Arc::downgrade(view),
-                traditional: None,
-            })
+            let to = unsafe { a.resolve_image_view.get()? };
+            resolve_pair(&target, &*to.binding(cmd.device)?)?;
+            vec![[of(view), of(to)]]
         }
         _ => return Err(UNSUPPORTED),
     };
     let clear = initial_color(a.load_op, || Ok(a.clear_value))?;
     Ok(Scope {
         area,
-        target,
+        size: target.size,
+        samples: target.samples,
+        target: Some((target, of(view))),
         clear,
         dynamic: true,
-        references: Target {
-            view: Arc::downgrade(view),
-            traditional: None,
-        },
-        resolve,
+        resolves,
         vk: None,
         remaining: Default::default(),
     })

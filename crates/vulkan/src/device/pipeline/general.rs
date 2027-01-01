@@ -102,7 +102,7 @@ impl Kernel {
             let image = match kind(s.img_set, s.img_binding)? {
                 Ty::UNIFORM_TEXEL_BUFFER => s.kind == abi::KIND_TEXEL_BUFFER,
                 Ty::SAMPLED_IMAGE | Ty::COMBINED_IMAGE_SAMPLER => {
-                    !matches!(s.kind, abi::KIND_TEXEL_BUFFER | abi::KIND_INPUT_ATTACHMENT)
+                    !(s.kind == abi::KIND_TEXEL_BUFFER || graphics::vk_fast::is_input(s))
                 }
                 _ => false,
             };

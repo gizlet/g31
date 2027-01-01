@@ -405,7 +405,10 @@ unsafe extern "system" fn properties(
         l.max_color_attachments = 1;
         l.max_framebuffer_width = l.max_image_dimension2_d;
         l.max_framebuffer_height = l.max_image_dimension2_d;
-        l.max_framebuffer_layers = 1;
+        l.max_framebuffer_layers = match device.vk_fast() {
+            true => super::device::rendering::MAX_LAYERS,
+            false => 1,
+        };
         l.max_viewports = 1;
         l.max_viewport_dimensions = [l.max_image_dimension2_d; 2];
         raster_limits(l);

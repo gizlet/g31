@@ -188,9 +188,9 @@ fn both_pass_apis_resolve_after_clear_for_either_attachment_order() {
                     let begin = base.clear_values(&clears);
                     let scope = pass::scope(d, &begin, inline).unwrap();
                     assert_eq!(scope.clear, Some(0xff00_80ff));
-                    let dest = scope.resolve.as_ref().unwrap();
+                    let [_, dest] = &scope.resolves[0];
                     assert!(dest.resolve().unwrap().samples == ONE);
-                    assert!(scope.target.samples == FOUR);
+                    assert!(scope.samples == FOUR);
                     app.record(|| {
                         if modern {
                             api.cmd_begin_render_pass2(
@@ -294,8 +294,8 @@ fn imageless_resolve_uses_description_indices_and_the_selected_pair_at_each_begi
                 )
                 .unwrap();
                 assert_eq!(scope.clear, Some(0xff00_80ff));
-                assert!(scope.target.samples == FOUR);
-                let dest = scope.resolve.as_ref().unwrap().resolve();
+                assert!(scope.samples == FOUR);
+                let dest = scope.resolves[0][1].resolve();
                 assert!(dest.unwrap().samples == ONE);
                 app.record(|| {
                     for src in [source.view, other.view] {
@@ -347,7 +347,16 @@ fn traditional_resolve_checks_both_slot_indices_formats_samples_and_usages() {
         }
         let pass = pass_handle(api, modern, a, [0, 1]).unwrap();
         assert!(framebuffer(api, pass, &[source.view]).is_err());
-        assert!(framebuffer(api, pass, &[source.view, overlaps.view]).is_err());
+        let meets = framebuffer(api, pass, &[source.view, overlaps.view]).unwrap();
+        let begin = vk::RenderPassBeginInfo::default()
+            .render_pass(pass)
+            .framebuffer(meets)
+            .render_area(AREA)
+            .clear_values(&[COLOR, COLOR]);
+        unsafe {
+            assert!(pass::scope(api.handle(), &begin, vk::SubpassContents::INLINE).is_err());
+            api.destroy_framebuffer(meets, None);
+        }
         // The final layout asks for no other usage.
         let fb = framebuffer(api, pass, &[source.view, limited.view]).unwrap();
         unsafe {
@@ -495,7 +504,7 @@ fn dynamic_resolve_checks_samples_extent_and_both_view_lifetimes() {
             assert!(dynamic_scope(app.cmd, &rendering(&[invalid])).is_err());
         }
         let scope = dynamic_scope(app.cmd, &rendering(&[a])).unwrap();
-        let end = scope.resolve.as_ref().unwrap();
+        let [_, end] = &scope.resolves[0];
         app.record(|| {
             api.cmd_begin_rendering(app.cmd, &rendering(&[a]));
             api.cmd_end_rendering(app.cmd);
@@ -505,9 +514,9 @@ fn dynamic_resolve_checks_samples_extent_and_both_view_lifetimes() {
         drop(dest);
         assert!(end.resolve().is_err());
         assert_eq!(stream(&app).state(), queue::State::Invalid);
-        assert!(scope.capture().resolve().is_ok());
+        assert!(scope.capture().unwrap().resolve().is_ok());
         drop(source);
-        assert!(scope.capture().resolve().is_err());
+        assert!(scope.capture().unwrap().resolve().is_err());
     }
 }
 
@@ -555,7 +564,7 @@ fn dynamic_none_and_four_sample_storage_do_not_require_a_resolve() {
                 .resolve_image_view(source.view)
                 .resolve_image_layout(L::UNDEFINED);
             let scope = dynamic_scope(app.cmd, &rendering(&[a])).unwrap();
-            assert!(scope.resolve.is_none());
+            assert!(scope.resolves.is_empty());
             assert_eq!(scope.clear, expected);
         }
         let pass = create_pass(api, descriptions(RGBA)[0].store_op(Store::STORE), ACTIVE).unwrap();
@@ -566,7 +575,7 @@ fn dynamic_none_and_four_sample_storage_do_not_require_a_resolve() {
             .render_pass(pass)
             .clear_values(&[COLOR]);
         let scope = pass::scope(api.handle(), &begin, vk::SubpassContents::INLINE).unwrap();
-        assert!(scope.resolve.is_none() && scope.target.samples == FOUR);
+        assert!(scope.resolves.is_empty() && scope.samples == FOUR);
         api.destroy_framebuffer(fb, None);
         api.destroy_render_pass(pass, None);
     }

@@ -42,8 +42,8 @@ impl State {
         }
         let p = self.pipeline.upgrade().ok_or(INVALID)?;
         if p.dynamic != scope.dynamic
-            || p.format != scope.target.format
-            || p.samples != scope.target.samples
+            || p.format != scope.image()?.format
+            || p.samples != scope.samples
         {
             return Err(INVALID);
         }
@@ -52,7 +52,7 @@ impl State {
         // the draw invalid until that pipeline is bound again.
         let viewport = p.viewport.xor(self.viewport).ok_or(INVALID)?;
         let scissor = p.scissor.xor(self.scissor).ok_or(INVALID)?;
-        if viewport != scope.target.size {
+        if viewport != scope.size {
             return Err(UNSUPPORTED);
         }
         let stride = self.stride(&p)?;
@@ -91,7 +91,7 @@ unsafe fn record(
             let rendering::Place::Pass(scope) = place else {
                 return Err(UNSUPPORTED);
             };
-            let samples = scope.target.samples.as_raw();
+            let samples = scope.samples.as_raw();
             let clears = match &scope.vk {
                 Some(list) => list.inside.color_clears(samples).ok_or(UNSUPPORTED)?,
                 None => Vec::new(),
@@ -103,7 +103,7 @@ unsafe fn record(
             }
             for clear in clears {
                 stream
-                    .graphics(Recorded::attachment_clear(scope, clear))
+                    .graphics(Recorded::attachment_clear(scope, clear)?)
                     .map_err(error)?;
             }
             // Validate against the full command, including any unused last
@@ -154,7 +154,7 @@ unsafe fn record(
             if p.mask == 0 || rect[2] == 0 || rect[3] == 0 {
                 return Ok(());
             }
-            let size = scope.target.size;
+            let size = scope.size;
             let region = if rect == [0, 0, size[0], size[1]] {
                 None
             } else {
@@ -228,7 +228,7 @@ unsafe fn record(
                     .graphics(Recorded {
                         texture: bound.clone().map(Texture::Set),
                         target_mip: 0,
-                        target: Reference::Attachment(scope.capture()),
+                        target: Reference::Attachment(scope.capture()?),
                         resolve_src: None,
                         region,
                         clear: scope.clear.take(),

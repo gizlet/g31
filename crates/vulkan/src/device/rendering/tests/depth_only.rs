@@ -69,27 +69,35 @@ fn unsupported_or_inconsistent_depth_passes_are_rejected_before_recording() {
     for bad in [
         a.format(F::D16_UNORM).samples(Samples::TYPE_4),
         a.format(RGBA),
-        a.samples(Samples::TYPE_4),
-        a.initial_layout(ACTIVE).stencil_load_op(Load::LOAD),
+        a.load_op(Load::from_raw(7)),
     ] {
         assert!(create(d, bad, &dependencies()).is_err());
     }
     let mut deps = dependencies();
     deps[0].dst_stage_mask = Stage::FRAGMENT_SHADER;
     assert!(create(d, a, &deps).is_err());
+    // Loads and clears of the two aspects need not be the same. Nobody has to use an
+    // attachment.
+    for good in [
+        a.samples(Samples::TYPE_4),
+        a.initial_layout(ACTIVE).stencil_load_op(Load::LOAD),
+    ] {
+        let pass = create(d, good, &dependencies()).unwrap();
+        // SAFETY: nothing uses the pass.
+        unsafe { d.destroy_render_pass(pass, None) };
+    }
     let sub =
         [vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)];
     // SAFETY: malformed attachment combinations have valid object lifetimes.
     unsafe {
-        assert!(
-            d.create_render_pass(
-                &vk::RenderPassCreateInfo::default()
-                    .attachments(&[a])
-                    .subpasses(&sub),
-                None
-            )
-            .is_err()
-        );
+        let info = vk::RenderPassCreateInfo::default();
+        let info = info.subpasses(&sub);
+        for info in [info.attachments(&[a]), info] {
+            let pass = d.create_render_pass(&info, None).unwrap();
+            let info = pass_vk_info(d.handle(), pass, 0).unwrap();
+            assert!(info.colors.is_empty() && info.depth.is_none() && info.samples.is_none());
+            d.destroy_render_pass(pass, None);
+        }
         let attachment = vk::AttachmentDescription2::default()
             .format(ZS)
             .samples(Samples::TYPE_1)
@@ -114,8 +122,9 @@ fn unsupported_or_inconsistent_depth_passes_are_rejected_before_recording() {
                     None,
                 )
                 .unwrap();
-            let (colors, depth, samples, _) = pass_vk_info(d.handle(), pass, 0).unwrap();
-            assert!(colors.is_empty() && depth == Some(format) && samples == Samples::TYPE_1);
+            let info = pass_vk_info(d.handle(), pass, 0).unwrap();
+            assert!(info.colors.is_empty() && info.depth == Some(format));
+            assert!(info.samples == Some(Samples::TYPE_1));
             d.destroy_render_pass(pass, None);
         }
     }
@@ -272,7 +281,7 @@ fn record_depth_only(format: F, aspects: Aspect, pitch: u32, tag: u8) {
         if format == F::D16_UNORM {
             assert_eq!(binding.level(0).unwrap().bytes, 3 * 64);
             assert_eq!(required.size, 3 * 64);
-            assert!(!binding.afbc);
+            assert!(!binding.afbc());
             assert!(transition(range.aspect_mask(Aspect::STENCIL)).is_err());
             assert!(make_view(depth, Aspect::STENCIL).is_err());
             assert!(make_view(depth, Aspect::DEPTH | Aspect::STENCIL).is_err());
@@ -295,11 +304,10 @@ fn record_depth_only(format: F, aspects: Aspect, pitch: u32, tag: u8) {
             .render_area(AREA)
             .clear_values(&clear);
         let scope = pass::scope(d.handle(), &begin, vk::SubpassContents::INLINE).unwrap();
-        assert!(Arc::ptr_eq(&scope.target, &binding));
+        assert!(scope.target.is_none());
         assert!(scope.clear.is_none());
         let vk_scope = scope.vk.as_ref().unwrap();
         assert!(vk_scope.required);
-        assert_eq!(vk_scope.inside.slot.waits(0), (true, true));
         drop(scope);
         let partial = begin.render_area(vk::Rect2D {
             extent: vk::Extent2D {
@@ -308,7 +316,7 @@ fn record_depth_only(format: F, aspects: Aspect, pitch: u32, tag: u8) {
             },
             ..AREA
         });
-        assert!(pass::scope(d.handle(), &partial, vk::SubpassContents::INLINE).is_err());
+        assert!(pass::scope(d.handle(), &partial, vk::SubpassContents::INLINE).is_ok());
         let missing = begin.clear_values(&[]);
         assert!(pass::scope(d.handle(), &missing, vk::SubpassContents::INLINE).is_err());
         let layout = d
@@ -403,7 +411,9 @@ fn record_depth_only(format: F, aspects: Aspect, pitch: u32, tag: u8) {
         let offset_fb = make_fb(shifted_view).unwrap();
         let shifted_begin = begin.framebuffer(offset_fb);
         let scope = pass::scope(d.handle(), &shifted_begin, vk::SubpassContents::INLINE).unwrap();
-        assert_eq!(scope.target.backing.offset, required.alignment);
+        let depth = scope.vk.as_ref().unwrap().depth.as_ref();
+        let depth = depth.unwrap().target.resolve().unwrap();
+        assert_eq!(depth.backing.offset, required.alignment);
         drop(scope);
         let load_pass = create(
             d,
@@ -416,7 +426,7 @@ fn record_depth_only(format: F, aspects: Aspect, pitch: u32, tag: u8) {
         .unwrap();
         let load_begin = shifted_begin.render_pass(load_pass).clear_values(&[]);
         let scope = pass::scope(d.handle(), &load_begin, vk::SubpassContents::INLINE).unwrap();
-        let loaded = scope.vk.unwrap().finish().resolve(None).unwrap();
+        let loaded = scope.vk.unwrap().finish_one().resolve(None).unwrap();
         loaded
             .with_pass_desc(0, |pass, coverage| {
                 assert!(coverage.is_none());
@@ -498,14 +508,11 @@ fn d16_color_subpasses_clear_once_then_load_without_stencil() {
                 None,
             )
         };
-        // Color and depth can come from one memory object, but not overlap.
-        for (at, accepted) in [(256, false), (512, true)] {
-            let (shared, view) = make_z(app.memory, at);
-            let fb = make_fb(view);
-            assert_eq!(fb.is_ok(), accepted);
-            if let Ok(fb) = fb {
-                d.destroy_framebuffer(fb, None);
-            }
+        // Color and depth can come from one memory object.
+        {
+            let (shared, view) = make_z(app.memory, 512);
+            let fb = make_fb(view).unwrap();
+            d.destroy_framebuffer(fb, None);
             d.destroy_image_view(view, None);
             d.destroy_image(shared, None);
         }
@@ -529,7 +536,7 @@ fn d16_color_subpasses_clear_once_then_load_without_stencil() {
         let mut first = pass::scope(d.handle(), &begin, vk::SubpassContents::INLINE).unwrap();
         let second = first.remaining.pop_front().unwrap();
         for (scope, op) in [(first, abi::LOAD_OP_CLEAR), (second, abi::LOAD_OP_LOAD)] {
-            let recorded = scope.vk.unwrap().finish();
+            let recorded = scope.vk.unwrap().finish_one();
             let resolved = recorded.resolve(None).unwrap();
             resolved
                 .with_pass_desc(0, |pass, coverage| {
@@ -669,7 +676,7 @@ fn d16_clear_load_rectangles_and_pitched_transfer_record_without_draws() {
             for (patch, invalid) in [
                 (depth_clear(f32::NAN), region([0, 0, 1, 1])),
                 (depth_clear(0.1), region([w, h - 1, 1, 1])),
-                (depth_clear(0.1), region([0, 0, 1, 1]).base_array_layer(1)),
+                (depth_clear(0.1), region([0, 0, 1, 1]).base_array_layer(256)),
                 (
                     depth_clear(0.1).aspect_mask(Aspect::STENCIL),
                     region([0, 0, 1, 1]),

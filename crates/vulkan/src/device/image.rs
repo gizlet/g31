@@ -114,10 +114,34 @@ pub(crate) struct Binding {
     pub(crate) layer_stride: u64,
     pub(crate) cube_compatible: bool,
     pub(crate) vk_fast: bool,
-    pub(crate) afbc: bool,
+    afbc: AtomicBool,
     pub(crate) total_bytes: u64,
 }
 impl Binding {
+    /// Whether the GPU keeps the pixels compressed, all of them together.
+    pub(crate) fn afbc(&self) -> bool {
+        self.afbc.load(Ordering::Acquire)
+    }
+
+    /// Passes over a part of a compressed image cannot be, so it has rows from now on. That
+    /// has to be before anything is in it.
+    pub(super) fn keep_in_rows(&self) -> Result {
+        if !self.afbc() {
+            return Ok(());
+        }
+        let memory = &self.backing.memory;
+        // SAFETY: the core keeps its immutable table for process life.
+        let steps = memory.render.as_ref();
+        let steps = steps.and_then(|r| unsafe { r.api.graphics_vk_steps() });
+        let steps = steps.filter(|_| self.writes() == 0).ok_or(UNSUPPORTED)?;
+        // SAFETY: the memory keeps its buffer.
+        if unsafe { (steps.mark_image_rows)(memory.bo) } != 0 {
+            return Err(UNSUPPORTED);
+        }
+        self.afbc.store(false, Ordering::Release);
+        Ok(())
+    }
+
     /// Mark actual GPU writes at execution, after the submission callback
     /// succeeded. TRANSFER_DST also covers one-time buffer uploads which
     /// benefit from the static tiled texture cache. Keep these distinct.
@@ -215,7 +239,7 @@ impl Binding {
             layer_stride: 0,
             cube_compatible: false,
             vk_fast: self.vk_fast,
-            afbc: false,
+            afbc: AtomicBool::new(false),
             total_bytes: place.bytes,
         });
         singles.try_reserve(1).map_err(|_| OOM)?;
@@ -331,7 +355,7 @@ impl Image {
             layer_stride: 0,
             cube_compatible: false,
             vk_fast: false,
-            afbc: false,
+            afbc: AtomicBool::new(false),
             total_bytes: image.bytes,
             size: frame.size,
             stride: image.stride,
@@ -438,7 +462,7 @@ impl Image {
             layer_stride: self.layer_stride,
             cube_compatible: self.cube_compatible,
             vk_fast: self.vk_fast,
-            afbc: afbc_active,
+            afbc: afbc_active.into(),
             total_bytes: self.bytes,
         }))
     }

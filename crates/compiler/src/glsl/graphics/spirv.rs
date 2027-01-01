@@ -565,6 +565,7 @@ impl<'a> Module<'a> {
             stage: self.stage,
             outputs,
             language: Language::Spirv,
+            translated: false,
             uniforms: Vec::new(),
             blocks: super::blocks::Declarations::new(self.stage, Language::Spirv, 0),
             block_nodes: Vec::new(),

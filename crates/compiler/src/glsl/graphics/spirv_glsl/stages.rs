@@ -303,9 +303,16 @@ impl Emitter<'_> {
         decl: &str,
     ) {
         let fragment = self.m.stage == Stage::Fragment;
-        let flat = if piece.flat { "flat " } else { "" };
+        // Integers always are. Only the other stage has to say that.
+        let between = fragment != output;
+        let mut numbers = piece.ty;
+        while let Some(&Ty::Array { elem, .. }) = self.m.types.get(&numbers) {
+            numbers = elem;
+        }
+        let flat = piece.flat || self.m.texels(numbers) != TexelClass::Float;
         // Only what a fragment shader reads can be stored with fewer bits.
-        let coarse = relaxed && !piece.flat && fragment && !output;
+        let coarse = relaxed && !flat && fragment && !output;
+        let flat = if flat && between { "flat " } else { "" };
         let precision = if coarse { "mediump " } else { "" };
         let way = if output { "out" } else { "in" };
         let index = match self.m.has_second_color() && output {

@@ -328,11 +328,13 @@ fn finish_subpass(
         return Err(INVALID);
     }
     if let Some(vk_scope) = scope.vk.take().filter(|v| v.should_emit()) {
-        stream.vk_pass(vk_scope.finish()).map_err(error)?;
+        for pass in vk_scope.finish()? {
+            stream.vk_pass(pass).map_err(error)?;
+        }
     } else {
         // Also retain empty LOAD passes for object lifetime validation.
         stream
-            .graphics(graphics::Recorded::finish(&scope))
+            .graphics(graphics::Recorded::finish(&scope)?)
             .map_err(error)?;
     }
     scope.end(stream)
@@ -714,14 +716,17 @@ pub(super) unsafe extern "system" fn barrier(
     // The queue retires each job before it submits the next one. Both
     // barrier APIs share validation for the scopes actually implemented.
     unsafe {
-        record_op(cmd, |stream, sync2| {
+        record(cmd, |stream, state| {
             if !stream.is_recording() {
                 return Err(INVALID);
             }
             if !vk::DependencyFlags::BY_REGION.contains(flags) {
                 return Err(UNSUPPORTED);
             }
-            let device = cmd.get()?.device;
+            let (device, sync2) = {
+                let cmd = cmd.get()?;
+                (cmd.device, cmd.synchronization2)
+            };
             let barriers = items(images, img)?;
             validate_legacy(
                 device,
@@ -734,6 +739,12 @@ pub(super) unsafe extern "system" fn barrier(
             )?;
             for m in barriers {
                 image_ops::transition(device, m.image, m.subresource_range)?;
+            }
+            // Inside of a pass what shaders read can be what it has drawn.
+            let scope = state.scope.as_mut().and_then(|scope| scope.vk.as_mut());
+            let inside = scope.map(|scope| &mut scope.inside);
+            if let Some(inside) = inside.or(state.continued.as_mut()) {
+                inside.split();
             }
             Ok(())
         })

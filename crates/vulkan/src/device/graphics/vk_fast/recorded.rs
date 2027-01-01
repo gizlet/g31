@@ -18,7 +18,6 @@ const RECENT: usize = 8;
 
 pub(in crate::device) struct ColorTarget {
     pub target: rendering::Target,
-    pub tile_resolve: Option<u64>,
     pub load_op: u32,
     pub clear: [u32; 4],
 }
@@ -79,7 +78,17 @@ pub(super) struct Drawn {
     pub push: Vec<u8>,
     /// Draws whose numbers are in buffers, with the numbers of their steps.
     pub indirect: Vec<(u32, Place<Weak<memory::Backing>>)>,
+    /// Where the pass is split, so that shaders find in memory what it has drawn up to
+    /// there.
+    pub splits: Vec<Split>,
     last: Option<Last>,
+}
+
+/// How many steps and clears of depths there are before the place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::device) struct Split {
+    pub step: u32,
+    pub clear: u32,
 }
 
 /// What the command buffer looked like at the last draw.
@@ -234,11 +243,15 @@ type Inputs = Vec<Option<rendering::Target>>;
 /// A secondary command buffer has this before there is any pass.
 pub(in crate::device) struct Inside {
     pub(in crate::device) slot: rendering::Slot,
-    samples: vk::SampleCountFlags,
+    /// None without any image, until there is a draw.
+    samples: Option<vk::SampleCountFlags>,
+    /// The number of slots, of which some can be empty.
     colors: usize,
     depth: Option<vk::Format>,
     depth_clears: Vec<abi::DepthClear>,
     drawn: Drawn,
+    /// Clears of other layers than the first one, which are all that these get.
+    others: Vec<(u32, InlineClear)>,
     queries: Vec<Arc<Begun>>,
     pub(in crate::device) used: bool,
 }
@@ -246,7 +259,7 @@ pub(in crate::device) struct Inside {
 impl Inside {
     pub(in crate::device) fn new(
         slot: rendering::Slot,
-        samples: vk::SampleCountFlags,
+        samples: Option<vk::SampleCountFlags>,
         colors: usize,
         depth: Option<vk::Format>,
     ) -> Self {
@@ -257,6 +270,7 @@ impl Inside {
             depth,
             depth_clears: Vec::new(),
             drawn: Drawn::default(),
+            others: Vec::new(),
             queries: Vec::new(),
             used: false,
         }
@@ -264,8 +278,25 @@ impl Inside {
 
     /// Whether the pass of `other` has the same targets.
     fn like(&self, other: &Self) -> bool {
+        let samples = self.samples.zip(other.samples);
         self.slot == other.slot
-            && (self.samples, self.colors, self.depth) == (other.samples, other.colors, other.depth)
+            && samples.is_none_or(|(a, b)| a == b)
+            && (self.colors, self.depth) == (other.colors, other.depth)
+    }
+
+    /// Whatever shaders read from now on is there, as a barrier inside of the pass asks
+    /// for. Only input attachments can be what the pass draws to.
+    pub(in crate::device) fn split(&mut self) {
+        let here = Split {
+            step: self.drawn.steps.len() as u32,
+            clear: self.depth_clears.len() as u32,
+        };
+        let last = self.drawn.splits.last();
+        let last = last.copied().unwrap_or(Split { step: 0, clear: 0 });
+        if self.slot.reads() && last != here {
+            self.drawn.splits.push(here);
+            self.drawn.last = None;
+        }
     }
 
     /// Add what a secondary command buffer has recorded for such a pass. Only
@@ -318,16 +349,31 @@ impl Inside {
                 sets: lists.sets.start + first[1]..lists.sets.end + first[1],
             });
         }
-        let mut clears = other.depth_clears.iter().peekable();
+        let mut clears = (0..).zip(&other.depth_clears).peekable();
         let mut indirect = theirs.indirect.iter().peekable();
+        let mut splits = theirs.splits.iter().peekable();
         for place in 0..=theirs.steps.len() as u32 {
-            while let Some(clear) = clears.next_if(|c| c.before_draw == place) {
+            let mut split = |cleared: u32, own: usize, drawn: &mut Drawn| {
+                let here = |s: &&Split| s.step == place && s.clear == cleared;
+                if splits.next_if(here).is_some() {
+                    drawn.splits.push(Split {
+                        step: drawn.steps.len() as u32,
+                        clear: own as u32,
+                    });
+                }
+            };
+            while let Some((number, clear)) = clears.next_if(|(_, c)| c.before_draw == place) {
+                split(number, self.depth_clears.len(), drawn);
                 within(clear.rect)?;
                 self.depth_clears.push(abi::DepthClear {
                     before_draw: drawn.steps.len() as u32,
                     ..*clear
                 });
             }
+            let cleared = clears
+                .peek()
+                .map_or(other.depth_clears.len() as u32, |c| c.0);
+            split(cleared, self.depth_clears.len(), drawn);
             let numbers = indirect.next_if(|(step, _)| *step == place);
             let Some(step) = theirs.steps.get(place as usize) else {
                 break;
@@ -347,7 +393,12 @@ impl Inside {
             });
         }
         drawn.last = None;
+        for (_, clear) in &other.others {
+            within(clear.rect)?;
+        }
+        self.others.extend_from_slice(&other.others);
         self.queries.extend(other.queries.iter().cloned());
+        self.samples = self.samples.or(other.samples);
         self.used |= other.used;
         Ok(())
     }
@@ -360,7 +411,8 @@ impl Inside {
 
     /// Clear parts of a target that has 16 bits of depth and nothing else.
     pub(in crate::device) fn clear_depth(&mut self, rects: &[[u32; 4]], depth: f32) -> Result {
-        if self.depth != Some(vk::Format::D16_UNORM) || self.samples != vk::SampleCountFlags::TYPE_1
+        if self.depth != Some(vk::Format::D16_UNORM)
+            || self.samples != Some(vk::SampleCountFlags::TYPE_1)
         {
             return Err(UNSUPPORTED);
         }
@@ -390,6 +442,34 @@ impl Inside {
 
     pub(in crate::device) fn depth_format(&self) -> Option<vk::Format> {
         self.depth
+    }
+
+    /// Clear a part of one of the layers.
+    pub(in crate::device) fn clear_layer(&mut self, layer: u32, clear: InlineClear) -> Result {
+        if layer == 0 {
+            return self.clear(clear);
+        }
+        if self.others.len() >= queue::MAX_OPS {
+            return Err(OOM);
+        }
+        self.others.push((layer, clear));
+        self.used = true;
+        Ok(())
+    }
+
+    /// Clear a part of the targets that draws go to. A depth of 16 bits has an ABI of its
+    /// own.
+    fn clear(&mut self, clear: InlineClear) -> Result {
+        let mut rest = clear;
+        if self.depth == Some(vk::Format::D16_UNORM)
+            && let Some(depth) = rest.depth.take()
+        {
+            self.clear_depth(&[clear.rect], depth)?;
+        }
+        match rest.color.is_some() || rest.depth.is_some() || rest.stencil.is_some() {
+            true => self.clear_inline(rest),
+            false => Ok(()),
+        }
     }
 
     pub(in crate::device) fn clear_inline(&mut self, clear: InlineClear) -> Result {
@@ -474,76 +554,61 @@ impl Last {
 
 pub(in crate::device) struct ScopeData {
     pub(in crate::device) inside: Inside,
-    inputs: Inputs,
-    size: [u32; 2],
-    colors: Vec<ColorTarget>,
-    depth: Option<DepthTarget>,
+    pub inputs: Inputs,
+    pub size: [u32; 2],
+    pub layers: u32,
+    /// The image that the samples of the color end in, if they need no memory.
+    pub tile_resolve: Option<u64>,
+    pub colors: Vec<Option<ColorTarget>>,
+    pub depth: Option<DepthTarget>,
     pub required: bool,
 }
 
 impl ScopeData {
-    pub(in crate::device) fn new(
-        inside: Inside,
-        size: [u32; 2],
-        colors: Vec<ColorTarget>,
-        depth: Option<DepthTarget>,
-        required: bool,
-        inputs: Inputs,
-    ) -> Self {
-        Self {
-            inside,
-            inputs,
-            size,
-            colors,
-            depth,
-            required,
-        }
-    }
-
     /// A native load op covers the whole framebuffer. A partial pass must
     /// keep untouched pixels, even when the application discards the area, and
     /// clears it with the first commands.
     pub(in crate::device) fn partial_load(&mut self, area: [u32; 4]) -> Result {
         let taken = |op: &mut u32| std::mem::replace(op, abi::LOAD_OP_LOAD) == abi::LOAD_OP_CLEAR;
-        let colors: Vec<_> = self
-            .colors
-            .iter_mut()
-            .zip(0..)
-            .map(|(c, slot)| taken(&mut c.load_op).then_some((slot, c.clear)))
-            .collect();
+        let colors = self.colors.iter_mut().zip(0..);
+        let colors = colors.filter_map(|(c, slot)| {
+            let c = c.as_mut()?;
+            taken(&mut c.load_op).then_some((slot, c.clear))
+        });
+        let colors: Vec<_> = colors.collect();
         let mut depth = None;
         let mut stencil = None;
         if let Some(d) = &mut self.depth {
             depth = taken(&mut d.load_op).then_some(d.clear_depth);
             stencil = taken(&mut d.stencil_load_op).then_some(d.clear_stencil);
         }
-        if depth.is_some() && self.inside.depth_format() == Some(vk::Format::D16_UNORM) {
-            self.inside
-                .clear_depth(&[area], depth.unwrap_or_default())?;
-            depth = None;
-        }
-        for color in colors.into_iter().flatten() {
-            self.inside.clear_inline(InlineClear {
+        let mut clears: Vec<_> = (colors.into_iter().map(Some))
+            .map(|color| InlineClear {
                 rect: area,
-                color: Some(color),
+                color,
                 depth: depth.take(),
                 stencil: stencil.take(),
-            })?;
-        }
+            })
+            .collect();
         if depth.is_some() || stencil.is_some() {
-            self.inside.clear_inline(InlineClear {
+            clears.push(InlineClear {
                 rect: area,
                 color: None,
                 depth,
                 stencil,
-            })?;
+            });
+        }
+        for layer in 0..self.layers {
+            for &clear in &clears {
+                self.inside.clear_layer(layer, clear)?;
+            }
         }
         Ok(())
     }
 
     #[cfg(test)]
     pub(in crate::device) fn color_load(&self) -> u32 {
-        self.colors[0].load_op
+        self.colors[0].as_ref().unwrap().load_op
     }
 
     #[cfg(test)]
@@ -559,19 +624,65 @@ impl ScopeData {
         self.inside.used || self.required
     }
 
-    pub(in crate::device) fn finish(self) -> RecordedPass {
+    #[cfg(test)]
+    pub(in crate::device) fn finish_one(self) -> RecordedPass {
+        let mut passes = self.finish().unwrap();
+        assert_eq!(passes.len(), 1);
+        passes.remove(0)
+    }
+
+    /// A pass for each layer that has something to do.
+    pub(in crate::device) fn finish(mut self) -> Result<Vec<RecordedPass>> {
+        let others = std::mem::take(&mut self.inside.others);
+        let clears = |op: u32| op == abi::LOAD_OP_CLEAR;
+        let colors = self.colors.iter().flatten();
+        let all = colors.map(|c| c.load_op).any(clears)
+            || (self.depth.iter()).any(|d| clears(d.load_op) || clears(d.stencil_load_op));
+        let mut passes = Vec::new();
+        for layer in 1..self.layers {
+            let own = || others.iter().filter(|(of, _)| *of == layer);
+            if !all && own().next().is_none() {
+                continue;
+            }
+            let of = &self.inside;
+            let mut inside = Inside::new(of.slot.clone(), of.samples, of.colors, of.depth);
+            for &(_, clear) in own() {
+                inside.clear(clear)?;
+            }
+            let color = |c: &ColorTarget| ColorTarget {
+                target: c.target.at_layer(layer),
+                ..*c
+            };
+            let depth = |d: &DepthTarget| DepthTarget {
+                target: d.target.at_layer(layer),
+                ..*d
+            };
+            let colors = self.colors.iter().map(|c| c.as_ref().map(color));
+            passes.push(RecordedPass {
+                inputs: Vec::new(),
+                size: self.size,
+                samples: inside.samples,
+                tile_resolve: None,
+                colors: colors.collect(),
+                depth: self.depth.as_ref().map(depth),
+                depth_clears: inside.depth_clears,
+                drawn: Arc::new(inside.drawn),
+                queries: Vec::new(),
+            });
+        }
         let inside = self.inside;
-        RecordedPass {
-            slot: inside.slot,
+        passes.push(RecordedPass {
             inputs: self.inputs,
             size: self.size,
             samples: inside.samples,
+            tile_resolve: self.tile_resolve,
             colors: self.colors,
             depth: self.depth,
             depth_clears: inside.depth_clears,
             drawn: Arc::new(inside.drawn),
             queries: inside.queries,
-        }
+        });
+        Ok(passes)
     }
 }
 
@@ -583,8 +694,9 @@ pub(in crate::device::graphics) fn record_draw(
     indexed: bool,
 ) -> Result {
     let (inside, area) = place.open()?;
+    // Without any image the first pipeline says how many samples there are.
     if inside.slot != p.slot
-        || inside.samples != p.samples
+        || *inside.samples.get_or_insert(p.samples) != p.samples
         || inside.colors != p.color_count
         || inside.depth.is_some() != p.has_depth
     {
@@ -711,11 +823,11 @@ fn capture<'a>(
 }
 
 pub(crate) struct RecordedPass {
-    pub(super) slot: rendering::Slot,
     pub(super) inputs: Inputs,
     pub(super) size: [u32; 2],
-    pub(super) samples: vk::SampleCountFlags,
-    pub(super) colors: Vec<ColorTarget>,
+    pub(super) samples: Option<vk::SampleCountFlags>,
+    pub(super) tile_resolve: Option<u64>,
+    pub(super) colors: Vec<Option<ColorTarget>>,
     pub(super) depth: Option<DepthTarget>,
     pub(super) depth_clears: Vec<abi::DepthClear>,
     /// A submission takes the numbers from here as well.

@@ -1050,6 +1050,7 @@ impl<'a> Reader<'a> {
         Ok(Shader {
             stage: self.stage,
             language: self.language,
+            translated: self.translated,
             uniforms: Vec::new(),
             blocks: self.blocks,
             block_nodes: Vec::new(),

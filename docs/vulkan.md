@@ -123,33 +123,37 @@ reader still requires synchronization and completion.
   The core reads the vertex BO on the GPU. There is no CPU rasterizer in
   the ICD. Unsupported stage and attachment combinations are rejected.
 
-## Input attachments and inline subpasses
+## Render passes
 
-The optional `GRAPHICS_VK_INPUT` core feature (bit 51) enables fragment
-input descriptors on the general graphics path. `InputAttachmentIndex`
-selects a subpass input independently of descriptor set and binding.
-Reflection uses sampler kind 5, `has_sampler = 0` and the otherwise unused
-`smp_binding` for the input index. The compiler lowers single-sample
-floating-point `OpImageRead` on `SubpassData` to a level-zero integer
-texel fetch at the current framebuffer pixel. The application needs
-`INPUT_ATTACHMENT` usage and no sampled-image or sampler descriptor.
+On a board, a render pass becomes one pass of the GPU for each
+[subpass](../crates/vulkan/src/device/rendering/pass/sequence.rs) and each layer.
+The first subpass that uses an image clears or loads it, and from then on the
+image stays in memory. Images that no subpass uses are left alone. Color slots can
+be empty, and a pass can have no image at all: then it draws into a plane that
+nobody sees.
 
-Both traditional render-pass APIs support full-area inline subpasses with
-single-sample color inputs. Each subpass uses a separate native render job.
-[Pass normalization](../crates/vulkan/src/device/rendering/pass/sequence.rs)
-applies load ops on first use, retains contents across later uses and
-preserves, and transitions each image from its last active layout to the
-next one. Queue admission checks the input view, layout and backing image.
-The native fragment jobs wait on the previous fence of each shared render
-target. Other explicit dependencies use a full session wait.
+Images can be larger than the framebuffer, and the render area can be smaller than
+that. What lies outside keeps its contents. The form of a compressed image depends
+on the size of the pass, so an image that is larger than its framebuffer
+[gets rows](../crates/vulkan/src/device/image.rs) without compression.
 
-The supported inputs are single-layer 2D RGBA8 and BGRA8 UNORM or RG16F
-images at mip zero. Input attachments and regular textures share eight
-shader texture slots. Attachment feedback within one subpass, multisample
-inputs, depth/stencil inputs, in-pass barriers and explicit attachment
-clears in split passes remain unsupported. The
-[host regression](../crates/vulkan/src/device/rendering/tests/subpass.rs)
-exercises real shader compilation and queue admission without a GPU.
+The core orders passes by the memory that they read and write. So dependencies
+between subpasses, and with the commands around the pass, say nothing that it does
+not know. Nobody waits for the GPU because of them.
+
+An input attachment is a [fetch of the texel](../crates/compiler/src/glsl/graphics/spirv_glsl.rs)
+under the pixel, from the memory of the image. This works for colors, integers,
+depths and stencils, with one and four samples. A subpass finds what the earlier
+ones have drawn. Shaders can also read what their own subpass has drawn, if there is
+a barrier behind those draws: the driver
+[splits the pass](../crates/vulkan/src/device/graphics/vk_fast/recorded.rs) at the
+barrier, and the second part goes on with what the first one has stored. A pass
+that starts with a clear and reads that image is split behind the clear as well.
+The core says with `GRAPHICS_VK_INPUT` (bit 51) that it knows these fetches.
+
+`vkcheck pass- input-` tests this on a board, and
+[host tests](../crates/vulkan/src/device/rendering/tests/subpass.rs) look at the
+passes that come out of it.
 
 ## Submissions in flight
 
@@ -509,9 +513,7 @@ the depth value in the framebuffer descriptor. A LOAD is a triangle in front of
 the other draws, whose [shader](../crates/linux/src/triangle/pass/d16.rs) reads
 the plane with `texelFetch` and writes it to `gl_FragDepth`. The older encoders
 copy the plane on JS1 first. No CPU readback or pixel conversion occurs during
-rendering or sampling. Depth-only and split subpasses require the full
-render area. A single subpass with color can preserve depth outside a partial
-render area using LOAD.
+rendering or sampling.
 
 The [host tests](../crates/vulkan/src/device/rendering/tests/depth_only.rs)
 check both render-pass APIs, feature negotiation, external shader-read
@@ -565,7 +567,6 @@ rectangles must fit the render area and ignore the pipeline scissor.
 At pass end, the optional four-sample resolve
 copies only the matching destination rectangle. Both images retain
 color-attachment usage, even when their allocation lacks transfer usage.
-A partial resolve into a compressed (AFBC) image is refused.
 
 The optional `G31_GRAPHICS_SCISSOR` feature (bit 47) adds one callback
 after the [clear table](../abi/include/g31_core.h). The old prefix and

@@ -1,12 +1,13 @@
-//! One UNORM color or native D16 attachment, bounded area, layer zero. Rectangles
-//! stay in framebuffer coordinates and ignore pipeline scissor/write masks.
+//! Clears between the draws of a pass. Rectangles stay in framebuffer coordinates and
+//! ignore pipeline scissor/write masks.
 use super::*;
 use g31_abi::AttachmentClear;
 
-fn rectangle(r: &vk::ClearRect, area: [u32; 4]) -> Result<[u32; 4]> {
-    if r.base_array_layer != 0 || r.layer_count != 1 {
-        return Err(UNSUPPORTED);
-    }
+/// A rectangle inside of `area` and the layers that it is in.
+fn rectangle(r: &vk::ClearRect, area: [u32; 4]) -> Result<([u32; 4], std::ops::Range<u32>)> {
+    let layers = r.base_array_layer.checked_add(r.layer_count);
+    let end = layers.filter(|&end| r.layer_count != 0 && end <= MAX_LAYERS);
+    let layers = r.base_array_layer..end.ok_or(INVALID)?;
     let vk::Rect2D { offset, extent } = r.rect;
     let rect = [
         u32::try_from(offset.x).map_err(|_| INVALID)?,
@@ -21,7 +22,7 @@ fn rectangle(r: &vk::ClearRect, area: [u32; 4]) -> Result<[u32; 4]> {
     if rect[0] < area[0] || rect[1] < area[1] || !g31_abi::rect_fits(rect, end) {
         return Err(INVALID);
     }
-    Ok(rect)
+    Ok((rect, layers))
 }
 
 fn operation(
@@ -36,78 +37,70 @@ fn operation(
     {
         return Err(UNSUPPORTED);
     }
+    let (rect, layers) = rectangle(r, area)?;
+    if layers != (0..1) {
+        return Err(UNSUPPORTED);
+    }
     Ok(AttachmentClear {
         samples,
         color: clear_word(a.clear_value).to_le_bytes(),
-        rect: rectangle(r, area)?,
+        rect,
     })
 }
 
-/// Clears between the draws of a pass.
-fn between(inside: &mut Inside, atts: &[vk::ClearAttachment], rects: &[[u32; 4]]) -> Result {
-    // A depth of 16 bits alone has an ABI of its own.
-    if let [depth] = atts
-        && depth.aspect_mask == vk::ImageAspectFlags::DEPTH
-        && inside.depth_format() == Some(vk::Format::D16_UNORM)
-    {
-        // SAFETY: the aspect says which member has a value.
-        let depth = unsafe { depth.clear_value.depth_stencil.depth };
-        return inside.clear_depth(rects, depth);
-    }
-    let ds_bits = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
-    let mut color_clears: Vec<(u32, [u32; 4])> = Vec::new();
-    let mut clear_depth: Option<f32> = None;
-    let mut clear_stencil: Option<u8> = None;
-    for a in atts {
+/// What to clear, as one operation for each color. An attachment that the pass does not
+/// have needs nothing.
+fn operations(
+    inside: &Inside,
+    attachments: &[vk::ClearAttachment],
+) -> Result<Vec<graphics::vk_fast::InlineClear>> {
+    use graphics::vk_fast::InlineClear;
+    use vk::ImageAspectFlags as Aspect;
+    let mut colors = Vec::new();
+    let (mut depth, mut stencil) = (None, None);
+    for a in attachments {
         let mask = a.aspect_mask;
-        if mask.is_empty() {
-            return Err(INVALID);
-        }
-        if mask == vk::ImageAspectFlags::COLOR {
-            if a.color_attachment as usize >= inside.color_count() {
-                return Err(UNSUPPORTED);
+        if mask == Aspect::COLOR {
+            if a.color_attachment == vk::ATTACHMENT_UNUSED {
+                continue;
             }
-            color_clears.push((a.color_attachment, clear_words(a.clear_value)));
-        } else if ds_bits.contains(mask) {
-            let fmt = inside.depth_format().ok_or(UNSUPPORTED)?;
+            if a.color_attachment as usize >= inside.color_count() {
+                return Err(INVALID);
+            }
+            colors.push(Some((a.color_attachment, clear_words(a.clear_value))));
+        } else if !mask.is_empty() && (Aspect::DEPTH | Aspect::STENCIL).contains(mask) {
+            let Some(format) = inside.depth_format() else {
+                continue;
+            };
             // SAFETY: the aspect says which member has a value.
-            let ds = unsafe { a.clear_value.depth_stencil };
-            if mask.contains(vk::ImageAspectFlags::DEPTH) {
-                if !(0.0..=1.0).contains(&ds.depth) {
+            let value = unsafe { a.clear_value.depth_stencil };
+            if mask.contains(Aspect::DEPTH) {
+                if !(0.0..=1.0).contains(&value.depth) {
                     return Err(INVALID);
                 }
-                clear_depth = Some(ds.depth);
+                depth = Some(value.depth);
             }
-            if mask.contains(vk::ImageAspectFlags::STENCIL) {
-                if fmt != vk::Format::D24_UNORM_S8_UINT {
-                    return Err(UNSUPPORTED);
+            if mask.contains(Aspect::STENCIL) {
+                if !image::aspects(format).contains(Aspect::STENCIL) {
+                    return Err(INVALID);
                 }
-                clear_stencil = Some(ds.stencil as u8);
+                stencil = Some(value.stencil as u8);
             }
         } else {
-            return Err(UNSUPPORTED);
+            return Err(INVALID);
         }
     }
-    for &rect in rects {
-        if color_clears.is_empty() {
-            inside.clear_inline(graphics::vk_fast::InlineClear {
-                rect,
-                color: None,
-                depth: clear_depth,
-                stencil: clear_stencil,
-            })?;
-        } else {
-            for (i, &color) in color_clears.iter().enumerate() {
-                inside.clear_inline(graphics::vk_fast::InlineClear {
-                    rect,
-                    color: Some(color),
-                    depth: if i == 0 { clear_depth } else { None },
-                    stencil: if i == 0 { clear_stencil } else { None },
-                })?;
-            }
-        }
+    if colors.is_empty() && (depth.is_some() || stencil.is_some()) {
+        colors.push(None);
     }
-    Ok(())
+    let clears = colors.into_iter().map(|color| InlineClear {
+        rect: [0; 4],
+        color,
+        // The first one takes care of both.
+        depth: depth.take(),
+        stencil: stencil.take(),
+    });
+    Ok(clears.collect())
 }
 
 /// Without a list of what is in the pass, a clear is an operation of its own.
@@ -121,7 +114,7 @@ unsafe fn alone(
 ) -> Result<bool> {
     if scope.vk.is_some()
         || a.aspect_mask != vk::ImageAspectFlags::COLOR
-        || !scope.target.usage.contains(U::COLOR_ATTACHMENT)
+        || !scope.image()?.usage.contains(U::COLOR_ATTACHMENT)
     {
         return Ok(false);
     }
@@ -132,7 +125,7 @@ unsafe fn alone(
         return Err(UNSUPPORTED);
     }
     let area = scope.area;
-    let samples = scope.target.samples.as_raw();
+    let samples = scope.samples.as_raw();
     for rect in regions {
         operation(a, rect, area, samples)?;
     }
@@ -140,7 +133,7 @@ unsafe fn alone(
     for rect in regions {
         let clear = operation(a, rect, area, samples)?;
         stream
-            .graphics(graphics::Recorded::attachment_clear(scope, clear))
+            .graphics(graphics::Recorded::attachment_clear(scope, clear)?)
             .map_err(error)?;
     }
     Ok(true)
@@ -170,12 +163,17 @@ pub(super) unsafe extern "system" fn record(
                 return Ok(());
             }
             let (inside, area) = place.open()?;
-            let mut checked = Vec::new();
-            checked.try_reserve_exact(regions.len()).map_err(|_| OOM)?;
-            for r in regions {
-                checked.push(rectangle(r, area)?);
+            let clears = operations(inside, atts)?;
+            for region in regions {
+                let (rect, layers) = rectangle(region, area)?;
+                for layer in layers {
+                    for &clear in &clears {
+                        inside
+                            .clear_layer(layer, graphics::vk_fast::InlineClear { rect, ..clear })?;
+                    }
+                }
             }
-            between(inside, atts, &checked)
+            Ok(())
         });
     }
 }
