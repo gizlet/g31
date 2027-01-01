@@ -109,6 +109,7 @@ static VK_STEPS: g31_abi::GraphicsVkSteps = g31_abi::GraphicsVkSteps {
     vk_program_buffers: vk_fast::vk_program_buffers,
     mix_vk_image: vk_fast::mix_vk_image,
     own_vk_jobs,
+    collect_vk_passes: vk_fast::collect_vk_passes,
     has_cached_memory,
     create_cached,
     sync_cached,

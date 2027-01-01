@@ -369,8 +369,9 @@ impl Batch<'_> {
 /// The caller keeps what `descs` name during its command.
 unsafe fn dispatch_all(session: &VkSession, descs: &[abi::DispatchDesc]) -> io::Result<()> {
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
-    // Copies that nobody has waited for yet come first.
+    // Copies and passes that nobody has waited for yet come first.
     st.flush_pending_work(&session.pooled)?;
+    session.pooled.submit_chain()?;
     let mut batch = Batch::default();
     let mut failure = Ok(());
     for desc in descs {

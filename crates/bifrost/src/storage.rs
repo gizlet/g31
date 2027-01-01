@@ -94,6 +94,22 @@ impl Tiler {
     }
 }
 
+/// Leave the tiler only a part of its heap, as passes do that share one. `context` is what
+/// [`Tiler::encode`] has made with the whole heap.
+pub fn use_part_of_heap(context: &mut [u8], start: u64, bytes: u32) -> Result<(), Error> {
+    const PAGE: u64 = 4096;
+    let context = context.get_mut(..TILER_BYTES).ok_or(Error::Truncated)?;
+    if !u64::from(bytes).is_multiple_of(PAGE) {
+        return Err(Error::InvalidTiler);
+    }
+    let top = end(start, bytes.into(), PAGE)?;
+    word(context, 196, bytes);
+    double(context, 200, start);
+    double(context, 208, start);
+    double(context, 216, top);
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Scratch {
     tls_bytes: u32,

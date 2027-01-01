@@ -779,6 +779,7 @@ impl Device {
         checksums: Option<Checksums>,
         waits: PassWaits<'_>,
     ) -> io::Result<Fence> {
+        self.submit_chain()?;
         let ring = pass.scratch.and_then(|layout| {
             let pool = self.1.pool.as_ref()?;
             pool.acquire_tls_slot(self, layout.tls_bytes())
@@ -797,7 +798,7 @@ impl Device {
             self,
             size,
             pass.frame.bytes() as u32,
-            pass.heap_bytes,
+            pool::Heap::Needed(pass.heap_bytes),
             pass.code_bytes,
             single.map(|[id]| id),
             single.is_none().then_some(&pass.code_ids[..]),

@@ -133,6 +133,11 @@ struct FastPlan<'a> {
     allow_crc: bool,
     tile_bounds: Option<[u32; 4]>,
     forward_pixels: bool,
+    /// The number before that of the first job.
+    first_job: u16,
+    /// How much of a heap the pass needs, and where that starts if others use the rest.
+    heap_part: u32,
+    heap_start: Option<u32>,
 }
 
 pub(super) type BlendEntry = (u64, std::sync::Arc<[u8]>);
@@ -1293,6 +1298,7 @@ impl<'a> FastPlan<'a> {
             [None, None, None];
         let mut cursor = GEOMETRY_BYTES * draws.len();
         let mut total_tris = 0usize;
+        let mut triangles = [0usize; MAX_FAST_DRAWS];
         for (i, draw) in draws.iter().enumerate() {
             let format = dst.buffer.target_format();
             let Some(mut one) = parse_draw(device, draw, size, format, depth.is_some())? else {
@@ -1303,6 +1309,7 @@ impl<'a> FastPlan<'a> {
                 .checked_add(one.arena_bytes)
                 .ok_or_else(|| invalid("packed geometry size overflow"))?;
             total_tris = total_tris.saturating_add(one.triangles);
+            triangles[i] = one.triangles;
             draw_blends[i] = one.blend;
             parsed[i] = Some(one.draw);
         }
@@ -1433,6 +1440,9 @@ impl<'a> FastPlan<'a> {
         }
 
         let heap_bytes = packed::heap_bytes(size, std::iter::once((true, total_tris.max(1))))?;
+        let scissors = parsed.iter().flatten().map(|draw| draw.state.scissor);
+        let loads = scissors.zip(triangles);
+        let heap_part = packed::part_bytes(size, device.info().shader_count(), loads);
         let frag_bytes = if depth.is_some() && opts.store_zs {
             576
         } else {
@@ -1475,7 +1485,26 @@ impl<'a> FastPlan<'a> {
                 && !dst.buffer.is_unseen(),
             tile_bounds: opts.tile_bounds,
             forward_pixels: device.1.forward_pixels,
+            first_job: 0,
+            heap_part,
+            heap_start: None,
         }))
+    }
+
+    /// How many tuples the fragment shaders run, if they take no branch.
+    fn work(&self) -> u64 {
+        let area = |[x0, y0, x1, y1]: [u32; 4]| {
+            u64::from(x1.saturating_sub(x0)) * u64::from(y1.saturating_sub(y0))
+        };
+        let [width, height] = self.size;
+        let all = area(self.tile_bounds.unwrap_or([0, 0, width, height]));
+        let tuples = self.draws.iter().flatten().map(|draw| {
+            let own = draw.state.scissor.map_or(all, |[_, _, w, h]| {
+                all.min(w.max(0) as u64 * h.max(0) as u64)
+            });
+            own * draw.program.fragment_tuples() as u64
+        });
+        tuples.sum()
     }
 
     fn records(&self, features: u64) -> RecordPass {
@@ -1579,7 +1608,7 @@ impl<'a> FastPlan<'a> {
         addresses: Addresses,
         features: u64,
         mesh_vas: [Option<u64>; MAX_FAST_DRAWS],
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<u32>> {
         let addresses = Addresses {
             target: addresses
                 .target
@@ -1588,8 +1617,9 @@ impl<'a> FastPlan<'a> {
             ..addresses
         };
         let context_gpu = addresses.geometry + triangle::CONTEXT as u64;
-        let mut job_index = 0u32;
+        let mut job_index = u32::from(self.first_job);
         let mut prev_tiler = 0u32;
+        let mut last = None;
         let mut rec = [0u8; GEOMETRY_BYTES];
         let pass = self.records(features);
         self.encode_frame(dst_slice, frag_buf, addresses)?;
@@ -1614,6 +1644,15 @@ impl<'a> FastPlan<'a> {
                 dst_slice,
             )?;
 
+            if i == 0
+                && let Some(start) = self.heap_start
+            {
+                let context = &mut rec[triangle::CONTEXT..];
+                let start = addresses.heap + u64::from(start);
+                g31_bifrost::use_part_of_heap(context, start, self.heap_part)
+                    .map_err(io::Error::other)?;
+            }
+
             // Chain job headers.
             let next = if i + 1 == self.count {
                 0
@@ -1630,6 +1669,7 @@ impl<'a> FastPlan<'a> {
                 rec[24..32].copy_from_slice(&next.to_le_bytes());
                 rec[72..80].copy_from_slice(&context_gpu.to_le_bytes());
                 prev_tiler = idx;
+                last = Some(base_off as u32);
             } else {
                 let v_idx = job_index + 1;
                 let t_idx = job_index + 2;
@@ -1647,6 +1687,7 @@ impl<'a> FastPlan<'a> {
                 rec[triangle::TILER_JOB + 72..triangle::TILER_JOB + 80]
                     .copy_from_slice(&context_gpu.to_le_bytes());
                 prev_tiler = t_idx;
+                last = Some((base_off + triangle::TILER_JOB) as u32);
             }
 
             if i == 0 {
@@ -1658,7 +1699,7 @@ impl<'a> FastPlan<'a> {
                     .copy_from_slice(&rec[triangle::VS_PUSH..]);
             }
         }
-        Ok(())
+        Ok(last)
     }
 }
 
@@ -1876,7 +1917,7 @@ impl Device {
             self,
             plan.geom_bytes,
             plan.frag_bytes as u32,
-            plan.heap_bytes,
+            pool::Heap::Needed(plan.heap_bytes),
             plan.code_len,
             program_id,
             program_ids,
@@ -1994,7 +2035,7 @@ impl Device {
         if inputs.len() > 4 || draws.is_empty() {
             return Ok(None);
         }
-        let Some(plan) = FastPlan::try_build(
+        let Some(mut plan) = FastPlan::try_build(
             self, size, stride, clear, draws, dst, offset, depth, opts, false,
         )?
         else {
@@ -2004,6 +2045,14 @@ impl Device {
             (Some(plan.code_ids[0]), None)
         } else {
             (None, Some(&plan.code_ids[..plan.code_id_count]))
+        };
+        // A pass that waits for others shares its heap with them.
+        let checksums = plan.checksums(dst);
+        let joins = checksums.is_none() && self.collects()?;
+        let shared = joins.then(|| self.part_of_heap(plan.heap_part)).flatten();
+        let (heap, heap_start) = match shared {
+            Some((heap, start)) => (pool::Heap::Given(heap), start),
+            None => (pool::Heap::Needed(plan.heap_bytes), 0),
         };
         let pool::Scratch {
             mut geometry,
@@ -2015,7 +2064,7 @@ impl Device {
             self,
             plan.geom_bytes,
             plan.frag_bytes as u32,
-            plan.heap_bytes,
+            heap,
             plan.code_len,
             program_id,
             program_ids,
@@ -2025,7 +2074,6 @@ impl Device {
         let meshes = plan.mesh_buffers(self)?;
 
         let mut frag_buf = [0u8; 576];
-        let mut encode_err: Option<io::Error> = None;
         let addrs = Addresses {
             geometry: geometry.gpu_va(),
             fragment: fragment.gpu_va(),
@@ -2034,16 +2082,17 @@ impl Device {
             target: dst.buffer.gpu_va(),
         };
         let tiler_features = self.info().tiler_features;
-        geometry.initialize_data(plan.geom_bytes, |dst_slice| {
-            if let Err(e) =
-                plan.encode_into_slice(dst_slice, &mut frag_buf, addrs, tiler_features, meshes.vas)
-            {
-                encode_err = Some(e);
-            }
+        // The first pass that uses a heap leaves the rest of it to others.
+        let joins = joins && heap.is_heap_warm();
+        let fits = u64::from(plan.heap_part) < heap.size();
+        plan.heap_start = (joins && fits).then_some(heap_start);
+        plan.first_job = if joins { self.first_job() } else { 0 };
+        let mut last = Ok(None);
+        geometry.initialize_data(plan.geom_bytes, |dst| {
+            let (meshes, frame) = (meshes.vas, &mut frag_buf);
+            last = plan.encode_into_slice(dst, frame, addrs, tiler_features, meshes);
         })?;
-        if let Some(e) = encode_err {
-            return Err(e);
-        }
+        let last = last?;
 
         if !cache.code_hit() {
             upload_code_cold(
@@ -2052,8 +2101,6 @@ impl Device {
                 &plan.blend_bins[..plan.blend_bin_count],
             )?;
         }
-
-        let checksums = plan.checksums(dst);
 
         let BufferLists {
             vt_handles,
@@ -2121,23 +2168,48 @@ impl Device {
                 &fs_waits_heap
             }
         };
-        let finish = self.submit_graphics_pair_waits_opt(
-            geometry.gpu_va(),
-            &vt_handles[..vt_len],
-            fragment.gpu_va(),
-            &fs_stack[..fs_len],
-            fs_buffers,
-            samples,
-            inputs,
-            fs_waits_slice,
-            checksums.is_some(),
-        )?;
+        let waits = [inputs, fs_waits_slice];
+        let (vertex, vertex_buffers) = (geometry.gpu_va(), &vt_handles[..vt_len]);
+        let (frame, frame_buffers) = (fragment.gpu_va(), &fs_stack[..fs_len]);
+        let finish = if joins {
+            let place = crate::submit::chain::Place {
+                geometry: &geometry,
+                last,
+                fragment: &fragment,
+                room: plan.frag_bytes.next_multiple_of(64) as u32,
+                first: plan.first_job,
+                heap: (&heap, heap_start + plan.heap_part),
+                work: plan.work(),
+                written: [dst.buffer, depth.map_or(dst.buffer, |z| z.buffer)].map(Buffer::handle),
+            };
+            let jobs = [(vertex, vertex_buffers), (frame, frame_buffers)];
+            self.submit_small_pass(&place, jobs, fs_buffers, samples, waits)?
+        } else {
+            self.submit_graphics_pair_waits_opt(
+                vertex,
+                vertex_buffers,
+                frame,
+                frame_buffers,
+                fs_buffers,
+                samples,
+                inputs,
+                fs_waits_slice,
+                checksums.is_some(),
+            )?
+        };
         drop(deferred_guard);
         if let Some(checksums) = &checksums {
             checksums.submitted(&finish);
             crate::submit::run_submitted_hook(&finish);
         }
-        cache.publish(&geometry, &fragment, code, heap, &finish);
+        // The chain keeps the heap for the passes that follow.
+        cache.publish(
+            &geometry,
+            &fragment,
+            code,
+            (!joins).then_some(heap),
+            &finish,
+        );
         Ok(Some(finish))
     }
 }

@@ -24,6 +24,7 @@ const MAX_PENDING: usize = 128;
 const SYNC_FILE: u32 = 1;
 /// Limit of a wait for the GPU. The kernel ends a job after half a second.
 const TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) mod chain;
 mod credits;
 mod own;
 mod staged;
@@ -2502,7 +2503,13 @@ impl Render {
 }
 
 impl Device {
+    /// The service for a new job. What waits for company goes to the kernel first.
     fn progress(&self) -> io::Result<Arc<Progress>> {
+        self.submit_chain()?;
+        self.service()
+    }
+
+    fn service(&self) -> io::Result<Arc<Progress>> {
         let mut guard = self.0.progress.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(service) = guard.as_ref() {
             return Ok(service.clone());
@@ -2935,6 +2942,76 @@ impl Device {
         fs_waits: &[&Fence],
         defer_submitted_hook: bool,
     ) -> io::Result<Fence> {
+        self.submit_chain()?;
+        self.submit_pair(
+            vt_jc,
+            vt_handles,
+            fs_jc,
+            fs_handles,
+            buffers,
+            samples,
+            vt_waits,
+            fs_waits,
+            defer_submitted_hook,
+            None,
+        )
+    }
+
+    /// The same for a small pass, which can wait for others.
+    pub(super) fn submit_small_pass(
+        &self,
+        place: &chain::Place<'_>,
+        [(vertex, vertex_buffers), (fragment, fragment_buffers)]: [(u64, &[u32]); 2],
+        buffers: Vec<Buffer>,
+        samples: SampleReads,
+        [vertex_waits, fragment_waits]: [&[&Fence]; 2],
+    ) -> io::Result<Fence> {
+        let jobs = chain::Jobs {
+            vertex,
+            vertex_buffers: vertex_buffers.to_vec(),
+            fragment,
+            fragment_buffers: fragment_buffers.to_vec(),
+            buffers,
+            samples,
+        };
+        self.join_chain(place, jobs, vertex_waits, fragment_waits)
+    }
+
+    fn submit_jobs(
+        &self,
+        jobs: chain::Jobs,
+        vertex_waits: &[&Fence],
+        fragment_waits: &[&Fence],
+        ready: Option<(Fence, Permit)>,
+    ) -> io::Result<Fence> {
+        self.submit_pair(
+            jobs.vertex,
+            &jobs.vertex_buffers,
+            jobs.fragment,
+            &jobs.fragment_buffers,
+            jobs.buffers,
+            jobs.samples,
+            vertex_waits,
+            fragment_waits,
+            true,
+            ready,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_pair(
+        &self,
+        vt_jc: u64,
+        vt_handles: &[u32],
+        fs_jc: u64,
+        fs_handles: &[u32],
+        buffers: Vec<Buffer>,
+        samples: SampleReads,
+        vt_waits: &[&Fence],
+        fs_waits: &[&Fence],
+        defer_submitted_hook: bool,
+        ready: Option<(Fence, Permit)>,
+    ) -> io::Result<Fence> {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
@@ -3013,8 +3090,11 @@ impl Device {
             }
         }
         let fs_in_count = fs_in_count as u32;
-        let progress = self.progress()?;
-        let permit = progress.take_waiting()?;
+        let progress = self.service()?;
+        let (ready, permit) = match ready {
+            Some((fence, permit)) => (Some(fence), permit),
+            None => (None, progress.take_waiting()?),
+        };
         let vt_sync = if implicit_vt_fs {
             0
         } else {
@@ -3030,7 +3110,8 @@ impl Device {
                 covered_len += 1;
             }
         }
-        let fence = match Fence::create_covered(self, false, covered_handles) {
+        let made = ready.map_or_else(|| Fence::create_covered(self, false, covered_handles), Ok);
+        let fence = match made {
             Ok(f) => f,
             Err(e) => {
                 release_syncobj(&self.0, vt_sync, true);
@@ -3705,6 +3786,7 @@ pub(crate) mod faults {
             syncobj_pool: Default::default(),
             cache: Default::default(),
             slot_gate: Default::default(),
+            chains: Default::default(),
             heap_fault_gate: std::sync::RwLock::new(()),
             meshes: Default::default(),
             linear_scratch: Default::default(),

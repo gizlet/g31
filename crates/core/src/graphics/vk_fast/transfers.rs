@@ -470,6 +470,7 @@ fn transfer_all(session: &VkSession, all: &[Transfer<'_>]) -> io::Result<()> {
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
     let st = &mut *st;
     st.flush_pending_work(&session.pooled)?;
+    session.pooled.submit_chain()?;
     st.buffers_changed();
     let mut rest: usize = all.iter().map(Transfer::staged).sum();
     let mut batch = Batch::default();

@@ -10,6 +10,7 @@ pub mod atomic;
 pub mod ballot;
 pub mod blend;
 pub mod blit;
+pub mod chain;
 mod compute;
 mod decode;
 pub mod dot;
@@ -47,7 +48,7 @@ pub mod visibility;
 pub mod word;
 pub mod workgroup;
 pub use decode::{ClearRgba8, WriteJob};
-pub use storage::{Scratch, TILER_BYTES, Tiler, Workgroups};
+pub use storage::{Scratch, TILER_BYTES, Tiler, Workgroups, use_part_of_heap};
 pub use tile::{MAX_COLORS, Samples, TILE_PLANE_BYTES, TileLayout};
 pub use transfer::{Transfer, decode_transfers, encode_transfers, ticks_to_ns};
 

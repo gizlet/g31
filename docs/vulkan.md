@@ -203,6 +203,35 @@ overtaking the GPU:
 
 `vkcheck overlap- fences many` tests this on a board.
 
+### Small passes in one chain
+
+The kernel takes the vertex jobs and the fragment jobs of a pass in two calls. For
+a pass with one or two draws these take the CPU longer than everything else, and
+they push the code of the driver out of its caches. So the small passes of a
+submission wait for each other, and [go to the kernel together](../crates/linux/src/submit/chain.rs):
+all their vertex jobs are one chain, all their fragment jobs another one, and they
+have one fence. The GPU keeps the jobs of a chain in order. Between two fragment
+jobs lies one that [makes the texture unit forget its texels](../crates/bifrost/src/chain.rs),
+since a pass can read what the one before it has drawn.
+
+If the GPU has nothing else to do, the first pass goes there at once. A chain ends
+
+* after 16 passes, or earlier if their fragment shaders take some milliseconds,
+* before a pass whose vertex shaders read what the chain draws, because all vertex
+  jobs of a chain run before its fragment jobs,
+* before all other work: larger passes, dispatches, transfers,
+* before the CPU waits for it or asks whether a buffer is in use,
+* at the end of the submission.
+
+The passes of a chain share the heap of the tiler, which would be 2 MiB for each of
+them otherwise. Each pass has [a part](../crates/linux/src/triangle/batch/packed/heap.rs)
+for its size and its triangles. The tiler wants about 146 KiB to be left at any time.
+
+Passes that record their checksums go alone, and so do all passes in debug builds.
+
+`vkcheck chain-` tests this on a board with random passes, blits, copies and clears
+that read each other's pictures.
+
 ## Draws of the general graphics path
 
 Passes of three and more draws go to the GPU [in one piece](../crates/core/src/graphics/vk_fast/whole.rs)

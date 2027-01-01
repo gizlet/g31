@@ -101,6 +101,7 @@ fn hand_over(job: Pending) {
 
 /// Wait for a job that this thread has kept, and retire it and those before it.
 pub(super) fn wait(fence: &Fence, left: &mut Countdown) {
+    let _ = fence.0.render.chains.submit_for(fence);
     let place = |jobs: &Vec<Pending>| jobs.iter().position(|job| job.fence.0.id == fence.0.id);
     match JOBS.with_borrow(place) {
         Some(last) => {

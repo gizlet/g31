@@ -644,6 +644,9 @@ pub struct GraphicsVkSteps {
     /// to the end of the jobs that it submits, when it waits for the session. Others that wait
     /// for them have to be patient until the second call.
     pub own_vk_jobs: extern "C" fn(begin: bool),
+    /// From a call with true to the matching one with false, small passes may wait for others,
+    /// to go to the kernel together. 0 if all went well.
+    pub collect_vk_passes: unsafe extern "C" fn(session: Handle, begin: bool) -> i32,
     /// Whether there is memory that the CPU reads through its caches.
     pub has_cached_memory: unsafe extern "C" fn(device: Handle) -> bool,
     /// Like `Api::create`, with such memory.

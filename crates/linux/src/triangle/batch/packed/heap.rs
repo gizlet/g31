@@ -15,6 +15,50 @@ const TRIANGLE_BYTES: u64 = 16;
 /// so many before the kernel gives up on the job.
 const AREA_LIMIT: u64 = 8 * HEAP_BYTES as u64;
 
+/// What the tiler of a G31 wants to have left at any time, for each shader core. It gives up
+/// with 2 KiB less, however little it writes.
+const SPARE_BYTES: u64 = 148 << 10;
+/// Its lists start so far behind the start of the heap.
+const START_BYTES: u64 = 16 << 10;
+/// It counts four pieces of 128 bytes for each bin with a triangle, and another four as soon
+/// as the first piece is full.
+const PART_BIN_BYTES: u64 = 640;
+
+/// A part of a heap that is large enough for a few draws, each with its scissor and the number
+/// of its triangles. Parts cost memory even if a pass leaves most of them empty, because other
+/// passes use the rest of the heap.
+pub(in crate::triangle::batch) fn part_bytes(
+    size: [u32; 2],
+    cores: u32,
+    draws: impl Iterator<Item = (Option<[i32; 4]>, usize)>,
+) -> u32 {
+    let all: u64 = size.map(|n| u64::from(n.div_ceil(BIN))).iter().product();
+    let mut bins = 0;
+    let mut triangles = 0;
+    for (scissor, count) in draws {
+        let own = scissor.map_or(all, |[x, y, w, h]| {
+            let side = |from: i32, len: i32, most: u32| {
+                let to = from.saturating_add(len).clamp(0, most as i32) as u64;
+                let from = from.clamp(0, most as i32) as u64;
+                let bins = to
+                    .div_ceil(BIN.into())
+                    .saturating_sub(from / u64::from(BIN));
+                // One more in case that the place counts from the other end.
+                (bins + 1).min(u64::from(most.div_ceil(BIN)))
+            };
+            side(x, w, size[0]) * side(y, h, size[1])
+        });
+        bins += own;
+        triangles += own * count as u64;
+    }
+    let bytes = START_BYTES
+        + 8 * all
+        + PART_BIN_BYTES * bins.min(all)
+        + 20 * triangles
+        + SPARE_BYTES * u64::from(cores.max(1));
+    u32::try_from(bytes.next_multiple_of(4096)).unwrap_or(!4095)
+}
+
 /// Room for triangles that may each cover the whole target. Few sizes, so
 /// that passes can use each other's heaps.
 fn area_bytes(size: [u32; 2], triangles: usize) -> u32 {
@@ -130,6 +174,39 @@ mod tests {
             let bytes = heap_bytes(size, std::iter::once((mesh, triangles))).unwrap();
             assert_eq!(bytes, mib << 20, "{triangles} triangles on {size:?}");
         }
+    }
+
+    #[test]
+    fn passes_that_share_a_heap_have_enough_of_it() {
+        let some = Some([300, 200, 16, 16]);
+        for (size, scissor, triangles, needs) in [
+            // The smallest parts in KiB with which a G31 with one core draws everything.
+            ([64, 64], None, 2, 164),
+            ([128, 128], None, 2, 172),
+            ([256, 256], None, 2, 196),
+            ([320, 240], None, 2, 204),
+            ([512, 512], None, 2, 292),
+            ([640, 480], None, 2, 316),
+            ([1024, 768], None, 2, 552),
+            ([1280, 720], None, 2, 628),
+            ([640, 480], some, 2, 164),
+            ([640, 480], None, 2 * 16, 352),
+            ([640, 480], None, 2 * 32, 500),
+            ([640, 480], None, 2 * 64, 652),
+        ] {
+            let part = part_bytes(size, 1, [(scissor, triangles)].into_iter());
+            let used = part as usize / 1024;
+            assert!((needs..2 * needs).contains(&used), "{used} KiB, {size:?}");
+            assert!(part.is_multiple_of(4096));
+        }
+        // No part is larger than all.
+        let most = part_bytes([1 << 16; 2], 8, [(None, 1 << 30); 3].into_iter());
+        assert!(most.is_multiple_of(4096));
+        // Each core takes its own, and draws that reach the same bins share them.
+        let of = |cores, draws: &[_]| part_bytes([640, 480], cores, draws.iter().copied());
+        assert_eq!(of(3, &[(None, 2)]) - of(1, &[(None, 2)]), (2 * 148) << 10);
+        assert!(of(1, &[(some, 2), (None, 2)]) < of(1, &[(None, 4)]) + 4096);
+        assert!(of(1, &[(Some([-50, 700, 9, 9]), 2)]) < of(1, &[(some, 2)]) + 4096);
     }
 
     #[test]

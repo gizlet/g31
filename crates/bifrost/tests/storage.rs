@@ -38,6 +38,21 @@ fn private_tiler_context_and_heap_cursor() {
 }
 
 #[test]
+fn a_pass_can_have_a_part_of_a_heap() {
+    let whole = TILER.encode(0x2000_0000).unwrap();
+    let mut part = whole;
+    use_part_of_heap(&mut part, 0x3004_f000, 0x2_9000).unwrap();
+    assert_eq!(read(&part, 196), 0x2_9000);
+    assert_eq!([200, 208].map(|at| read(&part, at)), [0x3004_f000; 2]);
+    assert_eq!(read(&part, 216), 0x3007_8000);
+    assert_eq!((&part[..196], &part[224..]), (&whole[..196], &whole[224..]));
+    for (start, bytes) in [(0x3004_f000, 0x800), (0x3004_f800, 0x1000), (0, 0x1000)] {
+        assert!(use_part_of_heap(&mut part, start, bytes).is_err());
+    }
+    assert!(use_part_of_heap(&mut part[..64], 0x3004_f000, 0x1000).is_err());
+}
+
+#[test]
 fn hierarchy_budget_and_limits() {
     for levels in 2..=13 {
         let large = Tiler {

@@ -186,6 +186,8 @@ struct Render {
     /// earlier JS0 completion so Panfrost `mmu->as_count` stays `<= 3` (avoiding
     /// `panfrost_mmu_as_get` `WARN_ON` while keeping JS0 and JS1 overlapped).
     slot_gate: submit::SlotGate,
+    /// Small passes that wait for others, to go to the kernel with them.
+    chains: submit::chain::Chains,
     /// Serializes a brand-new unfaulted `PANFROST_BO_HEAP`'s one-time initial
     /// 2 MiB MMU page fault against concurrent submits, BO maps, and worker
     /// unmaps (avoids Panfrost 7.x `panfrost_mmu_map_fault_addr` vs
@@ -255,6 +257,7 @@ impl Device {
                         syncobj_pool: Default::default(),
                         cache: Default::default(),
                         slot_gate: Default::default(),
+                        chains: Default::default(),
                         heap_fault_gate: std::sync::RwLock::new(()),
                         meshes: Default::default(),
                         mip_code: Default::default(),
