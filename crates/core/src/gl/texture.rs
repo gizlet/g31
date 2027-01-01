@@ -1168,6 +1168,18 @@ fn levels_for(size: [u32; 2]) -> usize {
         .map_or(0, |n| n as usize + 1)
 }
 impl Texture {
+    /// A pass is going to draw to this level, which stays where it is. What draws have
+    /// made of the levels becomes old, except views of the same memory.
+    fn drawn(&mut self, level: i32, slot: *const Mutex<Texture>) {
+        let shared = self.changes.is_none()
+            && self.chain.as_ref().is_some_and(|chain| {
+                chain.first == level as usize
+                    && self.is_shared_rendered_mips(chain.first, chain.levels.len())
+            });
+        if !shared && self.touch().is_some() {
+            bump_slot_mutation(slot as usize);
+        }
+    }
     fn at_mut(&mut self, index: i32) -> Result<&mut Option<Arc<Level>>> {
         bump_storage_epoch();
         if index == 0 {
@@ -1798,7 +1810,11 @@ pub(super) fn depth_target(slot: &Slot, level: i32, device: &Device) -> Result<P
         return Err(INVALID_OPERATION);
     }
     let plane = match &old.source {
-        Source::Rendered(plane) => return plane.local(device),
+        Source::Rendered(plane) => {
+            let plane = plane.local(device)?;
+            tex.drawn(level, Arc::as_ptr(slot));
+            return Ok(plane);
+        }
         Source::Owned(store) => {
             // CPU-initialised depth contents must survive becoming an
             // attachment. They can only be uploaded into a linear plane, so
@@ -1829,6 +1845,10 @@ pub(super) fn depth_target(slot: &Slot, level: i32, device: &Device) -> Result<P
     super::framebuffer::invalidate_completeness();
     Ok(plane)
 }
+/// A pass draws again to a level whose plane its framebuffer has found before.
+pub(super) fn drawn_again(slot: &Slot, level: i32) {
+    lock(slot).drawn(level, Arc::as_ptr(slot));
+}
 /// Single-lock check + resolve for a local, single-sample color texture FBO
 /// attachment: replaces three sequential mutex locks (`samples`, `local_target`,
 /// `render_target`) on every FBO handoff switch.
@@ -1856,9 +1876,7 @@ pub(super) fn local_render_target(
         } else {
             plane.local(device)?
         };
-        if tex.touch().is_some() {
-            bump_slot_mutation(Arc::as_ptr(slot) as usize);
-        }
+        tex.drawn(level, Arc::as_ptr(slot));
         return Ok(Some(plane));
     }
     if matches!(old_ref.source, Source::Owned(_)) {
@@ -1904,13 +1922,7 @@ pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<
         // strides and descriptor across renders to level 0 + `glGenerateMipmap`;
         // preserving `tex.chain` avoids per-frame `SampledImage` descriptor BO
         // allocations and global MRU invalidations.
-        let keep_shared_chain = tex.changes.is_none()
-            && tex.chain.as_ref().is_some_and(|ch| {
-                ch.first == level as usize && tex.is_shared_rendered_mips(ch.first, ch.levels.len())
-            });
-        if !keep_shared_chain && tex.touch().is_some() {
-            bump_slot_mutation(Arc::as_ptr(slot) as usize);
-        }
+        tex.drawn(level, Arc::as_ptr(slot));
         return Ok(plane);
     }
     if matches!(old_ref.source, Source::Rendered(_)) {
