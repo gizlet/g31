@@ -12,6 +12,8 @@ pub(super) enum Feature {
     ImageAtomics,
     /// A second color of the same target, for blending.
     SecondColor,
+    /// Textures whose texels are those of a buffer.
+    TextureBuffers,
 }
 
 const KNOWN: &[(&str, Option<Feature>)] = &[
@@ -31,6 +33,7 @@ const KNOWN: &[(&str, Option<Feature>)] = &[
     ("GL_EXT_shader_io_blocks", None),
     ("GL_EXT_shader_texture_lod", None),
     ("GL_EXT_shadow_samplers", None),
+    ("GL_EXT_texture_buffer", Some(Feature::TextureBuffers)),
     (
         "GL_KHR_blend_equation_advanced",
         Some(Feature::BlendEquations),
@@ -40,6 +43,7 @@ const KNOWN: &[(&str, Option<Feature>)] = &[
     ("GL_OES_shader_io_blocks", None),
     ("GL_OES_standard_derivatives", None),
     ("GL_OES_texture_3D", None),
+    ("GL_OES_texture_buffer", Some(Feature::TextureBuffers)),
 ];
 
 /// The names of all of them.

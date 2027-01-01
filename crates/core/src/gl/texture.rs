@@ -9,7 +9,7 @@ mod floats;
 pub(super) mod image;
 mod integers;
 mod layers;
-pub(super) use buffer::{TexelCache, capture_texels, texel_extent};
+pub(super) use buffer::{TEXELS as MAX_TEXELS, TexelCache, capture_texels, texel_extent};
 pub(super) use depths::{Depths, canonical_depth_format, is_depth_format};
 pub(super) use floats::Floats;
 #[cfg(test)]
@@ -499,7 +499,10 @@ fn blank(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Pix
 pub(super) struct Sample(Arc<SampleInner>);
 pub(super) struct SampleInner {
     utiled: bool,
+    /// The level is a row of such texels from a buffer.
     texels: Option<g31_linux::TexelFormat>,
+    /// The texture unit reads them, and not an attribute of the first compiler.
+    row: bool,
     level: Arc<Level>,
     chain: Option<Arc<Mips>>,
     /// Set for a texture with several images. `level` is the first of them.
@@ -601,6 +604,15 @@ impl Sample {
     fn from_inner(inner: SampleInner) -> Self {
         Self(Arc::new(inner))
     }
+    /// The texels of a buffer for lookups of the texture unit.
+    pub(super) fn in_a_row(self) -> Self {
+        let inner = plain_sample(self.level.clone(), false);
+        Self::from_inner(SampleInner {
+            texels: self.texels,
+            row: true,
+            ..inner
+        })
+    }
     /// The same level with its channels in another order.
     pub(super) fn swizzled(self, swizzle: [u8; 4]) -> Self {
         if self.params.swizzle == swizzle {
@@ -619,6 +631,7 @@ impl Sample {
         self.utiled == other.utiled
             && self.stencil == other.stencil
             && self.texels == other.texels
+            && self.row == other.row
             && self.sampler == other.sampler
             && self.params == other.params
             && self.stack.is_none()
@@ -731,7 +744,7 @@ impl Sample {
     }
 
     pub(super) fn is_texel_buffer(&self) -> bool {
-        self.texels.is_some()
+        self.texels.is_some() && !self.row
     }
     #[inline]
     pub(super) fn single_cache_slot(&self) -> usize {
@@ -843,7 +856,10 @@ impl Sample {
                 blocks::gpu::select(spec, self.sampler, caps)
             })
             .transpose()?;
-        let key = format.or(self.stencil.then(|| self.depth_format()));
+        let row = self.texels.filter(|_| self.row);
+        let row = row.map(g31_linux::TextureFormat::Texel);
+        let key = format.or(row);
+        let key = key.or(self.stencil.then(|| self.depth_format()));
         let page = device.info().page_size;
         // The recording already owns its levels. Only this generation's
         // descriptor cache is locked here. No texture name or shared GL
@@ -862,6 +878,17 @@ impl Sample {
                         return Err(std::io::ErrorKind::InvalidInput.into());
                     };
                     let src = &pixels.bytes;
+                    if let Some(format) = row {
+                        let size = self.level.size;
+                        let (sampler, params) = (self.sampler, self.params);
+                        let levels = [&src[..]];
+                        return Ok(blocks::gpu::View {
+                            image: device.upload_levels_with_format(
+                                size, &levels, sampler, params, format, false,
+                            )?,
+                            charge: None,
+                        });
+                    }
                     let charge = g31_linux::TextureCharge::reserve(
                         &pixels.budget,
                         MAX_STORAGE,
@@ -1488,6 +1515,7 @@ impl Texture {
         let mut inner = SampleInner {
             utiled: false,
             texels: None,
+            row: false,
             level,
             chain,
             stack: None,
@@ -1757,6 +1785,7 @@ fn plain_sample(level: Arc<Level>, linear: bool) -> SampleInner {
     SampleInner {
         utiled: false,
         texels: None,
+        row: false,
         level,
         chain: None,
         stack: None,
@@ -2845,6 +2874,7 @@ impl Units {
                 Ok(Sample::from_inner(SampleInner {
                     utiled: sample.utiled,
                     texels: sample.texels,
+                    row: sample.row,
                     level: sample.level.clone(),
                     chain: sample.chain.clone(),
                     stack: None,

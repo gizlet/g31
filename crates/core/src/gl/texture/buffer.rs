@@ -5,7 +5,7 @@ use super::*;
 use crate::gl::vertex::TextureStore;
 
 pub(super) const TARGET: u32 = 0x8c2a;
-pub(super) const TEXELS: usize = 65_536;
+pub(in crate::gl) const TEXELS: usize = 65_536;
 pub(super) const ALIGNMENT: usize = 64;
 const FLOAT: u32 = 0x1406;
 const INT: u32 = 0x1404;
@@ -79,6 +79,17 @@ struct View {
 pub(super) struct State {
     format: Option<Format>,
     view: Option<View>,
+}
+/// A buffer, and the part of it that has the texels if it is not the whole one.
+pub(in crate::gl) type Part = (TextureStore, Option<std::ops::Range<usize>>);
+impl State {
+    /// Where the texels are. None if they have another size.
+    pub(super) fn part(&self, texel: usize) -> Option<Part> {
+        self.format.filter(|format| format.stride() == texel)?;
+        let View { store, range } = self.view.as_ref()?;
+        let range = range.map(|(at, size)| at..at + size);
+        Some((store.clone(), range))
+    }
 }
 impl Units {
     fn buffer(&self, index: usize) -> &Slot {

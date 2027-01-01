@@ -426,6 +426,8 @@ unsafe extern "C" fn get_level<const FLOAT_OUT: bool>(
                 };
                 data.bytes.len() as i32
             }
+            // The buffer of a texture that has none, and where its texels start and end.
+            0x8c2d | 0x919d | 0x919e if c.client == Client::Es => 0,
             // The bits of an exponent that all colors have.
             0x8c3f => image.map_or(0, |v| i32::from(v.internal == RGB9_E5) * 5),
             _ => return Err(INVALID_ENUM),
