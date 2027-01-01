@@ -586,9 +586,7 @@ impl Image {
                 info.format,
                 F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM | F::A8B8G8R8_UNORM_PACK32
             ) || (info.format == F::D24_UNORM_S8_UINT
-                && !info
-                    .usage
-                    .intersects(Usage::TRANSFER_SRC | Usage::TRANSFER_DST)))
+                && !info.usage.intersects(Usage::TRANSFER_SRC)))
             && let Some(render) = d.queue.backend.render.as_ref()
             && let Some(ops) = graphics::vk_table(render)
         {

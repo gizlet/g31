@@ -145,6 +145,14 @@ impl Texture {
         }
     }
 
+    /// What of the memory belongs to the whole image or buffer.
+    pub(super) fn range(&self) -> Range<u64> {
+        match self {
+            Self::Image { image, .. } => image.range(),
+            Self::Buffer(texels) => texels.range(),
+        }
+    }
+
     pub(in crate::device) fn describe(&self) -> Resolve<abi::BoundTexture> {
         let (image, view, sampler) = match self {
             Self::Image {

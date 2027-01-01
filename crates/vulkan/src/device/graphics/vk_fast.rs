@@ -7,7 +7,7 @@ use g31_abi::{
     GraphicsVk, GraphicsVkCount, GraphicsVkMark, GraphicsVkSteps, Handle as Token, vk as abi,
 };
 use g31_execution::Waker;
-use std::{borrow::Cow, mem::MaybeUninit, sync::Weak};
+use std::{borrow::Cow, mem::MaybeUninit, ops::Range, sync::Weak};
 use vk::StructureType as Ty;
 
 mod arguments;
@@ -785,6 +785,13 @@ impl<T, const N: usize> SmallList<T, N> {
     fn iter(&self) -> SmallListIter<'_, T, N> {
         SmallListIter { list: self, idx: 0 }
     }
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        let (few, many) = match self {
+            Self::Inline(arr, _) => (arr.as_mut_slice(), &mut [][..]),
+            Self::Heap(v) => (&mut [][..], v.as_mut_slice()),
+        };
+        few.iter_mut().flatten().chain(many)
+    }
 }
 
 pub(crate) struct SmallListIter<'a, T, const N: usize> {
@@ -862,6 +869,10 @@ impl<E: Copy, const N: usize> InlineVec<E, N> {
     }
 }
 
+fn overlap(a: &Range<u64>, b: &Range<u64>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
 /// What a clear outside of a pass writes.
 #[derive(Clone, Copy)]
 pub(in crate::device) enum ClearTo {
@@ -935,6 +946,12 @@ impl ResolvedClear {
     pub(crate) fn belongs_to(&self, render: &Arc<Render>) -> bool {
         let owner = self.image.backing.memory.render.as_ref();
         owner.is_some_and(|r| Arc::ptr_eq(r, render))
+    }
+
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        let of = |clear: &Self| clear.access().bytes;
+        Arc::ptr_eq(&self.image.backing.memory, &other.image.backing.memory)
+            && overlap(&of(self), &of(other))
     }
 
     /// Hand the pass to `submit`, which has it only for the call.

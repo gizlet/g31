@@ -361,6 +361,10 @@ it leaves a compressed image compressed. A clear of depth or stencil alone
 keeps the other. Other images, levels and layers get their texels from the CPU
 or the copy job, like an upload.
 
+A pass that loads the image right behind the clear [starts with it](../crates/vulkan/src/device/graphics/vk_fast/resolved.rs)
+instead (`start_with`). Barriers and clears of other images may lie between the
+two, and the draws must not read the image.
+
 Copies between images with 8 bits for each channel are passes, too, and so are
 those between images with depth and stencil. A copy of one of the two leaves the
 bytes of the other in the texels as they are (`BLIT_KEEPS`).
