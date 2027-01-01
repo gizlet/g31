@@ -558,8 +558,8 @@ fn fourcc(value: u32) -> io::Result<(Format, bool)> {
         b"BGR9" => Ok((Format::Rgb9E5Float, false)),
         b"Z16 " => Ok((Format::Z16, false)),
         b"Z24X" => Ok((Format::Z24X8, false)),
-        b"Z32F" => Ok((Format::R32Float, false)),
-        b"Z32S" => Ok((Format::Rg32Float, false)),
+        b"Z32F" => Ok((Format::Z32, false)),
+        b"Z32S" => Ok((Format::Z32X32, false)),
         b"Z32I" => Ok((Format::Texel(crate::TexelFormat::Rg32Uint), false)),
         _ => Err(invalid("unsupported linear texture FourCC")),
     }
@@ -869,7 +869,9 @@ impl TextureInfo {
                             | Format::Rgba32Float
                             | Format::Texel(_)
                             | Format::Z16
-                            | Format::Z24X8,
+                            | Format::Z24X8
+                            | Format::Z32
+                            | Format::Z32X32,
                         false
                     )
                 )

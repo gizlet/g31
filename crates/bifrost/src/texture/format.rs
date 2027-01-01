@@ -162,6 +162,10 @@ pub enum Format {
     Rgba32Float,
     Z16,
     Z24X8,
+    /// A depth in a float.
+    Z32,
+    /// The same with a word behind it, which has the stencil.
+    Z32X32,
     Block(BlockFormat),
     /// Integers, and other texels that buffers have.
     Texel(crate::texel::Format),
@@ -187,7 +191,7 @@ impl Format {
             | Self::R16Snorm
             | Self::R16Float
             | Self::Z16 => 2,
-            Self::Rgba16Float | Self::Rgbx16Float | Self::Rg32Float => 8,
+            Self::Rgba16Float | Self::Rgbx16Float | Self::Rg32Float | Self::Z32X32 => 8,
             Self::Rgb32Float => 12,
             Self::Rgba32Float => 16,
             Self::Texel(format) => format.stride(),
@@ -200,6 +204,10 @@ impl Format {
             Self::Rgba8 | Self::Bgra8 | Self::Rgbx8 | Self::Bgrx8 => true,
             _ => !srgb,
         }
+    }
+    /// Whether the texture unit can compare the texels.
+    pub const fn is_depth(self) -> bool {
+        matches!(self, Self::Z16 | Self::Z24X8 | Self::Z32 | Self::Z32X32)
     }
     pub const fn surface_tag(self) -> u64 {
         match self {
@@ -285,6 +293,8 @@ impl Format {
             Self::Rgba32Float => (191, 0),
             Self::Z16 => (75, 0),
             Self::Z24X8 => (77, 16),
+            Self::Z32 => (76, 16),
+            Self::Z32X32 => (87, 16),
             Self::Texel(format) => format.pixel(),
             // These depend on what the GPU has.
             Self::Block(_) => (0, 0),
@@ -310,7 +320,9 @@ impl Format {
             | Self::R32Float
             | Self::Rg32Float
             | Self::Rgb32Float
-            | Self::Rgba32Float => channel,
+            | Self::Rgba32Float
+            | Self::Z32
+            | Self::Z32X32 => channel,
             _ => channel.clamp(0., 1.),
         }
     }
@@ -339,6 +351,9 @@ mod tests {
             (Format::Rg32Float, 8, 175, 16),
             (Format::Rgb32Float, 12, 183, 16),
             (Format::Rgba32Float, 16, 191, 0),
+            (Format::Z24X8, 4, 77, 16),
+            (Format::Z32, 4, 76, 16),
+            (Format::Z32X32, 8, 87, 16),
         ];
         for (fmt, bpp, index, order) in cases {
             assert_eq!(fmt.block_bytes(), bpp);

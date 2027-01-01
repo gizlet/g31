@@ -332,12 +332,9 @@ impl Head {
             return Err(Error::InvalidSampler);
         }
         params.validate()?;
-        // The unit compares the first channel. Floats have the depth there, too.
-        let depths = matches!(
-            self.format,
-            Format::Z16 | Format::Z24X8 | Format::R32Float | Format::Rg32Float
-        );
-        if params.compare.is_some() && !depths {
+        // A comparison with texels of `Rg32Float` is a fault for the GPU. The
+        // kernel resets it then, which also ends jobs of other programs.
+        if params.compare.is_some() && !self.format.is_depth() {
             return Err(Error::InvalidSampler);
         }
         let [w, h] = self.size;

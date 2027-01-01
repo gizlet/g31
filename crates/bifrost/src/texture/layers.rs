@@ -75,7 +75,7 @@ impl Layered {
         }
         end(table, (SURFACE_BYTES * self.surfaces()) as u64, 16)?;
         if dimension == 3
-            && (self.tiled || matches!(self.format, Format::Block(_) | Format::Z16 | Format::Z24X8))
+            && (self.tiled || self.format.is_depth() || matches!(self.format, Format::Block(_)))
         {
             return Err(Error::InvalidTarget);
         }

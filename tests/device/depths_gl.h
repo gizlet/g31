@@ -208,14 +208,16 @@ static void float_depth_blit(int stencil) {
 }
 
 // Comparisons that a depth of 24 bits cannot tell from each other.
-static void float_depth_shadow(int kind) {
+static void float_depth_shadow(int arg) {
+    int kind = arg % 3, stencil = arg / 3;
     static const char *const kinds[] = {"sampler2DShadow", "sampler2DArrayShadow", "samplerCubeShadow"};
     static const GLenum targets[] = {GL_TEXTURE_2D, GL_TEXTURE_2D_ARRAY, GL_TEXTURE_CUBE_MAP};
     static const char *const places[] = {"vec3(at, z)", "vec4(at, 2.0, z)", "vec4(2.0 * at.x - 1.0, 1.0 - 2.0 * at.y, 1.0, z)"};
     static struct target out;
+    static struct { float z; uint32_t stencil; } both[H][W];
     static float texels[H][W];
     char fs[900];
-    GLenum target = targets[kind];
+    GLenum target = targets[kind], format = stencil ? GL_DEPTH_STENCIL : GL_DEPTH_COMPONENT, type = stencil ? GL_FLOAT_32_UNSIGNED_INT_24_8_REV : GL_FLOAT;
     if (!make(&out, RGBA8, 0)) return;
     glViewport(0, 0, W, H);
     snprintf(fs, sizeof fs,
@@ -223,7 +225,7 @@ static void float_depth_shadow(int kind) {
              "void main() {\n    vec2 at = gl_FragCoord.xy / 64.0;\n    uvec2 texel = uvec2(gl_FragCoord.xy);\n"
              "    float z = most > 0.0 ? most : uintBitsToFloat(0x3e800000u + texel.x + 64u * texel.y + more);\n    o = vec4(texture(t, %s), 0.0, 0.0, 1.0);\n}\n",
              kinds[kind], places[kind]);
-    GLuint p = program(ZF_VS, fs), tex = zf_texture(target, GL_DEPTH_COMPONENT32F);
+    GLuint p = program(ZF_VS, fs), tex = zf_texture(target, stencil ? GL_DEPTH32F_STENCIL8 : GL_DEPTH_COMPONENT32F);
     for (uint32_t i = 0; i < W * H; i++) {
         uint32_t bits = 0x3e800000u + i;
         memcpy(&texels[i / W][i % W], &bits, 4);
@@ -237,8 +239,10 @@ static void float_depth_shadow(int kind) {
     for (int i = 0; i < (int)(sizeof ways / sizeof *ways); i++) {
         glBindTexture(target, tex);
         if (ways[i].most > 0) for (int k = 0; k < W * H; k++) texels[k / W][k % W] = 1;
-        if (kind == 1) glTexSubImage3D(target, 0, 0, 0, 2, W, H, 1, GL_DEPTH_COMPONENT, GL_FLOAT, texels);
-        else glTexSubImage2D(kind ? GL_TEXTURE_CUBE_MAP_POSITIVE_Z : target, 0, 0, 0, W, H, GL_DEPTH_COMPONENT, GL_FLOAT, texels);
+        for (int k = 0; k < W * H; k++) both[k / W][k % W].z = texels[k / W][k % W], both[k / W][k % W].stencil = (uint32_t)k & 255;
+        const void *from = stencil ? (const void *)both : texels;
+        if (kind == 1) glTexSubImage3D(target, 0, 0, 0, 2, W, H, 1, format, type, from);
+        else glTexSubImage2D(kind ? GL_TEXTURE_CUBE_MAP_POSITIVE_Z : target, 0, 0, 0, W, H, format, type, from);
         glTexParameteri(target, GL_TEXTURE_COMPARE_FUNC, (GLint)ways[i].how);
         glUseProgram(p);
         glUniform1ui(glGetUniformLocation(p, "more"), ways[i].more);
@@ -332,6 +336,6 @@ static void depth_upload(int arg) {
 static void add_depths(void) {
     for (int i = 0; i < 2 * ZF_KINDS; i++) add(float_depth, i, "float-depth-%s%s", zf_kinds[i % ZF_KINDS], i < ZF_KINDS ? "" : "-stencil");
     for (int i = 0; i < 2; i++) add(float_depth_blit, i, "float-depth-blit%s", i ? "-stencil" : "");
-    for (int i = 0; i < 3; i++) add(float_depth_shadow, i, "float-depth-shadow-%s", i ? i == 1 ? "array" : "cube" : "2d");
+    for (int i = 0; i < 6; i++) add(float_depth_shadow, i, "float-depth-shadow-%s%s", i % 3 ? i % 3 == 1 ? "array" : "cube" : "2d", i < 3 ? "" : "-stencil");
     for (int i = 0; i < 2 * ZF_UPLOADS; i++) add(depth_upload, i, "depth-upload-%s%s", zf_uploads[i % ZF_UPLOADS].name, i < ZF_UPLOADS ? "" : "-buffer");
 }
