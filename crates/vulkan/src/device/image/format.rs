@@ -208,6 +208,16 @@ pub(in crate::device) fn aspects(format: F) -> vk::ImageAspectFlags {
     }
 }
 
+/// Whether views of an image can have another format: that of texels with as many bytes, or
+/// of blocks that are as large. Depths have no other one.
+pub(in crate::device) fn is_compatible(format: F, other: F) -> bool {
+    let (Ok(a), Ok(b)) = (Block::of_vk(format), Block::of_vk(other)) else {
+        return false;
+    };
+    let same = (a.width, a.height, a.bytes) == (b.width, b.height, b.bytes);
+    format == other || same && !is_depth(format) && !is_depth(other)
+}
+
 /// Whether passes and blits write to images of this format.
 pub(crate) fn drawn_vk(format: F) -> bool {
     texel(format).is_some_and(|(_, uses)| uses & DRAW != 0)
@@ -374,7 +384,8 @@ pub(crate) fn properties_vk(
     let flat = ty == vk::ImageType::TYPE_2D;
     let line = ty == vk::ImageType::TYPE_1D;
     let volumes = ty == vk::ImageType::TYPE_3D;
-    let color = flat && features.contains(Feature::COLOR_ATTACHMENT);
+    let color = !volumes && features.contains(Feature::COLOR_ATTACHMENT);
+    let depth = !volumes && features.contains(Feature::DEPTH_STENCIL_ATTACHMENT);
     let mut supported = Usage::TRANSFER_SRC | Usage::TRANSFER_DST;
     if features.contains(Feature::SAMPLED_IMAGE) {
         supported |= Usage::SAMPLED;
@@ -383,31 +394,30 @@ pub(crate) fn properties_vk(
         supported |= Usage::STORAGE;
     }
     if color {
-        supported |= Usage::COLOR_ATTACHMENT | Usage::INPUT_ATTACHMENT;
+        supported |= Usage::COLOR_ATTACHMENT;
+    }
+    if depth {
+        supported |= Usage::DEPTH_STENCIL_ATTACHMENT;
+    }
+    if color || depth {
+        supported |= Usage::INPUT_ATTACHMENT;
         if optimal {
             supported |= Usage::TRANSIENT_ATTACHMENT;
         }
     }
-    if flat && features.contains(Feature::DEPTH_STENCIL_ATTACHMENT) {
-        supported |= Usage::DEPTH_STENCIL_ATTACHMENT;
-        if optimal && msaa && packs_depth(format) {
-            supported |= Usage::TRANSIENT_ATTACHMENT;
-        }
+    let attached =
+        Usage::COLOR_ATTACHMENT | Usage::DEPTH_STENCIL_ATTACHMENT | Usage::INPUT_ATTACHMENT;
+    let mut allowed_flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
+    if optimal && flat {
+        allowed_flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
     }
-    let input = usage.contains(Usage::INPUT_ATTACHMENT);
-    let allowed_flags = if optimal && flat {
-        vk::ImageCreateFlags::CUBE_COMPATIBLE
-    } else {
-        vk::ImageCreateFlags::empty()
-    };
     if features.is_empty()
         || !(flat || line || volumes && volume)
-        || !flat && !(optimal && block.width == 1 && !is_depth(format))
+        || !flat && !(optimal && block.width == 1)
+        || volumes && is_depth(format)
         || usage.contains(Usage::TRANSIENT_ATTACHMENT)
-            && usage != (Usage::TRANSIENT_ATTACHMENT | Usage::DEPTH_STENCIL_ATTACHMENT)
-            && (!(Usage::TRANSIENT_ATTACHMENT | Usage::COLOR_ATTACHMENT | Usage::INPUT_ATTACHMENT)
-                .contains(usage)
-                || !usage.intersects(Usage::COLOR_ATTACHMENT | Usage::INPUT_ATTACHMENT))
+            && (!(Usage::TRANSIENT_ATTACHMENT | attached).contains(usage)
+                || !usage.intersects(attached))
         || !allowed_flags.contains(flags)
         || usage.is_empty()
         || !supported.contains(usage)
@@ -420,7 +430,7 @@ pub(crate) fn properties_vk(
     let width = (max_size / block.bytes * u64::from(block.width)).min(dimension.into()) as u32;
     let height = (max_size / ALIGNMENT * u64::from(block.height)).min(dimension.into()) as u32;
     let mut samples = vk::SampleCountFlags::TYPE_1;
-    let layered_color = color && matches!(format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM);
+    let layered_color = flat && color && matches!(format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM);
     // Depths with four samples are for passes only. There is no resolve, and no samples
     // of depths for shaders or transfers.
     let layered_depth = msaa
@@ -429,9 +439,8 @@ pub(crate) fn properties_vk(
         && (Usage::DEPTH_STENCIL_ATTACHMENT | Usage::TRANSIENT_ATTACHMENT).contains(usage);
     if optimal
         && (layered_color || layered_depth)
-        && !input
         && !usage.contains(Usage::STORAGE)
-        && flags.is_empty()
+        && vk::ImageCreateFlags::MUTABLE_FORMAT.contains(flags)
         && max_size >= 4 * ALIGNMENT
     {
         samples |= vk::SampleCountFlags::TYPE_4;
@@ -551,8 +560,9 @@ mod tests {
         };
         let four = vk::SampleCountFlags::TYPE_4;
         let z = F::D24_UNORM_S8_UINT;
-        assert!(!query(z, usage, false).unwrap().sample_counts.contains(four));
-        assert!(query(z, transient, false).is_err());
+        for usage in [usage, transient] {
+            assert!(!query(z, usage, false).unwrap().sample_counts.contains(four));
+        }
         assert!(
             query(z, transient, true)
                 .unwrap()
@@ -593,6 +603,48 @@ mod tests {
                 .sample_counts
                 .contains(four)
         );
+    }
+
+    #[test]
+    fn images_with_one_dimension_are_targets_and_views_can_have_other_formats() {
+        let caps = ImageCaps {
+            volume: true,
+            d16: true,
+            ..Default::default()
+        };
+        let query = |format, ty, usage, flags| {
+            properties_vk(format, ty, Tiling::OPTIMAL, usage, flags, 1 << 24, caps)
+        };
+        let (color, depth) = (Usage::COLOR_ATTACHMENT, Usage::DEPTH_STENCIL_ATTACHMENT);
+        for extra in [Usage::SAMPLED, Usage::INPUT_ATTACHMENT] {
+            for (format, usage) in [
+                (F::R8G8B8A8_UNORM, color),
+                (F::R32G32B32A32_UINT, color),
+                (F::D16_UNORM, depth),
+                (F::D24_UNORM_S8_UINT, depth),
+            ] {
+                let usage = usage | extra;
+                let line = query(format, Ty::TYPE_1D, usage, Flags::empty()).unwrap();
+                let one = vk::SampleCountFlags::TYPE_1;
+                assert!(line.max_extent.height == 1 && line.sample_counts == one);
+                assert!(query(format, Ty::TYPE_3D, usage, Flags::empty()).is_err());
+                for ty in [Ty::TYPE_1D, Ty::TYPE_2D] {
+                    assert!(query(format, ty, usage, Flags::MUTABLE_FORMAT).is_ok());
+                }
+            }
+        }
+        for (a, b, fits) in [
+            (F::R8G8B8A8_UNORM, F::R8G8B8A8_SRGB, true),
+            (F::R8G8B8A8_UNORM, F::R32_SFLOAT, true),
+            (F::R8G8B8A8_UNORM, F::R16_SFLOAT, false),
+            (F::R32_SFLOAT, F::D32_SFLOAT, false),
+            (F::D16_UNORM, F::D16_UNORM, true),
+            (F::ASTC_4X4_UNORM_BLOCK, F::ASTC_4X4_SRGB_BLOCK, true),
+            (F::ASTC_4X4_UNORM_BLOCK, F::ASTC_8X8_UNORM_BLOCK, false),
+            (F::ASTC_4X4_UNORM_BLOCK, F::R32G32B32A32_UINT, false),
+        ] {
+            assert_eq!(is_compatible(a, b), fits);
+        }
     }
 
     #[test]
@@ -702,13 +754,14 @@ mod tests {
                 }
             }
         }
-        for extra in [
-            Usage::TRANSIENT_ATTACHMENT,
-            Usage::COLOR_ATTACHMENT,
-            Usage::STORAGE,
-            Usage::INPUT_ATTACHMENT,
+        for (extra, fits) in [
+            (Usage::TRANSIENT_ATTACHMENT, true),
+            (Usage::COLOR_ATTACHMENT, false),
+            (Usage::STORAGE, false),
+            (Usage::INPUT_ATTACHMENT, true),
         ] {
-            assert!(query(depth | extra, ty, optimal, flags, true, true).is_err());
+            let q = query(depth | extra, ty, optimal, flags, true, true);
+            assert_eq!(q.is_ok(), fits);
         }
         assert!(query(depth, Ty::TYPE_3D, optimal, flags, true, true).is_err());
         assert!(query(depth, ty, Tiling::LINEAR, flags, true, true).is_err());

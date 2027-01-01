@@ -163,6 +163,8 @@ pub(super) enum Work {
     VkCopy(vk_fast::ResolvedCopy),
     VkClear(vk_fast::ResolvedClear),
     VkDispatch(general::Resolved),
+    /// A compressed image that has rows from now on.
+    VkRows(Arc<crate::device::image::Binding>),
     Gather(crate::device::graphics::Gather),
     Clear(Clear),
     Compute(crate::device::Invocation),
@@ -182,6 +184,7 @@ impl Work {
                 | Self::VkCopy(_)
                 | Self::VkClear(_)
                 | Self::VkDispatch(_)
+                | Self::VkRows(_)
         )
     }
 
@@ -199,7 +202,9 @@ impl Work {
                     Self::VkPass(pass) => Some(sum + pass.draw_count()),
                     Self::VkDispatch(dispatch) if !dispatch.is_indirect() => Some(sum + 1),
                     Self::Transfer(copy) if session && copy.has_words() => Some(sum + 1),
-                    Self::VkBlit(_) | Self::VkCopy(_) | Self::VkClear(_) => Some(sum),
+                    Self::VkBlit(_) | Self::VkCopy(_) | Self::VkClear(_) | Self::VkRows(_) => {
+                        Some(sum)
+                    }
                     Self::Samples(step) if !step.waits() => Some(sum),
                     _ => None,
                 })
@@ -215,6 +220,10 @@ impl Work {
             Self::VkCopy(copy) => copy.belongs_to(render),
             Self::VkClear(clear) => clear.belongs_to(render),
             Self::VkDispatch(dispatch) => dispatch.belongs_to(render),
+            Self::VkRows(image) => {
+                let of = image.backing.memory.render.as_ref();
+                of.is_some_and(|of| Arc::ptr_eq(of, render))
+            }
             Self::Clear(clear) => Arc::ptr_eq(render, &clear.image.render),
             Self::Compute(invocation) => invocation.belongs_to(render),
             Self::Address(invocation) => invocation.belongs_to(render),
@@ -280,6 +289,11 @@ impl Active {
                 *flight = Flight::Own;
                 return Ok(None);
             }
+            Work::VkRows(image) => {
+                vk_session.ok_or(Error::DeviceLost)?.to_rows(image)?;
+                *flight = Flight::Own;
+                return Ok(None);
+            }
             Work::VkClear(clear) => {
                 let s = vk_session.ok_or(Error::DeviceLost)?;
                 // A pass behind it that loads the image can start with the
@@ -342,7 +356,8 @@ impl Active {
             | Work::VkBlit(_)
             | Work::VkCopy(_)
             | Work::VkClear(_)
-            | Work::VkDispatch(_) => {
+            | Work::VkDispatch(_)
+            | Work::VkRows(_) => {
                 unreachable!()
             }
             Work::Gather(job) => job.start()?,

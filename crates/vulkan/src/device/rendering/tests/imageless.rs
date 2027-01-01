@@ -92,14 +92,10 @@ fn creation_uses_only_enabled_owned_metadata_for_the_active_slots() {
         for invalid in [
             slot.width(0),
             slot.width(SIZE.width - 1),
-            slot.width(SIZE.width + 1),
             slot.height(0),
             slot.height(SIZE.height - 1),
-            slot.height(SIZE.height + 1),
             slot.layer_count(0),
-            slot.layer_count(2),
             slot.usage(U::TRANSFER_SRC),
-            slot.flags(vk::ImageCreateFlags::MUTABLE_FORMAT),
             spec(&[]),
             spec(&[BGRA]),
             spec(&[F::UNDEFINED, RGBA]),
@@ -115,6 +111,16 @@ fn creation_uses_only_enabled_owned_metadata_for_the_active_slots() {
             assert!(create(api, app.pass, &[invalid]).is_err());
         }
         assert!(create(api, disabled.pass, &[slot]).is_err());
+        // The images can be larger and can have views in other formats.
+        for larger in [
+            slot.width(SIZE.width + 1),
+            slot.height(SIZE.height + 1),
+            slot.layer_count(2),
+            slot.flags(vk::ImageCreateFlags::MUTABLE_FORMAT),
+        ] {
+            let fb = create(api, app.pass, &[larger]).unwrap();
+            api.destroy_framebuffer(fb, None);
+        }
         // A non-null pAttachments array is ignored in IMAGELESS mode.
         let ignored = [vk::ImageView::null()];
         let mut formats = [RGBA];

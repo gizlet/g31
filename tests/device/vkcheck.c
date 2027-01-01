@@ -62,6 +62,8 @@ static void must(VkResult r, const char *what) {
 
 static PFN_vkCmdDrawIndirectCount vkCmdDrawIndirectCount;
 static void *lib;
+static const char *const *extensions; // that the next device has
+static uint32_t extension_count;
 
 static void open_device(uint32_t version, const void *more) {
     lib = dlopen("libvulkan.so.1", RTLD_NOW);
@@ -83,8 +85,9 @@ static void open_device(uint32_t version, const void *more) {
     VkDeviceQueueCreateInfo q = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &one};
     VkPhysicalDeviceFeatures want = {.robustBufferAccess = has.robustBufferAccess, .drawIndirectFirstInstance = has.drawIndirectFirstInstance,
                                      .multiDrawIndirect = has.multiDrawIndirect, .independentBlend = has.independentBlend, .textureCompressionETC2 = has.textureCompressionETC2,
-                                     .occlusionQueryPrecise = has.occlusionQueryPrecise};
-    VkDeviceCreateInfo d = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = more, .queueCreateInfoCount = 1, .pQueueCreateInfos = &q, .pEnabledFeatures = &want};
+                                     .occlusionQueryPrecise = has.occlusionQueryPrecise, .samplerAnisotropy = has.samplerAnisotropy};
+    VkDeviceCreateInfo d = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = more, .queueCreateInfoCount = 1, .pQueueCreateInfos = &q, .pEnabledFeatures = &want,
+                            .enabledExtensionCount = extension_count, .ppEnabledExtensionNames = extensions};
     must(vkCreateDevice(gpu, &d, 0, &dev), "vkCreateDevice");
 #define LOAD_DEVICE(name) if (!(name = (PFN_##name)vkGetDeviceProcAddr(dev, #name))) skip("no " #name);
     DEVICE_CALLS(LOAD_DEVICE)
@@ -188,7 +191,7 @@ static const struct format formats[] = {
     {"rgba4", VK_FORMAT_R4G4B4A4_UNORM_PACK16, 4, 9, 0, 2},
     {"rgb10a2", VK_FORMAT_A2B10G10R10_UNORM_PACK32, 4, 1, 0, 4},
 };
-enum { FORMATS = sizeof formats / sizeof *formats, RGBA8 = 0, BGRA8 = 1, SRGB = 3, R8 = 5, RG16F = 7 };
+enum { FORMATS = sizeof formats / sizeof *formats, RGBA8 = 0, BGRA8 = 1, SRGB = 3, R8 = 5, RG16F = 7, RGBA16F = 8 };
 static const struct format depth_formats[] = {
     {"d16", VK_FORMAT_D16_UNORM, 1, 1, 0, 2}, {"d24s8", VK_FORMAT_D24_UNORM_S8_UINT, 1, 1, 0, 4}, {"d32f", VK_FORMAT_D32_SFLOAT, 1, 1, 0, 4},
     {"x8d24", VK_FORMAT_X8_D24_UNORM_PACK32, 1, 1, 0, 4},
@@ -294,8 +297,9 @@ static void move(struct image *t, VkImageLayout to) {
     t->at = to;
 }
 
-// A render pass with its framebuffer.
-struct pass { VkRenderPass rp; VkFramebuffer fb; struct image *c[2], *z; VkImageLayout z_at; int colors, load; uint32_t w, h; };
+// A render pass with its framebuffer. Pipelines are for one of its steps, with `samples` if
+// these are not those of the first color.
+struct pass { VkRenderPass rp; VkFramebuffer fb; struct image *c[2], *z; VkImageLayout z_at; int colors, load, samples; uint32_t w, h, step; };
 
 static struct pass make_pass_at(struct image *a, struct image *b, struct image *z, VkImageLayout l, int load) {
     struct image *any = a ? a : z;
@@ -342,7 +346,7 @@ static VkCommandBuffer part(void) {
     return c;
 }
 static void go_in(VkCommandBuffer c, struct pass *p, int named, VkCommandBufferUsageFlags flags) {
-    VkCommandBufferInheritanceInfo i = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, .renderPass = p->rp, .framebuffer = named ? p->fb : 0};
+    VkCommandBufferInheritanceInfo i = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, .renderPass = p->rp, .subpass = p->step, .framebuffer = named ? p->fb : 0};
     VkCommandBufferBeginInfo b = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT | flags, .pInheritanceInfo = &i};
     outer = cmd, cmd = c;
     must(vkBeginCommandBuffer(cmd, &b), "vkBeginCommandBuffer of a part");
@@ -393,9 +397,11 @@ struct pipe {
     VkPipelineDepthStencilStateCreateInfo ds;
     VkPipelineLayout layout;
     VkViewport view; // the whole target if empty
+    VkRect2D clip; // the same
     float bias, slope;
     int dynamic; // the depth bias, and what else needs no feature
     VkSampleMask mask; // the samples to write, or 0 for all
+    int nothing; // its triangles end before they are pixels
 };
 #define PIPE(VS, FS) {.vs = VS, .vs_size = sizeof VS, .fs = FS, .fs_size = sizeof FS, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, .blend = {.colorWriteMask = 15}}
 
@@ -417,29 +423,30 @@ static VkShaderModule module(const uint32_t *code, size_t size) {
     made[i].code = code;
     return made[i].m;
 }
-static VkPipeline build(struct pipe *p, struct pass *pass) {
+static VkPipeline build(struct pipe *p, struct pass *pass) { // without a fragment shader if there is none
     if (!p->layout) p->layout = layout(0);
     VkPipelineShaderStageCreateInfo st[2] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = module(p->vs, p->vs_size), .pName = "main", .pSpecializationInfo = p->vspec},
-        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = module(p->fs, p->fs_size), .pName = "main", .pSpecializationInfo = p->fspec}};
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = p->fs ? module(p->fs, p->fs_size) : 0, .pName = "main", .pSpecializationInfo = p->fspec}};
     VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .vertexBindingDescriptionCount = p->bindings,
         .pVertexBindingDescriptions = p->b, .vertexAttributeDescriptionCount = p->attrs, .pVertexAttributeDescriptions = p->a};
     VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = p->topology};
     VkViewport view = {0, 0, pass->w, pass->h, 0, 1};
     if (p->view.width) view = p->view;
     VkRect2D all = {{0, 0}, {pass->w, pass->h}};
+    if (p->clip.extent.width) all = p->clip;
     VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .pViewports = &view, .scissorCount = 1, .pScissors = &all};
-    VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1,
+    VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1, .rasterizerDiscardEnable = !!p->nothing,
         .depthBiasEnable = p->dynamic || p->bias || p->slope, .depthBiasConstantFactor = p->bias, .depthBiasSlopeFactor = p->slope};
     static const VkDynamicState states[] = {VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_LINE_WIDTH, VK_DYNAMIC_STATE_DEPTH_BOUNDS};
     VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 3, .pDynamicStates = states};
-    VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = pass->colors ? pass->c[0]->samples : 1,
+    VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = pass->samples ? pass->samples : pass->colors ? pass->c[0]->samples : 1,
         .pSampleMask = p->mask ? &p->mask : 0};
     VkPipelineColorBlendAttachmentState blends[2] = {p->blend, p->blend};
     VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = pass->colors, .pAttachments = blends};
     p->ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-    VkGraphicsPipelineCreateInfo i = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2, .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
-        .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cb, .pDepthStencilState = &p->ds, .pDynamicState = p->dynamic ? &dy : 0, .layout = p->layout, .renderPass = pass->rp};
+    VkGraphicsPipelineCreateInfo i = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 1 + !!p->fs, .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+        .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cb, .pDepthStencilState = &p->ds, .pDynamicState = p->dynamic ? &dy : 0, .layout = p->layout, .renderPass = pass->rp, .subpass = pass->step};
     VkPipeline r = 0;
     must(vkCreateGraphicsPipelines(dev, 0, 1, &i, 0, &r), "vkCreateGraphicsPipelines");
     return r;
@@ -3596,6 +3603,8 @@ static void lanes(int small) {
 #include "clears_vk.h"
 #include "storage_vk.h"
 #include "arrays_vk.h"
+#include "passes_vk.h"
+#include "views_vk.h"
 
 // The limits that Vulkan 1.0 asks of every device. Optional features that the
 // device does not have need no limit.
@@ -3714,6 +3723,8 @@ int main(int argc, char **argv) {
     add_clears();
     add_storage();
     add_arrays();
+    add_passes();
+    add_views();
     add(many_indirect, 65, "indirect-65");
     add(many_indirect, 1500, "indirect-1500");
     add(many_indirect, 12000, "indirect-12000");

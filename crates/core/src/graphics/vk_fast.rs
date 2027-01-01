@@ -5429,14 +5429,67 @@ pub(super) unsafe extern "C" fn mark_image_afbc(
     0
 }
 
-pub(super) unsafe extern "C" fn mark_image_rows(bo: Handle) -> i32 {
-    if bo.is_null() || !bo.cast::<Buffer>().is_aligned() {
+pub(super) unsafe extern "C" fn image_to_rows(session: Handle, image: *const abi::Rows) -> i32 {
+    // SAFETY: the caller keeps the description and the buffer for this call.
+    let Some(image) = (unsafe { image.as_ref() }) else {
+        return -1;
+    };
+    if image.bo.is_null() || !image.bo.cast::<Buffer>().is_aligned() {
         return -1;
     }
-    // SAFETY: the caller keeps the buffer for this call.
-    let buffer = unsafe { &*bo.cast::<Buffer>() };
+    let buffer = unsafe { &*image.bo.cast::<Buffer>() };
+    if session.is_null() {
+        buffer.set_storage_layout(StorageLayout::Linear);
+        return 0;
+    }
+    // SAFETY: a handle of this table, which the caller keeps.
+    let s = unsafe { &*session.cast::<VkSession>() };
+    s.outcome(
+        "an image without compression",
+        s.attempt(|_| rows_inner(s, buffer, image)),
+    )
+}
+
+/// Copy a compressed image somewhere else, and back as rows of texels.
+fn rows_inner(session: &VkSession, buffer: &Buffer, image: &abi::Rows) -> io::Result<()> {
+    if !buffer.is_afbc() {
+        return Ok(());
+    }
+    let size = [image.width, image.height];
+    let (between, stride) = {
+        let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.blit_tmp_target(&session.device, size)?
+    };
+    let whole = [0, 0, size[0] as i32, size[1] as i32];
+    let there = abi::BlitDesc {
+        src_bo: image.bo,
+        src_offset: 0,
+        src_width: size[0],
+        src_height: size[1],
+        src_stride: image.stride,
+        src_format: image.format,
+        dst_bo: std::ptr::from_ref(&between).cast_mut().cast(),
+        dst_offset: 0,
+        dst_width: size[0],
+        dst_height: size[1],
+        dst_stride: stride,
+        dst_format: image.format,
+        src_rect: whole,
+        dst_rect: whole,
+        filter: 0,
+        extra_rects: std::ptr::null(),
+        extra_count: 0,
+    };
+    blit_inner(session, &there)?;
     buffer.set_storage_layout(StorageLayout::Linear);
-    0
+    let back = abi::BlitDesc {
+        src_bo: there.dst_bo,
+        src_stride: stride,
+        dst_bo: image.bo,
+        dst_stride: image.stride,
+        ..there
+    };
+    blit_inner(session, &back)
 }
 
 #[test]

@@ -166,7 +166,11 @@ impl<'a> Sets<'a> {
             _ => return Err(Error::InvalidRange),
         };
         let samples = image.samples != vk::SampleCountFlags::TYPE_1;
-        if shape != expected
+        // Shaders can look at the first layer of an array, or at an image as the only layer
+        // of one.
+        let flat = [vk::ImageViewType::TYPE_2D, vk::ImageViewType::TYPE_2D_ARRAY];
+        let single = expected == vk::ImageViewType::TYPE_2D;
+        if shape != expected && !(flat.contains(&shape) && flat.contains(&expected))
             || samples != matches!(s.kind, abi::KIND_SAMPLES | abi::KIND_INPUT_SAMPLES)
             || (compares && (!view.is_depth || view.is_stencil()))
             || compares != sampler.is_some_and(|s| s.compare.is_some())
@@ -177,6 +181,7 @@ impl<'a> Sets<'a> {
             image,
             view,
             sampler,
+            single,
         })
     }
 }
@@ -208,6 +213,8 @@ pub(in crate::device) enum Texture {
         image: Arc<image::Binding>,
         view: Arc<rendering::View>,
         sampler: Option<sampling::Settings>,
+        /// The shader knows no layers.
+        single: bool,
     },
     Buffer(texels::Resolved),
 }
@@ -229,13 +236,13 @@ impl Texture {
     }
 
     pub(in crate::device) fn describe(&self) -> Resolve<abi::BoundTexture> {
-        let (image, view, sampler) = match self {
+        let (image, view, sampler, single) = match self {
             Self::Image {
                 image,
                 view,
                 sampler,
-                ..
-            } => (image, view, sampler),
+                single,
+            } => (image, view, sampler, *single),
             Self::Buffer(texels) => return Ok(texels.describe()),
         };
         let mut mip_offsets = [0u64; abi::MAX_MIPS];
@@ -245,7 +252,8 @@ impl Texture {
         let base_size = base_lvl.size;
         // A single layer is a plain image that starts further on. The
         // GPU can read it where it is.
-        let (base_layer, skip) = match view.layer_count {
+        let layers = if single { 1 } else { view.layer_count };
+        let (base_layer, skip) = match layers {
             1 => (0, u64::from(view.base_layer) * image.layer_stride),
             _ => (view.base_layer, 0),
         };
@@ -311,13 +319,13 @@ impl Texture {
             base_layer,
             layer_count: match image.volume_depth {
                 Some(_) => base_lvl.depth,
-                None => view.layer_count * samples,
+                None => layers * samples,
             },
             format: format.as_raw() as u32,
             view_type: match view.view_type {
-                vk::ImageViewType::TYPE_1D => abi::VIEW_TYPE_2D,
-                vk::ImageViewType::TYPE_1D_ARRAY => abi::VIEW_TYPE_2D_ARRAY,
                 _ if samples != 1 => abi::VIEW_TYPE_2D_ARRAY,
+                _ if single => abi::VIEW_TYPE_2D,
+                vk::ImageViewType::TYPE_1D_ARRAY => abi::VIEW_TYPE_2D_ARRAY,
                 other => other.as_raw() as u32,
             },
             is_render_target: u32::from(image.sample_in_place()),

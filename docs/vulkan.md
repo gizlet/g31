@@ -1025,6 +1025,10 @@ half floats, shared exponents and depths, and all compressed formats that the GP
 knows. Images can have one, two or three dimensions, 256 layers and all their
 levels, and views can be cubes.
 
+An image with `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` can have views in all formats
+with texels of the same size, for lookups and for passes. Each of them is an
+[image of its own](../crates/vulkan/src/device/image.rs) that shares the memory.
+
 Shaders read the texels
 [where the application has them](../crates/core/src/graphics/vk_fast/textures.rs):
 the descriptor names the rows of each level, layer and slice. Nobody waits for the
@@ -1033,6 +1037,12 @@ though. If an image in a format of eight bits has been the same for four passes,
 seems to be complete, and gets a copy in tiles with the smallest texels that have
 room for its colors. An image that only one command has written gets it at once.
 The next change of the image drops the copy.
+
+Images in RGBA8 and depths with 24 bits are compressed if nothing speaks against
+it. Lookups read them like that. If such an image turns out to need rows, for views
+in another format for example, the GPU
+[takes it apart](../crates/core/src/graphics/vk_fast.rs) behind all commands that
+have used it so far (`image_to_rows`).
 
 A sampler can take its coordinates in texels, look up to 16 times along the longer
 side of a pixel, and mirror a texture once. `vkcheck sampler-` tests these three.

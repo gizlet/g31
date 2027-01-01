@@ -267,6 +267,10 @@ unsafe extern "system" fn create_view(
             return Err(UNSUPPORTED);
         }
         let target = info.image.get()?.binding(d, U::empty())?;
+        let target = match vk_fast {
+            true => &target.in_format(info.format)?,
+            false => target,
+        };
         let fits = match info.view_type {
             V::TYPE_1D | V::TYPE_1D_ARRAY => target.line,
             V::TYPE_3D => target.volume_depth.is_some(),

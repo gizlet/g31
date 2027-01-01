@@ -91,6 +91,10 @@ pub(in crate::device) struct Split {
     pub clear: u32,
 }
 
+impl Split {
+    pub const START: Self = Self { step: 0, clear: 0 };
+}
+
 /// What the command buffer looked like at the last draw.
 #[derive(Clone, Copy)]
 struct Last {
@@ -291,9 +295,8 @@ impl Inside {
             step: self.drawn.steps.len() as u32,
             clear: self.depth_clears.len() as u32,
         };
-        let last = self.drawn.splits.last();
-        let last = last.copied().unwrap_or(Split { step: 0, clear: 0 });
-        if self.slot.reads() && last != here {
+        // Without anything in front of it, it is the start of the pass that decides.
+        if self.slot.reads() && here != Split::START && self.drawn.splits.last() != Some(&here) {
             self.drawn.splits.push(here);
             self.drawn.last = None;
         }
@@ -603,6 +606,7 @@ impl ScopeData {
                 self.inside.clear_layer(layer, clear)?;
             }
         }
+        self.inside.split();
         Ok(())
     }
 
@@ -638,6 +642,10 @@ impl ScopeData {
         let colors = self.colors.iter().flatten();
         let all = colors.map(|c| c.load_op).any(clears)
             || (self.depth.iter()).any(|d| clears(d.load_op) || clears(d.stencil_load_op));
+        // The first draws find the color of a clear in what they read.
+        if all && self.inside.slot.reads() {
+            self.inside.drawn.splits.insert(0, Split::START);
+        }
         let mut passes = Vec::new();
         for layer in 1..self.layers {
             let own = || others.iter().filter(|(of, _)| *of == layer);

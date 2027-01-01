@@ -260,6 +260,18 @@ pub struct Transfer {
     pub pattern: [u32; 4],
 }
 
+/// An image with four bytes for each texel, and how far its rows are apart without
+/// compression.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Rows {
+    pub bo: Handle,
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+}
+
 /// The texels that a compute shader finds in an image, in the memory of the image.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

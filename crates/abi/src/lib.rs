@@ -628,8 +628,9 @@ pub struct GraphicsVkSteps {
     /// before they end.
     pub transfer_vk:
         unsafe extern "C" fn(session: Handle, transfers: *const vk::Transfer, count: u32) -> i32,
-    /// Take back `mark_image_afbc` for a buffer that no command has written yet.
-    pub mark_image_rows: unsafe extern "C" fn(buffer: Handle) -> i32,
+    /// Take back `mark_image_afbc`. What the commands so far have put into the image stays
+    /// there. Without a session nothing is in it yet.
+    pub image_to_rows: unsafe extern "C" fn(session: Handle, image: *const vk::Rows) -> i32,
 }
 
 impl Api {
