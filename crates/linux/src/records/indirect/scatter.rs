@@ -44,7 +44,7 @@ impl<'a> Invocation<'a> {
         }
         bytes
             .checked_add(2 * GUARD as u32)
-            .ok_or(invalid("oversized scatter scratch"))
+            .ok_or_else(|| invalid("oversized scatter scratch"))
     }
 
     fn launch(self, b: PrivateBuffers) -> io::Result<RecordLaunch<'a>> {
@@ -59,7 +59,7 @@ impl<'a> Invocation<'a> {
                 .scratch
                 .gpu_va
                 .checked_add(GUARD as u64)
-                .ok_or(invalid("scatter scratch address overflow"))?,
+                .ok_or_else(|| invalid("scatter scratch address overflow"))?,
             push: self.inputs,
         })
     }
@@ -122,7 +122,7 @@ impl<'a> Invocation<'a> {
                 push,
                 Address::new(target.bo(), self.output.offset + delta, 4),
                 base.checked_add(delta)
-                    .ok_or(invalid("scatter address overflow"))?,
+                    .ok_or_else(|| invalid("scatter address overflow"))?,
             );
         }
         Ok((space, chain))

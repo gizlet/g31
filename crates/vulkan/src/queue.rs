@@ -270,6 +270,9 @@ impl Queue {
         let submit_id = self.submit_seq.fetch_add(1, Ordering::Relaxed);
         let light = Work::light(&work, self.vk_session.is_some());
         let vk_session = self.vk_session.clone();
+        // The CPU may have to wait for some of it, or the program does so right after this.
+        let session = self.vk_session.as_deref().filter(|_| light);
+        let _own = session.map(vk_fast::Session::own_jobs);
         let handover = render::Handover::default();
         let handed = handover.clone();
         let waker = self.service.waker();
@@ -280,6 +283,12 @@ impl Queue {
             light,
             move || render::encode(work, cancel, submit_id, vk_session, handover),
             move || Ok(render::finish(&handed, waker)),
+            || {
+                if let Some(session) = session {
+                    // A failure shows up when the program asks for the result.
+                    let _ = session.wait();
+                }
+            },
         )
     }
 

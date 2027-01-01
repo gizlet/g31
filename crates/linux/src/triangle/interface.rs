@@ -40,10 +40,10 @@ fn validate_uncached(p: &Program) -> io::Result<()> {
     let (vertex, rest) = p
         .code()
         .split_at_checked(p.fragment_entry())
-        .ok_or(invalid("invalid fragment entry"))?;
+        .ok_or_else(|| invalid("invalid fragment entry"))?;
     let fragment = rest
         .get(..fs_end.saturating_sub(p.fragment_entry()))
-        .ok_or(invalid("invalid fragment end"))?;
+        .ok_or_else(|| invalid("invalid fragment end"))?;
     let inputs = if p.is_general() {
         p.general_attributes().len()
     } else if p.four_attributes().is_some() {
@@ -75,11 +75,11 @@ fn validate_uncached(p: &Program) -> io::Result<()> {
             let pos_code = p
                 .code()
                 .get(pos..var)
-                .ok_or(invalid("invalid IDVS position range"))?;
+                .ok_or_else(|| invalid("invalid IDVS position range"))?;
             let var_code = p
                 .code()
                 .get(var..)
-                .ok_or(invalid("invalid IDVS varying range"))?;
+                .ok_or_else(|| invalid("invalid IDVS varying range"))?;
             let _ = instructions(pos_code)?;
             let _ = instructions(var_code)?;
         }

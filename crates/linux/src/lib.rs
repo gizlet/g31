@@ -61,7 +61,7 @@ pub use mip::MipStep;
 pub use records::robust::RobustProgram;
 pub use report::{out_of_memory, report};
 pub use submit::{
-    Fence, RetireWaitGuard, Stage, Status, StreamPermit, SubmittedHook, set_submitted_hook,
+    Fence, OwnJobs, RetireWaitGuard, Stage, Status, StreamPermit, SubmittedHook, set_submitted_hook,
 };
 pub use timing::{ClockReport, SYSTEM_TIMESTAMP_BITS, Timestamp, TimestampGuard};
 pub use triangle::batch::{

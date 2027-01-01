@@ -160,7 +160,7 @@ impl Launch<'_> {
         let base = target
             .gpu_va
             .checked_add(self.offset)
-            .ok_or(invalid("compute record base overflow"))?;
+            .ok_or_else(|| invalid("compute record base overflow"))?;
         if !self.offset.is_multiple_of(4)
             || !base.is_multiple_of(4)
             || self

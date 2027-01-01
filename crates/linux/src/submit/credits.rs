@@ -73,7 +73,11 @@ impl Progress {
     pub(super) fn take_waiting(&self) -> io::Result<Permit> {
         let mut left = Countdown::new(TIMEOUT);
         loop {
-            match self.take() {
+            let permit = self.take();
+            if permit.is_err() {
+                OwnJobs::leave();
+            }
+            match permit {
                 Err(e)
                     if e.kind() == io::ErrorKind::WouldBlock
                         && self.credits.worker != std::thread::current().id()

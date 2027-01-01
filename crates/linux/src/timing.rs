@@ -78,7 +78,7 @@ impl Host {
         // bounds the sample interval and is never a query result.
         end.raw
             .checked_sub(self.raw)
-            .ok_or(invalid("backwards raw clock"))?
+            .ok_or_else(|| invalid("backwards raw clock"))?
             .checked_add(1_000_000_000u64.div_ceil(frequency))
             .ok_or_else(|| invalid("clock bound overflow"))
     }
@@ -99,7 +99,7 @@ impl Device {
         }
         let clock = self
             .timestamp_info()
-            .ok_or(unsupported("system timestamp unavailable"))?;
+            .ok_or_else(|| unsupported("system timestamp unavailable"))?;
         Ok(TimestampGuard {
             start: Host::capture()?,
             frequency_hz: clock.frequency_hz,
@@ -269,7 +269,7 @@ impl Device {
     pub fn probe_clock(&self, timeout: Duration) -> io::Result<ClockReport> {
         let clock = self
             .timestamp_info()
-            .ok_or(unsupported("GPU timestamp unavailable"))?;
+            .ok_or_else(|| unsupported("GPU timestamp unavailable"))?;
         const ROW: u32 = 1024;
         const COLOR: [u8; 4] = [101, 11, 42, 255];
         let alloc = |size| self.allocate(size, MemoryKind::Data);

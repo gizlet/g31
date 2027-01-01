@@ -78,7 +78,7 @@ impl Loads<'_> {
         };
         let bytes = step
             .checked_mul(layers)
-            .ok_or(invalid("MRT snapshot overflow"))?;
+            .ok_or_else(|| invalid("MRT snapshot overflow"))?;
         let parent;
         let waits = if let Some(ready) = &self.previous {
             parent = [ready];
@@ -246,7 +246,9 @@ impl Pass<'_> {
             }
         }
         if restore {
-            let z = self.depth.ok_or(invalid("missing MRT depth attachment"))?;
+            let z = self
+                .depth
+                .ok_or_else(|| invalid("missing MRT depth attachment"))?;
             if z.format != crate::DepthFormat::D24S8 {
                 loads.restore_depth(z, dst.size)?;
             } else {
@@ -268,7 +270,7 @@ impl Pass<'_> {
             .iter()
             .flatten()
             .next()
-            .ok_or(invalid("no MRT color"))?
+            .ok_or_else(|| invalid("no MRT color"))?
             .clear_color();
         let mut uniforms = Vec::new();
         uniforms

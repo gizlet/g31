@@ -128,7 +128,7 @@ fn publication_requires_successful_predecessor_fence_and_private_audit() {
                     assert!(writer.image_read().is_err());
                 }
                 returned
-                    .set(observed.ok_or(invalid("bad job header"))?)
+                    .set(observed.ok_or_else(|| invalid("bad job header"))?)
                     .unwrap();
                 assert_eq!(
                     during.executed().unwrap_err().kind(),

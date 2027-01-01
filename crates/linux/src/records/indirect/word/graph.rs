@@ -14,7 +14,7 @@ impl Window {
             .bo
             .gpu_va
             .checked_add(self.offset)
-            .ok_or(invalid("image word address overflow"))?;
+            .ok_or_else(|| invalid("image word address overflow"))?;
         if !self.offset.is_multiple_of(4)
             || !base.is_multiple_of(4)
             || self

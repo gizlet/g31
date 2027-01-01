@@ -663,7 +663,8 @@ fn submit(mode: SubmitMode) -> Result<()> {
             )
             && fbo_bound
             && pending
-            && let Some(result) = context.switch_fbo(g31_abi::FRAME_FLUSH_ASYNC, 0)
+            && let waits = u32::from(mode != SubmitMode::Compute) * g31_abi::FRAME_WAITS
+            && let Some(result) = context.switch_fbo(g31_abi::FRAME_FLUSH_ASYNC, waits)
         {
             result?;
             // The switch admitted no markers or imported

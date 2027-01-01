@@ -373,12 +373,12 @@ impl DepthInfo {
                 .mapping
                 .gpu_va
                 .checked_add(offset)
-                .ok_or(invalid("depth address overflow"))?,
+                .ok_or_else(|| invalid("depth address overflow"))?,
             bytes: self
                 .mapping
                 .size
                 .checked_sub(offset)
-                .ok_or(invalid("depth offset exceeds BO"))?,
+                .ok_or_else(|| invalid("depth offset exceeds BO"))?,
             layout: self.layout.to_bifrost(self.stride),
         })
     }

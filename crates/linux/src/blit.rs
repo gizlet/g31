@@ -39,7 +39,7 @@ fn address(m: Mapping, offset: u64, bytes: u64) -> io::Result<u64> {
     }
     m.gpu_va
         .checked_add(offset)
-        .ok_or(invalid("invalid buffer address"))
+        .ok_or_else(|| invalid("invalid buffer address"))
 }
 
 struct Plan {
@@ -128,7 +128,9 @@ impl Plan {
         code: Mapping,
         image: &[[u8; COMPUTE_BYTES]],
     ) -> io::Result<(AddressSpace, Chain)> {
-        let first = plans.first().ok_or(invalid("missing transfer run"))?;
+        let first = plans
+            .first()
+            .ok_or_else(|| invalid("missing transfer run"))?;
         let chunks = || {
             plans
                 .iter()
@@ -485,7 +487,7 @@ impl Device {
                 Access::RenderSnapshot(pin) => {
                     // The source already belongs to this render pass, so taking a
                     // new image_read here would conflict with its own writer.
-                    let src = source.ok_or(invalid("missing render snapshot source"))?;
+                    let src = source.ok_or_else(|| invalid("missing render snapshot source"))?;
                     self.submit_inner(
                         &checked,
                         &[&job, &code, dst, src],

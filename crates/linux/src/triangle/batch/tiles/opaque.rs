@@ -260,7 +260,7 @@ impl Plan<'_> {
                 gpu: maps[4]
                     .gpu_va
                     .checked_add(self.output_offset.into())
-                    .ok_or(invalid("opaque target offset overflow"))?,
+                    .ok_or_else(|| invalid("opaque target offset overflow"))?,
                 bytes: self.output_bytes,
                 layout: self.color_layout.to_bifrost(draw.stride),
             },
@@ -279,7 +279,7 @@ impl Plan<'_> {
             maps[0]
                 .gpu_va
                 .checked_add(triangle::CONTEXT as u64)
-                .ok_or(invalid("opaque tiler address overflow"))?,
+                .ok_or_else(|| invalid("opaque tiler address overflow"))?,
             &mut expected,
         )
         .map_err(io::Error::other)?;

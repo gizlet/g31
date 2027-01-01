@@ -25,7 +25,7 @@ impl View {
                 .bo
                 .gpu_va
                 .checked_add(self.offset)
-                .ok_or(invalid("indirect address overflow"))?,
+                .ok_or_else(|| invalid("indirect address overflow"))?,
             bytes: self.bytes,
         })
     }
@@ -198,7 +198,7 @@ impl Inputs {
         let mut link = |at, m: Mapping, s: Span| -> io::Result<()> {
             let off =
                 s.va.checked_sub(m.gpu_va)
-                    .ok_or(invalid("invalid indirect pointer"))?;
+                    .ok_or_else(|| invalid("invalid indirect pointer"))?;
             let bo = space.insert(m).map_err(io::Error::other)?;
             chain.reference(push, Address::new(bo, off, s.bytes), ptr(at));
             Ok(())
@@ -216,7 +216,7 @@ impl Inputs {
                 p.job,
                 image
                     .empty_command()
-                    .ok_or(invalid("missing private draw command"))?,
+                    .ok_or_else(|| invalid("missing private draw command"))?,
             )?;
         }
         if let (Some(idx), Some(span)) = (self.indices, image.indices()) {

@@ -56,7 +56,7 @@ impl Fetch {
             mapping,
             first: primitive
                 .checked_mul(width)
-                .ok_or(invalid("invalid geometry vertex index"))?,
+                .ok_or_else(|| invalid("invalid geometry vertex index"))?,
             vertices: width,
             attributes: 3,
             geometry: true,
@@ -94,10 +94,10 @@ impl Fetch {
             .mapping
             .gpu_va
             .checked_add(at - skip)
-            .ok_or(invalid("invalid polygon vertex VA"))?;
+            .ok_or_else(|| invalid("invalid polygon vertex VA"))?;
         let table = base
             .checked_add(EXTENDED_INPUT as u64)
-            .ok_or(invalid("invalid polygon table VA"))?;
+            .ok_or_else(|| invalid("invalid polygon table VA"))?;
         g[136..144].copy_from_slice(&table.to_le_bytes());
         g[460..462].copy_from_slice(&(self.attributes as u16).to_le_bytes());
         g[768..776].copy_from_slice(&(gpu | 1).to_le_bytes());
@@ -160,7 +160,7 @@ impl<'a> Expanded<'a> {
             .draw
             .program
             .polygon()
-            .ok_or(invalid("missing polygon raster shader"))?;
+            .ok_or_else(|| invalid("missing polygon raster shader"))?;
         draw.draw.program = stages.raster();
         draw.draw.triangle.points = [[0.; 2]; 3];
         draw.state.position_z = None;
@@ -186,7 +186,7 @@ impl<'a> Streams<'a> {
             .iter()
             .copied()
             .find(|s| s.buffer.mapping() == fetch.mapping)
-            .ok_or(invalid("missing geometry expansion"))?;
+            .ok_or_else(|| invalid("missing geometry expansion"))?;
         let Source::Geometry { width, indirect } = &source.source else {
             return Err(invalid("untrusted indirect draw source"));
         };
@@ -194,7 +194,7 @@ impl<'a> Streams<'a> {
             .groups
             .checked_mul(*width)
             .filter(|&capacity| capacity <= 1 << 24)
-            .ok_or(invalid("invalid indirect vertex capacity"))?;
+            .ok_or_else(|| invalid("invalid indirect vertex capacity"))?;
         if !fetch.geometry
             || fetch.vertices != *width
             || !fetch.first.is_multiple_of(*width)
@@ -224,7 +224,7 @@ impl<'a> Streams<'a> {
         }
         let extra = at
             .checked_sub(self.fetches.len())
-            .ok_or(invalid("overlapping polygon fetches"))?;
+            .ok_or_else(|| invalid("overlapping polygon fetches"))?;
         self.fetches
             .try_reserve(extra + source.slots())
             .map_err(io::Error::other)?;

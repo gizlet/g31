@@ -34,6 +34,7 @@ pub(super) fn persist<T>(
             Err(e) if may_repeat() => e,
             result => return result,
         };
+        g31_linux::OwnJobs::leave();
         let again = if error.kind() == io::ErrorKind::WouldBlock {
             left.step(|time| std::thread::sleep(time.min(RETRY)))
                 .is_some()

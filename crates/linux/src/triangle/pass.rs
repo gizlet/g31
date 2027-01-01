@@ -91,7 +91,7 @@ pub(super) fn plane_bytes(size: [u32; 2], stride: u32, cpp: u32) -> io::Result<u
     }
     stride
         .checked_mul(size[1])
-        .ok_or(invalid("attachment byte size overflow"))
+        .ok_or_else(|| invalid("attachment byte size overflow"))
 }
 
 impl DepthStencil<'_> {
@@ -512,7 +512,7 @@ fn color_layout_bpp(size: [u32; 2], cpp: u32) -> io::Result<(u32, u32)> {
     let pitch = size[0]
         .checked_mul(cpp)
         .and_then(|n| n.checked_next_multiple_of(64))
-        .ok_or(invalid("invalid color extent"))?;
+        .ok_or_else(|| invalid("invalid color extent"))?;
     Ok((plane_bytes(size, pitch, cpp)?, pitch))
 }
 
@@ -545,7 +545,7 @@ impl Device {
         let (bytes, stride) = color_layout_bpp(size, texel)?;
         let bytes = bytes
             .checked_mul(samples.max(1))
-            .ok_or(invalid("an image exceeds the GPU address space"))?;
+            .ok_or_else(|| invalid("an image exceeds the GPU address space"))?;
         Ok((self.allocate(bytes, MemoryKind::Data)?, stride))
     }
 
@@ -560,7 +560,7 @@ impl Device {
         let (bytes, stride) = color_layout(size)?;
         let bytes = bytes
             .checked_mul(samples.max(1))
-            .ok_or(invalid("an image exceeds the GPU address space"))?;
+            .ok_or_else(|| invalid("an image exceeds the GPU address space"))?;
         Ok((self.allocate(bytes, MemoryKind::Unseen)?, stride))
     }
 

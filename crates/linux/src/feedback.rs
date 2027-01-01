@@ -65,7 +65,7 @@ impl Format {
             vertices
                 .len()
                 .checked_mul(self.stride() as usize)
-                .ok_or(invalid("vertex upload too large"))?,
+                .ok_or_else(|| invalid("vertex upload too large"))?,
         )
         .map_err(io::Error::other)?;
         let mut attribute = |values: [f32; 4]| {
@@ -123,7 +123,9 @@ struct Slice<'a> {
 
 impl<'a> Plan<'a> {
     fn new(p: &'a Program, values: &[f32], count: usize) -> io::Result<Self> {
-        let f = p.feedback().ok_or(invalid("no linked feedback outputs"))?;
+        let f = p
+            .feedback()
+            .ok_or_else(|| invalid("no linked feedback outputs"))?;
         let code = f.code();
         let strides = f.strides();
         let outputs = f.outputs();

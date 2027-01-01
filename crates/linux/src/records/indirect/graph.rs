@@ -274,7 +274,7 @@ impl Private {
             let guard = plan
                 .guard(sink.gpu_va)
                 .map_err(io::Error::other)?
-                .ok_or(invalid("missing indirect guard"))?;
+                .ok_or_else(|| invalid("missing indirect guard"))?;
             let (first, boundary) = match kernel {
                 Consumer::Standard(k) => k.fields(guard),
                 Consumer::Atomic(_) => unreachable!(),

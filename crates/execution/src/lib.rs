@@ -8,9 +8,11 @@ mod command;
 pub use access::{Access, Hazard, ImageRange, Mode, Stage};
 pub use command::{Commands, Descriptor, Instance, Recorder, Resolved, ViewId};
 mod chain;
+mod habit;
 mod queue;
 pub use batch::{BatchDispatch, BatchEncoder, BatchProof, RenderGraph};
 pub use buffer::{Binding, BufferId, Buffers, Snapshot, Update, UploadStats, atom_range};
+pub use habit::Habit;
 pub use queue::{
     Binary, Cancellation, Device, Point, Poll, QueueStats, Submit, Ticket, Timeline, WaitMode,
     Waker,

@@ -53,7 +53,7 @@ impl Dispatch<'_> {
                         .storage
                         .gpu_va
                         .checked_add(self.offset)
-                        .ok_or(invalid("SSBO address overflow"))?,
+                        .ok_or_else(|| invalid("SSBO address overflow"))?,
                     bytes: self.range,
                 },
                 image: self.image.map(Plane::target).transpose()?,
@@ -204,7 +204,7 @@ impl Device {
         let limits = self
             .0
             .workgroup
-            .ok_or(unsupported("workgroup limits unavailable"))?;
+            .ok_or_else(|| unsupported("workgroup limits unavailable"))?;
         let [x, y] = kernel.local();
         let resident = limits.vector_residency(x * y)?;
         let plan = kernel

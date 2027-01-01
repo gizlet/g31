@@ -26,11 +26,11 @@ fn gather(
             let at = index(3 * i + lane)
                 .and_then(|v| v.checked_mul(pitch))
                 .and_then(|n| offset.checked_add(n))
-                .ok_or(invalid("vertex index or byte offset overflow"))?;
+                .ok_or_else(|| invalid("vertex index or byte offset overflow"))?;
             let pair = bytes
                 .get(at..)
                 .and_then(<[u8]>::first_chunk::<8>)
-                .ok_or(invalid("vertex input overrun"))?;
+                .ok_or_else(|| invalid("vertex input overrun"))?;
             for (component, src) in p.iter_mut().zip(pair.as_chunks::<4>().0) {
                 *component = f32::from_le_bytes(*src);
                 if !component.is_finite() {

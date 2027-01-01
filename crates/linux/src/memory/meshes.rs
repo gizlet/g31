@@ -55,7 +55,7 @@ impl Device {
         let bytes = u32::try_from(mesh.len())
             .ok()
             .and_then(|bytes| bytes.checked_next_multiple_of(64))
-            .ok_or(invalid("general mesh exceeds GPU allocation limit"))?;
+            .ok_or_else(|| invalid("general mesh exceeds GPU allocation limit"))?;
         let slabs = || self.0.meshes.lock().unwrap_or_else(|e| e.into_inner());
         let shared = mesh.len() <= MAX_SHARED;
         let found = shared.then(|| slabs().place(bytes)).flatten();

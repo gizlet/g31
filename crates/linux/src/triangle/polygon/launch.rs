@@ -106,7 +106,7 @@ impl<'a> Plan<'a> {
         let output_bytes = groups
             .checked_mul(kernel.local())
             .and_then(|n| n.checked_mul(kernel.output_stride()))
-            .ok_or(invalid("polygon output span overflow"))?;
+            .ok_or_else(|| invalid("polygon output span overflow"))?;
         if input_bytes == 0
             || output_bytes == 0
             || kernel.gathers_words() && input_bytes / 4 > 1 << 24
@@ -136,7 +136,7 @@ impl<'a> Plan<'a> {
             mapping
                 .gpu_va
                 .checked_add(offset.into())
-                .ok_or(invalid("geometry compute address overflow"))
+                .ok_or_else(|| invalid("geometry compute address overflow"))
         };
         Ok(Launch {
             job: s.job.gpu_va,
@@ -259,7 +259,7 @@ impl<'a> Plan<'a> {
             let offset = self
                 .kernel
                 .counter_offset()
-                .ok_or(invalid("missing geometry counter VA"))?;
+                .ok_or_else(|| invalid("missing geometry counter VA"))?;
             let after_bounds = next + 4 * usize::from(self.kernel.gathers_words());
             if offset != after_bounds.next_multiple_of(8)
                 || offset + 8 > COMPUTE_BYTES

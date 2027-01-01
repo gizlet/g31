@@ -25,8 +25,10 @@ const SYNC_FILE: u32 = 1;
 /// Limit of a wait for the GPU. The kernel ends a job after half a second.
 const TIMEOUT: Duration = Duration::from_secs(5);
 mod credits;
+mod own;
 mod staged;
 mod streams;
+pub use own::OwnJobs;
 pub(super) use staged::{Continuation, resume_graphics};
 pub(crate) use streams::SINGLE;
 pub use streams::StreamPermit;
@@ -694,6 +696,7 @@ impl Fence {
             }
         }
         let mut left = Countdown::new(timeout);
+        own::wait(self, &mut left);
         let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         let _waiter = if guard.status == Status::Active {
             self.0.render.waiters.fetch_add(1, Ordering::Acquire);
@@ -845,7 +848,7 @@ impl RenderWrite {
     pub(super) fn guard(&self) -> io::Result<&crate::ImageWrite> {
         self.guard
             .as_ref()
-            .ok_or(invalid("released writeback lease"))
+            .ok_or_else(|| invalid("released writeback lease"))
     }
     pub fn reserve(dst: &Buffer) -> io::Result<Arc<Self>> {
         Self::acquire(dst, Lifetime::Direct)
@@ -1102,7 +1105,7 @@ impl ImageUse<'_> {
             Self::Target(reservation) => {
                 let target = reservation
                     .take()
-                    .ok_or(invalid("missing image reservation"))?;
+                    .ok_or_else(|| invalid("missing image reservation"))?;
                 // Until retirement reports success (or an ioctl rejects
                 // the job), dropping an admitted writer fails closed.
                 target.failed.store(true, Ordering::Release);
@@ -1649,6 +1652,9 @@ impl Progress {
     }
 
     fn enqueue(&self, pending: Pending) -> io::Result<()> {
+        let Some(pending) = own::keep(pending) else {
+            return Ok(());
+        };
         self.send_inner(
             Accepted {
                 job: Some(pending),
@@ -1660,6 +1666,9 @@ impl Progress {
     }
 
     fn enqueue_quiet(&self, pending: Pending) -> io::Result<()> {
+        let Some(pending) = own::keep(pending) else {
+            return Ok(());
+        };
         self.send_inner(
             Accepted {
                 job: Some(pending),

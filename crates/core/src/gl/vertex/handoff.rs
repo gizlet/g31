@@ -526,6 +526,7 @@ impl WorkerSlot {
         if tag == WORKER_PARKED || tag == WORKER_FAILED {
             return None;
         }
+        g31_linux::OwnJobs::leave();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(*state, WorkerState::Building) {
             self.waiters
@@ -562,6 +563,7 @@ impl WorkerSlot {
         timeout: Duration,
     ) -> Option<Option<g31_linux::Fence>> {
         let start = std::time::Instant::now();
+        g31_linux::OwnJobs::leave();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(*state, WorkerState::Building) {
             self.waiters

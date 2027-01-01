@@ -3833,7 +3833,7 @@ impl Device {
         external: Option<External<'_>>,
     ) -> io::Result<super::Submitted> {
         if let Some(z) = depth.filter(|z| z.format != crate::DepthFormat::D24S8) {
-            let first = draws.first().ok_or(invalid("empty batch"))?;
+            let first = draws.first().ok_or_else(|| invalid("empty batch"))?;
             let Triangle { size, stride, .. } = first.draw.triangle;
             super::pass::depths::validate(self, z, size)?;
             let color = crate::ColorAttachment {

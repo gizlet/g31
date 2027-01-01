@@ -87,6 +87,7 @@ impl Running {
             };
         }
         let mut left = g31_linux::Countdown::new(timeout);
+        g31_linux::OwnJobs::finish(&mut left);
         let mut done = self.0.done.lock().unwrap_or_else(|e| e.into_inner());
         // `complete` sets the state before it wakes anyone.
         while self.0.state.load(Ordering::Acquire) == 0 {

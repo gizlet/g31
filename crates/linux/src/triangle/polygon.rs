@@ -102,7 +102,7 @@ impl Expanded<'_> {
     ) -> io::Result<Expanded<'a>> {
         let p = program
             .polygon()
-            .ok_or(invalid("missing geometry raster program"))?;
+            .ok_or_else(|| invalid("missing geometry raster program"))?;
         let raster = p.raster();
         if !(1..=3).contains(&width)
             || groups == 0
@@ -149,7 +149,7 @@ fn layout(program: &Program, primitive: Primitive) -> io::Result<Layout> {
     }
     let polygon = program
         .polygon()
-        .ok_or(invalid("missing polygon shaders"))?;
+        .ok_or_else(|| invalid("missing polygon shaders"))?;
     let capture = polygon.capture();
     let raster = polygon.raster();
     let layout = Layout {
@@ -240,7 +240,7 @@ impl Device {
         let command = plan.prepare(self, &raw, &buffer, None)?;
         let capture = program
             .polygon()
-            .ok_or(invalid("missing capture shader"))?
+            .ok_or_else(|| invalid("missing capture shader"))?
             .capture();
         let ready = self.transform_feedback(capture, values, vertices, &[&raw], inputs)?;
         let ready = command.submit(

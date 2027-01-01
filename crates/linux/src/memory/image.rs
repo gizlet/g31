@@ -276,7 +276,11 @@ impl Access {
 fn wait_for_others<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut left = Countdown::new(OTHERS);
     loop {
-        match attempt() {
+        let result = attempt();
+        if result.is_err() {
+            crate::OwnJobs::leave();
+        }
+        match result {
             Err(e)
                 if e.kind() == io::ErrorKind::WouldBlock
                     && left

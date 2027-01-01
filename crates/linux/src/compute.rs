@@ -130,7 +130,7 @@ impl Device {
         let base = dst
             .gpu_va()
             .checked_add(offset)
-            .ok_or(invalid("invalid compute offset"))?;
+            .ok_or_else(|| invalid("invalid compute offset"))?;
         let image = if let Some(grid) = grid {
             let (groups, local) = grid.dimensions();
             kernel.job_1d(job.gpu_va(), code.gpu_va(), base, inputs, groups, local)

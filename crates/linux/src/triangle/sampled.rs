@@ -24,7 +24,7 @@ pub(super) fn descriptor(gpu: u64) -> io::Result<[u8; TEXTURE_BYTES]> {
         mips: &[Surface {
             gpu: gpu
                 .checked_add(PIXELS as u64)
-                .ok_or(invalid("texture address overflow"))?,
+                .ok_or_else(|| invalid("texture address overflow"))?,
             bytes: 512,
             layout: Layout::Linear { pitch: 64 },
         }],
