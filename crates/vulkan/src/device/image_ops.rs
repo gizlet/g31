@@ -12,21 +12,22 @@ mod clear;
 #[cfg(test)]
 mod tests;
 
+/// Whether the image has all of these aspects.
+fn known_aspects(image: &Binding, wanted: vk::ImageAspectFlags) -> bool {
+    let all = match image.vk_fast {
+        true => image::aspects(image.format),
+        false => vk::ImageAspectFlags::COLOR,
+    };
+    !wanted.is_empty() && all.contains(wanted)
+}
+
 /// The levels and the layers of a range.
 fn range(image: &Binding, r: vk::ImageSubresourceRange) -> Result<(Range<u32>, Range<u32>)> {
     let end = match r.level_count {
         vk::REMAINING_MIP_LEVELS => image.levels(),
         count => r.base_mip_level.checked_add(count).ok_or(INVALID)?,
     };
-    let is_depth = image.format == vk::Format::D24_UNORM_S8_UINT;
-    let aspect_ok = if image.vk_fast && image.format == vk::Format::D16_UNORM {
-        r.aspect_mask == vk::ImageAspectFlags::DEPTH
-    } else if is_depth && image.vk_fast {
-        let ds = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
-        !r.aspect_mask.is_empty() && ds.contains(r.aspect_mask)
-    } else {
-        r.aspect_mask == vk::ImageAspectFlags::COLOR
-    };
+    let aspect_ok = known_aspects(image, r.aspect_mask);
     let layer_end = match r.layer_count {
         vk::REMAINING_ARRAY_LAYERS => image.array_layers,
         count => r.base_array_layer.checked_add(count).ok_or(INVALID)?,
@@ -82,16 +83,9 @@ impl Plane {
         offset: vk::Offset3D,
         extent: vk::Extent3D,
     ) -> Result<Self> {
-        let aspect_ok = if i.vk_fast && i.format == vk::Format::D16_UNORM {
-            layers.aspect_mask == vk::ImageAspectFlags::DEPTH
-        } else if i.vk_fast && i.format == vk::Format::D24_UNORM_S8_UINT {
-            let ds = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
-            !layers.aspect_mask.is_empty() && ds.contains(layers.aspect_mask)
-        } else {
-            layers.aspect_mask == vk::ImageAspectFlags::COLOR
-        };
-        if !aspect_ok
-            || layers.base_array_layer >= i.array_layers
+        let level = i.level(layers.mip_level)?;
+        if !known_aspects(i, layers.aspect_mask)
+            || layers.base_array_layer >= i.layers_at(level)
             || layers.layer_count != 1
             || offset.z != 0
             || extent.depth != 1
@@ -100,7 +94,6 @@ impl Plane {
         {
             return Err(INVALID);
         }
-        let level = i.level(layers.mip_level)?;
         let block = if i.vk_fast {
             Block::of_vk(i.format)?
         } else {
@@ -119,8 +112,7 @@ impl Plane {
         };
         let x = axis(offset.x, extent.width, level.size[0], block.width)?;
         let y = axis(offset.y, extent.height, level.size[1], block.height)?;
-        let layer = u64::from(layers.base_array_layer) * i.layer_stride;
-        let start = i.backing.offset + layer + level.offset;
+        let start = i.backing.offset + i.offset_of(level, layers.base_array_layer);
         Ok(Self {
             start: start + y * level.stride + x * block.bytes,
             pitch: level.stride,
@@ -232,39 +224,35 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                 for r in regions {
                     let r = r?;
                     let sub = r.image_subresource;
-                    let (aspect_ok, buf_block, copy_bpp) = if i.format == vk::Format::D16_UNORM {
-                        (
-                            sub.aspect_mask == vk::ImageAspectFlags::DEPTH,
-                            block,
-                            block.bytes as u32,
-                        )
-                    } else if i.format == vk::Format::D24_UNORM_S8_UINT {
-                        if UPLOAD {
-                            // Packed D24S8 uploads need an aspect-preserving read-modify-write.
-                            return Err(UNSUPPORTED);
-                        }
-                        if sub.aspect_mask == vk::ImageAspectFlags::DEPTH {
-                            (true, block, 4u32)
-                        } else if sub.aspect_mask == vk::ImageAspectFlags::STENCIL {
-                            (
-                                true,
-                                Block {
-                                    width: 1,
-                                    height: 1,
-                                    bytes: 1,
-                                },
-                                1u32,
-                            )
+                    let (aspect_ok, buf_block, copy_bpp) =
+                        if i.format == vk::Format::D24_UNORM_S8_UINT {
+                            if UPLOAD {
+                                // Packed D24S8 uploads need an aspect-preserving read-modify-write.
+                                return Err(UNSUPPORTED);
+                            }
+                            if sub.aspect_mask == vk::ImageAspectFlags::DEPTH {
+                                (true, block, 4u32)
+                            } else if sub.aspect_mask == vk::ImageAspectFlags::STENCIL {
+                                (
+                                    true,
+                                    Block {
+                                        width: 1,
+                                        height: 1,
+                                        bytes: 1,
+                                    },
+                                    1u32,
+                                )
+                            } else {
+                                (false, block, 4u32)
+                            }
                         } else {
-                            (false, block, 4u32)
-                        }
-                    } else {
-                        (
-                            sub.aspect_mask == vk::ImageAspectFlags::COLOR,
-                            block,
-                            block.bytes as u32,
-                        )
-                    };
+                            (
+                                sub.aspect_mask == image::aspects(i.format),
+                                block,
+                                block.bytes as u32,
+                            )
+                        };
+                    let level = i.level(sub.mip_level)?;
                     if !aspect_ok
                         || sub.layer_count == 0
                         || sub
@@ -275,13 +263,12 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                         || u32::try_from(r.image_offset.z)
                             .ok()
                             .and_then(|z| z.checked_add(r.image_extent.depth))
-                            .is_none_or(|end| end > i.volume_depth.unwrap_or(1))
+                            .is_none_or(|end| end > level.depth)
                         || r.image_extent.width == 0
                         || r.image_extent.height == 0
                     {
                         return Err(INVALID);
                     }
-                    let level = i.level(sub.mip_level)?;
                     let buf = Plane::buffer(binding.offset, buffer.size, &r, buf_block)?;
                     let x = u32::try_from(r.image_offset.x).map_err(|_| INVALID)?;
                     let y = u32::try_from(r.image_offset.y).map_err(|_| INVALID)?;
@@ -314,9 +301,7 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                             buffer_offset: buf.start + u64::from(li) * buf_layer_bytes,
                             buffer_row_pitch: buf.pitch as u32,
                             image: Arc::downgrade(i),
-                            image_offset: i.backing.offset
-                                + level.offset
-                                + u64::from(first + li) * i.layer_stride,
+                            image_offset: i.backing.offset + i.offset_of(level, first + li),
                             image_row_pitch: level.stride as u32,
                             image_size: level.size,
                             x,
@@ -353,7 +338,7 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
 // Sweep the half-open destination rectangles. A source may be read more
 // than once, but no two writes may address the same texel in one command.
 // End events sort before start events at a shared edge.
-fn disjoint(regions: &[(u32, GraphicsRegion)]) -> Result {
+fn disjoint(regions: &[((u32, u32, u32), GraphicsRegion)]) -> Result {
     if regions.len() < 2 {
         return Ok(());
     }
@@ -361,12 +346,12 @@ fn disjoint(regions: &[(u32, GraphicsRegion)]) -> Result {
     edges
         .try_reserve_exact(2 * regions.len())
         .map_err(|_| OOM)?;
-    for &(mip, r) in regions {
+    for &(part, r) in regions {
         let [x, y] = r.dst;
         let [w, h] = r.extent;
         // Plane::image validated both endpoints before this step.
-        edges.push((mip, y, true, x, x + w));
-        edges.push((mip, y + h, false, x, x + w));
+        edges.push((part, y, true, x, x + w));
+        edges.push((part, y + h, false, x, x + w));
     }
     edges.sort_unstable();
     let mut active = std::collections::BTreeMap::new();
@@ -404,30 +389,56 @@ fn kept(image: &Binding, aspects: vk::ImageAspectFlags) -> u32 {
     bytes << g31_abi::vk::BLIT_KEEPS
 }
 
-/// The regions of a copy, with one layer each.
+/// The regions of a copy, with one layer each. For a volume these are its slices,
+/// which other images can have as layers.
 fn each_layer(
+    [from, to]: [&Binding; 2],
     regions: impl ExactSizeIterator<Item = Result<vk::ImageCopy>>,
 ) -> Result<Vec<vk::ImageCopy>> {
     let mut all = Vec::new();
     for r in regions {
         let r = r?;
-        let count = r.src_subresource.layer_count;
+        // The first one, and their number.
+        let of = |image: &Binding, sub: vk::ImageSubresourceLayers, offset: vk::Offset3D| {
+            if image.volume_depth.is_none() {
+                let flat = offset.z == 0;
+                return flat.then_some((sub.base_array_layer, sub.layer_count));
+            }
+            let whole = (sub.base_array_layer, sub.layer_count) == (0, 1);
+            let first = u32::try_from(offset.z).ok().filter(|_| whole)?;
+            Some((first, r.extent.depth))
+        };
+        let (a, count) = of(from, r.src_subresource, r.src_offset).ok_or(INVALID)?;
+        let (b, same) = of(to, r.dst_subresource, r.dst_offset).ok_or(INVALID)?;
+        let flat = from.volume_depth.is_none() && to.volume_depth.is_none();
         if count == 0
-            || count != r.dst_subresource.layer_count
+            || count != same
+            || flat && r.extent.depth != 1
             || count as usize > queue::MAX_OPS - all.len()
         {
             return Err(INVALID);
         }
         all.try_reserve(count as usize).map_err(|_| OOM)?;
         for layer in 0..count {
-            let one = |sub: vk::ImageSubresourceLayers| -> Result<_> {
-                let layer = sub.base_array_layer.checked_add(layer).ok_or(INVALID)?;
+            let one = |sub: vk::ImageSubresourceLayers, first: u32| -> Result<_> {
+                let layer = first.checked_add(layer).ok_or(INVALID)?;
                 Ok(sub.base_array_layer(layer).layer_count(1))
             };
             all.push(vk::ImageCopy {
-                src_subresource: one(r.src_subresource)?,
-                dst_subresource: one(r.dst_subresource)?,
-                ..r
+                src_subresource: one(r.src_subresource, a)?,
+                src_offset: vk::Offset3D {
+                    z: 0,
+                    ..r.src_offset
+                },
+                dst_subresource: one(r.dst_subresource, b)?,
+                dst_offset: vk::Offset3D {
+                    z: 0,
+                    ..r.dst_offset
+                },
+                extent: vk::Extent3D {
+                    depth: 1,
+                    ..r.extent
+                },
             });
         }
     }
@@ -445,10 +456,10 @@ unsafe fn image_copy<const RESOLVE: bool>(
             if regions.len() == 0 || regions.len() > queue::MAX_OPS {
                 return Err(INVALID);
             }
-            let regions = each_layer(regions)?;
             let d = cmd.get()?.device;
             let a = a.get()?.binding(d, U::TRANSFER_SRC)?;
             let b = b.get()?.binding(d, U::TRANSFER_DST)?;
+            let regions = each_layer([a, b], regions)?;
             if !RESOLVE && a.samples != b.samples {
                 return Err(INVALID);
             }
@@ -540,8 +551,8 @@ unsafe fn image_copy<const RESOLVE: bool>(
                 }
                 let sub = r.dst_subresource;
                 // Regions of different aspects can have the same place.
-                let part = b.part(sub.mip_level, sub.base_array_layer);
-                rects.push((part * 8 + sub.aspect_mask.as_raw(), region));
+                let place = (sub.mip_level, sub.base_array_layer, sub.aspect_mask.as_raw());
+                rects.push((place, region));
                 places.push((from, to, kept(a, r.src_subresource.aspect_mask)));
                 if !RESOLVE && !use_afbc_blit {
                     for sample in 0..a.samples.as_raw() {

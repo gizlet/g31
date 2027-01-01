@@ -3,7 +3,11 @@
 mod extended;
 
 use super::entry;
-use super::{Instance, LOADER_MAGIC, device::open as create_device, queue::Render};
+use super::{
+    Instance, LOADER_MAGIC,
+    device::{image, open as create_device},
+    queue::Render,
+};
 use ash::vk::{self, Handle};
 use std::sync::Arc;
 use std::{ffi::c_char, ptr};
@@ -353,8 +357,7 @@ unsafe extern "system" fn properties(
     l.max_descriptor_set_storage_buffers = 1;
     l.max_descriptor_set_storage_buffers_dynamic = 1;
     l.max_storage_buffer_range = device.buffer_limit() as u32;
-    l.max_image_dimension2_d =
-        super::device::image::MAX_DIMENSION.min((device.buffer_limit() / 4) as u32);
+    l.max_image_dimension2_d = image::MAX_DIMENSION.min((device.buffer_limit() / 4) as u32);
     l.max_image_array_layers = 1;
     l.buffer_image_granularity = 64;
     if device.graphics() {
@@ -412,9 +415,11 @@ unsafe extern "system" fn properties(
             l.max_per_stage_descriptor_storage_buffers = 4;
             l.max_descriptor_set_storage_buffers = 4;
             l.max_per_stage_resources = 48;
-            l.max_image_array_layers = 15;
+            l.max_image_array_layers = image::MAX_LAYERS;
+            l.max_image_dimension1_d = l.max_image_dimension2_d;
+            l.max_image_dimension_cube = l.max_image_dimension2_d;
             if crate::device::graphics::volume_support(&device.render) {
-                l.max_image_dimension3_d = 2048;
+                l.max_image_dimension3_d = image::MAX_DEPTH;
                 l.sampled_image_depth_sample_counts = vk::SampleCountFlags::TYPE_1;
             }
             l.max_vertex_input_attributes = 8;

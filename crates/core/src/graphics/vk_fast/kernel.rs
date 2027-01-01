@@ -180,14 +180,6 @@ unsafe fn prepare<'a>(
     let (device, budget) = (&session.device, &session.budget);
     let image = resolve_draw_texture(device, budget, st, textures, &mut targets, None)?;
     batch.images.extend(targets.iter().map(|(res, _)| *res));
-    for t in textures
-        .iter()
-        .filter(|t| !t.bo.is_null() && samples_blocks(t))
-    {
-        // SAFETY: the caller keeps it, and resolving has checked the handle.
-        let bo = unsafe { &*t.bo.cast::<Buffer>() };
-        batch.images.push(bo.mapping().reservation);
-    }
     let code = kernel.code(&session.device)?;
     for bo in used {
         if !batch.buffers.iter().any(|b| b.handle() == bo.handle()) {

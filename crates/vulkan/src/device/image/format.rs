@@ -12,20 +12,14 @@ pub(in crate::device) struct Block {
 
 impl Block {
     pub(in crate::device) fn of_vk(format: F) -> Result<Self> {
-        let (width, height, bytes) = match format {
-            F::R8_UNORM => (1, 1, 1),
-            F::R8G8_UNORM | F::R5G6B5_UNORM_PACK16 | F::R4G4B4A4_UNORM_PACK16 | F::D16_UNORM => {
-                (1, 1, 2)
-            }
-            F::A8B8G8R8_UNORM_PACK32 | F::R16G16_SFLOAT | F::D24_UNORM_S8_UINT => (1, 1, 4),
-            F::R16G16B16A16_SFLOAT => (1, 1, 8),
-            _ => return Self::of(format),
-        };
-        Ok(Self {
-            width,
-            height,
-            bytes,
-        })
+        match texel(format) {
+            Some((bytes, _)) => Ok(Self {
+                width: 1,
+                height: 1,
+                bytes,
+            }),
+            None => Self::of(format),
+        }
     }
 
     pub(in crate::device) fn of(format: F) -> Result<Self> {
@@ -91,20 +85,85 @@ pub(crate) fn sampled(format: F) -> bool {
     !matches!(format, F::R8G8B8A8_UINT | F::R8G8B8A8_SINT) && Block::of(format).is_ok()
 }
 
+/// What images can be used for because of their format, beside copies.
+type Use = u8;
+/// Shaders and blits read them.
+const READ: Use = 1;
+/// The same with a mean of several texels.
+const FILTER: Use = 2;
+/// Passes and blits write to them.
+const DRAW: Use = 4;
+const BLEND: Use = 8;
+const DEPTH: Use = 16;
+
+/// The bytes of a texel, and what images of such texels can be used for.
+fn texel(format: F) -> Option<(u64, Use)> {
+    const SMOOTH: Use = READ | FILTER;
+    const TARGET: Use = SMOOTH | DRAW | BLEND;
+    Some(match format {
+        F::R8_UNORM => (1, TARGET),
+        F::R8_SNORM => (1, SMOOTH),
+        F::R8_UINT | F::R8_SINT => (1, READ),
+        F::R8G8_UNORM | F::R5G6B5_UNORM_PACK16 => (2, TARGET),
+        F::R8G8_SNORM
+        | F::R4G4B4A4_UNORM_PACK16
+        | F::B4G4R4A4_UNORM_PACK16
+        | F::A1R5G5B5_UNORM_PACK16
+        | F::R16_UNORM
+        | F::R16_SNORM
+        | F::R16_SFLOAT => (2, SMOOTH),
+        F::R8G8_UINT | F::R8G8_SINT | F::R16_UINT | F::R16_SINT => (2, READ),
+        F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB | F::B8G8R8A8_UNORM | F::A8B8G8R8_UNORM_PACK32 => {
+            (4, TARGET)
+        }
+        F::R16G16_SFLOAT => (4, SMOOTH | DRAW),
+        F::B8G8R8A8_SRGB
+        | F::A8B8G8R8_SRGB_PACK32
+        | F::R8G8B8A8_SNORM
+        | F::A8B8G8R8_SNORM_PACK32
+        | F::A2B10G10R10_UNORM_PACK32
+        | F::R16G16_UNORM
+        | F::R16G16_SNORM
+        | F::R32_SFLOAT
+        | F::B10G11R11_UFLOAT_PACK32
+        | F::E5B9G9R9_UFLOAT_PACK32 => (4, SMOOTH),
+        F::R8G8B8A8_UINT
+        | F::R8G8B8A8_SINT
+        | F::A8B8G8R8_UINT_PACK32
+        | F::A8B8G8R8_SINT_PACK32
+        | F::A2B10G10R10_UINT_PACK32
+        | F::R16G16_UINT
+        | F::R16G16_SINT
+        | F::R32_UINT
+        | F::R32_SINT => (4, READ),
+        F::R16G16B16A16_UNORM | F::R16G16B16A16_SFLOAT | F::R32G32_SFLOAT => (8, SMOOTH),
+        F::R16G16B16A16_UINT | F::R16G16B16A16_SINT | F::R32G32_UINT | F::R32G32_SINT => (8, READ),
+        F::R32G32B32A32_SFLOAT => (16, SMOOTH),
+        F::R32G32B32A32_UINT | F::R32G32B32A32_SINT => (16, READ),
+        F::D16_UNORM => (2, SMOOTH | DEPTH),
+        F::D24_UNORM_S8_UINT => (4, SMOOTH | DEPTH),
+        F::D32_SFLOAT => (4, SMOOTH),
+        _ => return None,
+    })
+}
+
+/// Whether the texels are depths, perhaps with a stencil.
+pub(in crate::device) fn is_depth(format: F) -> bool {
+    matches!(format, F::D16_UNORM | F::D32_SFLOAT | F::D24_UNORM_S8_UINT)
+}
+
+/// The aspects that images of this format have.
+pub(in crate::device) fn aspects(format: F) -> vk::ImageAspectFlags {
+    use vk::ImageAspectFlags as Aspect;
+    match format {
+        F::D24_UNORM_S8_UINT => Aspect::DEPTH | Aspect::STENCIL,
+        _ if is_depth(format) => Aspect::DEPTH,
+        _ => Aspect::COLOR,
+    }
+}
+
 pub(crate) fn sampled_vk(format: F) -> bool {
-    sampled(format)
-        || matches!(
-            format,
-            F::R8_UNORM
-                | F::R8G8_UNORM
-                | F::R5G6B5_UNORM_PACK16
-                | F::R4G4B4A4_UNORM_PACK16
-                | F::A8B8G8R8_UNORM_PACK32
-                | F::R16G16_SFLOAT
-                | F::R16G16B16A16_SFLOAT
-                | F::D16_UNORM
-                | F::D24_UNORM_S8_UINT
-        )
+    texel(format).is_some_and(|(_, uses)| uses & READ != 0) || sampled(format)
 }
 
 /// Whether vertex shaders can get their inputs in this format. The numbers are
@@ -122,58 +181,41 @@ fn feeds_vertices(format: F) -> bool {
 }
 
 pub(crate) fn formats_vk(format: F, volume: bool, d16: bool) -> vk::FormatProperties {
-    let mut result = formats(format);
     let transfer = Feature::TRANSFER_SRC | Feature::TRANSFER_DST;
-    let sample = transfer
-        | Feature::SAMPLED_IMAGE
-        | Feature::SAMPLED_IMAGE_FILTER_LINEAR
-        | Feature::BLIT_SRC;
-    match format {
-        F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM => {
-            result.optimal_tiling_features |= Feature::COLOR_ATTACHMENT_BLEND;
-        }
-        F::R8G8B8A8_SRGB => {
-            result.optimal_tiling_features |=
-                Feature::COLOR_ATTACHMENT | Feature::COLOR_ATTACHMENT_BLEND | Feature::BLIT_DST;
-        }
-        F::A8B8G8R8_UNORM_PACK32 => {
-            result.linear_tiling_features |= sample | Feature::COLOR_ATTACHMENT | Feature::BLIT_DST;
-            result.optimal_tiling_features |= sample
-                | Feature::COLOR_ATTACHMENT
-                | Feature::COLOR_ATTACHMENT_BLEND
-                | Feature::BLIT_DST;
-        }
-        F::R8_UNORM | F::R8G8_UNORM | F::R5G6B5_UNORM_PACK16 => {
-            result.optimal_tiling_features |= sample
-                | Feature::COLOR_ATTACHMENT
-                | Feature::COLOR_ATTACHMENT_BLEND
-                | Feature::BLIT_DST;
-        }
-        F::R4G4B4A4_UNORM_PACK16 => {
-            result.optimal_tiling_features |= sample;
-        }
-        F::R16G16B16A16_SFLOAT => {
-            result.optimal_tiling_features |= sample;
-        }
-        F::R16G16_SFLOAT => {
-            result.optimal_tiling_features |=
-                sample | Feature::COLOR_ATTACHMENT | Feature::BLIT_DST;
-        }
-        F::D16_UNORM if volume => {
-            result.optimal_tiling_features |=
-                transfer | Feature::SAMPLED_IMAGE | Feature::SAMPLED_IMAGE_FILTER_LINEAR;
-            if d16 {
-                result.optimal_tiling_features |= Feature::DEPTH_STENCIL_ATTACHMENT;
+    let mut result = vk::FormatProperties::default();
+    // Without the interface for volumes nobody can read depths either.
+    let uses = match texel(format) {
+        Some((_, uses)) if is_depth(format) => match format {
+            F::D24_UNORM_S8_UINT if !volume => Some(uses & DEPTH),
+            _ if !volume => None,
+            F::D16_UNORM if !d16 => Some(uses & !DEPTH),
+            _ => Some(uses),
+        },
+        Some((_, uses)) => Some(uses),
+        None => sampled(format).then_some(READ | FILTER),
+    };
+    if let Some(uses) = uses {
+        let mut features = transfer;
+        for (bit, feature) in [
+            (READ, Feature::SAMPLED_IMAGE | Feature::BLIT_SRC),
+            (FILTER, Feature::SAMPLED_IMAGE_FILTER_LINEAR),
+            (DRAW, Feature::COLOR_ATTACHMENT | Feature::BLIT_DST),
+            (BLEND, Feature::COLOR_ATTACHMENT_BLEND),
+            (DEPTH, Feature::DEPTH_STENCIL_ATTACHMENT),
+        ] {
+            if uses & bit != 0 {
+                features |= feature;
             }
         }
-        F::D24_UNORM_S8_UINT => {
-            result.optimal_tiling_features |= transfer | Feature::DEPTH_STENCIL_ATTACHMENT;
-            if volume {
-                result.optimal_tiling_features |=
-                    Feature::SAMPLED_IMAGE | Feature::SAMPLED_IMAGE_FILTER_LINEAR;
-            }
+        // No blit reads depths yet.
+        if is_depth(format) {
+            features &= !Feature::BLIT_SRC;
         }
-        _ => {}
+        result.optimal_tiling_features = features;
+    }
+    result.linear_tiling_features = formats(format).linear_tiling_features;
+    if format == F::A8B8G8R8_UNORM_PACK32 {
+        result.linear_tiling_features = formats(F::R8G8B8A8_UNORM).linear_tiling_features;
     }
     if feeds_vertices(format) {
         result.buffer_features |= Feature::VERTEX_BUFFER;
@@ -264,45 +306,10 @@ pub(crate) fn properties_vk(
         vk::ImageTiling::LINEAR => formats_vk(format, volume, d16).linear_tiling_features,
         _ => return Err(BAD_FORMAT),
     };
-    if ty == vk::ImageType::TYPE_3D {
-        // A single linear volume, repacked into private padded storage on
-        // first use. The public image still uses OPTIMAL tiling.
-        if !volume
-            || !optimal
-            || !flags.is_empty()
-            || usage.is_empty()
-            || !(Usage::TRANSFER_SRC | Usage::TRANSFER_DST | Usage::SAMPLED).contains(usage)
-            || !matches!(
-                format,
-                F::R8G8B8A8_UNORM
-                    | F::R8G8B8A8_SRGB
-                    | F::B8G8R8A8_UNORM
-                    | F::A8B8G8R8_UNORM_PACK32
-                    | F::R8_UNORM
-                    | F::R8G8_UNORM
-                    | F::R16G16_SFLOAT
-                    | F::R16G16B16A16_SFLOAT
-            )
-            || max_bytes < ALIGNMENT
-        {
-            return Err(BAD_FORMAT);
-        }
-        let max_resource_size = max_bytes.min(u32::MAX as u64) & !(ALIGNMENT - 1);
-        let rows = (max_resource_size / ALIGNMENT).min(2048) as u32;
-        return Ok(vk::ImageFormatProperties {
-            max_extent: vk::Extent3D {
-                width: (max_resource_size / block.bytes).min(2048) as u32,
-                height: rows,
-                depth: rows,
-            },
-            max_mip_levels: 1,
-            max_array_layers: 1,
-            sample_counts: vk::SampleCountFlags::TYPE_1,
-            max_resource_size,
-        });
-    }
-    let color = features.contains(Feature::COLOR_ATTACHMENT);
-    let depth = matches!(format, F::D16_UNORM | F::D24_UNORM_S8_UINT);
+    let flat = ty == vk::ImageType::TYPE_2D;
+    let line = ty == vk::ImageType::TYPE_1D;
+    let volumes = ty == vk::ImageType::TYPE_3D;
+    let color = flat && features.contains(Feature::COLOR_ATTACHMENT);
     let mut supported = Usage::TRANSFER_SRC | Usage::TRANSFER_DST;
     if features.contains(Feature::SAMPLED_IMAGE) {
         supported |= Usage::SAMPLED;
@@ -313,20 +320,21 @@ pub(crate) fn properties_vk(
             supported |= Usage::TRANSIENT_ATTACHMENT;
         }
     }
-    if features.contains(Feature::DEPTH_STENCIL_ATTACHMENT) {
+    if flat && features.contains(Feature::DEPTH_STENCIL_ATTACHMENT) {
         supported |= Usage::DEPTH_STENCIL_ATTACHMENT;
         if optimal && msaa && format == F::D24_UNORM_S8_UINT {
             supported |= Usage::TRANSIENT_ATTACHMENT;
         }
     }
     let input = usage.contains(Usage::INPUT_ATTACHMENT);
-    let allowed_flags = if optimal && !depth && !input {
+    let allowed_flags = if optimal && flat {
         vk::ImageCreateFlags::CUBE_COMPATIBLE
     } else {
         vk::ImageCreateFlags::empty()
     };
     if features.is_empty()
-        || ty != vk::ImageType::TYPE_2D
+        || !(flat || line || volumes && volume)
+        || !flat && !(optimal && block.width == 1 && !is_depth(format))
         || usage.contains(Usage::TRANSIENT_ATTACHMENT)
             && usage != (Usage::TRANSIENT_ATTACHMENT | Usage::DEPTH_STENCIL_ATTACHMENT)
             && (!(Usage::TRANSIENT_ATTACHMENT | Usage::COLOR_ATTACHMENT | Usage::INPUT_ATTACHMENT)
@@ -340,11 +348,7 @@ pub(crate) fn properties_vk(
         return Err(BAD_FORMAT);
     }
     let max_size = max_bytes.min(u32::MAX as u64) & !(ALIGNMENT - 1);
-    let dimension = if block.width > 1 && usage.intersects(Usage::SAMPLED | Usage::TRANSFER_SRC) {
-        2048
-    } else {
-        MAX_DIMENSION
-    };
+    let dimension = if volumes { MAX_DEPTH } else { MAX_DIMENSION };
     let width = (max_size / block.bytes * u64::from(block.width)).min(dimension.into()) as u32;
     let height = (max_size / ALIGNMENT * u64::from(block.height)).min(dimension.into()) as u32;
     let mut samples = vk::SampleCountFlags::TYPE_1;
@@ -367,19 +371,15 @@ pub(crate) fn properties_vk(
     Ok(vk::ImageFormatProperties {
         max_extent: vk::Extent3D {
             width,
-            height,
-            depth: 1,
+            height: if line { 1 } else { height },
+            depth: if volumes { height } else { 1 },
         },
-        max_mip_levels: if optimal && !depth && !input {
+        max_mip_levels: if optimal {
             width.max(height).ilog2() + 1
         } else {
             1
         },
-        max_array_layers: if optimal && !depth && !input {
-            MAX_LAYERS
-        } else {
-            1
-        },
+        max_array_layers: if optimal && !volumes { MAX_LAYERS } else { 1 },
         sample_counts: samples,
         max_resource_size: max_size,
     })
@@ -503,7 +503,7 @@ mod tests {
         }
         assert!(query(F::D16_UNORM, transient, true).is_err());
         assert!(query(z, Usage::TRANSIENT_ATTACHMENT, true).is_err());
-        let p = Level::new([17, 3], 0, Block::of_vk(z).unwrap(), four);
+        let p = Level::new([17, 3], 1, 0, Block::of_vk(z).unwrap(), four);
         assert_eq!((p.stride, p.bytes), (128, 4 * 3 * 128));
         let color = Usage::COLOR_ATTACHMENT | Usage::TRANSIENT_ATTACHMENT;
         for fmt in [F::R8G8B8A8_UNORM, F::B8G8R8A8_UNORM] {
@@ -528,7 +528,7 @@ mod tests {
     }
 
     #[test]
-    fn volume_queries_require_negotiated_single_level_linear_storage() {
+    fn volumes_need_the_interface_of_the_core_and_have_all_levels() {
         let query = |ty, usage, flags, volume| {
             properties_vk(
                 F::R8G8B8A8_UNORM,
@@ -551,11 +551,15 @@ mod tests {
         let v = query(Ty::TYPE_3D, usage, flags, true).unwrap();
         assert_eq!(
             (v.max_extent.depth, v.max_mip_levels, v.max_array_layers),
-            (2048, 1, 1)
+            (2048, 12, 1)
         );
         assert!(v.sample_counts == vk::SampleCountFlags::TYPE_1);
         let a = query(Ty::TYPE_2D, usage, flags, true).unwrap();
-        assert_eq!((a.max_extent.depth, a.max_array_layers), (1, 15));
+        assert_eq!((a.max_extent.depth, a.max_array_layers), (1, 256));
+        let line = query(Ty::TYPE_1D, usage, flags, true).unwrap();
+        assert_eq!((line.max_extent.height, line.max_extent.depth), (1, 1));
+        assert_eq!((line.max_mip_levels, line.max_array_layers), (15, 256));
+        assert!(query(Ty::TYPE_1D, usage, Flags::CUBE_COMPATIBLE, true).is_err());
         assert!(
             properties(
                 F::R8G8B8A8_UNORM,
@@ -620,7 +624,7 @@ mod tests {
                             limits.max_array_layers,
                             limits.max_extent.depth
                         ),
-                        (1, 1, 1)
+                        (15, 256, 1)
                     );
                 }
             }
@@ -635,7 +639,74 @@ mod tests {
         }
         assert!(query(depth, Ty::TYPE_3D, optimal, flags, true, true).is_err());
         assert!(query(depth, ty, Tiling::LINEAR, flags, true, true).is_err());
-        assert!(query(depth, ty, optimal, Flags::CUBE_COMPATIBLE, true, true).is_err());
+        assert!(query(depth, ty, optimal, Flags::CUBE_COMPATIBLE, true, true).is_ok());
+    }
+
+    /// What the tables "Mandatory format support" of Vulkan 1.0 ask of images that
+    /// shaders sample.
+    #[test]
+    fn all_formats_that_every_driver_samples_are_there() {
+        let smooth = Feature::SAMPLED_IMAGE_FILTER_LINEAR;
+        for (format, filters) in [
+            (F::B4G4R4A4_UNORM_PACK16, true),
+            (F::R5G6B5_UNORM_PACK16, true),
+            (F::A1R5G5B5_UNORM_PACK16, true),
+            (F::R8_UNORM, true),
+            (F::R8_SNORM, true),
+            (F::R8_UINT, false),
+            (F::R8_SINT, false),
+            (F::R8G8_UNORM, true),
+            (F::R8G8_SNORM, true),
+            (F::R8G8_UINT, false),
+            (F::R8G8_SINT, false),
+            (F::R8G8B8A8_UNORM, true),
+            (F::R8G8B8A8_SNORM, true),
+            (F::R8G8B8A8_UINT, false),
+            (F::R8G8B8A8_SINT, false),
+            (F::R8G8B8A8_SRGB, true),
+            (F::B8G8R8A8_UNORM, true),
+            (F::B8G8R8A8_SRGB, true),
+            (F::A8B8G8R8_UNORM_PACK32, true),
+            (F::A8B8G8R8_SNORM_PACK32, true),
+            (F::A8B8G8R8_UINT_PACK32, false),
+            (F::A8B8G8R8_SINT_PACK32, false),
+            (F::A8B8G8R8_SRGB_PACK32, true),
+            (F::A2B10G10R10_UNORM_PACK32, true),
+            (F::A2B10G10R10_UINT_PACK32, false),
+            (F::R16_UINT, false),
+            (F::R16_SINT, false),
+            (F::R16_SFLOAT, true),
+            (F::R16G16_UINT, false),
+            (F::R16G16_SINT, false),
+            (F::R16G16_SFLOAT, true),
+            (F::R16G16B16A16_UINT, false),
+            (F::R16G16B16A16_SINT, false),
+            (F::R16G16B16A16_SFLOAT, true),
+            (F::R32_UINT, false),
+            (F::R32_SINT, false),
+            (F::R32_SFLOAT, true),
+            (F::R32G32_UINT, false),
+            (F::R32G32_SINT, false),
+            (F::R32G32_SFLOAT, true),
+            (F::R32G32B32A32_UINT, false),
+            (F::R32G32B32A32_SINT, false),
+            (F::R32G32B32A32_SFLOAT, true),
+            (F::B10G11R11_UFLOAT_PACK32, true),
+            (F::E5B9G9R9_UFLOAT_PACK32, true),
+            (F::D16_UNORM, true),
+            (F::D32_SFLOAT, true),
+        ] {
+            let features = formats_vk(format, true, true).optimal_tiling_features;
+            let name = format.as_raw();
+            assert!(features.contains(Feature::SAMPLED_IMAGE), "{name}");
+            assert_eq!(features.contains(smooth), filters, "{name}");
+            assert!(sampled_vk(format));
+            // Buffers and images have texels of the same size.
+            let bytes = Block::of_vk(format).unwrap().bytes;
+            let row = crate::device::texels::bytes(format);
+            assert!(row.is_none_or(|row| u64::from(row) == bytes), "{name}");
+        }
+        assert!(!sampled_vk(F::R8G8B8_UNORM));
     }
 
     #[test]
@@ -666,7 +737,8 @@ mod tests {
             );
             let block = Block::of_vk(fmt).unwrap();
             assert_eq!(block.bytes, bytes);
-            let surface = Level::new([128, 128], 0, block, vk::SampleCountFlags::TYPE_1);
+            let one = vk::SampleCountFlags::TYPE_1;
+            let surface = Level::new([128, 128], 1, 0, block, one);
             assert_eq!(surface.bytes, 128 * 128 * bytes);
         }
     }

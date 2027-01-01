@@ -906,7 +906,7 @@ impl RecordedClear {
         Self {
             image: Arc::downgrade(image),
             size: level.size,
-            offset: image.backing.offset + level.offset + u64::from(layer) * image.layer_stride,
+            offset: image.backing.offset + image.offset_of(level, layer),
             stride: level.stride as u32,
             to,
         }

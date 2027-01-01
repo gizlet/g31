@@ -1,12 +1,26 @@
 //! What the shaders of Vulkan sample: images and samplers of the application, as
 //! descriptors for the GPU.
 use super::*;
+use g31_linux::{LinearMip, Placement};
+
+/// Whether samplers can compare the texels.
+fn has_depth(fmt: u32) -> bool {
+    matches!(
+        fmt,
+        VK_FMT_D16_UNORM
+            | VK_FMT_X8_D24_UNORM_PACK32
+            | VK_FMT_D32_SFLOAT
+            | VK_FMT_D24_UNORM_S8_UINT
+    )
+}
 
 fn levels_for(size: [u32; 2]) -> u32 {
     size[0].max(size[1]).checked_ilog2().map_or(0, |n| n + 1)
 }
 
-pub(super) fn map_sampler(tex: &abi::BoundTexture) -> io::Result<(Sampler, SamplerParams, SamplerKey)> {
+pub(super) fn map_sampler(
+    tex: &abi::BoundTexture,
+) -> io::Result<(Sampler, SamplerParams, SamplerKey)> {
     if tex.has_sampler == 0 {
         let has_mips = tex.mip_count > 1;
         let params = SamplerParams {
@@ -67,10 +81,7 @@ pub(super) fn map_sampler(tex: &abi::BoundTexture) -> io::Result<(Sampler, Sampl
     };
     let compare = match s.compare_enable {
         0 => None,
-        1 if s.compare_op <= 7
-            && tex.view_type != abi::VIEW_TYPE_3D
-            && matches!(tex.format, VK_FMT_D16_UNORM | VK_FMT_D24_UNORM_S8_UINT) =>
-        {
+        1 if s.compare_op <= 7 && tex.view_type != abi::VIEW_TYPE_3D && has_depth(tex.format) => {
             Some(s.compare_op)
         }
         _ => return Err(refused!()),
@@ -82,20 +93,16 @@ pub(super) fn map_sampler(tex: &abi::BoundTexture) -> io::Result<(Sampler, Sampl
         mip: (tex.mip_count > 1).then_some(filter(s.mipmap_mode)?),
         wrap,
     };
-    let (min_lod, max_lod, bias) = if sampler.mip.is_some() {
-        (s.min_lod, s.max_lod, s.mip_lod_bias)
-    } else {
-        (-1000.0, 1000.0, 0.0)
-    };
     let border = if wrap.contains(&Wrap::Border) || wrap_r == Wrap::Border {
         border
     } else {
         [0.0; 4]
     };
     let params = SamplerParams {
-        min_lod,
-        max_lod,
-        bias,
+        // They also say which of the filters a texture with one level gets.
+        min_lod: s.min_lod,
+        max_lod: s.max_lod,
+        bias: s.mip_lod_bias,
         border,
         wrap_r,
         compare: compare.map(|v| map_compare(u32::from(v))),
@@ -124,18 +131,34 @@ pub(super) fn map_sampler(tex: &abi::BoundTexture) -> io::Result<(Sampler, Sampl
     Ok((sampler, params, key))
 }
 
-pub(super) fn format_src_bpp(fmt: u32) -> io::Result<usize> {
-    match fmt {
-        VK_FMT_R8_UNORM => Ok(1),
-        VK_FMT_R8G8_UNORM | VK_FMT_R5G6B5_UNORM_PACK16 | VK_FMT_R4G4B4A4_UNORM_PACK16 => Ok(2),
-        VK_FMT_R8G8B8A8_UNORM
-        | VK_FMT_A8B8G8R8_UNORM_PACK32
-        | VK_FMT_R8G8B8A8_SRGB
-        | VK_FMT_B8G8R8A8_UNORM
-        | VK_FMT_R16G16_SFLOAT => Ok(4),
-        VK_FMT_R16G16B16A16_SFLOAT => Ok(8),
-        _ => Err(unsupported!()),
+fn tex_key(tex: &abi::BoundTexture, sampler: SamplerKey) -> TexKey {
+    TexKey {
+        image: TexImageKey {
+            uid: tex.image_uid,
+            generation: tex.image_gen,
+            base_offset: tex.mip_offsets[0],
+            width: tex.width,
+            height: tex.height,
+            mip_count: tex.mip_count,
+            base_layer: tex.base_layer,
+            layer_count: tex.layer_count,
+            format: tex.format,
+            view_type: tex.view_type,
+        },
+        sampler,
     }
+}
+
+/// The bytes of a texel that the CPU can turn into eight bits for each channel,
+/// and whether these are encoded as sRGB.
+fn tile_source(fmt: u32) -> Option<(usize, bool)> {
+    Some(match fmt {
+        VK_FMT_R8_UNORM => (1, false),
+        VK_FMT_R8G8_UNORM | VK_FMT_R5G6B5_UNORM_PACK16 | VK_FMT_R4G4B4A4_UNORM_PACK16 => (2, false),
+        VK_FMT_R8G8B8A8_UNORM | VK_FMT_A8B8G8R8_UNORM_PACK32 | VK_FMT_B8G8R8A8_UNORM => (4, false),
+        VK_FMT_R8G8B8A8_SRGB | VK_FMT_A8B8G8R8_SRGB_PACK32 | VK_FMT_B8G8R8A8_SRGB => (4, true),
+        _ => return None,
+    })
 }
 
 fn convert_texels(fmt: u32, src: &[u8], w: usize, h: usize, pitch: usize) -> io::Result<Vec<u8>> {
@@ -202,7 +225,7 @@ fn convert_texels(fmt: u32, src: &[u8], w: usize, h: usize, pitch: usize) -> io:
             }
             Ok(out)
         }
-        VK_FMT_B8G8R8A8_UNORM => {
+        VK_FMT_B8G8R8A8_UNORM | VK_FMT_B8G8R8A8_SRGB => {
             let mut out = vec![0u8; w * h * 4];
             for y in 0..h {
                 for x in 0..w {
@@ -219,10 +242,8 @@ fn convert_texels(fmt: u32, src: &[u8], w: usize, h: usize, pitch: usize) -> io:
         VK_FMT_R8G8B8A8_UNORM
         | VK_FMT_A8B8G8R8_UNORM_PACK32
         | VK_FMT_R8G8B8A8_SRGB
-        | VK_FMT_R16G16_SFLOAT
-        | VK_FMT_R16G16B16A16_SFLOAT => {
-            let bpp = format_src_bpp(fmt)?;
-            let row = w * bpp;
+        | VK_FMT_A8B8G8R8_SRGB_PACK32 => {
+            let row = w * 4;
             if pitch == row && src.len() >= row * h {
                 Ok(src[..row * h].to_vec())
             } else {
@@ -237,35 +258,41 @@ fn convert_texels(fmt: u32, src: &[u8], w: usize, h: usize, pitch: usize) -> io:
     }
 }
 
-fn direct_linear_format(fmt: u32) -> Option<(TextureFormat, bool)> {
-    match fmt {
-        VK_FMT_R8_UNORM => Some((TextureFormat::R8Unorm, false)),
-        VK_FMT_R8G8_UNORM => Some((TextureFormat::Rg8Unorm, false)),
-        VK_FMT_R5G6B5_UNORM_PACK16 => Some((TextureFormat::Rgb565, false)),
-        VK_FMT_R4G4B4A4_UNORM_PACK16 => Some((TextureFormat::Rgba4444, false)),
-        VK_FMT_R8G8B8A8_UNORM | VK_FMT_A8B8G8R8_UNORM_PACK32 => Some((TextureFormat::Rgba8, false)),
-        VK_FMT_B8G8R8A8_UNORM => Some((TextureFormat::Bgra8, false)),
-        VK_FMT_R8G8B8A8_SRGB => Some((TextureFormat::Rgba8, true)),
-        VK_FMT_R16G16_SFLOAT => Some((TextureFormat::Rg16Float, false)),
-        VK_FMT_R16G16B16A16_SFLOAT => Some((TextureFormat::Rgba16Float, false)),
-        _ => None,
-    }
+/// How the GPU reads the texels of an image, and whether it decodes sRGB.
+pub(super) fn texture_format(fmt: u32) -> Option<(TextureFormat, bool)> {
+    use TextureFormat as F;
+    Some(match fmt {
+        VK_FMT_R8G8B8A8_SRGB | VK_FMT_A8B8G8R8_SRGB_PACK32 => (F::Rgba8, true),
+        VK_FMT_B8G8R8A8_SRGB => (F::Bgra8, true),
+        VK_FMT_R4G4B4A4_UNORM_PACK16 => (F::Rgba4444, false),
+        VK_FMT_B4G4R4A4_UNORM_PACK16 => (F::Bgra4444, false),
+        VK_FMT_R5G6B5_UNORM_PACK16 => (F::Rgb565, false),
+        VK_FMT_A1R5G5B5_UNORM_PACK16 => (F::Bgr5A1, false),
+        VK_FMT_E5B9G9R9_UFLOAT_PACK32 => (F::Rgb9E5Float, false),
+        VK_FMT_D16_UNORM => (F::Z16, false),
+        VK_FMT_X8_D24_UNORM_PACK32 | VK_FMT_D24_UNORM_S8_UINT => (F::Z24X8, false),
+        VK_FMT_D32_SFLOAT => (F::Z32, false),
+        _ => match g31_blocks::vulkan_format(fmt) {
+            Some((format @ F::Block(_), srgb)) => (format, srgb),
+            _ => (buffer_format(fmt)?, false),
+        },
+    })
 }
 
-pub(super) fn target_tex_format(fmt: u32) -> io::Result<(TextureFormat, bool)> {
-    match fmt {
-        VK_FMT_R8_UNORM
-        | VK_FMT_R8G8_UNORM
-        | VK_FMT_R5G6B5_UNORM_PACK16
-        | VK_FMT_R4G4B4A4_UNORM_PACK16
-        | VK_FMT_R8G8B8A8_UNORM
-        | VK_FMT_A8B8G8R8_UNORM_PACK32
-        | VK_FMT_B8G8R8A8_UNORM => Ok((TextureFormat::Rgba8, false)),
-        VK_FMT_R8G8B8A8_SRGB => Ok((TextureFormat::Rgba8, true)),
-        VK_FMT_R16G16_SFLOAT => Ok((TextureFormat::Rg16Float, false)),
-        VK_FMT_R16G16B16A16_SFLOAT => Ok((TextureFormat::Rgba16Float, false)),
-        _ => Err(unsupported!()),
-    }
+/// The name of a format whose planes can be compressed in a render target.
+fn plane_format(fmt: u32) -> Option<u32> {
+    Some(u32::from_le_bytes(match fmt {
+        VK_FMT_R8_UNORM => *b"R8  ",
+        VK_FMT_R8G8_UNORM => *b"GR88",
+        VK_FMT_R5G6B5_UNORM_PACK16 => *b"RG16",
+        VK_FMT_R8G8B8A8_UNORM | VK_FMT_A8B8G8R8_UNORM_PACK32 => *b"AB24",
+        VK_FMT_R8G8B8A8_SRGB => *b"SB24",
+        VK_FMT_B8G8R8A8_UNORM => *b"AR24",
+        VK_FMT_R16G16_SFLOAT => *b"RF16",
+        VK_FMT_D16_UNORM => *b"Z16 ",
+        VK_FMT_D24_UNORM_S8_UINT => *b"Z24X",
+        _ => return None,
+    }))
 }
 
 /// How a buffer keeps texels of this format.
@@ -316,31 +343,42 @@ fn buffer_format(fmt: u32) -> Option<TextureFormat> {
     })
 }
 
-/// The Vulkan image already contains aligned block rows. Point the v7
-/// descriptor at those same rows, including a possible nonzero base layer.
-/// The image binding supplied the base mip offset but not the layer offset.
-fn block_mips(
-    tex: &abi::BoundTexture,
-) -> io::Result<([g31_linux::LinearMip; abi::MAX_MIPS], usize)> {
+/// The images of a view with more than one of them.
+fn layers_of(tex: &abi::BoundTexture) -> io::Result<Option<Layers>> {
+    let count = u16::try_from(tex.layer_count).map_err(|_| refused!())?;
+    Ok(match (tex.view_type, count) {
+        (_, 0) => return Err(refused!()),
+        (abi::VIEW_TYPE_3D, _) => Some(Layers::Volume(count)),
+        (abi::VIEW_TYPE_CUBE, 6) => Some(Layers::Cube),
+        (abi::VIEW_TYPE_2D_ARRAY, 1) | (abi::VIEW_TYPE_2D, 1) => None,
+        (abi::VIEW_TYPE_2D_ARRAY, _) => Some(Layers::Array(count)),
+        _ => return Err(refused!()),
+    })
+}
+
+/// Where the images of a view are. The slices of a volume follow each other, the
+/// images of an array have all their levels together.
+fn placement(tex: &abi::BoundTexture) -> io::Result<(Placement, usize)> {
     let count = tex.mip_count as usize;
-    if tex.view_type != abi::VIEW_TYPE_2D
-        || tex.layer_count != 1
-        || !(1..=abi::MAX_MIPS).contains(&count)
-    {
-        return Err(unsupported!());
+    if !(1..=abi::MAX_MIPS).contains(&count) {
+        return Err(refused!());
     }
-    let layer = u64::from(tex.base_layer)
-        .checked_mul(tex.layer_stride)
-        .ok_or_else(|| refused!())?;
-    let mut levels = [g31_linux::LinearMip::default(); abi::MAX_MIPS];
+    let first = u64::from(tex.base_layer).checked_mul(tex.layer_stride);
+    let first = first.ok_or_else(|| refused!())?;
+    let mut levels = [LinearMip::default(); abi::MAX_MIPS];
     for (i, level) in levels[..count].iter_mut().enumerate() {
-        level.offset = tex.mip_offsets[i]
-            .checked_add(layer)
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or_else(|| refused!())?;
-        level.row_pitch = tex.mip_pitches[i];
+        let offset = tex.mip_offsets[i].checked_add(first);
+        let offset = offset.and_then(|at| u32::try_from(at).ok());
+        *level = LinearMip {
+            offset: offset.ok_or_else(|| refused!())?,
+            row_pitch: tex.mip_pitches[i],
+        };
     }
-    Ok((levels, count))
+    let image = match tex.view_type {
+        abi::VIEW_TYPE_3D => 0,
+        _ => u32::try_from(tex.layer_stride).map_err(|_| refused!())?,
+    };
+    Ok((Placement { levels, image }, count))
 }
 
 /// Read what the commands so far have put into an image. A fresh upload is
@@ -358,50 +396,159 @@ fn read_texels(st: &mut SessionState, bo: &Buffer, off: u64, dst: &mut [u8]) -> 
     st.read_bo(bo, off, dst)
 }
 
-/// Whether the GPU reads the texels of such an image where they are.
-pub(super) fn samples_blocks(tex: &abi::BoundTexture) -> bool {
-    matches!(
-        g31_blocks::vulkan_format(tex.format),
-        Some((TextureFormat::Block(_), _))
-    )
-}
-
-/// Texels in a buffer, which the GPU reads where they are.
-fn sample_row(
+/// A view of the texels where the application has them. The GPU sees all that
+/// the commands before have written, and nobody makes a copy.
+fn in_place(
     device: &Device,
     st: &mut SessionState,
     tex: &abi::BoundTexture,
     bo: &Buffer,
-    format: TextureFormat,
     (sampler, params, key): (Sampler, SamplerParams, SamplerKey),
 ) -> io::Result<SampledImage> {
-    let offset = u32::try_from(tex.mip_offsets[0]).map_err(|_| refused!())?;
+    let (placement, count) = placement(tex)?;
+    let first = placement.levels[0];
     let key = RtViewKey {
         bo_gen: bo.generation(),
-        offset,
+        offset: first.offset,
         width: tex.width,
         height: tex.height,
-        stride: tex.mip_pitches[0],
-        mip_count: 1,
+        stride: first.row_pitch,
+        mip_count: tex.mip_count,
+        view_type: tex.view_type,
+        layer_count: tex.layer_count,
+        layer_stride: placement.image,
         format: tex.format,
         layout: bo.storage_layout(),
         sampler: key,
     };
-    st.cache_tick = st.cache_tick.wrapping_add(1);
+    let tick = st.next_tick();
     if let Some(known) = st.rt_view_cache.get_mut(&key) {
-        known.last_used = st.cache_tick;
+        known.last_used = tick;
         return Ok(known.view.clone());
     }
-    let row = g31_linux::LinearMip {
-        offset,
-        row_pitch: tex.mip_pitches[0],
-    };
     let size = [tex.width, tex.height];
-    let view = device.sample_mips(bo, size, &[row], format, false, sampler, params)?;
+    let layers = match tex.view_type {
+        abi::VIEW_TYPE_BUFFER => None,
+        _ => layers_of(tex)?,
+    };
+    let plane = plane_format(tex.format).filter(|_| {
+        // Only these can be compressed.
+        count == 1 && layers.is_none() && tex.view_type != abi::VIEW_TYPE_BUFFER
+    });
+    let view = if let Some(plane) = plane {
+        let view = device.sample_linear_with_sampler(
+            bo,
+            first.offset,
+            size,
+            first.row_pitch,
+            plane,
+            sampler,
+        )?;
+        match params == SamplerParams::default() {
+            true => view,
+            false => device.resample(&view, sampler, params)?,
+        }
+    } else if bo.is_afbc() {
+        return Err(refused!());
+    } else {
+        let format = texture_format(tex.format).ok_or_else(|| unsupported!())?;
+        match layers {
+            Some(layers) => device
+                .sample_placed(bo, size, layers, count, &placement, format, sampler, params)?,
+            None => {
+                let levels = &placement.levels[..count];
+                device.sample_mips(bo, size, levels, format.0, format.1, sampler, params)?
+            }
+        }
+    };
     st.insert_rt_view(key, view.clone());
     Ok(view)
 }
 
+/// Whether the texels of an image are worth a copy in tiles, which the GPU reads
+/// faster from most directions: nothing has changed them since they came there.
+fn wants_tiles(tex: &abi::BoundTexture) -> bool {
+    let size = [tex.width, tex.height];
+    tex.is_render_target == 0
+        && tex.image_gen <= 1
+        && !matches!(tex.view_type, abi::VIEW_TYPE_3D | abi::VIEW_TYPE_BUFFER)
+        && tile_source(tex.format).is_some()
+        && size.iter().all(|&n| n >= 32)
+        && (tex.mip_count == 1 || tex.mip_count == levels_for(size))
+}
+
+/// A copy of the texels in tiles, or nothing if there is no room for it.
+fn in_tiles(
+    device: &Device,
+    budget: &Arc<AtomicUsize>,
+    st: &mut SessionState,
+    tex: &abi::BoundTexture,
+    bo: &Buffer,
+    (sampler, params): (Sampler, SamplerParams),
+) -> io::Result<Option<(SampledImage, Arc<TextureCharge>)>> {
+    let (bpp, srgb) = tile_source(tex.format).ok_or_else(|| unsupported!())?;
+    let (layers, (placement, levels)) = (layers_of(tex)?, placement(tex)?);
+    let size = [tex.width, tex.height];
+    let images = layers.map_or(1, |_| tex.layer_count as usize);
+    // The smallest packing would be known only later, but this is close.
+    let most = match layers {
+        None => utiled_texture_bytes(size, levels, g31_linux::Packing::RGBA8)?,
+        Some(layers) => {
+            let texels = Texels::Tiles(g31_linux::Packing::RGBA8);
+            Device::image_bytes(size, layers, levels, texels)?
+        }
+    };
+    let page = device.info().page_size;
+    if TextureCharge::reserve(budget, TEX_BUDGET_BYTES, most, page).is_err() {
+        return Ok(None);
+    }
+    let mut all = Vec::with_capacity(images * levels);
+    let mut rows = Vec::new();
+    for image in 0..images {
+        for (i, level) in placement.levels[..levels].iter().enumerate() {
+            let [w, h] = size.map(|n| (n >> i).max(1) as usize);
+            let pitch = level.row_pitch as usize;
+            if pitch < w * bpp {
+                return Err(refused!());
+            }
+            let at = u64::from(level.offset) + image as u64 * u64::from(placement.image);
+            rows.resize(pitch * h, 0);
+            read_texels(st, bo, at, &mut rows)?;
+            all.push(convert_texels(tex.format, &rows, w, h, pitch)?);
+        }
+    }
+    let refs: Vec<&[u8]> = all.iter().map(Vec::as_slice).collect();
+    let border = sampler.wrap.contains(&Wrap::Border);
+    let packing = if srgb || border {
+        g31_linux::Packing::RGBA8
+    } else {
+        g31_linux::Packing::smallest(&refs)
+    };
+    let bytes = match layers {
+        None => utiled_texture_bytes(size, levels, packing)?,
+        Some(layers) => Device::image_bytes(size, layers, levels, Texels::Tiles(packing))?,
+    };
+    let Ok(charge) = TextureCharge::reserve(budget, TEX_BUDGET_BYTES, bytes, page) else {
+        return Ok(None);
+    };
+    let view = match layers {
+        None => device.upload_utiled(size, &refs, packing, sampler, params, srgb, &charge)?,
+        Some(layers) => device.upload_images(
+            size,
+            layers,
+            levels,
+            Texels::Tiles(packing),
+            |image, level| Ok(refs[image * levels + level]),
+            sampler,
+            params,
+            srgb,
+        )?,
+    };
+    Ok(Some((view, charge)))
+}
+
+/// The view of a texture, its key, and the reservation of its memory if the GPU
+/// reads the texels there.
 fn resolve_single_texture(
     device: &Device,
     budget: &Arc<AtomicUsize>,
@@ -414,304 +561,32 @@ fn resolve_single_texture(
     // SAFETY: caller keeps BO handle live across the FFI call.
     let bo = unsafe { &*tex.bo.cast::<Buffer>() };
     let (sampler, params, skey) = map_sampler(tex)?;
-    let ikey = TexImageKey {
-        uid: tex.image_uid,
-        generation: tex.image_gen,
-        base_offset: tex.mip_offsets[0],
-        width: tex.width,
-        height: tex.height,
-        mip_count: tex.mip_count,
-        base_layer: tex.base_layer,
-        layer_count: tex.layer_count,
-        format: tex.format,
-        view_type: tex.view_type,
-    };
-    let key = TexKey {
-        image: ikey,
-        sampler: skey,
-    };
-    if tex.view_type == abi::VIEW_TYPE_BUFFER {
-        let format = buffer_format(tex.format).ok_or_else(|| unsupported!())?;
-        let view = sample_row(device, st, tex, bo, format, (sampler, params, skey))?;
-        return Ok((view, key, Some(bo.mapping().reservation)));
-    }
-    let rt_direct = (tex.is_render_target != 0
-        || matches!(tex.format, VK_FMT_D16_UNORM | VK_FMT_D24_UNORM_S8_UINT))
-        && (tex.view_type == abi::VIEW_TYPE_2D
-            || (tex.view_type == abi::VIEW_TYPE_2D_ARRAY && tex.layer_count == 1))
-        && tex.mip_count == 1
-        && tex.layer_count == 1
-        && tex.base_layer == 0
-        && matches!(
-            tex.format,
-            VK_FMT_R8_UNORM
-                | VK_FMT_R8G8_UNORM
-                | VK_FMT_R5G6B5_UNORM_PACK16
-                | VK_FMT_R8G8B8A8_UNORM
-                | VK_FMT_A8B8G8R8_UNORM_PACK32
-                | VK_FMT_B8G8R8A8_UNORM
-                | VK_FMT_R8G8B8A8_SRGB
-                | VK_FMT_R16G16_SFLOAT
-                | VK_FMT_D16_UNORM
-                | VK_FMT_D24_UNORM_S8_UINT
-        );
-    if rt_direct {
-        let offset = u32::try_from(tex.mip_offsets[0]).map_err(|_| refused!())?;
-        let rt_key = RtViewKey {
-            bo_gen: bo.generation(),
-            offset,
-            width: tex.width,
-            height: tex.height,
-            stride: tex.mip_pitches[0],
-            mip_count: 1,
-            format: tex.format,
-            layout: bo.storage_layout(),
-            sampler: skey,
-        };
-        let next_tick = st.cache_tick.wrapping_add(1);
-        if let Some(e) = st.rt_view_cache.get_mut(&rt_key) {
-            e.last_used = next_tick;
-            let view = e.view.clone();
-            st.cache_tick = next_tick;
-            return Ok((view, key, Some(bo.mapping().reservation)));
+    let key = tex_key(tex, skey);
+    if wants_tiles(tex) {
+        let tick = st.next_tick();
+        if let Some(known) = st.tex_cache.get_mut(&key) {
+            known.last_used = tick;
+            return Ok((known.view.clone(), key, None));
         }
-        let fourcc = match tex.format {
-            VK_FMT_R8_UNORM => u32::from_le_bytes(*b"R8  "),
-            VK_FMT_R8G8_UNORM => u32::from_le_bytes(*b"GR88"),
-            VK_FMT_R5G6B5_UNORM_PACK16 => u32::from_le_bytes(*b"RG16"),
-            VK_FMT_R8G8B8A8_SRGB => u32::from_le_bytes(*b"SB24"),
-            VK_FMT_B8G8R8A8_UNORM => u32::from_le_bytes(*b"AR24"),
-            VK_FMT_R16G16_SFLOAT => u32::from_le_bytes(*b"RF16"),
-            VK_FMT_D16_UNORM => u32::from_le_bytes(*b"Z16 "),
-            VK_FMT_D24_UNORM_S8_UINT => u32::from_le_bytes(*b"Z24X"),
-            _ => u32::from_le_bytes(*b"AB24"),
-        };
-        let mut view = device.sample_linear_with_sampler(
-            bo,
-            offset,
-            [tex.width, tex.height],
-            tex.mip_pitches[0],
-            fourcc,
-            sampler,
-        )?;
-        if params != SamplerParams::default() {
-            view = device.resample(&view, sampler, params)?;
+        // The same image with another sampler shares the texels, for which the
+        // first view has paid.
+        let base = st.tex_base_cache.get(&key.image);
+        if let Some(base) = base.filter(|v| v.serves(sampler)).cloned() {
+            let view = device.resample(&base, sampler, params)?;
+            st.insert_tex(key, view.clone(), None);
+            return Ok((view, key, None));
         }
-        st.insert_rt_view(rt_key, view.clone());
-        return Ok((view, key, Some(bo.mapping().reservation)));
-    }
-    // Zero-copy direct GPU sampling for multi-mip render targets (e.g.
-    // mipmapped FBOs) and dynamically re-uploaded linear textures (`image_gen > 1`),
-    // avoiding GPU->CPU readback, conversion, and u-tiled re-upload every frame.
-    // Static textures (`image_gen <= 1 && is_render_target == 0`) keep the
-    // u-tiled upload cache for maximum repeated L2 sampling bandwidth.
-    let linear_direct = (tex.is_render_target != 0 || tex.image_gen > 1)
-        && !bo.is_afbc()
-        && (tex.view_type == abi::VIEW_TYPE_2D
-            || (tex.view_type == abi::VIEW_TYPE_2D_ARRAY && tex.layer_count == 1))
-        && tex.layer_count == 1
-        && tex.base_layer == 0
-        && (1..=abi::MAX_MIPS as u32).contains(&tex.mip_count);
-    if linear_direct && let Some((fmt, srgb)) = direct_linear_format(tex.format) {
-        let count = tex.mip_count as usize;
-        if let Ok(offset) = u32::try_from(tex.mip_offsets[0]) {
-            let rt_key = RtViewKey {
-                bo_gen: bo.generation(),
-                offset,
-                width: tex.width,
-                height: tex.height,
-                stride: tex.mip_pitches[0],
-                mip_count: tex.mip_count,
-                format: tex.format,
-                layout: bo.storage_layout(),
-                sampler: skey,
-            };
-            let next_tick = st.cache_tick.wrapping_add(1);
-            if let Some(e) = st.rt_view_cache.get_mut(&rt_key) {
-                e.last_used = next_tick;
-                let view = e.view.clone();
-                st.cache_tick = next_tick;
-                return Ok((view, key, Some(bo.mapping().reservation)));
-            }
-            let mut levels = [g31_linux::LinearMip::default(); abi::MAX_MIPS];
-            let mut ok = true;
-            for i in 0..count {
-                if let Ok(off) = u32::try_from(tex.mip_offsets[i]) {
-                    levels[i] = g31_linux::LinearMip {
-                        offset: off,
-                        row_pitch: tex.mip_pitches[i],
-                    };
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok
-                && let Ok(view) = device.sample_mips(
-                    bo,
-                    [tex.width, tex.height],
-                    &levels[..count],
-                    fmt,
-                    srgb,
-                    sampler,
-                    params,
-                )
-            {
-                st.insert_rt_view(rt_key, view.clone());
-                return Ok((view, key, Some(bo.mapping().reservation)));
-            }
+        if let Some((view, charge)) = in_tiles(device, budget, st, tex, bo, (sampler, params))? {
+            // Nobody asks for the older texels of the image again.
+            let current = |k: &TexImageKey| k.uid != tex.image_uid || k.generation == tex.image_gen;
+            st.tex_cache.retain(|k, _| current(&k.image));
+            st.tex_base_cache.retain(|k, _| current(k));
+            st.insert_tex(key, view.clone(), Some(charge));
+            return Ok((view, key, None));
         }
     }
-    // Check exact cache hit.
-    let next_tick = st.cache_tick.wrapping_add(1);
-    if let Some(e) = st.tex_cache.get_mut(&key) {
-        e.last_used = next_tick;
-        let view = e.view.clone();
-        st.cache_tick = next_tick;
-        return Ok((view, key, None));
-    }
-    // Check same-image hit with different sampler (resample shares texel BO,
-    // which already carries `base_view`'s texture charge).
-    let base = st.tex_base_cache.get(&ikey);
-    if let Some(base_view) = base.filter(|v| v.serves(sampler)).cloned() {
-        let view = device.resample(&base_view, sampler, params)?;
-        st.insert_tex(key, view.clone(), None);
-        return Ok((view, key, None));
-    }
-    let (view, charge) = if let Some((format @ TextureFormat::Block(_), srgb)) =
-        g31_blocks::vulkan_format(tex.format)
-    {
-        // The GPU reads the blocks in place, behind the fences of the image.
-        let (levels, count) = block_mips(tex)?;
-        let view = device.sample_mips(
-            bo,
-            [tex.width, tex.height],
-            &levels[..count],
-            format,
-            srgb,
-            sampler,
-            params,
-        )?;
-        (view, None)
-    } else if matches!(
-        tex.view_type,
-        abi::VIEW_TYPE_2D_ARRAY | abi::VIEW_TYPE_CUBE | abi::VIEW_TYPE_3D
-    ) {
-        let (fmt, srgb) = target_tex_format(tex.format)?;
-        let count = u16::try_from(tex.layer_count).map_err(|_| refused!())?;
-        let layers = match tex.view_type {
-            abi::VIEW_TYPE_3D => Layers::Volume(count),
-            abi::VIEW_TYPE_CUBE if count == 6 => Layers::Cube,
-            abi::VIEW_TYPE_CUBE => return Err(refused!()),
-            _ => Layers::Array(count),
-        };
-        let volume = tex.view_type == abi::VIEW_TYPE_3D;
-        let levels = tex.mip_count as usize;
-        if count == 0
-            || !(1..=abi::MAX_MIPS).contains(&levels)
-            || volume && (tex.base_layer != 0 || levels != 1)
-        {
-            return Err(refused!());
-        }
-        let mut owned = Vec::with_capacity(usize::from(count) * levels);
-        let mut rows = Vec::new();
-        for layer in 0..count {
-            for level in 0..levels {
-                let [w, h] = [tex.width, tex.height].map(|n| (n >> level).max(1) as usize);
-                let pitch = tex.mip_pitches[level] as usize;
-                let bytes = pitch.checked_mul(h).ok_or_else(|| refused!())?;
-                let least = w.checked_mul(format_src_bpp(tex.format)?);
-                let fits = tex.width != 0 && tex.height != 0 && least.is_some_and(|n| pitch >= n);
-                if !fits || volume && tex.layer_stride != bytes as u64 {
-                    return Err(refused!());
-                }
-                let at = u64::from(tex.base_layer)
-                    .checked_add(layer.into())
-                    .and_then(|layer| layer.checked_mul(tex.layer_stride))
-                    .and_then(|at| at.checked_add(tex.mip_offsets[level]))
-                    .filter(|at| {
-                        let end = at.checked_add(bytes as u64);
-                        end.is_some_and(|end| end <= bo.mapping().size)
-                    })
-                    .ok_or_else(|| refused!())?;
-                rows.resize(bytes, 0u8);
-                read_texels(st, bo, at, &mut rows)?;
-                owned.push(convert_texels(tex.format, &rows, w, h, pitch)?);
-            }
-        }
-        let img = device.upload_images(
-            [tex.width, tex.height],
-            layers,
-            levels,
-            Texels::Rows(fmt),
-            |image, level| Ok(&owned[image * levels + level]),
-            sampler,
-            params,
-            srgb,
-        )?;
-        (img, None)
-    } else {
-        let (fmt, srgb) = target_tex_format(tex.format)?;
-        let mips = tex.mip_count as usize;
-        if !(1..=abi::MAX_MIPS).contains(&mips) {
-            return Err(refused!());
-        }
-        let mut owned = Vec::with_capacity(mips);
-        for m in 0..mips {
-            let w = (tex.width >> m).max(1) as usize;
-            let h = (tex.height >> m).max(1) as usize;
-            let pitch = tex.mip_pitches[m] as usize;
-            let plane_bytes = pitch * h;
-            let off = tex.mip_offsets[m] + u64::from(tex.base_layer) * tex.layer_stride;
-            let mut plane_buf = vec![0u8; plane_bytes];
-            read_texels(st, bo, off, &mut plane_buf)?;
-            owned.push(convert_texels(tex.format, &plane_buf, w, h, pitch)?);
-        }
-        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
-        let use_utiled = fmt == TextureFormat::Rgba8
-            && tex.width >= 32
-            && tex.height >= 32
-            && (tex.mip_count == 1 || tex.mip_count == levels_for([tex.width, tex.height]));
-        let border = sampler.wrap.contains(&g31_linux::Wrap::Border);
-        let packing = if use_utiled && !srgb && !border {
-            g31_linux::Packing::smallest(&refs)
-        } else {
-            g31_linux::Packing::RGBA8
-        };
-        if use_utiled
-            && let Ok(bytes) = utiled_texture_bytes([tex.width, tex.height], mips, packing)
-            && let Ok(charge) =
-                TextureCharge::reserve(budget, TEX_BUDGET_BYTES, bytes, device.info().page_size)
-            && let Ok(img) = device.upload_utiled(
-                [tex.width, tex.height],
-                &refs,
-                packing,
-                sampler,
-                params,
-                srgb,
-                &charge,
-            )
-        {
-            (img, Some(charge))
-        } else {
-            let img = device.upload_levels_with_format(
-                [tex.width, tex.height],
-                &refs,
-                sampler,
-                params,
-                fmt,
-                srgb,
-            )?;
-            (img, None)
-        }
-    };
-    // Evict stale generations for the same `uid`.
-    st.tex_cache
-        .retain(|k, _| k.image.uid != tex.image_uid || k.image.generation == tex.image_gen);
-    st.tex_base_cache
-        .retain(|k, _| k.uid != tex.image_uid || k.generation == tex.image_gen);
-    st.insert_tex(key, view.clone(), charge);
-    Ok((view, key, None))
+    let view = in_place(device, st, tex, bo, (sampler, params, skey))?;
+    Ok((view, key, Some(bo.mapping().reservation)))
 }
 
 fn combine_cached_multi_view(
@@ -835,21 +710,7 @@ pub(super) fn resolve_draw_texture(
             let mut keys_ok = true;
             for (idx, t) in textures.iter().enumerate() {
                 if let Ok((_, _, skey)) = map_sampler(t) {
-                    keys_buf[idx].write(TexKey {
-                        image: TexImageKey {
-                            uid: t.image_uid,
-                            generation: t.image_gen,
-                            base_offset: t.mip_offsets[0],
-                            width: t.width,
-                            height: t.height,
-                            mip_count: t.mip_count,
-                            base_layer: t.base_layer,
-                            layer_count: t.layer_count,
-                            format: t.format,
-                            view_type: t.view_type,
-                        },
-                        sampler: skey,
-                    });
+                    keys_buf[idx].write(tex_key(t, skey));
                 } else {
                     keys_ok = false;
                     break;
@@ -959,8 +820,7 @@ pub(super) fn resolve_draw_texture(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn compressed_mips_keep_padding_and_check_the_full_source_span() {
+    fn texture() -> abi::BoundTexture {
         let mut t = abi::BoundTexture {
             width: 17,
             height: 9,
@@ -972,20 +832,128 @@ mod tests {
         };
         t.mip_offsets[..2].copy_from_slice(&[64, 448]);
         t.mip_pitches[..2].copy_from_slice(&[128, 64]);
+        t
+    }
+
+    #[test]
+    fn compressed_mips_keep_padding_and_check_the_full_source_span() {
+        let mut t = texture();
         for token in [147, 148, 151, 152, 157, 158, 183, 184] {
-            let (format, _) = g31_blocks::vulkan_format(token).unwrap();
-            let (levels, n) = block_mips(&t).unwrap();
+            let (format, _) = texture_format(token).unwrap();
+            let (Placement { levels, image }, n) = placement(&t).unwrap();
             assert_eq!((n, levels[0].offset, levels[1].offset), (2, 576, 960));
+            assert_eq!(image, 512);
             assert!(g31_linux::validate_mips([17, 9], &levels[..n], format, 1024).is_ok());
             assert!(g31_linux::validate_mips([17, 9], &levels[..n], format, 1023).is_err());
         }
         t.mip_count = 0;
-        assert!(block_mips(&t).is_err());
+        assert!(placement(&t).is_err());
         t.mip_count = 1;
         t.layer_stride = u64::MAX;
-        assert!(block_mips(&t).is_err());
+        assert!(placement(&t).is_err());
         t.layer_stride = u64::from(u32::MAX);
-        assert!(block_mips(&t).is_err());
+        assert!(placement(&t).is_err());
+    }
+
+    #[test]
+    fn views_have_the_images_of_their_type() {
+        let of = |view_type, layer_count| {
+            layers_of(&abi::BoundTexture {
+                view_type,
+                layer_count,
+                ..texture()
+            })
+        };
+        assert_eq!(of(abi::VIEW_TYPE_2D, 1).unwrap(), None);
+        assert_eq!(of(abi::VIEW_TYPE_2D_ARRAY, 1).unwrap(), None);
+        assert_eq!(
+            of(abi::VIEW_TYPE_2D_ARRAY, 7).unwrap(),
+            Some(Layers::Array(7))
+        );
+        assert_eq!(of(abi::VIEW_TYPE_CUBE, 6).unwrap(), Some(Layers::Cube));
+        assert_eq!(of(abi::VIEW_TYPE_3D, 1).unwrap(), Some(Layers::Volume(1)));
+        for (view, count) in [
+            (abi::VIEW_TYPE_2D, 2),
+            (abi::VIEW_TYPE_2D, 0),
+            (abi::VIEW_TYPE_CUBE, 5),
+            (abi::VIEW_TYPE_2D_ARRAY, 1 << 16),
+            (0, 1),
+        ] {
+            assert!(of(view, count).is_err());
+        }
+        // The slices of a volume need no distance.
+        let mut volume = texture();
+        volume.view_type = abi::VIEW_TYPE_3D;
+        volume.base_layer = 0;
+        assert_eq!(placement(&volume).unwrap().0.image, 0);
+    }
+
+    #[test]
+    fn only_texels_that_nobody_changes_get_tiles() {
+        let still = abi::BoundTexture {
+            width: 64,
+            height: 32,
+            mip_count: 7,
+            layer_count: 1,
+            format: VK_FMT_B8G8R8A8_SRGB,
+            image_gen: 1,
+            ..Default::default()
+        };
+        assert!(wants_tiles(&still));
+        type Change = fn(&mut abi::BoundTexture);
+        let changes: [Change; 7] = [
+            |t| t.image_gen = 2,
+            |t| t.is_render_target = 1,
+            |t| t.width = 31,
+            |t| t.mip_count = 3,
+            |t| t.view_type = abi::VIEW_TYPE_3D,
+            |t| t.format = VK_FMT_R16G16B16A16_SFLOAT,
+            |t| t.format = VK_FMT_R8G8B8A8_UINT,
+        ];
+        for change in changes {
+            let mut other = still;
+            change(&mut other);
+            assert!(!wants_tiles(&other));
+        }
+        let mut one = still;
+        one.mip_count = 1;
+        assert!(wants_tiles(&one));
+    }
+
+    #[test]
+    fn every_format_has_the_size_of_its_texels() {
+        use TextureFormat as F;
+        for (vulkan, bytes) in [
+            (VK_FMT_R8_SNORM, 1),
+            (VK_FMT_R8G8_UINT, 2),
+            (VK_FMT_B4G4R4A4_UNORM_PACK16, 2),
+            (VK_FMT_A1R5G5B5_UNORM_PACK16, 2),
+            (VK_FMT_A8B8G8R8_SRGB_PACK32, 4),
+            (VK_FMT_B8G8R8A8_SRGB, 4),
+            (VK_FMT_A2B10G10R10_UINT_PACK32, 4),
+            (VK_FMT_B10G11R11_UFLOAT_PACK32, 4),
+            (VK_FMT_E5B9G9R9_UFLOAT_PACK32, 4),
+            (VK_FMT_R16G16B16A16_SINT, 8),
+            (VK_FMT_R32G32_SFLOAT, 8),
+            (VK_FMT_R32G32B32A32_UINT, 16),
+            (VK_FMT_D16_UNORM, 2),
+            (VK_FMT_X8_D24_UNORM_PACK32, 4),
+            (VK_FMT_D32_SFLOAT, 4),
+            (147, 8),
+            (184, 16),
+        ] {
+            let (format, srgb) = texture_format(vulkan).unwrap();
+            assert_eq!(format.block_bytes(), bytes, "{vulkan}");
+            assert_eq!(srgb, matches!(vulkan, 50 | 57 | 184), "{vulkan}");
+        }
+        assert_eq!(texture_format(VK_FMT_R8G8B8_UNORM), None);
+        // The ones that the CPU converts mean the same for the GPU.
+        for vulkan in [9, 16, 4, 2, 37, 43, 44, 50, 51, 57] {
+            let (bytes, srgb) = tile_source(vulkan).unwrap();
+            let (format, same) = texture_format(vulkan).unwrap();
+            assert_eq!((format.block_bytes(), same), (bytes as u32, srgb));
+            assert!(format != F::Rgba8 || bytes == 4);
+        }
     }
 
     #[test]

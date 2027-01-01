@@ -346,7 +346,7 @@ impl Batch {
                                     .extend(ops.into_iter().flatten().map(Work::Transfer));
                             }
                         }
-                        self.work.push(Work::Graphics(draw));
+                        self.work.push(Work::Graphics(Box::new(draw)));
                     }
                 }
                 Op::VkPass(pass) => {
@@ -863,7 +863,7 @@ pub(crate) fn inspect_graphics(
     buffer: &Arc<Buffer>,
 ) -> Result<Vec<crate::device::graphics::Invocation>> {
     inspect_work(buffer, |work| match work {
-        Work::Graphics(draw) => Some(draw),
+        Work::Graphics(draw) => Some(*draw),
         _ => None,
     })
 }
@@ -877,7 +877,7 @@ pub(crate) fn inspect_msaa_resolve(
     batch.collect(buffer)?;
     let mut work = batch.work.into_iter();
     match (work.next(), work.next(), work.next()) {
-        (Some(Work::VkPass(pass)), Some(Work::Graphics(resolve)), None) => Ok((*pass, resolve)),
+        (Some(Work::VkPass(pass)), Some(Work::Graphics(resolve)), None) => Ok((*pass, *resolve)),
         _ => Err(Error::InvalidSync),
     }
 }

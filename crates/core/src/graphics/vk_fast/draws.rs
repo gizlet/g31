@@ -564,17 +564,6 @@ impl<'a> Collector<'a, '_> {
         // The last ones are there for their size only.
         let count = program.program.sampler_count().min(textures.len());
         let textures = &textures[..count];
-        for texture in textures {
-            if !texture.bo.is_null() && samples_blocks(texture) {
-                // SAFETY: the caller keeps the buffer.
-                let reservation = unsafe { &*texture.bo.cast::<Buffer>() }
-                    .mapping()
-                    .reservation;
-                if !self.out.read.contains(&reservation) {
-                    self.out.read.push(reservation);
-                }
-            }
-        }
         Ok(Table {
             prog,
             words: start,

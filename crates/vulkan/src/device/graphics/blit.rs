@@ -9,15 +9,16 @@ fn corners(
     ends: [vk::Offset3D; 2],
     destination: bool,
 ) -> Result<[i32; 4]> {
+    let level = image.level(sub.mip_level)?;
     if sub.aspect_mask != vk::ImageAspectFlags::COLOR
-        || sub.base_array_layer >= image.array_layers
+        || sub.base_array_layer >= image.layers_at(level)
         || ends[0].z != 0
         || ends[1].z != 1
         || destination && (ends[0].x == ends[1].x || ends[0].y == ends[1].y)
     {
         return Err(INVALID);
     }
-    let [w, h] = image.level(sub.mip_level)?.size;
+    let [w, h] = level.size;
     if ends
         .iter()
         .any(|p| p.x < 0 || p.y < 0 || p.x as u32 > w || p.y as u32 > h)
@@ -35,12 +36,12 @@ fn levels_overlap(
     regions: impl Iterator<Item = vk::ImageBlit>,
 ) -> Result<bool> {
     let range = |image: &image::Binding, sub: vk::ImageSubresourceLayers| {
-        if sub.mip_level >= image.levels() || sub.base_array_layer >= image.array_layers {
+        let level = image.level(sub.mip_level)?;
+        if sub.base_array_layer >= image.layers_at(level) {
             return Err(INVALID);
         }
-        let bytes = image.offset_of(image.part(sub.mip_level, sub.base_array_layer))?;
-        let at = image.backing.offset;
-        Ok(at + bytes.start..at + bytes.end)
+        let start = image.backing.offset + image.offset_of(level, sub.base_array_layer);
+        Ok(start..start + level.bytes)
     };
     let (mut reads, mut writes) = (Vec::new(), Vec::new());
     for r in regions {
@@ -65,6 +66,55 @@ fn levels_overlap(
     Ok(false)
 }
 
+/// One region for each layer. The slices of a volume count as such, as long as
+/// they are not scaled.
+fn each_layer(
+    source: &image::Binding,
+    target: &image::Binding,
+    regions: impl Iterator<Item = vk::ImageBlit>,
+) -> Result<Vec<vk::ImageBlit>> {
+    let slices = |image: &image::Binding, sub: vk::ImageSubresourceLayers, z: [i32; 2]| {
+        if image.volume_depth.is_none() {
+            let flat = z == [0, 1];
+            return flat
+                .then_some((sub.base_array_layer, sub.layer_count))
+                .ok_or(INVALID);
+        }
+        let first = u32::try_from(z[0]).map_err(|_| INVALID)?;
+        let count = z[1].checked_sub(z[0]).and_then(|n| u32::try_from(n).ok());
+        Ok((first, count.ok_or(UNSUPPORTED)?))
+    };
+    let mut all = Vec::new();
+    for r in regions {
+        let z = |ends: [vk::Offset3D; 2]| ends.map(|p| p.z);
+        let (from, count) = slices(source, r.src_subresource, z(r.src_offsets))?;
+        let (to, same) = slices(target, r.dst_subresource, z(r.dst_offsets))?;
+        if count != same {
+            return Err(UNSUPPORTED);
+        }
+        if count == 0 || count as usize > queue::MAX_OPS - all.len() {
+            return Err(INVALID);
+        }
+        all.try_reserve(count as usize).map_err(|_| OOM)?;
+        for i in 0..count {
+            let one = |sub: vk::ImageSubresourceLayers, first: u32| {
+                let layer = first.saturating_add(i);
+                sub.base_array_layer(layer).layer_count(1)
+            };
+            let flat = |[a, b]: [vk::Offset3D; 2]| {
+                [vk::Offset3D { z: 0, ..a }, vk::Offset3D { z: 1, ..b }]
+            };
+            all.push(vk::ImageBlit {
+                src_subresource: one(r.src_subresource, from),
+                src_offsets: flat(r.src_offsets),
+                dst_subresource: one(r.dst_subresource, to),
+                dst_offsets: flat(r.dst_offsets),
+            });
+        }
+    }
+    Ok(all)
+}
+
 struct Op {
     src: vk::Image,
     dst: vk::Image,
@@ -75,35 +125,19 @@ impl Op {
         &self,
         cmd: vk::CommandBuffer,
         stream: &queue::Buffer,
-        regions: impl Iterator<Item = vk::ImageBlit> + Clone,
+        regions: impl Iterator<Item = vk::ImageBlit>,
     ) -> Result {
-        // One region for each layer.
-        let regions = regions.flat_map(|r| {
-            let count = |sub: vk::ImageSubresourceLayers| sub.layer_count;
-            let layers = if count(r.src_subresource) == count(r.dst_subresource) {
-                count(r.src_subresource).min(u32::from(u8::MAX))
-            } else {
-                0
-            };
-            (0..layers).map(move |layer| {
-                let one = |sub: vk::ImageSubresourceLayers| {
-                    let base = sub.base_array_layer.saturating_add(layer);
-                    sub.base_array_layer(base).layer_count(1)
-                };
-                let (src, dst) = (one(r.src_subresource), one(r.dst_subresource));
-                r.src_subresource(src).dst_subresource(dst)
-            })
-        });
         let d = unsafe { cmd.get()?.device };
         let logical = unsafe { d.get()? };
-        if regions.clone().next().is_none() {
-            return Err(INVALID);
-        }
         if !logical.sampled || !matches!(self.filter, vk::Filter::NEAREST | vk::Filter::LINEAR) {
             return Err(UNSUPPORTED);
         }
         let source = unsafe { self.src.get()?.binding(d, U::TRANSFER_SRC)? };
         let target = unsafe { self.dst.get()?.binding(d, U::TRANSFER_DST)? };
+        let regions = each_layer(source, target, regions)?;
+        if regions.is_empty() {
+            return Err(INVALID);
+        }
         let src_ok = if logical.vk_fast {
             image::sampled_vk(source.format)
         } else {
@@ -145,7 +179,7 @@ impl Op {
             );
         if !use_vk
             && Arc::ptr_eq(&source.backing.memory, &target.backing.memory)
-            && levels_overlap(source, target, regions.clone())?
+            && levels_overlap(source, target, regions.iter().copied())?
         {
             return Err(UNSUPPORTED);
         }

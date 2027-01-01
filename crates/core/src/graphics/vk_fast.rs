@@ -90,7 +90,7 @@ const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const TEX_BUDGET_BYTES: usize = 96 << 20;
 const TEX_CACHE_CAP: usize = 512;
 const MULTI_TEX_CACHE_CAP: usize = 128;
-const RT_VIEW_CACHE_CAP: usize = 64;
+const RT_VIEW_CACHE_CAP: usize = 512;
 const DIRECT_MESH_CACHE_CAP: usize = 16;
 const MESH_CACHE_CAP: usize = 256;
 const MAX_MESH_SNAPSHOT_BYTES: usize = 2 << 20;
@@ -98,7 +98,9 @@ const MAX_MESH_SNAPSHOT_BYTES: usize = 2 << 20;
 const NUMBERED_VERTICES: usize = 1 << 16;
 
 const VK_FMT_R4G4B4A4_UNORM_PACK16: u32 = 2;
+const VK_FMT_B4G4R4A4_UNORM_PACK16: u32 = 3;
 const VK_FMT_R5G6B5_UNORM_PACK16: u32 = 4;
+const VK_FMT_A1R5G5B5_UNORM_PACK16: u32 = 8;
 const VK_FMT_R8_UNORM: u32 = 9;
 const VK_FMT_R8_SNORM: u32 = 10;
 const VK_FMT_R8_USCALED: u32 = 11;
@@ -125,10 +127,12 @@ const VK_FMT_R8G8B8A8_UINT: u32 = 41;
 const VK_FMT_R8G8B8A8_SINT: u32 = 42;
 const VK_FMT_R8G8B8A8_SRGB: u32 = 43;
 const VK_FMT_B8G8R8A8_UNORM: u32 = 44;
+const VK_FMT_B8G8R8A8_SRGB: u32 = 50;
 const VK_FMT_A8B8G8R8_UNORM_PACK32: u32 = 51;
 const VK_FMT_A8B8G8R8_SNORM_PACK32: u32 = 52;
 const VK_FMT_A8B8G8R8_UINT_PACK32: u32 = 55;
 const VK_FMT_A8B8G8R8_SINT_PACK32: u32 = 56;
+const VK_FMT_A8B8G8R8_SRGB_PACK32: u32 = 57;
 const VK_FMT_A2B10G10R10_UNORM_PACK32: u32 = 64;
 const VK_FMT_A2B10G10R10_SNORM_PACK32: u32 = 65;
 const VK_FMT_A2B10G10R10_USCALED_PACK32: u32 = 66;
@@ -177,7 +181,10 @@ const VK_FMT_R32G32B32A32_UINT: u32 = 107;
 const VK_FMT_R32G32B32A32_SINT: u32 = 108;
 const VK_FMT_R32G32B32A32_SFLOAT: u32 = 109;
 const VK_FMT_B10G11R11_UFLOAT_PACK32: u32 = 122;
+const VK_FMT_E5B9G9R9_UFLOAT_PACK32: u32 = 123;
 const VK_FMT_D16_UNORM: u32 = 124;
+const VK_FMT_X8_D24_UNORM_PACK32: u32 = 125;
+const VK_FMT_D32_SFLOAT: u32 = 126;
 const VK_FMT_D24_UNORM_S8_UINT: u32 = 129;
 
 /// A uniform buffer of a program.
@@ -259,6 +266,9 @@ struct RtViewKey {
     height: u32,
     stride: u32,
     mip_count: u32,
+    view_type: u32,
+    layer_count: u32,
+    layer_stride: u32,
     format: u32,
     layout: StorageLayout,
     sampler: SamplerKey,
@@ -267,41 +277,6 @@ struct RtViewKey {
 struct CachedRtView {
     view: SampledImage,
     last_used: u64,
-}
-
-#[cfg(test)]
-#[derive(Clone, PartialEq, Eq)]
-struct DirectMeshKey {
-    prog_id: u64,
-    bo_gen: u64,
-    vb_offsets: [u64; 3],
-    vb_strides: [u32; 3],
-    vb_ends: [u64; 3],
-    vb_bindings: [u32; 3],
-    vb_count: u8,
-    attrs: [abi::VertexAttr; abi::MAX_VERTEX_ATTRS],
-    attr_count: u8,
-    ib_offset: u64,
-    ib_end: u64,
-    count: u32,
-    first: u32,
-    vertex_offset: i32,
-}
-
-#[cfg(test)]
-fn direct_mesh_key_hash(k: &DirectMeshKey) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mix = |h: &mut u64, v: u64| {
-        *h ^= v;
-        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    mix(&mut h, k.prog_id);
-    mix(&mut h, k.bo_gen);
-    mix(&mut h, k.vb_offsets[0]);
-    mix(&mut h, k.ib_offset);
-    mix(&mut h, (u64::from(k.count) << 32) | u64::from(k.first));
-    mix(&mut h, k.vertex_offset as u64);
-    h
 }
 
 /// Strips and fans with more vertices get indices of their own.
@@ -1700,7 +1675,9 @@ mod keep;
 mod kernel;
 mod mark;
 mod steps;
+mod textures;
 mod transfers;
+use textures::resolve_draw_texture;
 mod whole;
 pub(super) use count::{create_vk_counter, destroy_vk_counter, read_vk_counter};
 use draws::{PreparedDraw, index_range, most_vertices, put_sizes};
@@ -4686,6 +4663,9 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         height: b.src_height,
         stride: b.src_stride,
         mip_count: 1,
+        view_type: abi::VIEW_TYPE_2D,
+        layer_count: 1,
+        layer_stride: 0,
         format: b.src_format,
         layout: src_bo.storage_layout(),
         sampler: skey,
@@ -5554,11 +5534,6 @@ fn ordinary_indices_keep_tail_offsets_and_restart_semantics() {
         read_primitives(&draw, draw.count, Some(&[0, 0, 1, 0, 2, 0])).unwrap(),
         (vec![0, 1, 1, 2], 2)
     );
-    assert_eq!(format_src_bpp(VK_FMT_A8B8G8R8_UNORM_PACK32).unwrap(), 4);
-    assert_eq!(
-        target_tex_format(VK_FMT_A8B8G8R8_UNORM_PACK32).unwrap(),
-        (TextureFormat::Rgba8, false)
-    );
 }
 
 #[cfg(test)]
@@ -5891,55 +5866,6 @@ mod msaa_tests {
 #[cfg(test)]
 mod texture_tests {
     use super::*;
-
-    #[test]
-    fn rt_view_and_direct_mesh_keys_distinguish_layout_and_offsets() {
-        let (_, _, skey) = map_sampler(&abi::BoundTexture {
-            format: VK_FMT_R8G8B8A8_UNORM,
-            view_type: abi::VIEW_TYPE_2D,
-            ..Default::default()
-        })
-        .unwrap();
-        let k_lin = RtViewKey {
-            bo_gen: 7,
-            offset: 0,
-            width: 640,
-            height: 480,
-            stride: 2560,
-            mip_count: 1,
-            format: VK_FMT_R8G8B8A8_UNORM,
-            layout: StorageLayout::Linear,
-            sampler: skey,
-        };
-        let k_afbc = RtViewKey {
-            layout: StorageLayout::AfbcColor,
-            ..k_lin
-        };
-        assert!(k_lin != k_afbc);
-
-        let d0 = DirectMeshKey {
-            prog_id: 1,
-            bo_gen: 42,
-            vb_offsets: [0, 0, 0],
-            vb_strides: [16, 0, 0],
-            vb_ends: [64, 0, 0],
-            vb_bindings: [0, 0, 0],
-            vb_count: 1,
-            attrs: [abi::VertexAttr::default(); abi::MAX_VERTEX_ATTRS],
-            attr_count: 2,
-            ib_offset: 64,
-            ib_end: 76,
-            count: 6,
-            first: 0,
-            vertex_offset: 0,
-        };
-        let d1 = DirectMeshKey {
-            ib_offset: 128,
-            ..d0.clone()
-        };
-        assert!(d0 != d1);
-        assert_ne!(direct_mesh_key_hash(&d0), direct_mesh_key_hash(&d1));
-    }
 
     #[test]
     fn vk_attr_matrix_covers_sfloat_sscaled_unorm_and_packed_formats() {

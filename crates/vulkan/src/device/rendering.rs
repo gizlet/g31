@@ -248,28 +248,30 @@ unsafe extern "system" fn create_view(
             return Err(INVALID);
         }
         let vk_fast = d.get()?.vk_fast;
-        let vt_ok = info.view_type == vk::ImageViewType::TYPE_2D
-            || (vk_fast
-                && matches!(
-                    info.view_type,
-                    vk::ImageViewType::TYPE_2D_ARRAY
-                        | vk::ImageViewType::CUBE
-                        | vk::ImageViewType::TYPE_3D
-                ));
-        if !info.flags.is_empty() || !info.p_next.is_null() || !vt_ok {
+        use vk::ImageViewType as V;
+        let several = matches!(
+            info.view_type,
+            V::TYPE_1D | V::TYPE_1D_ARRAY | V::TYPE_2D_ARRAY | V::CUBE | V::TYPE_3D
+        );
+        if !info.flags.is_empty()
+            || !info.p_next.is_null()
+            || !(info.view_type == V::TYPE_2D || vk_fast && several)
+        {
             return Err(UNSUPPORTED);
         }
         let target = info.image.get()?.binding(d, U::empty())?;
-        if target.volume_depth.is_some() != (info.view_type == vk::ImageViewType::TYPE_3D) {
+        let fits = match info.view_type {
+            V::TYPE_1D | V::TYPE_1D_ARRAY => target.line,
+            V::TYPE_3D => target.volume_depth.is_some(),
+            _ => target.volume_depth.is_none() && !target.line,
+        };
+        if !fits {
             return Err(INVALID);
         }
-        let is_depth = vk_fast && matches!(info.format, F::D16_UNORM | F::D24_UNORM_S8_UINT);
+        let is_depth = vk_fast && image::is_depth(info.format);
         let r = info.subresource_range;
-        let aspect_ok = if is_depth && info.format == F::D16_UNORM {
-            r.aspect_mask == vk::ImageAspectFlags::DEPTH
-        } else if is_depth {
-            let ds = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
-            !r.aspect_mask.is_empty() && ds.contains(r.aspect_mask)
+        let aspect_ok = if vk_fast {
+            !r.aspect_mask.is_empty() && image::aspects(info.format).contains(r.aspect_mask)
         } else {
             r.aspect_mask == vk::ImageAspectFlags::COLOR
         };
@@ -285,9 +287,8 @@ unsafe extern "system" fn create_view(
         let layer_ok = if vk_fast {
             layer_count > 0
                 && layer_count <= layer_rem
-                && (info.view_type != vk::ImageViewType::TYPE_2D || layer_count == 1)
-                && (info.view_type != vk::ImageViewType::CUBE
-                    || (target.cube_compatible && layer_count == 6))
+                && (!matches!(info.view_type, V::TYPE_1D | V::TYPE_2D) || layer_count == 1)
+                && (info.view_type != V::CUBE || (target.cube_compatible && layer_count == 6))
         } else {
             r.base_array_layer == 0 && layer_count == 1
         };
@@ -324,12 +325,6 @@ unsafe extern "system" fn create_view(
         if is_depth {
             if target.usage.contains(U::DEPTH_STENCIL_ATTACHMENT) {
                 depth_format_vk(d.get()?, info.format)?;
-            }
-            if !matches!(
-                info.view_type,
-                vk::ImageViewType::TYPE_2D | vk::ImageViewType::TYPE_2D_ARRAY
-            ) {
-                return Err(UNSUPPORTED);
             }
         } else if !target.usage.contains(U::SAMPLED) {
             if vk_fast {

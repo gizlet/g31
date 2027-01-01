@@ -103,6 +103,12 @@ impl<'a> Sets<'a> {
                 Some(settings)
             }
         };
+        // An image with one dimension is a plain one with a single row.
+        let shape = match view.view_type {
+            vk::ImageViewType::TYPE_1D => vk::ImageViewType::TYPE_2D,
+            vk::ImageViewType::TYPE_1D_ARRAY => vk::ImageViewType::TYPE_2D_ARRAY,
+            shape => shape,
+        };
         let (expected, compares) = match s.kind {
             0 | abi::KIND_INPUT_ATTACHMENT => (vk::ImageViewType::TYPE_2D, false),
             1 => (vk::ImageViewType::TYPE_2D_ARRAY, false),
@@ -113,7 +119,7 @@ impl<'a> Sets<'a> {
             7 => (vk::ImageViewType::CUBE, true),
             _ => return Err(Error::InvalidRange),
         };
-        if view.view_type != expected
+        if shape != expected
             || (compares && !view.is_depth)
             || compares != sampler.is_some_and(|s| s.compare.is_some())
         {
@@ -219,13 +225,22 @@ impl Texture {
             height: base_size[1],
             mip_count: cnt as u32,
             base_layer,
-            layer_count: image.volume_depth.unwrap_or(view.layer_count),
+            layer_count: image
+                .volume_depth
+                .map_or(view.layer_count, |_| base_lvl.depth),
             format: image.format.as_raw() as u32,
-            view_type: view.view_type.as_raw() as u32,
+            view_type: match view.view_type {
+                vk::ImageViewType::TYPE_1D => abi::VIEW_TYPE_2D,
+                vk::ImageViewType::TYPE_1D_ARRAY => abi::VIEW_TYPE_2D_ARRAY,
+                other => other.as_raw() as u32,
+            },
             is_render_target: u32::from(image.sample_in_place()),
             swizzle: view.swizzle,
             has_sampler,
-            layer_stride: image.layer_stride,
+            layer_stride: match image.volume_depth {
+                Some(_) => base_lvl.bytes,
+                None => image.layer_stride,
+            },
             mip_offsets,
             mip_pitches,
             sampler,
