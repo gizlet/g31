@@ -348,6 +348,12 @@ enum MsgKind {
         /// `1` = `f32` (`0x43800`), `2` = `s32` (`0x45800`), `3` = `u32` (`0x47800`).
         reg_fmt: u8,
     },
+    /// Its number is in this register.
+    AttributeOf {
+        reg: u8,
+        dst_base: u8,
+        reg_fmt: u8,
+    },
     /// For floats, or for what the descriptor says.
     VaryingAddress {
         index: u8,
@@ -509,6 +515,7 @@ impl MsgKind {
         match self {
             Attribute(_)
             | AttributeInto { .. }
+            | AttributeOf { .. }
             | VaryingAddress { .. }
             | VaryingAddressOf { .. } => 2,
             Interpolate
@@ -541,6 +548,7 @@ impl MsgKind {
         match self {
             Attribute(_) | Interpolate | InterpolateClip(_) | InterpolateFlat(_) | PointCoord => 8,
             AttributeInto { dst_base, .. }
+            | AttributeOf { dst_base, .. }
             | InterpolateInto { dst_base, .. }
             | Sample2DInto { dst_base, .. }
             | Texc { dst_base, .. }
@@ -586,7 +594,7 @@ impl MsgKind {
             }
             WorkgroupAddress { src, .. } => 1u64 << src,
             LoadUniform { addr_lo, .. } => 1u64 << addr_lo,
-            VaryingAddressOf { reg, .. } => 1u64 << reg,
+            VaryingAddressOf { reg, .. } | AttributeOf { reg, .. } => 1u64 << reg,
             LoadTile { pixel, cov, .. } => (1u64 << pixel) | (1u64 << cov),
             StoreVarying(n) => ((1u64 << n) - 1) | (1u64 << 4) | (1u64 << 5) | (1u64 << 6),
             StoreIdvsPosition => 0x000f | (1u64 << 4) | (1u64 << 58) | (1u64 << 59),
@@ -609,6 +617,7 @@ impl MsgKind {
         match self {
             Attribute(_) | Interpolate | InterpolateClip(_) | InterpolateFlat(_) => 0x0f00,
             AttributeInto { dst_base, .. }
+            | AttributeOf { dst_base, .. }
             | InterpolateInto { dst_base, .. }
             | Sample2DInto { dst_base, .. }
             | Texc { dst_base, .. }
@@ -995,6 +1004,15 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
             index,
             dst_base,
             reg_fmt: if signed { 2 } else { 3 },
+        }),
+        AttributeOf {
+            reg,
+            dst_base,
+            signed,
+        } if is_work_reg(reg) && dst_base <= 56 => Lowered::Msg(MsgKind::AttributeOf {
+            reg,
+            dst_base,
+            reg_fmt: signed.map_or(1, |signed| if signed { 2 } else { 3 }),
         }),
         VaryingAddress(index) | WordsAddress(index) if index < 16 => {
             let words = matches!(op, WordsAddress(_));
@@ -2696,6 +2714,7 @@ fn pack_tuple_bits(
                 | MsgKind::AttributeInto { .. }
                 | MsgKind::VaryingAddress { .. } => &srcs[..2],
                 MsgKind::VaryingAddressOf { .. }
+                | MsgKind::AttributeOf { .. }
                 | MsgKind::StoreVarying(_)
                 | MsgKind::StoreIdvsPosition
                 | MsgKind::Texc { .. }
@@ -3007,6 +3026,11 @@ fn pack_tuple_bits(
                 let s0 = sel_of(srcs[0]);
                 let s1 = sel_of(srcs[1]);
                 0x41800 | (u32::from(reg_fmt) << 13) | s0 | (s1 << 3) | (u32::from(idx) << 6)
+            }
+            // LD_ATTR
+            MsgKind::AttributeOf { reg_fmt, .. } => {
+                let [s0, s1, s2] = [0, 1, 2].map(|i| sel_of(srcs[i]));
+                0x41c00 | (u32::from(reg_fmt) << 13) | s0 | (s1 << 3) | (s2 << 6)
             }
             // LEA_ATTR_IMM and LEA_ATTR. The registers have f32, or whatever the
             // descriptor has.
@@ -3773,7 +3797,7 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
             ],
             FauUse::None,
         ),
-        MsgKind::VaryingAddressOf { reg, .. } => (
+        MsgKind::VaryingAddressOf { reg, .. } | MsgKind::AttributeOf { reg, .. } => (
             [
                 ResolvedSrc::Reg(61),
                 ResolvedSrc::Reg(62),
@@ -3928,7 +3952,7 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
         MsgKind::LoadUniform { .. }
         | MsgKind::Memory { store: false, .. }
         | MsgKind::BranchZ { .. } => 1,
-        MsgKind::VaryingAddressOf { .. } => 3,
+        MsgKind::AttributeOf { .. } | MsgKind::VaryingAddressOf { .. } => 3,
         _ => 0,
     };
     if n > 0 && !apply_prev_passthrough(&mut srcs[..n], prev_logical, Some(60)) {
@@ -5238,6 +5262,7 @@ fn is_pure_async_load(m: MsgKind) -> bool {
         m,
         MsgKind::LoadUniform { .. }
             | MsgKind::AttributeInto { .. }
+            | MsgKind::AttributeOf { .. }
             | MsgKind::InterpolateInto { .. }
             | MsgKind::Sample2DInto { .. }
             | MsgKind::Texc { .. }
@@ -6735,16 +6760,58 @@ mod tests {
         assert_eq!(wait(7), (1 << slot(3)) | (1 << slot(7))); // drain at ATEST
     }
 
+    /// The words of all clauses for the second unit, without the operands.
+    fn adds(ops: &[GraphicsOp], fragment: bool) -> Vec<u32> {
+        let mut code = Vec::new();
+        encode(ops, fragment, &mut code).unwrap().unwrap();
+        let words = code.as_chunks::<16>().0.iter();
+        words
+            .map(|&w| u128::from_le_bytes(w))
+            .map(|w| (w >> 66 & 0x1ffff) as u32 | ((w & 7) as u32) << 17)
+            .map(|add| add & !0x1ff)
+            .collect()
+    }
+
     #[test]
     fn messages_take_a_number_from_the_instruction_in_front() {
         use GraphicsOp::*;
-        let ops = [
+        let output = [
             Literal { dst: 4, bits: 17 },
             VaryingAddressOf(4),
             StoreVarying,
         ];
-        let model = model::Model::new(&ops, false).unwrap().to_string();
-        assert!(!model.contains("r62, r4"), "{model}");
+        let input = [
+            Literal { dst: 9, bits: 16 },
+            AttributeOf {
+                reg: 9,
+                dst_base: 48,
+                signed: None,
+            },
+            End,
+        ];
+        for (ops, operand) in [(output, "r62, r4"), (input, "r62, r9")] {
+            let model = model::Model::new(&ops, false).unwrap().to_string();
+            assert!(!model.contains(operand), "{model}");
+        }
+    }
+
+    #[test]
+    fn the_number_of_an_attribute_can_come_from_a_register() {
+        use GraphicsOp::*;
+        for (signed, expected) in [
+            (None, 0x43c00),
+            (Some(true), 0x45c00),
+            (Some(false), 0x47c00),
+        ] {
+            let load = AttributeOf {
+                reg: 9,
+                dst_base: 48,
+                signed,
+            };
+            let ops = [load, VaryingAddress(0), StoreVarying];
+            let adds = adds(&ops, false);
+            assert!(adds.contains(&expected), "{signed:?}: {adds:x?}");
+        }
     }
 
     #[test]
@@ -6765,16 +6832,8 @@ mod tests {
             (true, vec![load(false, 2), AlphaTest, Blend], 0x50000),
             (true, vec![load(true, 4), AlphaTest, Blend], 0xcfa00),
         ] {
-            let mut code = Vec::new();
-            encode(&ops, fragment, &mut code).unwrap().unwrap();
             // The clause with the message has nothing else.
-            let words = code
-                .as_chunks::<16>()
-                .0
-                .iter()
-                .map(|&w| u128::from_le_bytes(w));
-            let adds = words.map(|w| (w >> 66 & 0x1ffff) as u32 | ((w & 7) as u32) << 17);
-            let adds: Vec<_> = adds.map(|add| add & !0x1ff).collect();
+            let adds = adds(&ops, fragment);
             assert!(adds.contains(&expected), "{ops:?}: {adds:x?}");
         }
     }

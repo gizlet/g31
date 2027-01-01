@@ -247,8 +247,11 @@ Pipelines can have a depth bias, fixed or dynamic, without the clamp.
 Lines are rectangles around the ideal line (`strictLines`), not the diamonds of
 OpenGL.
 
-Vertices can come in all formats of 8, 16 and 32 bits per component that Vulkan
-has, normalized, scaled or whole, and in those of 10 bits.
+A pipeline can read 16 attributes from 16 buffers, in all formats of 8, 16 and 32
+bits per component that Vulkan has, normalized, scaled or whole, and in those of 10
+bits. `gl_VertexIndex` takes none of these places. Each state of a pass has
+[a list](../crates/core/src/graphics/vk_fast/draws.rs) of its buffers and attributes.
+`vkcheck inputs-sixteen` tests that.
 
 A pipeline can go without a fragment shader, for a pass that only writes depths,
 and it can discard all of its triangles. `vkcheck pipeline-` tests that.

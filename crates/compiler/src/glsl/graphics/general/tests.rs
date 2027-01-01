@@ -752,13 +752,15 @@ fn stages_can_have_as_many_inputs_and_samplers_as_the_limits_say() {
         fragment += &format!("in vec4 v{i};\nuniform sampler2D s{i};\n");
         sum += &format!("color += v{i} * texture(s{i}, v0.xy);\n");
     }
-    vertex += &format!("void main() {{ {body} gl_Position = a0; gl_PointSize = a0.y; }}");
+    let size = "gl_PointSize = a0.y + float(gl_VertexID);";
+    vertex += &format!("void main() {{ {body} gl_Position = a0; {size} }}");
     fragment += &format!("void main() {{ {sum} }}");
     let vertex = compile_general_shader(Stage::Vertex, &vertex).unwrap();
     let fragment = compile_general_shader(Stage::Fragment, &fragment).unwrap();
     emit::VERSIONS.take();
     let program = link(&vertex, &fragment).unwrap();
-    assert_eq!(program.general_attributes().len(), MAX_ATTRIBUTES);
+    // One more is the number of the vertex.
+    assert_eq!(program.general_attributes().len(), MAX_ATTRIBUTES + 1);
     assert_eq!(program.interpolator_count(), MAX_VARYINGS);
     assert_eq!(program.sampler_count(), MAX_SAMPLERS);
 
@@ -766,17 +768,17 @@ fn stages_can_have_as_many_inputs_and_samplers_as_the_limits_say() {
     let push = machine::constants(&versions[0].slots, &[]);
     let vector = |i: usize| [i as f32, 3.0, 0.5, 1.0];
     let start = machine::Start {
-        attributes: (0..MAX_ATTRIBUTES).map(vector).collect(),
+        attributes: (0..=MAX_ATTRIBUTES).map(vector).collect(),
         noise: 0x3f51_7cc1,
         ..Default::default()
     };
     let mut found = HashMap::new();
     for version in versions.iter().filter(|v| v.stage == Stage::Vertex) {
-        found.extend(machine::run(&version.ops, &push, &start).stored);
+        found.extend(machine::run_both(&version.ops, false, &push, &start).stored);
     }
     assert_eq!(found.remove(&0), Some(vector(0)));
     let size = found.remove(&(1 + MAX_VARYINGS as u8));
-    assert_eq!(size.map(|v| v[0]), Some(3.0));
+    assert_eq!(size.map(|v| v[0]), Some(3.0 + MAX_ATTRIBUTES as f32));
     assert_eq!(found.len(), MAX_VARYINGS);
     for (slot, value) in found {
         let i = usize::from(slot) - 1;

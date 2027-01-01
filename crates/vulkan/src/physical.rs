@@ -446,10 +446,10 @@ unsafe extern "system" fn properties(
                 l.max_image_dimension3_d = image::MAX_DEPTH;
                 l.sampled_image_depth_sample_counts = vk::SampleCountFlags::TYPE_1;
             }
-            l.max_vertex_input_attributes = 8;
-            l.max_vertex_input_bindings = 8;
-            l.max_vertex_output_components = 32;
-            l.max_fragment_input_components = 32;
+            l.max_vertex_input_attributes = g31_abi::vk::MAX_VERTEX_INPUTS as u32;
+            l.max_vertex_input_bindings = g31_abi::vk::MAX_VERTEX_INPUTS as u32;
+            l.max_vertex_output_components = 64;
+            l.max_fragment_input_components = 64;
             l.max_fragment_output_attachments = 8;
             l.max_color_attachments = 8;
             let zs_samples = if crate::device::graphics::msaa_support(&device.render) {

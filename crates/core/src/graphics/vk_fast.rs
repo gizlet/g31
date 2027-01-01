@@ -302,19 +302,84 @@ fn assembled(topology: u32, i: u16) -> [u16; 3] {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+/// The items of a list that has room for more of them.
+#[derive(Clone)]
+struct Few<T, const N: usize> {
+    items: [T; N],
+    count: usize,
+}
+
+impl<T: Copy + Default, const N: usize> Few<T, N> {
+    fn new() -> Self {
+        Self {
+            items: [T::default(); N],
+            count: 0,
+        }
+    }
+
+    /// The first items, as many as there is room for.
+    fn of(items: impl Iterator<Item = T>) -> Self {
+        let mut few = Self::new();
+        for (to, item) in few.items.iter_mut().zip(items) {
+            *to = item;
+            few.count += 1;
+        }
+        few
+    }
+}
+
+impl<T, const N: usize> std::ops::Deref for Few<T, N> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.items[..self.count]
+    }
+}
+
+impl<T: PartialEq, const N: usize> PartialEq for Few<T, N> {
+    fn eq(&self, other: &Self) -> bool {
+        self[..] == other[..]
+    }
+}
+
+/// What a mesh has taken from a vertex buffer.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Stream {
+    generation: u64,
+    offset: u64,
+    end: u64,
+    stride: u32,
+    binding: u32,
+    /// Instances that read the same element, or zero if each vertex has its own.
+    divisor: u32,
+}
+
+impl Stream {
+    fn of(vb: &abi::BoundVb) -> Self {
+        let buffer = vb.bo.cast::<Buffer>();
+        let buffer = match buffer.is_aligned() {
+            // SAFETY: the caller keeps the buffers that are there during submission.
+            true => unsafe { buffer.as_ref() },
+            false => None,
+        };
+        Self {
+            generation: buffer.map_or(0, Buffer::generation),
+            offset: vb.offset,
+            end: vb.end,
+            stride: vb.stride,
+            binding: vb.binding,
+            divisor: if vb.rate == 0 { 0 } else { vb.divisor.max(1) },
+        }
+    }
+}
+
+type Attributes = Few<abi::VertexAttr, { abi::MAX_VERTEX_INPUTS }>;
+
+#[derive(Clone, PartialEq)]
 struct DirectMeshCacheKey {
     prog_id: u64,
     topology: u32,
-    n_bufs: u8,
-    vb_gens: [u64; g31_linux::MAX_DIRECT_BUFFERS],
-    vb_offsets: [u64; g31_linux::MAX_DIRECT_BUFFERS],
-    vb_strides: [u32; g31_linux::MAX_DIRECT_BUFFERS],
-    vb_ends: [u64; g31_linux::MAX_DIRECT_BUFFERS],
-    vb_bindings: [u32; g31_linux::MAX_DIRECT_BUFFERS],
-    divisors: [u32; g31_linux::MAX_DIRECT_BUFFERS],
-    attr_count: u8,
-    attrs: [abi::VertexAttr; abi::MAX_VERTEX_ATTRS],
+    streams: Few<Stream, { g31_linux::MAX_DIRECT_BUFFERS }>,
+    attrs: Attributes,
     ib_gen: u64,
     ib_offset: u64,
     ib_end: u64,
@@ -390,8 +455,9 @@ fn direct_mesh_cache_hash(k: &DirectMeshCacheKey) -> u64 {
         *h = h.wrapping_mul(0x0000_0100_0000_01b3);
     };
     mix(&mut h, k.prog_id);
-    mix(&mut h, k.vb_gens[0]);
-    mix(&mut h, k.vb_offsets[0]);
+    let first = k.streams.first().copied().unwrap_or_default();
+    mix(&mut h, first.generation);
+    mix(&mut h, first.offset);
     mix(&mut h, k.ib_gen);
     mix(&mut h, k.ib_offset);
     mix(&mut h, (u64::from(k.count) << 32) | u64::from(k.first));
@@ -403,20 +469,13 @@ fn direct_mesh_cache_hash(k: &DirectMeshCacheKey) -> u64 {
     h
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 struct MeshKey {
     // The allocator can reuse a destroyed VkProgram's address while its
     // vertex interpretation and coverage proof remain cached.
     prog_id: u64,
-    vb_gens: [u64; abi::MAX_VERTEX_BINDINGS],
-    vb_offsets: [u64; abi::MAX_VERTEX_BINDINGS],
-    vb_ends: [u64; abi::MAX_VERTEX_BINDINGS],
-    vb_strides: [u32; abi::MAX_VERTEX_BINDINGS],
-    vb_rates: [u32; abi::MAX_VERTEX_BINDINGS],
-    vb_divisors: [u32; abi::MAX_VERTEX_BINDINGS],
-    vb_count: u32,
-    attrs: [abi::VertexAttr; abi::MAX_VERTEX_ATTRS],
-    attr_count: u32,
+    streams: Few<Stream, { abi::MAX_VERTEX_INPUTS }>,
+    attrs: Attributes,
     ib_gen: u64,
     ib_offset: u64,
     ib_end: u64,
@@ -453,8 +512,9 @@ fn mesh_key_hash(k: &MeshKey) -> u64 {
         *h = h.wrapping_mul(0x0000_0100_0000_01b3);
     };
     mix(&mut h, k.prog_id);
-    mix(&mut h, k.vb_gens[0]);
-    mix(&mut h, k.vb_offsets[0]);
+    let first = k.streams.first().copied().unwrap_or_default();
+    mix(&mut h, first.generation);
+    mix(&mut h, first.offset);
     mix(&mut h, k.ib_gen);
     mix(&mut h, k.ib_offset);
     mix(&mut h, (u64::from(k.count) << 32) | u64::from(k.instances));
@@ -1627,7 +1687,7 @@ fn read_primitives(
 }
 
 fn validate_snapshot(
-    draw: &abi::DrawDesc,
+    draw: &draws::Drawn<'_>,
     snap: &MeshSnapshot,
     scratch: &mut Vec<u8>,
     owned: &[ImageWrite],
@@ -1829,9 +1889,9 @@ fn direct_mesh(
     st: &mut SessionState,
     device: &Device,
     prog: &VkProgram,
-    draw: &abi::DrawDesc,
+    draw: &draws::Drawn<'_>,
 ) -> io::Result<Option<Arc<GeneralMesh>>> {
-    use g31_linux::{DirectBuf, MAX_DIRECT_BUFFERS, RawAttrFmt, RawAttrSpec};
+    use g31_linux::{DirectBuf, MAX_ATTRIBUTES, MAX_DIRECT_BUFFERS, RawAttrFmt, RawAttrSpec};
     /// Stands for the table of vertex numbers among the vertex buffers.
     const NUMBERS: usize = usize::MAX;
     let n_attrs = prog.inner.inputs.len();
@@ -1862,19 +1922,17 @@ fn direct_mesh(
         || instances == 0
         || indexed && draw.primitive_restart != 0
         || !prog.inner.program.is_general()
-        || !(1..=8).contains(&n_attrs)
+        || !(1..=MAX_ATTRIBUTES).contains(&n_attrs)
     {
         return Ok(None);
     }
-    let vb_count = (draw.vb_count as usize).min(abi::MAX_VERTEX_BINDINGS);
-    let attr_count = (draw.attr_count as usize).min(abi::MAX_VERTEX_ATTRS);
     let mut specs = [RawAttrSpec {
         fmt: RawAttrFmt::Const([0; 4]),
         buf_idx: 0,
         offset: 0,
         stride: 0,
-    }; 8];
-    let mut ends = [0usize; 8];
+    }; MAX_ATTRIBUTES];
+    let mut ends = [0usize; MAX_ATTRIBUTES];
     let mut bindings = [0usize; MAX_DIRECT_BUFFERS];
     let mut divisors = [0u32; MAX_DIRECT_BUFFERS];
     let mut n_bufs = 0usize;
@@ -1894,10 +1952,10 @@ fn direct_mesh(
             n_bufs += 1;
             continue;
         }
-        let Some(attr) = draw.attrs[..attr_count].iter().find(|a| a.location == loc) else {
+        let Some(attr) = draw.attrs.iter().find(|a| a.location == loc) else {
             return Ok(None);
         };
-        let Some(vb_idx) = (0..vb_count).find(|&i| draw.vbs[i].binding == attr.binding) else {
+        let Some(vb_idx) = draw.vbs.iter().position(|v| v.binding == attr.binding) else {
             return Ok(None);
         };
         let vb = &draw.vbs[vb_idx];
@@ -1937,43 +1995,21 @@ fn direct_mesh(
         ends[slot] = end;
     }
 
-    let mut vb_gens = [0u64; MAX_DIRECT_BUFFERS];
-    let mut vb_offsets = [0u64; MAX_DIRECT_BUFFERS];
-    let mut vb_strides = [0u32; MAX_DIRECT_BUFFERS];
-    let mut vb_ends = [0u64; MAX_DIRECT_BUFFERS];
-    let mut vb_bindings = [0u32; MAX_DIRECT_BUFFERS];
-    for (b, &vb_idx) in bindings[..n_bufs].iter().enumerate() {
-        if vb_idx == NUMBERS {
-            continue;
-        }
-        let vb = &draw.vbs[vb_idx];
-        // SAFETY: validated aligned non-null BO above.
-        vb_gens[b] = unsafe { &*vb.bo.cast::<Buffer>() }.generation();
-        vb_offsets[b] = vb.offset;
-        vb_strides[b] = vb.stride;
-        vb_ends[b] = vb.end;
-        vb_bindings[b] = vb.binding;
-    }
+    let streams = bindings[..n_bufs].iter().map(|&vb| match vb {
+        NUMBERS => Stream::default(),
+        _ => Stream::of(&draw.vbs[vb]),
+    });
     let ib_gen = if indexed {
         // SAFETY: validated aligned non-null BO above.
         unsafe { &*draw.ib_bo.cast::<Buffer>() }.generation()
     } else {
         0
     };
-    let mut attrs_norm = [abi::VertexAttr::default(); abi::MAX_VERTEX_ATTRS];
-    attrs_norm[..attr_count].copy_from_slice(&draw.attrs[..attr_count]);
     let cache_key = DirectMeshCacheKey {
         prog_id: prog.inner.program.id(),
         topology: draw.topology,
-        n_bufs: n_bufs as u8,
-        vb_gens,
-        vb_offsets,
-        vb_strides,
-        vb_ends,
-        vb_bindings,
-        divisors,
-        attr_count: attr_count as u8,
-        attrs: attrs_norm,
+        streams: Few::of(streams),
+        attrs: Few::of(draw.attrs.iter().copied()),
         ib_gen,
         ib_offset: draw.ib_offset,
         ib_end: draw.ib_end,
@@ -2215,9 +2251,8 @@ struct Field {
 
 /// The fields of a program's inputs in the order of its streams. `None` stands
 /// for the number of the vertex.
-fn bind_inputs(prog: &VkProgram, draw: &abi::DrawDesc) -> io::Result<Vec<Option<Field>>> {
-    let vbs = &draw.vbs[..(draw.vb_count as usize).min(abi::MAX_VERTEX_BINDINGS)];
-    let attrs = &draw.attrs[..(draw.attr_count as usize).min(abi::MAX_VERTEX_ATTRS)];
+fn bind_inputs(prog: &VkProgram, draw: &draws::Drawn<'_>) -> io::Result<Vec<Option<Field>>> {
+    let (vbs, attrs) = (draw.vbs, draw.attrs);
     prog.inner
         .inputs
         .iter()
@@ -2408,37 +2443,20 @@ fn build_or_get_mesh(
     device: &Device,
     submit_id: u64,
     prog: &VkProgram,
-    draw: &abi::DrawDesc,
+    draw: &draws::Drawn<'_>,
     first_load: bool,
 ) -> io::Result<MeshResult> {
     let n_attrs = prog.inner.inputs.len();
     let primitive = primitive_of(draw.topology);
     let corners = primitive.vertices();
-    if draw.instances == 0 || (draw.count as usize) < corners || !(1..=8).contains(&n_attrs) {
+    if draw.instances == 0
+        || (draw.count as usize) < corners
+        || !(1..=g31_linux::MAX_ATTRIBUTES).contains(&n_attrs)
+    {
         return Ok(None);
     }
     if !first_load && let Some(mesh) = direct_mesh(st, device, prog, draw)? {
         return Ok(Some((mesh, None)));
-    }
-    let vb_count = (draw.vb_count as usize).min(abi::MAX_VERTEX_BINDINGS);
-    let attr_count = (draw.attr_count as usize).min(abi::MAX_VERTEX_ATTRS);
-    let mut vb_gens = [0u64; abi::MAX_VERTEX_BINDINGS];
-    let mut vb_offsets = [0u64; abi::MAX_VERTEX_BINDINGS];
-    let mut vb_ends = [0u64; abi::MAX_VERTEX_BINDINGS];
-    let mut vb_strides = [0u32; abi::MAX_VERTEX_BINDINGS];
-    let mut vb_rates = [0u32; abi::MAX_VERTEX_BINDINGS];
-    let mut vb_divisors = [0u32; abi::MAX_VERTEX_BINDINGS];
-    for i in 0..vb_count {
-        let vb = &draw.vbs[i];
-        if !vb.bo.is_null() && vb.bo.cast::<Buffer>().is_aligned() {
-            // SAFETY: caller keeps BO live during submission.
-            vb_gens[i] = unsafe { &*vb.bo.cast::<Buffer>() }.generation();
-        }
-        vb_offsets[i] = vb.offset;
-        vb_ends[i] = vb.end;
-        vb_strides[i] = vb.stride;
-        vb_rates[i] = vb.rate;
-        vb_divisors[i] = vb.divisor.max(1);
     }
     let ib_gen = if !draw.ib_bo.is_null() && draw.ib_bo.cast::<Buffer>().is_aligned() {
         // SAFETY: caller keeps BO live during submission.
@@ -2446,19 +2464,10 @@ fn build_or_get_mesh(
     } else {
         0
     };
-    let mut attrs_norm = [abi::VertexAttr::default(); abi::MAX_VERTEX_ATTRS];
-    attrs_norm[..attr_count].copy_from_slice(&draw.attrs[..attr_count]);
     let key = MeshKey {
         prog_id: prog.inner.program.id(),
-        vb_gens,
-        vb_offsets,
-        vb_ends,
-        vb_strides,
-        vb_rates,
-        vb_divisors,
-        vb_count: vb_count as u32,
-        attrs: attrs_norm,
-        attr_count: attr_count as u32,
+        streams: Few::of(draw.vbs.iter().map(Stream::of)),
+        attrs: Few::of(draw.attrs.iter().copied()),
         ib_gen,
         ib_offset: draw.ib_offset,
         ib_end: draw.ib_end,
@@ -2555,7 +2564,7 @@ fn build_or_get_mesh(
         }
     }
 
-    let mut data: [Option<Elements>; abi::MAX_VERTEX_BINDINGS] = std::array::from_fn(|_| None);
+    let mut data: [Option<Elements>; abi::MAX_VERTEX_INPUTS] = std::array::from_fn(|_| None);
     let mut whole = true;
     for field in bound.iter().flatten() {
         if data[field.vb].is_some() {
@@ -2870,8 +2879,8 @@ fn expand_draws(draws: &[PreparedDraw<'_>], owned: &[ImageWrite]) -> Vec<Expande
     draws
         .iter()
         .map(|p| {
-            let desc = draws::with_numbers(p.desc, p.step);
-            expand_draw_tris(p.prog, &desc, owned).unwrap_or_else(|e| {
+            let draw = draws::Drawn::new(p.desc, p.step, p.sources);
+            expand_draw_tris(p.prog, &draw, owned).unwrap_or_else(|e| {
                 report(format_args!("a draw was left out: {e}"));
                 ExpandedTris::default()
             })
@@ -2881,7 +2890,7 @@ fn expand_draws(draws: &[PreparedDraw<'_>], owned: &[ImageWrite]) -> Vec<Expande
 
 fn expand_draw_tris(
     prog: &VkProgram,
-    draw: &abi::DrawDesc,
+    draw: &draws::Drawn<'_>,
     owned: &[ImageWrite],
 ) -> io::Result<ExpandedTris> {
     let n_attrs = prog.inner.inputs.len();
@@ -2905,7 +2914,7 @@ fn expand_draw_tris(
         return Ok(out);
     }
     let steps = |f: &Field| draw.vbs[f.vb].rate == 1;
-    let mut data: [Option<Elements>; abi::MAX_VERTEX_BINDINGS] = std::array::from_fn(|_| None);
+    let mut data: [Option<Elements>; abi::MAX_VERTEX_INPUTS] = std::array::from_fn(|_| None);
     for field in bound.iter().flatten() {
         if data[field.vb].is_some() {
             continue;

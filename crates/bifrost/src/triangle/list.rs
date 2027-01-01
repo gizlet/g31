@@ -923,8 +923,8 @@ impl AttrFormat {
 /// others are floats.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Integers {
-    pub signed: u16,
-    pub unsigned: u16,
+    pub signed: u32,
+    pub unsigned: u32,
 }
 
 impl Integers {
@@ -969,7 +969,7 @@ pub struct CompactAttrs {
 
 impl CompactAttrs {
     /// Returns `(sint_mask, uint_mask)` for active attribute slots `0..attrs`.
-    pub const fn class_masks(self, attrs: u8) -> (u16, u16) {
+    pub const fn class_masks(self, attrs: u8) -> (u32, u32) {
         let mut sint = 0;
         let mut uint = 0;
         let mut s = 0u8;
@@ -985,8 +985,9 @@ impl CompactAttrs {
     }
 }
 
-/// Vectors that a vertex shader can read.
-pub const MAX_ATTRIBUTES: usize = 16;
+/// Vectors that a vertex shader can read: sixteen of the application, and the number of
+/// the vertex.
+pub const MAX_ATTRIBUTES: usize = 17;
 /// Vectors that it can write next to the position.
 pub const MAX_STREAMS: usize = 16;
 /// Room for the table that `GeneralMeshLayout::write_inputs` fills.
@@ -1031,7 +1032,7 @@ pub struct GeneralMeshLayout {
     pub instances: usize,
     pub padded: usize,
     pub attrs: u8,
-    pub inst_mask: u16,
+    pub inst_mask: u32,
     pub streams: u8,
     pub integers: Integers,
     pub compact: Option<CompactAttrs>,
@@ -1135,7 +1136,7 @@ impl GeneralMeshLayout {
         indices: usize,
         instances: usize,
         attrs: u8,
-        inst_mask: u16,
+        inst_mask: u32,
         streams: u8,
     ) -> Result<Self, Error> {
         Self::new_instanced_typed(
@@ -1206,13 +1207,13 @@ impl GeneralMeshLayout {
         index_type: IndexType,
         instances: usize,
         attrs: u8,
-        inst_mask: u16,
+        inst_mask: u32,
         streams: u8,
     ) -> Result<Self, Error> {
         if !(1..=MAX_ATTRIBUTES).contains(&usize::from(attrs))
             || usize::from(streams) > MAX_STREAMS
             || instances == 0
-            || u32::from(inst_mask) >> attrs != 0
+            || inst_mask >> attrs != 0
             || (instances == 1 && inst_mask != 0)
             || (indices > 0) != (index_type != IndexType::None)
         {

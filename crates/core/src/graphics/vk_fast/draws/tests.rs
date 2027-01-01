@@ -38,7 +38,7 @@ fn part(by: i32, vertices: usize, first: u32, at: u64, indices: usize) -> Option
 fn a_repeated_draw_knows_its_vertices() {
     let find = |(desc, step): (abi::DrawDesc, abi::Step)| {
         let none = |_, _| -> io::Result<_> { panic!("there are no indices") };
-        part_of(&desc, &step, 10, IndexType::None, 0, none).unwrap()
+        part_of(&desc, &desc.vbs[..2], &step, 10, IndexType::None, 0, none).unwrap()
     };
     // Lists end with a whole primitive.
     assert_eq!(find(draw(3, 8, 25)), part(15, 6, 0, 0, 0));
@@ -82,7 +82,8 @@ fn a_repeated_draw_with_indices_reads_only_the_vertices_they_name() {
             let at = at as usize;
             Ok(index_range(kind, &bytes[at..at + len]))
         };
-        part_of(&desc, &step, 10, kind, bytes.len() as u64, range).unwrap()
+        let size = bytes.len() as u64;
+        part_of(&desc, &desc.vbs[..2], &step, 10, kind, size, range).unwrap()
     };
     let end = bytes.len() as u64;
     assert_eq!(find(6, 0, 0, end), part(10, 4, 20, 0, 6));

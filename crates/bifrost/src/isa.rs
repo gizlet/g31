@@ -600,6 +600,13 @@ pub enum GraphicsOp {
         dst_base: u8,
         signed: bool,
     },
+    /// Fetch four lanes of the attribute whose number is in a register, for those from 16
+    /// on. They are integers if `signed` says which. Only encoded by `general::encode`.
+    AttributeOf {
+        reg: u8,
+        dst_base: u8,
+        signed: Option<bool>,
+    },
     Interpolate,
     /// LD_VAR_SPECIAL.point produces the two point coordinates in r8..9.
     PointCoord,
@@ -944,6 +951,7 @@ impl GraphicsOp {
             | Self::AttributeAt(_)
             | Self::AttributeInto { .. }
             | Self::AttributeIntoTyped { .. }
+            | Self::AttributeOf { .. }
             | Self::VaryingAddress(_)
             | Self::VaryingAddressOf(_)
             | Self::WordsAddress(_)
@@ -1054,6 +1062,7 @@ impl GraphicsOp {
             | ForwardLiteral { .. }
             | AttributeInto { .. }
             | AttributeIntoTyped { .. }
+            | AttributeOf { .. }
             | InterpolateInto { .. }
             | FragCoordInto { .. }
             | Sample2DInto { .. }
