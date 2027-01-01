@@ -16,6 +16,8 @@ pub(in crate::glsl::graphics) struct Env {
     pub depth: [f32; 2],
     /// Whether the pixel belongs to the back of a triangle.
     pub back: bool,
+    /// Whether it is beside the triangle.
+    pub helper: bool,
     pub point: [f32; 2],
     /// Only for compute shaders.
     pub thread: Option<Thread>,
@@ -103,6 +105,8 @@ impl Machine<'_, '_> {
             (_, GENERAL_FRAG_COORD_Z) => self.env.depth[0].to_bits(),
             (_, GENERAL_FRAG_COORD_W) => self.env.depth[1].to_bits(),
             (_, GENERAL_FACING) => u32::from(self.env.back) << 9,
+            // The upper half has other bits.
+            (_, GENERAL_COVERAGE) => 1 << 20 | u32::from(!self.env.helper),
             (_, GENERAL_POINT_COORD..GENERAL_INSTANCE_ID) => {
                 self.env.point[usize::from(slot - GENERAL_POINT_COORD)].to_bits()
             }

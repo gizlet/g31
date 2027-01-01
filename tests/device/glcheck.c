@@ -6953,6 +6953,34 @@ static void facing(int how) { // which side of a triangle is seen, and where in 
     check(&t, dot ? "in a point" : "of both sides");
 }
 
+static void helpers(int arg) { // pixels beside a triangle, which are there for the derivatives of those in it
+    (void)arg;
+    static struct target t;
+    static unsigned char seen[H][W][4];
+    int edges = 0;
+    GLuint p = program("#version 310 es\nlayout(location = 0) in vec2 p;\nvoid main() { gl_Position = vec4(p * vec2(1.9, 1.7) - 0.9, 0.0, 1.0); }\n",
+                       "#version 310 es\nprecision highp float;\nout vec4 o;\nvoid main() {\n    float beside = float(gl_HelperInvocation);\n"
+                       "    o = vec4(beside, fwidth(beside), 1.0, 1.0);\n}\n");
+    if (!make(&t, RGBA8, 0)) return;
+    glViewport(0, 0, W, H);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(p);
+    glBindVertexArray(unit_square());
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, seen);
+    no_error("drawing");
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        if (!seen[y][x][2]) continue;
+        int around = 0;
+        for (int k = 0; k < 4; k++) around += seen[(y & ~1) + (k >> 1)][(x & ~1) + (k & 1)][2] != 0;
+        if (seen[y][x][0]) fail("pixel %d, %d of the triangle is one beside it", x, y);
+        if (around == 4 && seen[y][x][1]) fail("pixel %d, %d has a neighbor beside the triangle", x, y);
+        edges += seen[y][x][1] != 0;
+    }
+    if (!edges) fail("no pixel has a neighbor beside the triangle");
+}
+
 // ------------------------------------------------- values that come together
 
 // A shader asks for two varyings or attributes at once, and then for the next
@@ -7885,6 +7913,7 @@ int main(int argc, char **argv) {
     add(facing, 0, "sides");
     add(facing, 1, "sides-clockwise");
     add(facing, 2, "sides-point");
+    add(helpers, 0, "helper-pixels");
     for (int i = 1; i <= PAIRS; i++) {
         add(together, i * 2, "together-varyings%d", i);
         add(together, i * 2 + 1, "together-attributes%d", i);
