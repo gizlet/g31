@@ -46,8 +46,6 @@ pub(super) struct Enabled {
     pub(super) timeline: bool,
     pub(super) update: bool,
     pub(super) sampled_update: bool,
-    pub(super) etc2: bool,
-    pub(super) astc: bool,
     pub(super) dual_src_blend: bool,
     pub(super) anisotropy: bool,
     pub(super) precise_queries: bool,
@@ -60,6 +58,22 @@ pub(super) struct Enabled {
     pub(super) draw_indirect_first_instance: bool,
     pub(super) zero_workgroup: bool,
     pub(super) host_query_reset: bool,
+    /// A bit for each feature of Vulkan 1.0, in the order of the structure.
+    pub(super) base: u64,
+}
+
+/// The bit for a field of `VkPhysicalDeviceFeatures`.
+const fn base_bit(offset: usize) -> u64 {
+    1 << (offset / size_of::<vk::Bool32>())
+}
+
+/// The same bits for what a device has.
+pub(super) fn base_bits(features: &vk::PhysicalDeviceFeatures) -> u64 {
+    const COUNT: usize = size_of::<vk::PhysicalDeviceFeatures>() / size_of::<vk::Bool32>();
+    // SAFETY: the structure has nothing but such numbers.
+    let all: &[vk::Bool32; COUNT] = unsafe { &*ptr::from_ref(features).cast() };
+    let bits = all.iter().enumerate().filter(|&(_, &v)| v != vk::FALSE);
+    bits.fold(0, |bits, (i, _)| bits | 1 << i)
 }
 
 impl Enabled {
@@ -196,68 +210,26 @@ pub(super) unsafe fn requested(info: &vk::DeviceCreateInfo<'_>) -> Result<Enable
             )
         };
         for (i, &value) in flags.iter().enumerate() {
-            if value == vk::FALSE {
-                continue;
-            }
-            if value != vk::TRUE {
-                return Err(INVALID);
-            }
-            match i * 4 {
-                n if n
-                    == std::mem::offset_of!(vk::PhysicalDeviceFeatures, robust_buffer_access) =>
-                {
-                    enabled.robust = true
-                }
-                n if n == std::mem::offset_of!(vk::PhysicalDeviceFeatures, multi_draw_indirect) => {
-                    enabled.multi_draw_indirect = true
-                }
-                n if n
-                    == std::mem::offset_of!(
-                        vk::PhysicalDeviceFeatures,
-                        draw_indirect_first_instance
-                    ) =>
-                {
-                    enabled.draw_indirect_first_instance = true
-                }
-                n if n == std::mem::offset_of!(vk::PhysicalDeviceFeatures, shader_int16) => {
-                    enabled.int16 = true
-                }
-                n if n == std::mem::offset_of!(vk::PhysicalDeviceFeatures, shader_int64) => {
-                    enabled.int64 = true
-                }
-                n if n
-                    == std::mem::offset_of!(
-                        vk::PhysicalDeviceFeatures,
-                        texture_compression_etc2
-                    ) =>
-                {
-                    enabled.etc2 = true
-                }
-                n if n
-                    == std::mem::offset_of!(
-                        vk::PhysicalDeviceFeatures,
-                        texture_compression_astc_ldr
-                    ) =>
-                {
-                    enabled.astc = true
-                }
-                n if n == std::mem::offset_of!(vk::PhysicalDeviceFeatures, dual_src_blend) => {
-                    enabled.dual_src_blend = true
-                }
-                n if n == std::mem::offset_of!(vk::PhysicalDeviceFeatures, sampler_anisotropy) => {
-                    enabled.anisotropy = true
-                }
-                n if n
-                    == std::mem::offset_of!(
-                        vk::PhysicalDeviceFeatures,
-                        occlusion_query_precise
-                    ) =>
-                {
-                    enabled.precise_queries = true
-                }
-                _ => return Err(UNSUPPORTED),
+            match value {
+                vk::FALSE => continue,
+                vk::TRUE => enabled.base |= 1 << i,
+                _ => return Err(INVALID),
             }
         }
+        macro_rules! has {
+            ($field:ident) => {
+                enabled.base & base_bit(std::mem::offset_of!(vk::PhysicalDeviceFeatures, $field))
+                    != 0
+            };
+        }
+        enabled.robust = has!(robust_buffer_access);
+        enabled.multi_draw_indirect = has!(multi_draw_indirect);
+        enabled.draw_indirect_first_instance = has!(draw_indirect_first_instance);
+        enabled.int16 = has!(shader_int16);
+        enabled.int64 = has!(shader_int64);
+        enabled.dual_src_blend = has!(dual_src_blend);
+        enabled.anisotropy = has!(sampler_anisotropy);
+        enabled.precise_queries = has!(occlusion_query_precise);
     }
     Ok(enabled)
 }
@@ -482,6 +454,7 @@ mod tests {
         let mut extended = vk::PhysicalDeviceFeatures2::default().features(flags);
         let enabled = Enabled {
             dual_src_blend: true,
+            base: base_bits(&flags),
             ..Enabled::default()
         };
         assert_eq!(

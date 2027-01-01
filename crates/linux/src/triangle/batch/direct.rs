@@ -55,6 +55,14 @@ pub struct DrawTarget<'a> {
     pub opts: packed::ListSubmitOpts,
 }
 
+/// A buffer that shaders of a pass read from any place.
+#[derive(Clone, Copy)]
+pub struct ReadBuffer<'a> {
+    pub buffer: &'a Buffer,
+    pub vertex: bool,
+    pub fragment: bool,
+}
+
 /// What a pass has to wait for, and which images are its own already.
 #[derive(Clone, Copy, Default)]
 pub struct PassWaits<'a> {
@@ -70,6 +78,7 @@ pub struct PassWaits<'a> {
     /// Those that count samples of some draws. The states of the draws have
     /// the addresses.
     pub queries: &'a [&'a crate::Occlusion],
+    pub buffers: &'a [ReadBuffer<'a>],
 }
 
 /// How each of several targets takes the color of a draw.
@@ -870,6 +879,20 @@ impl Device {
             let new = images.iter().map(Buffer::handle);
             let new: Vec<u32> = new.filter(|handle| !vertex.contains(handle)).collect();
             vertex.extend(new);
+        }
+        // The kernel puts jobs that name the same buffer in order.
+        let mut others = others;
+        for read in waits.buffers {
+            let handle = read.buffer.handle();
+            if read.vertex && !vertex.contains(&handle) {
+                vertex.push(handle);
+            }
+            let list = if read.fragment {
+                &mut buffers
+            } else {
+                &mut others
+            };
+            list.push(read.buffer.clone());
         }
         buffers.extend([&geometry, &fragment, &code, &heap].map(Clone::clone));
         buffers.extend(pieces.iter().cloned());

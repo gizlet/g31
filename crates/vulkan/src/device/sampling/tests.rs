@@ -69,8 +69,6 @@ impl Client {
             let mut logical = Logical::new(queue::host_fixture(), &*(api.compute)(), false, false);
             logical.sampled = true;
             logical.sampled_update = late;
-            logical.etc2 = true;
-            logical.astc = true;
             logical.synchronization2 = sync2;
             let d = vk::Device::new_handle(
                 logical,

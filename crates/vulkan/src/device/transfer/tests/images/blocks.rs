@@ -357,8 +357,6 @@ fn sampled_and_blit_sources_fit_the_worst_case_fallback_before_vk_create_image()
         .unwrap();
         let mut logical = Logical::new(queue::host_fixture(), &*(abi.compute)(), false, false);
         logical.sampled = true;
-        logical.etc2 = true;
-        logical.astc = true;
         let heap = u64::from(u32::MAX);
         logical.max_buffer_size = heap;
         let d = vk::Device::new_handle(

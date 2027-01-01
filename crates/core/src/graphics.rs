@@ -106,6 +106,7 @@ static VK_STEPS: g31_abi::GraphicsVkSteps = g31_abi::GraphicsVkSteps {
     submit_vk_steps: vk_fast::submit_vk_steps,
     transfer_vk: vk_fast::transfer_vk,
     image_to_rows: vk_fast::image_to_rows,
+    vk_program_buffers: vk_fast::vk_program_buffers,
     mix_vk_image: vk_fast::mix_vk_image,
 };
 pub extern "C" fn table() -> *const Graphics {

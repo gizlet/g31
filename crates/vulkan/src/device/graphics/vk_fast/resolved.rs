@@ -202,15 +202,19 @@ impl RecordedPass {
             let bound = |i: usize| own.iter().find(|(j, _)| *j as usize == i).map(|(_, b)| b);
             let mut sets = Sets::lock(p.sets, &p.layout, bound)?;
             let pinfo = &p.program.info;
-            let mut ubos = SmallList::with_capacity(pinfo.ubo_count as usize);
-            for u in &pinfo.ubos[..pinfo.ubo_count as usize] {
-                if u.set == abi::PUSH_SET {
+            let far = &p.program.buffers;
+            let mut ubos = SmallList::with_capacity(pinfo.ubo_count as usize + far.len());
+            let near = pinfo.ubos[..pinfo.ubo_count as usize].iter();
+            let near = near.map(|u| (u.set, u.binding, true));
+            let far = far.iter().map(|b| (b.set, b.binding, b.uniform != 0));
+            for (set, binding, uniform) in near.chain(far) {
+                if set == abi::PUSH_SET {
                     continue;
                 }
-                let view = sets.buffer(u.set, u.binding, true)?;
+                let view = sets.buffer(set, binding, uniform)?;
                 ubos.push(ResolvedUbo {
-                    set: u.set,
-                    binding: u.binding,
+                    set,
+                    binding,
                     memory: view.memory,
                     offset: view.offset,
                     range: view.range,

@@ -8,7 +8,10 @@
 //! unless they explicitly call `with_disk_at`.
 
 use super::*;
-use crate::device::{graphics::vk_fast::Program as VkFastProgram, pipeline::general};
+use crate::device::{
+    graphics::{Tables, vk_fast::Program as VkFastProgram},
+    pipeline::general,
+};
 use g31_cache::Disk;
 use sha2::{Digest, Sha256};
 use std::{
@@ -59,12 +62,12 @@ impl VkFastKey {
 
     pub(in crate::device) fn compile(
         &self,
-        graphics: Option<&'static g31_abi::GraphicsVk>,
+        graphics: Option<Tables>,
         compute: Option<&'static g31_abi::GraphicsVkKernels>,
     ) -> Result<Compiled> {
         match &self.0[..] {
             [(vertex, ventry), (fragment, fentry)] => {
-                let ops = graphics.ok_or(UNSUPPORTED)?;
+                let Tables { vk: ops, steps } = graphics.ok_or(UNSUPPORTED)?;
                 // SAFETY: the core borrows the modules and names for the call.
                 let raw = unsafe {
                     (ops.compile_vk)(
@@ -83,9 +86,19 @@ impl VkFastKey {
                     ops,
                     raw,
                     info: Default::default(),
+                    buffers: Vec::new(),
+                };
+                let mut buffers = g31_abi::vk::ProgramBuffers {
+                    count: 0,
+                    buffers: Default::default(),
                 };
                 // SAFETY: the program is live, and there is room for this.
-                let known = unsafe { (ops.program_vk_info)(raw, &mut program.info) };
+                let known = unsafe {
+                    (ops.program_vk_info)(raw, &mut program.info)
+                        && (steps.vk_program_buffers)(raw, &mut buffers)
+                };
+                let own = buffers.buffers.get(..buffers.count as usize);
+                program.buffers.extend_from_slice(own.ok_or(UNSUPPORTED)?);
                 known
                     .then(|| Compiled::Graphics(Arc::new(program)))
                     .ok_or(UNSUPPORTED)
@@ -287,7 +300,7 @@ impl VkFastCache {
         gpu: u32,
         revision: u32,
         app: [u8; 32],
-        ops: &'static g31_abi::GraphicsVk,
+        ops: Tables,
         kernels: Option<&'static g31_abi::GraphicsVkKernels>,
     ) -> Self {
         if cfg!(test) {
@@ -457,9 +470,18 @@ mod tests {
         let k1 = VkFastKey::new(&[(&vs, c"main", &[]), (&fs, c"main", &[])]).unwrap();
         let k2 = k1.clone();
         let api = unsafe {
-            g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::GRAPHICS_VK_FEATURES).unwrap()
+            g31_abi::resolve(
+                g31_core::g31_get_api_v1,
+                g31_abi::GRAPHICS_VK_FEATURES | g31_abi::GRAPHICS_VK_STEPS,
+            )
+            .unwrap()
         };
-        let ops = unsafe { api.graphics_vk().unwrap() };
+        let ops = unsafe {
+            Tables {
+                vk: api.graphics_vk().unwrap(),
+                steps: api.graphics_vk_steps().unwrap(),
+            }
+        };
         let cache = VkFastCache::default();
         let compiles = AtomicUsize::new(0);
         let compile = |k: &VkFastKey| {

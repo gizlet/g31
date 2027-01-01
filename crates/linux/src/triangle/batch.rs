@@ -4,7 +4,7 @@
 pub(super) mod blends;
 mod checksums;
 mod direct;
-pub use direct::{Captured, Dispatch, DrawTarget, DrawTargets, PassOp, PassWaits};
+pub use direct::{Captured, Dispatch, DrawTarget, DrawTargets, PassOp, PassWaits, ReadBuffer};
 mod draw;
 pub use draw::IndirectBatch;
 mod fast_pass;

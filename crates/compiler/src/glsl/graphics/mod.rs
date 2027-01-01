@@ -42,7 +42,8 @@ pub use separate::{link_alone, stage_and_name};
 pub use spirv::{link_spirv, link_spirv_with_draw_parameters};
 pub use spirv_glsl::{
     NEXT_ELEMENT, PUSH_SET, SpirvBuffer, SpirvImage, SpirvKernel, SpirvProgram, SpirvSampler,
-    SpirvTextureSize, SpirvUniformCopy, VERTEX_INDEX, link_spirv_compute, link_spirv_general,
+    SpirvTextureSize, SpirvUniformCopy, StageBuffer, UNIFORM_BUFFERS, VERTEX_INDEX,
+    link_spirv_compute, link_spirv_general,
 };
 use targets::{Builtin, Outputs};
 pub use variables::StageVariable;

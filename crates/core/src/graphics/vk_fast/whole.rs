@@ -2,7 +2,7 @@
 //! The encoder for that writes each draw once, and leaves vertices, indices
 //! and textures where the application has them.
 use super::*;
-use g31_linux::PassWaits;
+use g31_linux::{PassWaits, ReadBuffer};
 
 /// Draws of one pass. More of them go to the GPU in several pieces.
 pub(super) const MAX_DRAWS: usize = 4096;
@@ -17,6 +17,8 @@ pub(super) struct Whole<'a> {
     pub writes: &'a [ImageWrite],
     /// The counters that states of the draws refer to.
     pub queries: &'a [&'a Occlusion],
+    /// The buffers that the shaders read.
+    pub buffers: &'a [ReadBuffer<'a>],
 }
 
 impl Whole<'_> {
@@ -30,6 +32,7 @@ impl Whole<'_> {
             fragment: self.waits,
             writes: self.writes,
             queries: self.queries,
+            buffers: self.buffers,
             ..PassWaits::default()
         }
     }
