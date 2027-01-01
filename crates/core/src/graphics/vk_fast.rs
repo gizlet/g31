@@ -1201,6 +1201,9 @@ impl SessionState {
         for &res in reads.iter().chain(writes.iter()) {
             self.last_fence.insert(res, fence.clone());
         }
+        for &res in writes {
+            self.depth_uniform.remove(&res);
+        }
         self.inflight.push_back(fence);
     }
 }
@@ -4493,7 +4496,6 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
     let mut restore_depth = false;
     let mut elide_depth = false;
     if let (Some(d), Some(dbo)) = (depth, depth_bo) {
-        let generation = dbo.generation();
         let d_bits = d.clear_depth.clamp(0.0, 1.0).to_bits();
         let s_val = d.clear_stencil;
         if msaa || d16 {
@@ -4501,7 +4503,8 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
             restore_depth =
                 d.load_op == abi::LOAD_OP_LOAD || d.stencil_load_op == abi::LOAD_OP_LOAD;
         } else if d.load_op == abi::LOAD_OP_LOAD || d.stencil_load_op == abi::LOAD_OP_LOAD {
-            if !any_zs_used && !any_zs_written {
+            let clears = d.load_op == abi::LOAD_OP_CLEAR || d.stencil_load_op == abi::LOAD_OP_CLEAR;
+            if !any_zs_used && !any_zs_written && !clears {
                 elide_depth = true;
             } else {
                 restore_depth = true;
@@ -4509,7 +4512,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
         } else if !any_zs_used
             && !any_zs_written
             && depth_offset == 0
-            && st.depth_uniform.get(&generation) == Some(&(d_bits, s_val))
+            && st.depth_uniform.get(&dbo.mapping().reservation) == Some(&(d_bits, s_val))
         {
             elide_depth = true;
         }
@@ -5318,24 +5321,21 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
 
     match fence_res {
         Ok(fence) => {
-            if let (Some(d), Some(dbo)) = (depth, depth_bo) {
-                let generation = dbo.generation();
-                if msaa || d16 || any_zs_written || depth_offset != 0 || depth_only {
-                    st.depth_uniform.remove(&generation);
-                } else if !elide_depth
-                    && d.load_op == abi::LOAD_OP_CLEAR
-                    && d.stencil_load_op == abi::LOAD_OP_CLEAR
-                {
-                    st.depth_uniform.insert(
-                        generation,
-                        (d.clear_depth.clamp(0.0, 1.0).to_bits(), d.clear_stencil),
-                    );
-                }
-            }
             for f in extra_fences {
                 st.inflight.push_back(f);
             }
             st.record_rw_fence(fence, &read_res, &write_res);
+            if let (Some(d), Some(dbo)) = (depth, depth_bo)
+                && !(msaa || d16 || any_zs_written || depth_offset != 0 || depth_only)
+                && !elide_depth
+                && d.load_op == abi::LOAD_OP_CLEAR
+                && d.stencil_load_op == abi::LOAD_OP_CLEAR
+            {
+                st.depth_uniform.insert(
+                    dbo.mapping().reservation,
+                    (d.clear_depth.clamp(0.0, 1.0).to_bits(), d.clear_stencil),
+                );
+            }
             Ok(resolved)
         }
         Err(e) => {
@@ -5506,10 +5506,16 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         blit_inner(session, &from_tmp)?;
         return Ok(());
     }
-    let filter = if b.filter == 1 {
+    let linear = b.filter & 1 == 1;
+    let filter = if linear {
         Filter::Linear
     } else {
         Filter::Nearest
+    };
+    let writes = 15 & !(b.filter >> abi::BLIT_KEEPS) as u8;
+    let state = RasterState {
+        color_mask: writes,
+        ..RasterState::default()
     };
     let sampler = Sampler {
         min: filter,
@@ -5518,8 +5524,8 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         wrap: [Wrap::Clamp; 2],
     };
     let skey = SamplerKey {
-        min: u8::from(b.filter == 1),
-        mag: u8::from(b.filter == 1),
+        min: u8::from(linear),
+        mag: u8::from(linear),
         mip: 0,
         wu: 2,
         wv: 2,
@@ -5609,6 +5615,8 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         }
         (&pts_vec, &uvs_vec)
     };
+    // What the target has shines through otherwise.
+    let any_full = any_full && writes == 15;
     let dst_size = [b.dst_width, b.dst_height];
     dst_bo.set_target_format(vk_target_format(b.dst_format));
     let target = ColorAttachment {
@@ -5700,6 +5708,8 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         // Avoid reading old texels in tiles they unconditionally overwrite.
         let preload = if any_full {
             preload::Geometry::default()
+        } else if writes != 15 {
+            preload::Geometry::new(dst_size, tile_bounds, [0; 4], &[])
         } else {
             preload::Geometry::new(dst_size, tile_bounds, b.dst_rect, extra_rects)
         };
@@ -5712,7 +5722,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
             program: prog,
             uniforms: &[],
             texture: Some(&view),
-            state: RasterState::default().into(),
+            state: state.into(),
             per_instance: pts.len(),
             points: pts,
             z: None,
@@ -5816,7 +5826,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
                         },
                         state: RasterState {
                             uv: Some(u),
-                            ..RasterState::default()
+                            ..state
                         },
                         texture: Some(&view),
                     })
@@ -5857,6 +5867,8 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
     if c.upload == 0 {
         st.buffers_changed();
+    } else {
+        st.depth_uniform.remove(&img_bo.mapping().reservation);
     }
     let row_bytes = (c.width as usize) * (c.bpp as usize);
     let h = c.height as usize;
