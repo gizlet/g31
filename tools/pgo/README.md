@@ -35,6 +35,7 @@ The kinds of work in the current one, all on an RK3326 with 1024x768:
 | loops | Many draws that change uniforms, textures, blending, programs, buffers or targets in turn |
 | streams | Many draws with new vertices, handed over in each of the usual ways, small ones most of all; loading textures of all formats, and changing parts of large ones |
 | shaders | Compiling and drawing with 217 shaders of games and of RetroArch |
+| waits | Small passes and dispatches whose results the CPU waits for |
 
 Code that none of them runs is optimized for size. Add a kind of work rather
 than leave out one when a profile is made anew.
