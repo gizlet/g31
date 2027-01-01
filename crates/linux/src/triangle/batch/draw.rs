@@ -257,7 +257,7 @@ fn references(chain: &CheckedChain<'_>, pool: &[&Buffer]) -> io::Result<Vec<Buff
                     && b.size() == chain.sizes()[i]
                     && b.gpu_va() == chain.gpu_vas()[i]
             })
-            .ok_or(invalid("missing indirect draw allocation"))?;
+            .ok_or_else(|| invalid("missing indirect draw allocation"))?;
         objects.push(b.clone());
     }
     Ok(objects)

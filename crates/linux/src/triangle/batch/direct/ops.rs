@@ -129,7 +129,7 @@ fn loads(device: &Device, targets: &DrawTargets<'_>, frame: &Frame) -> io::Resul
     if targets.restore {
         let depth = targets
             .depth
-            .ok_or(invalid("missing MRT depth attachment"))?;
+            .ok_or_else(|| invalid("missing MRT depth attachment"))?;
         let step = pass::plane_bytes(frame.size, depth.stride, depth.format.bytes())?;
         for plane in 0..planes {
             let offset = depth.offset + plane * step;

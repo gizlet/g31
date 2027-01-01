@@ -656,7 +656,7 @@ impl Device {
             let bytes = dst
                 .stride
                 .checked_mul(dst.size[1])
-                .ok_or(invalid("invalid snapshot span"))?;
+                .ok_or_else(|| invalid("invalid snapshot span"))?;
             let (copy, ready) =
                 self.snapshot_writeback(dst.buffer, offset, bytes, inputs, pass.writer.clone())?;
             let prior = ColorAttachment {

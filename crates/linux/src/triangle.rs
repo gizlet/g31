@@ -295,7 +295,8 @@ fn batch_graph(
         if records.iter().any(|r| r.packed.is_some()) {
             return Err(invalid("packed records in an ordered row pass"));
         }
-        batch::band_heap_bytes(size, records.len()).ok_or(invalid("invalid row heap footprint"))?
+        batch::band_heap_bytes(size, records.len())
+            .ok_or_else(|| invalid("invalid row heap footprint"))?
     } else {
         let loads = records.iter().map(|r| {
             r.packed.map_or((false, 1), |block| {
@@ -347,7 +348,7 @@ fn batch_graph(
     let output_end = output_bytes
         .checked_mul(u64::from(mode.color_planes()))
         .and_then(|bytes| output_start.checked_add(bytes))
-        .ok_or(invalid("writeback span overflow"))?;
+        .ok_or_else(|| invalid("writeback span overflow"))?;
     let disjoint_target =
         suballocated && mrt.is_none() && depth.is_none() && output_end <= dst.size;
     let word = |at: usize| u32::from_le_bytes(f[at..at + 4].try_into().unwrap());
@@ -521,7 +522,7 @@ fn batch_graph(
     let heap_top = heap
         .gpu_va
         .checked_add(u64::from(heap_bytes))
-        .ok_or(invalid("heap address overflow"))?;
+        .ok_or_else(|| invalid("heap address overflow"))?;
     if ptr(base, 1280) != u64::from(heap_bytes) << 32
         || ptr(base, 1288) != heap.gpu_va
         || ptr(base, 1296) != heap.gpu_va
@@ -623,7 +624,10 @@ fn batch_graph(
         let word = |at: usize| u32::from_le_bytes(g[at..at + 4].try_into().unwrap());
         let native = arrays.and_then(|a| a.native);
         if let Some(fetch) = native {
-            fetch.launch(g, program.ok_or(invalid("missing indexed program"))?)?;
+            fetch.launch(
+                g,
+                program.ok_or_else(|| invalid("missing indexed program"))?,
+            )?;
         } else if record.programmable && (n != 1 || !size_output)
             || word(32) != n as u32 - 1
             || word(224) != word(32)
@@ -689,7 +693,10 @@ fn batch_graph(
             {
                 return Err(invalid("aliased polygon stream or invalid input count"));
             }
-            fetch.check(program.ok_or(invalid("missing passthrough shader"))?, n)?;
+            fetch.check(
+                program.ok_or_else(|| invalid("missing passthrough shader"))?,
+                n,
+            )?;
             space.insert(m).map_err(io::Error::other)?;
             let table = triangle::EXTENDED_INPUT;
             let attrs: [u64; 4] = std::array::from_fn(|lane| ptr(g, table + 8 * lane));
@@ -731,7 +738,9 @@ fn batch_graph(
             {
                 return Err(invalid("external vertex storage overlaps draw resources"));
             }
-            vertices::validate_shader(program.ok_or(invalid("missing external vertex program"))?)?;
+            vertices::validate_shader(
+                program.ok_or_else(|| invalid("missing external vertex program"))?,
+            )?;
             fetch.validate(g)?;
             let bo = space.insert(fetch.mapping).map_err(io::Error::other)?;
             (832, Some(Address::new(bo, fetch.start, fetch.size)), 1)
@@ -1127,7 +1136,7 @@ fn batch_graph(
                     return Err(invalid("blend program outside framebuffer"));
                 }
                 let next = program
-                    .ok_or(invalid("missing fragment shader"))?
+                    .ok_or_else(|| invalid("missing fragment shader"))?
                     .blend_return(slot);
                 let return_offset = if next == 0 {
                     None
@@ -1136,7 +1145,7 @@ fn batch_graph(
                         record
                             .code_offset
                             .checked_add(next as u64)
-                            .ok_or(invalid("invalid blend return"))?,
+                            .ok_or_else(|| invalid("invalid blend return"))?,
                     )
                 };
                 chain

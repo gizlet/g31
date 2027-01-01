@@ -55,7 +55,9 @@ impl Binding {
     ) -> io::Result<()> {
         let g = record.geometry;
         let expected = self.prepare()?;
-        let program = record.program.ok_or(invalid("missing texel shader"))?;
+        let program = record
+            .program
+            .ok_or_else(|| invalid("missing texel shader"))?;
         if program.buffer_sampler_class() != Some(expected.class()) {
             return Err(invalid("texel data and shader sampler types differ"));
         }
@@ -65,12 +67,12 @@ impl Binding {
         let slot = record
             .program
             .and_then(Program::texel_count_slot)
-            .ok_or(invalid("missing texel count slot"))?;
+            .ok_or_else(|| invalid("missing texel count slot"))?;
         let gpu = space
             .resolve(tiler)
             .map_err(io::Error::other)?
             .checked_sub(TILER_JOB as u64)
-            .ok_or(invalid("invalid texel draw address"))?;
+            .ok_or_else(|| invalid("invalid texel draw address"))?;
         expected
             .validate(g, gpu, slot, &self.descriptor)
             .map_err(io::Error::other)?;

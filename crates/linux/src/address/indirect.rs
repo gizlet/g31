@@ -163,7 +163,7 @@ impl Device {
             arguments: args
                 .gpu_va()
                 .checked_add(offset)
-                .ok_or(invalid("argument offset overflow"))?,
+                .ok_or_else(|| invalid("argument offset overflow"))?,
             output: wide(push, 0),
             sink: 0,
             helper: helper.gpu_va(),

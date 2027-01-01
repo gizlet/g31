@@ -337,11 +337,11 @@ fn divide(size: [u32; 2], weight: u64) -> io::Result<Option<Rows>> {
     let [w, h] = size.map(|x| u64::from(x.div_ceil(16)));
     let per_row = w
         .checked_mul(weight)
-        .ok_or(invalid("fragment tile cost overflow"))?;
+        .ok_or_else(|| invalid("fragment tile cost overflow"))?;
     let rows = ROW_BUDGET
         .checked_div(per_row)
         .filter(|n| *n != 0)
-        .ok_or(invalid("fragment row exceeds partition budget"))?;
+        .ok_or_else(|| invalid("fragment row exceeds partition budget"))?;
     if rows >= h {
         return Ok(None);
     }
@@ -397,7 +397,7 @@ fn partition(
         let gpu = fragment
             .gpu_va
             .checked_add(offset as u64)
-            .ok_or(invalid("partition address overflow"))?;
+            .ok_or_else(|| invalid("partition address overflow"))?;
         fragments.extend_from_slice(&packet.fragment[..stride]);
         let f = &mut fragments[offset..];
         bands
@@ -415,7 +415,7 @@ fn partition(
         draws: std::mem::take(&mut packet.draws),
         aux: std::mem::take(&mut packet.aux),
         fragments,
-        vertex: vertex.ok_or(invalid("empty fragment schedule"))?,
+        vertex: vertex.ok_or_else(|| invalid("empty fragment schedule"))?,
         jobs,
     })
 }
@@ -614,7 +614,7 @@ impl Device {
                 let gpu = fragment
                     .gpu_va()
                     .checked_add(offset as u64)
-                    .ok_or(invalid("partition address overflow"))?;
+                    .ok_or_else(|| invalid("partition address overflow"))?;
                 fragments.extend_from_slice(&packet.fragment[..stride]);
                 let f = &mut fragments[offset..];
                 bands

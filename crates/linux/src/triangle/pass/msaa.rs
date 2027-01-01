@@ -20,7 +20,7 @@ const RESTORE_DRAWS: usize = 2 * LAYERS as usize;
 fn storage_bytes(size: [u32; 2], stride: u32) -> io::Result<u32> {
     footprint(size, stride)?
         .checked_mul(LAYERS)
-        .ok_or(invalid("four-sample storage overflow"))
+        .ok_or_else(|| invalid("four-sample storage overflow"))
 }
 
 fn layer_offsets(size: [u32; 2], stride: u32, offset: u32, capacity: u64) -> io::Result<[u32; 4]> {
@@ -238,7 +238,7 @@ pub(in crate::triangle) fn submit(
         deps = &color_wait;
     }
     if restore {
-        let d = depth.ok_or(invalid("cannot restore missing four-sample depth"))?;
+        let d = depth.ok_or_else(|| invalid("cannot restore missing four-sample depth"))?;
         let raw = ColorAttachment {
             buffer: d.buffer,
             size: dst.size,

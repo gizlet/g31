@@ -76,7 +76,7 @@ impl Limits {
         (self.threads / self.tasks)
             .div_ceil(local)
             .checked_mul(self.tasks)
-            .ok_or(invalid("workgroup residency overflow"))
+            .ok_or_else(|| invalid("workgroup residency overflow"))
     }
 }
 
@@ -169,7 +169,7 @@ impl Limits {
         let total = bytes
             .checked_mul(instances)
             .and_then(|n| n.checked_mul(cores))
-            .ok_or(invalid("WLS allocation overflow"))?;
+            .ok_or_else(|| invalid("WLS allocation overflow"))?;
         if storage.sizes() != [0, total] || storage.grid() != grid || total == 0 {
             return Err(invalid("invalid WLS layout"));
         }
@@ -306,7 +306,7 @@ impl Device {
         let limits = self
             .0
             .workgroup
-            .ok_or(unsupported("workgroup properties unavailable"))?;
+            .ok_or_else(|| unsupported("workgroup properties unavailable"))?;
         limits.resident(grid.dimensions().1)?;
         let dispatch = Dispatch {
             output,

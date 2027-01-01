@@ -237,7 +237,7 @@ pub(super) fn attachment_offset(offset: u64) -> io::Result<u32> {
     u32::try_from(offset)
         .ok()
         .filter(|n| n.is_multiple_of(64))
-        .ok_or(invalid("invalid streamed color plane offset"))
+        .ok_or_else(|| invalid("invalid streamed color plane offset"))
 }
 
 fn query_preflight(device: &Device, ops: &[RenderOp<'_>]) -> io::Result<()> {
@@ -319,7 +319,7 @@ impl Target<'_> {
         } else if restore {
             let zs = self
                 .depth
-                .ok_or(invalid("cannot restore a missing depth attachment"))?;
+                .ok_or_else(|| invalid("cannot restore a missing depth attachment"))?;
             let waits: &[&Fence] = if deps.is_empty() { self.fs_waits } else { &[] };
             self.device.render_pass_keep_depth_chained(
                 self.dst,

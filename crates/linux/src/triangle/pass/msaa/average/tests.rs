@@ -87,7 +87,7 @@ fn full_color_resolve_rejects_aliases_and_short_planes_before_submission() {
 #[test]
 #[ignore = "requires an explicit G31_RENDER_NODE on a Mali-G31 board"]
 fn compare_native_and_four_fetch_resolve_on_board() -> io::Result<()> {
-    let node = std::env::var_os("G31_RENDER_NODE").ok_or(invalid("missing render node"))?;
+    let node = std::env::var_os("G31_RENDER_NODE").ok_or_else(|| invalid("missing render node"))?;
     let device = Device::open(node)?;
     let mut saved = vec![GUARD; START + 4 * SOURCE_STRIDE * HEIGHT + 64];
     for pixel in 0..WIDTH * HEIGHT {

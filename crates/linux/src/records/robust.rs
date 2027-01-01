@@ -134,7 +134,7 @@ impl Output {
             .target
             .gpu_va
             .checked_add(self.offset)
-            .ok_or(invalid("SSBO offset overflow"))?;
+            .ok_or_else(|| invalid("SSBO offset overflow"))?;
         if self.range == 0
             || !self.offset.is_multiple_of(4)
             || !base.is_multiple_of(4)
@@ -264,7 +264,7 @@ impl Output {
         static ZERO: [u8; 64 * 128] = [0; 64 * 128];
         let zero = ZERO
             .get(..bytes as usize)
-            .ok_or(invalid("invalid robust stride"))?;
+            .ok_or_else(|| invalid("invalid robust stride"))?;
         let scratch = d.allocate(bytes as u32, MemoryKind::Data)?;
         let plan = self.plan(kernel, scratch.mapping())?;
         let binary = kernel.code(plan)?;

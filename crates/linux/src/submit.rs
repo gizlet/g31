@@ -845,7 +845,7 @@ impl RenderWrite {
     pub(super) fn guard(&self) -> io::Result<&crate::ImageWrite> {
         self.guard
             .as_ref()
-            .ok_or(invalid("released writeback lease"))
+            .ok_or_else(|| invalid("released writeback lease"))
     }
     pub fn reserve(dst: &Buffer) -> io::Result<Arc<Self>> {
         Self::acquire(dst, Lifetime::Direct)
@@ -1102,7 +1102,7 @@ impl ImageUse<'_> {
             Self::Target(reservation) => {
                 let target = reservation
                     .take()
-                    .ok_or(invalid("missing image reservation"))?;
+                    .ok_or_else(|| invalid("missing image reservation"))?;
                 // Until retirement reports success (or an ioctl rejects
                 // the job), dropping an admitted writer fails closed.
                 target.failed.store(true, Ordering::Release);

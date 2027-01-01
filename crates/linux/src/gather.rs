@@ -47,7 +47,7 @@ fn span(m: Mapping, offset: u64, bytes: u64) -> io::Result<Span> {
         va: m
             .gpu_va
             .checked_add(offset)
-            .ok_or(invalid("gather address overflow"))?,
+            .ok_or_else(|| invalid("gather address overflow"))?,
         bytes,
     })
 }
@@ -127,7 +127,7 @@ impl Buffers {
         let mut link = |at, m: Mapping, s: Span| -> io::Result<()> {
             let offset =
                 s.va.checked_sub(m.gpu_va)
-                    .ok_or(invalid("invalid gather pointer"))?;
+                    .ok_or_else(|| invalid("invalid gather pointer"))?;
             chain.reference(push, Address::new(m.bo(), offset, s.bytes), pointer(at));
             Ok(())
         };

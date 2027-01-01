@@ -171,7 +171,7 @@ impl Device {
         }
         let expected = self
             .timestamp_info()
-            .ok_or(unsupported("system timestamp unavailable"))?;
+            .ok_or_else(|| unsupported("system timestamp unavailable"))?;
         let sample = now()?;
         if frequency()? != expected.frequency_hz {
             return Err(invalid("system timestamp frequency changed"));
@@ -187,7 +187,7 @@ impl Device {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
         self.timestamp_info()
-            .ok_or(unsupported("system timestamp unavailable"))?;
+            .ok_or_else(|| unsupported("system timestamp unavailable"))?;
         let job = self.allocate(SIZE as u32, MemoryKind::Data)?;
         let slot = self.allocate(SIZE as u32, MemoryKind::Data)?;
         let encoded =

@@ -514,7 +514,7 @@ impl Device {
         let limits = self
             .0
             .workgroup
-            .ok_or(crate::unsupported("workgroup limits not available"))?;
+            .ok_or_else(|| crate::unsupported("workgroup limits not available"))?;
         self.launch_indirect(
             Consumer::Workgroup { limits, bias },
             None,

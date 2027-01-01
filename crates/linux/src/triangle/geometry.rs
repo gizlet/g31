@@ -117,7 +117,7 @@ fn index(arena: Arena) -> usize {
 fn multiply(n: u32, stride: u32) -> io::Result<u32> {
     n.checked_mul(stride)
         .filter(|&bytes| bytes != 0)
-        .ok_or(invalid("invalid geometry buffer size"))
+        .ok_or_else(|| invalid("invalid geometry buffer size"))
 }
 
 const EXACT: u32 = 1 << 24;
@@ -128,7 +128,7 @@ type Steps<'a, 'b> = std::slice::Iter<'a, Stage<'b>>;
 fn next<'a, 'b>(steps: &mut Steps<'a, 'b>) -> io::Result<&'a Stage<'b>> {
     steps
         .next()
-        .ok_or(invalid("missing geometry pipeline stage"))
+        .ok_or_else(|| invalid("missing geometry pipeline stage"))
 }
 
 // Validate the physical grid and the logical read range independently.
@@ -175,7 +175,7 @@ struct Shape {
 fn capture_input(program: &Program, uniforms: usize, vertices: usize) -> io::Result<u32> {
     let feedback = program
         .feedback()
-        .ok_or(invalid("geometry requires captured clip positions"))?;
+        .ok_or_else(|| invalid("geometry requires captured clip positions"))?;
     if uniforms != program.uniform_words()
         || feedback.strides() != [16]
         || feedback.outputs().len() != 1
@@ -215,7 +215,7 @@ impl Shape {
         let total = records
             .checked_add(scan)
             .filter(|&b| b <= EXACT * 4)
-            .ok_or(invalid("geometry gather exceeds the exact word range"))?;
+            .ok_or_else(|| invalid("geometry gather exceeds the exact word range"))?;
         self.sizes[index(name)] = total;
         self.sizes[index(tables[0])] = scan;
         self.sizes[index(tables[1])] = if n > 2 { scan } else { 0 };
@@ -398,7 +398,7 @@ fn submit_chain<C, F>(
 ) -> io::Result<F> {
     let indirect = stages
         .pop()
-        .ok_or(invalid("missing geometry draw command"))?;
+        .ok_or_else(|| invalid("missing geometry draw command"))?;
     let mut ready = capture()?;
     for stage in stages {
         ready = send(stage, &ready, false)?;
@@ -484,7 +484,7 @@ impl Device {
         let bo = |name| {
             buffers[index(name)]
                 .as_ref()
-                .ok_or(invalid("missing geometry buffer"))
+                .ok_or_else(|| invalid("missing geometry buffer"))
         };
         let counter = if stages.iter().any(|stage| stage.kernel.uses_counter()) {
             let counter = self.allocate(4, MemoryKind::Data)?;

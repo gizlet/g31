@@ -243,11 +243,11 @@ impl<'a> Schedule<'a> {
                 let g = packet
                     .draws
                     .get_mut(index)
-                    .ok_or(invalid("missing indirect geometry"))?;
+                    .ok_or_else(|| invalid("missing indirect geometry"))?;
                 let local = geometry
                     .gpu_va
                     .checked_add((index * GEOMETRY_BYTES + VS_PUSH) as u64)
-                    .ok_or(invalid("invalid original push VA"))?;
+                    .ok_or_else(|| invalid("invalid original push VA"))?;
                 if ptr(g, 112) != local || offsets[index].is_some() {
                     return Err(invalid("stale or duplicate VS push relocation"));
                 }
@@ -312,6 +312,6 @@ impl Jobs {
             };
             prior = Some(fence);
         }
-        prior.ok_or(invalid("empty indirect dispatch"))
+        prior.ok_or_else(|| invalid("empty indirect dispatch"))
     }
 }

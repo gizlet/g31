@@ -84,7 +84,7 @@ impl Plane {
             .bo
             .size
             .checked_sub(self.offset)
-            .ok_or(invalid("image offset exceeds storage"))?;
+            .ok_or_else(|| invalid("image offset exceeds storage"))?;
         let last = u64::from(height - 1) * u64::from(self.stride) + u64::from(4 * width);
         if last > bytes {
             return Err(invalid("image span exceeds storage"));
@@ -93,7 +93,7 @@ impl Plane {
             .bo
             .gpu_va
             .checked_add(self.offset)
-            .ok_or(invalid("image address overflow"))?;
+            .ok_or_else(|| invalid("image address overflow"))?;
         Ok(Target {
             gpu,
             bytes,

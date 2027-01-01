@@ -163,7 +163,7 @@ fn arguments(args: Mapping, offset: u64) -> io::Result<u64> {
     }
     args.gpu_va
         .checked_add(offset)
-        .ok_or(invalid("image command address overflow"))
+        .ok_or_else(|| invalid("image command address overflow"))
 }
 
 impl Pair {

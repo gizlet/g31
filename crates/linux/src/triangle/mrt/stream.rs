@@ -260,7 +260,7 @@ fn check<'a>(
     };
     let bytes = plane_bytes
         .checked_mul(mode.color_planes())
-        .ok_or(invalid("MRT plane exceeds the GPU address space"))?;
+        .ok_or_else(|| invalid("MRT plane exceeds the GPU address space"))?;
     let end = at + u64::from(bytes);
     let known = target.buffer.transfer_data() || target.buffer.is_unseen();
     if !known || end > target.buffer.size() {
@@ -296,7 +296,7 @@ impl<'a> Pass<'a> {
             .flatten()
             .next()
             .copied()
-            .ok_or(invalid("MRT requires a color attachment"))?;
+            .ok_or_else(|| invalid("MRT requires a color attachment"))?;
         let size = primary.target.size;
         let mut frame = Frame {
             extent: size,

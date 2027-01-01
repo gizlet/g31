@@ -138,7 +138,7 @@ impl<'a> Plan<'a> {
                         address: Address::new(m.bo(), offset, bytes),
                     })
                 })
-                .ok_or(invalid("uncovered device address"))
+                .ok_or_else(|| invalid("uncovered device address"))
         };
         let bytes = grid.output_bytes();
         let access = match op {

@@ -38,7 +38,7 @@ impl Runs {
         for i in 0..count {
             let at = |base: u64, pitch: u32| {
                 base.checked_add(u64::from(i) * u64::from(pitch))
-                    .ok_or(invalid("row address overflow"))
+                    .ok_or_else(|| invalid("row address overflow"))
             };
             runs.push(Plan::new(
                 (dst, at(to, dst_pitch)?),
@@ -62,7 +62,7 @@ impl Runs {
         let first = self
             .0
             .first()
-            .ok_or(invalid("missing image transfer run"))?;
+            .ok_or_else(|| invalid("missing image transfer run"))?;
         if binary != first.work.code() {
             return Err(invalid("wrong image transfer program"));
         }

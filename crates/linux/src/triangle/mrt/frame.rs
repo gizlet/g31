@@ -72,7 +72,7 @@ impl Plane {
             .mapping
             .gpu_va
             .checked_add(u64::from(self.offset))
-            .ok_or(invalid("MRT address overflow"))?;
+            .ok_or_else(|| invalid("MRT address overflow"))?;
         let clear = Color::of(self.format, self.bgra, self.clear_color());
         Ok(Target {
             surface: Surface {
@@ -157,7 +157,7 @@ impl Frame {
         let tiler = a
             .geometry
             .checked_add(CONTEXT as u64)
-            .ok_or(invalid("MRT tiler address overflow"))?;
+            .ok_or_else(|| invalid("MRT tiler address overflow"))?;
         let n = MrtPass {
             extent: self.extent,
             samples: mode.samples(),
@@ -190,7 +190,7 @@ impl Frame {
     ) -> io::Result<()> {
         let [geom, frag, code, heap, dst] = mappings;
         let mut slots = self.slots.iter().flatten();
-        let primary = slots.next().ok_or(invalid("empty MRT frame"))?;
+        let primary = slots.next().ok_or_else(|| invalid("empty MRT frame"))?;
         if primary.mapping != dst || image.len() > MAX_CLEAR_BYTES {
             return Err(invalid("invalid MRT primary BO"));
         }
@@ -203,7 +203,7 @@ impl Frame {
             target: dst
                 .gpu_va
                 .checked_add(u64::from(primary.offset))
-                .ok_or(invalid("invalid MRT suballocation"))?,
+                .ok_or_else(|| invalid("invalid MRT suballocation"))?,
         };
         self.encode(a, depth, mode, &mut expected[..image.len()])?;
         if image != &expected[..image.len()] {
