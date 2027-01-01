@@ -175,6 +175,9 @@ fn invalid_astc_pairs_never_reach_size_or_address_arithmetic() {
         }
     }
 }
+/// The word of a sampler without limits of its own, for six levels.
+const ALL_LEVELS: u32 = 5 << 24;
+
 #[test]
 fn minify_in_pixels_before_rounding_and_tagging_each_mip() {
     let astc = Astc {
@@ -207,7 +210,7 @@ fn minify_in_pixels_before_rounding_and_tagging_each_mip() {
         0,
         0,
         0x5e09_9901,
-        0,
+        ALL_LEVELS,
         0,
         0,
         0,

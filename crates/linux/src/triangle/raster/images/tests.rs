@@ -183,3 +183,24 @@ fn sizes_that_no_buffer_has_are_refused() {
     assert!(plan([4, 4], Layers::Cube, 0).is_err());
     assert!(plan([4, 4], Layers::Cube, MAX_MIPS + 1).is_err());
 }
+
+#[test]
+fn lookups_find_memory_behind_the_last_row_of_some_blocks() {
+    use g31_bifrost::texture::BlockFormat;
+    let bytes = |height, levels| {
+        let format = Format::Block(BlockFormat::Astc { width: 8, height });
+        let images = Images {
+            layers: Layers::Array(3),
+            texels: Texels::Rows(format),
+        };
+        let plan = Plan::new(images, [80, 40], levels).unwrap();
+        plan.bytes - plan.first
+    };
+    // Ten blocks of 16 bytes are in a row, which takes 192 bytes.
+    assert_eq!(bytes(8, 1), 3 * 5 * 192);
+    assert_eq!(bytes(5, 1), 3 * 8 * 192 + 192);
+    assert_eq!(bytes(6, 1), 3 * 7 * 192 + 192);
+    // The row behind is as long as those of the last level.
+    assert_eq!(bytes(8, 2), 3 * (5 * 192 + 3 * 128));
+    assert_eq!(bytes(5, 2), 3 * (8 * 192 + 4 * 128) + 128);
+}

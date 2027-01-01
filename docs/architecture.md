@@ -1446,9 +1446,11 @@ image as an external sampler.
 
 An R8 or RG8 base contributes zero for each missing color component.
 Formats without alpha supply one. The same rule applies to the captured
-border, leaving the shared sampler's query values unchanged. For an LOD
-range wholly in magnification or minification the descriptor can select
-that filter even if the texture has just one level.
+border, leaving the shared sampler's query values unchanged. The texture
+unit chooses between the filters for magnification and minification by the
+LOD that the limits of the sampler leave. These limits end at the last level,
+because a filter would take the time for two behind it, but at 1/256 at least.
+Otherwise a texture with one level would always be magnified.
 
 Both linear and tiled sampling use the v7 renderer's Shader contains
 barrier bit for implicit LOD. It enables helper lanes so the GPU can
@@ -1782,7 +1784,11 @@ rendering and storage. The [Linux upload path](../crates/linux/src/triangle/rast
 checks the requested usage on the selected device. V7 compressed
 descriptors use linear block rows, 64-byte pitch alignment and explicit
 ASTC footprint tags. Validation checks each mip against the retained
-allocation after removing those address tags.
+allocation after removing those address tags. The unit reads texels in
+groups of four rows. Behind blocks with five, six or ten rows of texels a
+group can reach the row of blocks after the last one, so allocations of such
+textures end with one more row. Without memory there the GPU stops with a
+page fault.
 
 On devices missing the required native sampling capability, the
 [Rust decoder](../crates/blocks/src/lib.rs) prepares a temporary level

@@ -352,7 +352,7 @@ fn requested(client: u32, major: i32, minor: i32, profile: i32) -> st::Result<()
         return Err(BAD_ATTRIBUTE);
     }
     match client {
-        0x30a0 if matches!((major, minor), (2, 0) | (3, 0..=2)) && profile == 0 => Ok(()),
+        0x30a0 if matches!((major, minor), (2, 0) | (3, 0..=1)) && profile == 0 => Ok(()),
         0x30a2 if matches!((major, minor), (1, 0..=5) | (2, 0..=1) | (3, 0..=3)) => {
             if (major, minor) >= (3, 2) {
                 if profile == 2 {
@@ -535,6 +535,9 @@ mod qualification {
         assert_eq!(requested(0x30a2, 3, 1, 1), Ok(()));
         assert_eq!(requested(0x30a2, 3, 3, 2), Err(BAD_MATCH));
         assert_eq!(requested(0x30a2, 3, 3, 3), Err(BAD_ATTRIBUTE));
+        assert_eq!(requested(0x30a0, 3, 1, 0), Ok(()));
+        // Such a context would have to have tessellation and geometry shaders.
+        assert_eq!(requested(0x30a0, 3, 2, 0), Err(BAD_MATCH));
         assert_eq!(requested(0x30a0, 3, 3, 0), Err(BAD_MATCH));
         assert_eq!(requested(0x30a0, 1, 0, 0), Err(BAD_MATCH));
     }

@@ -107,6 +107,10 @@ fn format_features_and_memory_requirements_cover_every_declared_block_shape() {
                 cursor += length;
             }
             assert!(binding.level(u32::MAX).is_err());
+            // Lookups can read behind blocks with five, six or ten rows.
+            if bh > 4 && bh % 4 != 0 {
+                cursor += 64;
+            }
             assert_eq!(binding.range(), 128..128 + cursor);
             assert_eq!(api.get_image_memory_requirements(image).size, cursor);
             api.destroy_image(image, None);

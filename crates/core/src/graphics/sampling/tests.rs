@@ -216,10 +216,12 @@ fn formats_and_layouts_use_absolute_offsets_and_preserve_distinct_sampler_fields
         assert_eq!(v.sampler.mip, Some(Filter::Linear));
         assert_eq!(v.params.border, [0., 0., 0., 1.]);
         assert_eq!(v.params.bias, -0.5);
-        assert!(v.check(2432, Some(1280..1600)).is_ok());
-        assert!(v.check(2431, None).is_err());
+        // Lookups can read behind the last row of some blocks.
+        let end = 2432 + if v.format.reads_behind() { 64 } else { 0 };
+        assert!(v.check(end, Some(1280..1600)).is_ok());
+        assert!(v.check(end - 1, None).is_err());
         for range in [64..192, 1600..1664, 2048..2112, 2368..2432] {
-            assert!(v.check(2432, Some(range)).is_err());
+            assert!(v.check(end, Some(range)).is_err());
         }
     }
     for (v, b) in [

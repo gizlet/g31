@@ -109,6 +109,10 @@ fn rows(format: Format, srgb: bool, features: [u64; 4], block: [u32; 3], tag: u6
         );
         expected += bytes;
     }
+    // Lookups read four rows of texels at once, so also behind such blocks.
+    if bh > 4 && bh % 4 != 0 {
+        expected += spans[5].3;
+    }
     assert_eq!(texture_bytes(size, levels.len(), format).unwrap(), expected);
     let tight_data = levels.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let src = tight(size, &tight_data, format).unwrap();

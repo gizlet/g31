@@ -371,6 +371,11 @@ impl Head {
         word(&mut image, 28, self.depth - 1);
         // Filters reach across the edges of a cube.
         let seamless = u32::from(self.dimension == 0) << 23;
+        // There is nothing to choose between with one level.
+        let sampler = Sampler {
+            mip: sampler.mip.filter(|_| max_level != 0),
+            ..sampler
+        };
         word(&mut image, 32, sampler.first_word(params) | seamless);
         // V7 Sampler: two unsigned 5.8 values, separated by the compare
         // function, followed by signed 8.8 bias. Round ties away from zero.
@@ -383,12 +388,15 @@ impl Head {
             Compare::GreaterEqual => Compare::LessEqual,
             other => other,
         };
-        let mut lod_word = (compare as u32) << 13;
-        if sampler.mip.is_some() {
-            let lod = |v: f32| (v.clamp(0.0, max_level as f32) * 256.0).round() as u32;
-            lod_word |= lod(params.min_lod) | lod(params.max_lod) << 16;
-        }
-        word(&mut image, 36, lod_word);
+        // The unit chooses between the filters by what these limits leave of the
+        // level of detail. They end at the last level, behind which a filter
+        // would take the time for two, but one step above zero at least. Else a
+        // texture with one level would always be magnified.
+        const STEP: f32 = 1.0 / 256.0;
+        let last = (max_level as f32).max(STEP);
+        let lod = |v: f32| (v.clamp(0.0, last) / STEP).round() as u32;
+        let limits = lod(params.min_lod) | lod(params.max_lod) << 16;
+        word(&mut image, 36, limits | (compare as u32) << 13);
         let bias = (params.bias.clamp(-MAX_LOD_BIAS, MAX_LOD_BIAS) * 256.0).round() as i16;
         let aniso = params.max_anisotropy.clamp(1, 16);
         let aniso_bits = if aniso > 1 {

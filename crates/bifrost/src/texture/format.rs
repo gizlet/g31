@@ -213,6 +213,16 @@ impl Format {
         side.contains(&w) && side.contains(&h)
             || h == 1 && row.contains(&w) && self.dimensions() == [1, 1]
     }
+    /// Whether a lookup can read a row of blocks behind the last one. The texture
+    /// unit takes four rows of texels at once, and with blocks of five, six or ten
+    /// rows the last four can go beyond the image. The GPU reports a page fault if
+    /// there is no memory.
+    pub const fn reads_behind(self) -> bool {
+        match self {
+            Self::Block(b) => !b.dimensions()[1].is_multiple_of(4),
+            _ => false,
+        }
+    }
     /// Tight payload before any alignment or hardware-specific tiling.
     pub fn level_bytes(self, size: [u32; 2]) -> Result<usize, Error> {
         if !self.valid(false) {

@@ -565,6 +565,11 @@ impl Image {
         let mut bytes = single_layer
             .checked_mul(u64::from(volume_depth.unwrap_or(info.array_layers)))
             .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+        // Lookups read texels in groups of four rows, which can go beyond the
+        // last row of blocks with five, six or ten rows of texels.
+        if !block.height.is_multiple_of(4) && block.height > 1 {
+            bytes += last.stride;
+        }
         // The native AFBC layout below uses four bytes per pixel. Z16 stays
         // linear in its BO, including optimal images with attachment usage.
         let mut afbc = false;
