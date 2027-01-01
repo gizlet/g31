@@ -91,7 +91,7 @@ unsafe fn copy_legacy(
         let mut has_times = false;
         chain(info.p_next, |kind, p| {
             if kind != vk::StructureType::TIMELINE_SEMAPHORE_SUBMIT_INFO {
-                return Err(UNSUPPORTED);
+                return Ok(());
             }
             let times = &*p.cast::<vk::TimelineSemaphoreSubmitInfo<'_>>();
             if has_times
@@ -146,7 +146,7 @@ unsafe fn copy_modern(
     if info.s_type != vk::StructureType::SUBMIT_INFO_2 {
         return Err(INVALID);
     }
-    if !info.flags.is_empty() || !info.p_next.is_null() {
+    if !info.flags.is_empty() {
         return Err(UNSUPPORTED);
     }
     let mut b = Batch::new(
@@ -175,9 +175,6 @@ unsafe fn copy_modern(
                 if p.s_type != vk::StructureType::SEMAPHORE_SUBMIT_INFO || p.device_index != 0 {
                     return Err(INVALID);
                 }
-                if !p.p_next.is_null() {
-                    return Err(UNSUPPORTED);
-                }
                 barrier::queue_stages(p.stage_mask)?;
                 b.point(queue, p.semaphore, Some(p.value), signal)?;
             }
@@ -186,9 +183,6 @@ unsafe fn copy_modern(
             // Zero selects all devices. The only explicit mask here is 1.
             if c.s_type != vk::StructureType::COMMAND_BUFFER_SUBMIT_INFO || c.device_mask > 1 {
                 return Err(INVALID);
-            }
-            if !c.p_next.is_null() {
-                return Err(UNSUPPORTED);
             }
             b.stream(queue, c.command_buffer, inspect)?;
         }

@@ -39,8 +39,7 @@ impl Settings {
         if s.s_type != vk::StructureType::SAMPLER_CREATE_INFO {
             return Err(INVALID);
         }
-        if !s.p_next.is_null()
-            || !s.flags.is_empty()
+        if !s.flags.is_empty()
             || s.anisotropy_enable != 0
             || (s.compare_enable != 0
                 && (!volume

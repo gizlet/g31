@@ -114,7 +114,7 @@ unsafe extern "system" fn make(
         if info.s_type != vk::StructureType::PRIVATE_DATA_SLOT_CREATE_INFO {
             return Err(INVALID);
         }
-        if !info.flags.is_empty() || !info.p_next.is_null() {
+        if !info.flags.is_empty() {
             return Err(UNSUPPORTED);
         }
         create(out, alloc, Data(d))

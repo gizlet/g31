@@ -223,8 +223,7 @@ pub(super) unsafe extern "system" fn create1(
         let sync2 = logical.synchronization2;
         let vk_fast = logical.vk_fast;
         let max_att = if vk_fast { MAX_ATTACHMENTS as u32 } else { 2 };
-        if !info.p_next.is_null()
-            || !info.flags.is_empty()
+        if !info.flags.is_empty()
             || !(1..=max_att).contains(&info.attachment_count)
             || info.subpass_count == 0
             || info.subpass_count as usize > queue::MAX_OPS
@@ -282,9 +281,6 @@ fn reference(r: &vk::AttachmentReference2<'_>) -> Result<vk::AttachmentReference
     if r.s_type != vk::StructureType::ATTACHMENT_REFERENCE_2 {
         return Err(INVALID);
     }
-    if !r.p_next.is_null() {
-        return Err(UNSUPPORTED);
-    }
     Ok(vk::AttachmentReference {
         attachment: r.attachment,
         layout: r.layout,
@@ -306,8 +302,7 @@ pub(super) unsafe extern "system" fn create2(
         let logical = d.get()?;
         let vk_fast = logical.vk_fast;
         let max_att = if vk_fast { MAX_ATTACHMENTS as u32 } else { 2 };
-        if !info.p_next.is_null()
-            || !info.flags.is_empty()
+        if !info.flags.is_empty()
             || !(1..=max_att).contains(&info.attachment_count)
             || info.subpass_count == 0
             || info.subpass_count as usize > queue::MAX_OPS
@@ -325,7 +320,7 @@ pub(super) unsafe extern "system" fn create2(
             if dep.s_type != vk::StructureType::SUBPASS_DEPENDENCY_2 {
                 return Err(INVALID);
             }
-            if !dep.p_next.is_null() || dep.view_offset != 0 {
+            if dep.view_offset != 0 {
                 return Err(UNSUPPORTED);
             }
             dependencies.push(dependency(
@@ -350,9 +345,6 @@ pub(super) unsafe extern "system" fn create2(
             if a.s_type != vk::StructureType::ATTACHMENT_DESCRIPTION_2 {
                 return Err(INVALID);
             }
-            if !a.p_next.is_null() {
-                return Err(UNSUPPORTED);
-            }
             *slot = vk::AttachmentDescription {
                 flags: a.flags,
                 format: a.format,
@@ -374,7 +366,7 @@ pub(super) unsafe extern "system" fn create2(
             if s.s_type != vk::StructureType::SUBPASS_DESCRIPTION_2 {
                 return Err(INVALID);
             }
-            if !s.p_next.is_null() || s.view_mask != 0 {
+            if s.view_mask != 0 {
                 return Err(UNSUPPORTED);
             }
             subpass(
@@ -465,9 +457,6 @@ pub(in crate::device) unsafe fn continued(
     let info = unsafe { &items(info, 1)?[0] };
     if info.s_type != vk::StructureType::COMMAND_BUFFER_INHERITANCE_INFO {
         return Err(INVALID);
-    }
-    if !info.p_next.is_null() {
-        return Err(UNSUPPORTED);
     }
     let pass = unsafe { info.render_pass.get()? };
     if pass.device != d {
@@ -713,7 +702,7 @@ pub(super) unsafe extern "system" fn begin2(
     unsafe {
         let parsed = cmd.get().and_then(|c| {
             let s = &items(subpass, 1)?[0];
-            if s.s_type != vk::StructureType::SUBPASS_BEGIN_INFO || !s.p_next.is_null() {
+            if s.s_type != vk::StructureType::SUBPASS_BEGIN_INFO {
                 return Err(INVALID);
             }
             scope(c.device, info, s.contents)
@@ -736,9 +725,7 @@ pub(super) unsafe extern "system" fn next2(
             return;
         };
         if begin[0].s_type != vk::StructureType::SUBPASS_BEGIN_INFO
-            || !begin[0].p_next.is_null()
             || end[0].s_type != vk::StructureType::SUBPASS_END_INFO
-            || !end[0].p_next.is_null()
         {
             command::record_op(cmd, |_, _| Err(INVALID));
             return;
@@ -755,9 +742,7 @@ pub(super) unsafe extern "system" fn end2(
     subpass: *const vk::SubpassEndInfo<'_>,
 ) {
     unsafe {
-        if !items(subpass, 1).is_ok_and(|s| {
-            s[0].s_type == vk::StructureType::SUBPASS_END_INFO && s[0].p_next.is_null()
-        }) {
+        if !items(subpass, 1).is_ok_and(|s| s[0].s_type == vk::StructureType::SUBPASS_END_INFO) {
             command::record_op(cmd, |_, _| Err(INVALID));
             return;
         }

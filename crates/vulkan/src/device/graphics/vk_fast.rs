@@ -393,10 +393,8 @@ pub(super) unsafe fn try_compile(
                 for e in items(d.p_vertex_binding_divisors, d.vertex_binding_divisor_count)? {
                     divisors.push((e.binding, e.divisor.max(1)));
                 }
-                Ok(())
-            } else {
-                Err(UNSUPPORTED)
             }
+            Ok(())
         })?;
         if vi.vertex_binding_description_count as usize > abi::MAX_VERTEX_BINDINGS
             || vi.vertex_attribute_description_count as usize > abi::MAX_VERTEX_ATTRS
@@ -474,7 +472,6 @@ pub(super) unsafe fn try_compile(
         let ms = &items(info.p_multisample_state, 1)?[0];
         if ms.s_type != Ty::PIPELINE_MULTISAMPLE_STATE_CREATE_INFO
             || !ms.flags.is_empty()
-            || !ms.p_next.is_null()
             || ms.rasterization_samples != rp_samples
             || ms.sample_shading_enable != 0
             || ms.alpha_to_coverage_enable > 1
@@ -499,7 +496,6 @@ pub(super) unsafe fn try_compile(
                 let ds = &items(info.p_depth_stencil_state, 1)?[0];
                 if ds.s_type != Ty::PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO
                     || !ds.flags.is_empty()
-                    || !ds.p_next.is_null()
                     || ds.depth_bounds_test_enable != 0
                     || (depth_format == Some(vk::Format::D16_UNORM) && ds.stencil_test_enable != 0)
                 {

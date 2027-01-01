@@ -710,7 +710,7 @@ unsafe extern "system" fn resolve(
     }
 }
 fn row(r: &vk::BufferImageCopy2<'_>) -> Result<vk::BufferImageCopy> {
-    if r.s_type != vk::StructureType::BUFFER_IMAGE_COPY_2 || !r.p_next.is_null() {
+    if r.s_type != vk::StructureType::BUFFER_IMAGE_COPY_2 {
         return Err(INVALID);
     }
     Ok(vk::BufferImageCopy {
@@ -723,7 +723,7 @@ fn row(r: &vk::BufferImageCopy2<'_>) -> Result<vk::BufferImageCopy> {
     })
 }
 fn rect(r: &vk::ImageCopy2<'_>) -> Result<vk::ImageCopy> {
-    if r.s_type != vk::StructureType::IMAGE_COPY_2 || !r.p_next.is_null() {
+    if r.s_type != vk::StructureType::IMAGE_COPY_2 {
         return Err(INVALID);
     }
     Ok(vk::ImageCopy {
@@ -740,7 +740,7 @@ macro_rules! info {
             return;
         };
         let info = &record[0];
-        if info.s_type != vk::StructureType::$kind || !info.p_next.is_null() {
+        if info.s_type != vk::StructureType::$kind {
             return command::record_op($cmd, |_, _| Err(INVALID));
         }
         let Some(data) = input($cmd, info.p_regions, info.region_count) else {
@@ -783,7 +783,7 @@ unsafe extern "system" fn resolve2(cmd: vk::CommandBuffer, p: *const vk::Resolve
             i.src_image,
             i.dst_image,
             data.iter().map(|r| {
-                if r.s_type != vk::StructureType::IMAGE_RESOLVE_2 || !r.p_next.is_null() {
+                if r.s_type != vk::StructureType::IMAGE_RESOLVE_2 {
                     return Err(INVALID);
                 }
                 Ok(vk::ImageCopy {

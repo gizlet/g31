@@ -104,8 +104,6 @@ fn buffer_queries_match_creation_at_the_byte_limit_and_nonzero_binding_offset() 
                 api.destroy_buffer(b, None);
                 api.free_memory(mem, None);
             }
-            let mut external = vk::ExternalMemoryBufferCreateInfo::default()
-                .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
             for bad in [
                 base,
                 base.size(66),
@@ -113,7 +111,6 @@ fn buffer_queries_match_creation_at_the_byte_limit_and_nonzero_binding_offset() 
                 base.size(8).usage(B::empty()),
                 base.size(8).flags(vk::BufferCreateFlags::SPARSE_BINDING),
                 base.size(8).sharing_mode(vk::SharingMode::CONCURRENT),
-                base.size(8).push_next(&mut external),
             ] {
                 let info = vk::DeviceBufferMemoryRequirements::default().create_info(&bad);
                 assert_eq!(
@@ -232,7 +229,6 @@ fn image_sizes_follow_each_padded_row_and_sample_including_the_smallest_block_mi
                 api.free_memory(mem, None);
             }
         }
-        let mut extra = vk::ImageSwapchainCreateInfoKHR::default();
         for bad in [
             color.mip_levels(0),
             color.mip_levels(6),
@@ -243,7 +239,6 @@ fn image_sizes_follow_each_padded_row_and_sample_including_the_smallest_block_mi
             image_info(rgba, u32::MAX, 2),
             image_info(rgba, 128, 129),
             astc.usage(U::COLOR_ATTACHMENT),
-            astc.push_next(&mut extra),
         ] {
             let info = vk::DeviceImageMemoryRequirements::default().create_info(&bad);
             assert_eq!(
@@ -312,10 +307,14 @@ fn pfn_writes_uninitialized_payloads_through_unknown_output_nodes_and_bounds_bad
             p_next: ptr::from_ref(&unknown).cast(),
             ..info
         };
-        for p in [ptr::null(), ptr::from_ref(&wrong), ptr::from_ref(&linked)] {
+        for p in [ptr::null(), ptr::from_ref(&wrong)] {
             f(api.handle(), p, &mut out);
             assert_eq!(out.memory_requirements.size, 1234);
         }
+        // Structures that the driver does not know change nothing.
+        f(api.handle(), &linked, &mut out);
+        assert_eq!(out.memory_requirements.size, 17);
+        out.memory_requirements.size = 1234;
         out.s_type = vk::StructureType::DEVICE_BUFFER_MEMORY_REQUIREMENTS;
         f(api.handle(), &info, &mut out);
         assert_eq!(out.memory_requirements.size, 1234);
@@ -378,6 +377,72 @@ fn every_command_of_the_first_version_is_there() {
         let memory = memory::fixture(12_345);
         assert_eq!(api.get_device_memory_commitment(memory), 12_345);
         api.free_memory(memory, None);
+        api.destroy_device(None);
+    }
+}
+
+/// Layers and applications can chain structures of extensions that this driver does not
+/// know. Vulkan asks to skip them.
+#[test]
+fn objects_skip_chained_structures_of_others() {
+    let api = fixture(1 << 20, false, true);
+    let other = vk::BaseInStructure {
+        s_type: vk::StructureType::from_raw(i32::MAX - 1),
+        ..Default::default()
+    };
+    let p_next = ptr::from_ref(&other).cast();
+    // SAFETY: every object is destroyed once, and the chain outlives the calls.
+    unsafe {
+        let info = vk::BufferCreateInfo {
+            p_next,
+            ..vk::BufferCreateInfo::default()
+                .size(16)
+                .usage(B::TRANSFER_SRC)
+        };
+        let buffer = api.create_buffer(&info, None).unwrap();
+        api.destroy_buffer(buffer, None);
+        let info = vk::ImageCreateInfo {
+            p_next,
+            ..image_info(F::R8G8B8A8_UNORM, 8, 8).usage(U::SAMPLED)
+        };
+        let image = api.create_image(&info, None).unwrap();
+        api.destroy_image(image, None);
+        let info = vk::SamplerCreateInfo {
+            p_next,
+            ..Default::default()
+        };
+        let sampler = api.create_sampler(&info, None).unwrap();
+        api.destroy_sampler(sampler, None);
+        let info = vk::FenceCreateInfo {
+            p_next,
+            ..Default::default()
+        };
+        let fence = api.create_fence(&info, None).unwrap();
+        api.destroy_fence(fence, None);
+        let info = vk::SemaphoreCreateInfo {
+            p_next,
+            ..Default::default()
+        };
+        let semaphore = api.create_semaphore(&info, None).unwrap();
+        api.destroy_semaphore(semaphore, None);
+        let info = vk::EventCreateInfo {
+            p_next,
+            ..Default::default()
+        };
+        let event = api.create_event(&info, None).unwrap();
+        api.destroy_event(event, None);
+        let info = vk::PipelineLayoutCreateInfo {
+            p_next,
+            ..Default::default()
+        };
+        let layout = api.create_pipeline_layout(&info, None).unwrap();
+        api.destroy_pipeline_layout(layout, None);
+        let info = vk::CommandPoolCreateInfo {
+            p_next,
+            ..Default::default()
+        };
+        let pool = api.create_command_pool(&info, None).unwrap();
+        api.destroy_command_pool(pool, None);
         api.destroy_device(None);
     }
 }

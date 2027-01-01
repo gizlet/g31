@@ -281,9 +281,6 @@ unsafe extern "system" fn make(
         if info.present_mode == vk::PresentModeKHR::MAILBOX && !surface.mailbox {
             return Err(UNSUPPORTED);
         }
-        if !info.p_next.is_null() {
-            return Err(UNSUPPORTED);
-        }
         let count = info.min_image_count as usize;
         chain.images.try_reserve_exact(count).map_err(|_| OOM)?;
         {

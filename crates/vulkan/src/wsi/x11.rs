@@ -278,10 +278,7 @@ pub(super) fn xlib_available() -> bool {
 pub(super) unsafe fn xcb_create(
     info: &vk::XcbSurfaceCreateInfoKHR<'_>,
 ) -> Result<Arc<dyn Platform>> {
-    if info.s_type != vk::StructureType::XCB_SURFACE_CREATE_INFO_KHR
-        || !info.flags.is_empty()
-        || !info.p_next.is_null()
-    {
+    if info.s_type != vk::StructureType::XCB_SURFACE_CREATE_INFO_KHR || !info.flags.is_empty() {
         return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
     }
     let conn = unsafe { native::borrow(info.connection) }?;
@@ -290,10 +287,7 @@ pub(super) unsafe fn xcb_create(
 pub(super) unsafe fn xlib_create(
     info: &vk::XlibSurfaceCreateInfoKHR<'_>,
 ) -> Result<Arc<dyn Platform>> {
-    if info.s_type != vk::StructureType::XLIB_SURFACE_CREATE_INFO_KHR
-        || !info.flags.is_empty()
-        || !info.p_next.is_null()
-    {
+    if info.s_type != vk::StructureType::XLIB_SURFACE_CREATE_INFO_KHR || !info.flags.is_empty() {
         return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
     }
     let conn = unsafe { native::from_display(info.dpy) }?;

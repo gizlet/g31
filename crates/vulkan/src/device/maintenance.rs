@@ -15,7 +15,6 @@ unsafe extern "system" fn buffer(
         if !info.is_aligned()
             || info.is_null()
             || (*info).s_type != vk::StructureType::DEVICE_BUFFER_MEMORY_REQUIREMENTS
-            || !(*info).p_next.is_null()
         {
             return;
         }
@@ -38,7 +37,6 @@ unsafe extern "system" fn image(
         if !info.is_aligned()
             || info.is_null()
             || (*info).s_type != vk::StructureType::DEVICE_IMAGE_MEMORY_REQUIREMENTS
-            || !(*info).p_next.is_null()
         {
             return;
         }

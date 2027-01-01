@@ -193,8 +193,7 @@ fn required_size_chain_is_unique_and_excludes_varying_size() {
         Err(UNSUPPORTED)
     );
     unsafe {
-        // Unknown extension and cycle use readable, correctly aligned
-        // storage and are deliberately submitted to the ICD without layers.
+        // A list that never ends, of structures that are known or not.
         let module = shader(&h.d, FOUR);
         let mut ext = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
             .required_subgroup_size(4);
@@ -202,10 +201,7 @@ fn required_size_chain_is_unique_and_excludes_varying_size() {
             .stage(COMPUTE)
             .module(module)
             .name(c"main");
-        for (ty, error) in [
-            (vk::StructureType::COMMAND_POOL_CREATE_INFO, UNSUPPORTED),
-            (ext.s_type, INVALID),
-        ] {
+        for ty in [vk::StructureType::COMMAND_POOL_CREATE_INFO, ext.s_type] {
             ext.s_type = ty;
             let link = &raw mut ext;
             (*link).p_next = link.cast();
@@ -217,7 +213,7 @@ fn required_size_chain_is_unique_and_excludes_varying_size() {
                 h.d.create_compute_pipelines(h.cache, &[info], None)
                     .unwrap_err();
             assert_eq!(handles, [vk::Pipeline::null()]);
-            assert_eq!(result, error);
+            assert_eq!(result, INVALID);
         }
         h.d.destroy_shader_module(module, None);
     }

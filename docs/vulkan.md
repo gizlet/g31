@@ -98,6 +98,9 @@ reader still requires synchronization and completion.
 
 * `VK_KHR_get_physical_device_properties2` is there, because applications need it
   to ask for other extensions.
+* Structures in a chain that belong to extensions which the driver does not have
+  are skipped, as Vulkan asks for. Layers and engines put them there without
+  looking.
 * **VK-04** covers dynamic offsets, inline uniform blocks, uniform buffers
   and update-after-bind descriptors in separate sets. The compute path accepts a scalar store or an indexed
   store using the X component of the global invocation ID.

@@ -101,7 +101,7 @@ unsafe fn compile(
                 if state.s_type != Ty::$tag {
                     return Err(INVALID);
                 }
-                if !state.flags.is_empty() || !state.p_next.is_null() {
+                if !state.flags.is_empty() {
                     return Err(UNSUPPORTED);
                 }
                 state

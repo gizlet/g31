@@ -161,7 +161,6 @@ unsafe extern "system" fn query(
     let resolve = || unsafe {
         let info = &items(info, 1)?[0];
         if info.s_type != vk::StructureType::BUFFER_DEVICE_ADDRESS_INFO
-            || !info.p_next.is_null()
             || d.get()?.addresses.is_none()
         {
             return Err(INVALID);

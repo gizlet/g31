@@ -111,10 +111,6 @@ fn creation_uses_only_enabled_owned_metadata_for_the_active_slots() {
                 p_view_formats: ptr::null(),
                 ..slot
             },
-            Slot {
-                p_next: ptr::from_ref(&bad).cast(),
-                ..slot
-            },
         ] {
             assert!(create(api, app.pass, &[invalid]).is_err());
         }

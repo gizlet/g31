@@ -70,7 +70,7 @@ unsafe extern "system" fn make(
             return Err(INVALID);
         }
         // pipelineStatistics is ignored for these pools.
-        if !info.p_next.is_null() || !info.flags.is_empty() {
+        if !info.flags.is_empty() {
             return Err(UNSUPPORTED);
         }
         if info.query_count as usize > queue::MAX_OPS {

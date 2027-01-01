@@ -77,7 +77,7 @@ impl View {
         if info.s_type != vk::StructureType::BUFFER_VIEW_CREATE_INFO {
             return Err(INVALID);
         }
-        if !info.p_next.is_null() || !info.flags.is_empty() {
+        if !info.flags.is_empty() {
             return Err(UNSUPPORTED);
         }
         // SAFETY: the application owns the buffer during this call.
