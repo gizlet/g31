@@ -308,11 +308,30 @@ enum Bias {
     Dynamic,
 }
 
+/// A fragment shader without effects, for pipelines that have none. Their depths and
+/// stencils are written all the same.
+#[rustfmt::skip]
+const NOTHING: [u32; 32] = [
+    0x0723_0203, 0x0001_0000, 0, 5, 0,
+    2 << 16 | 17, 1,
+    3 << 16 | 14, 0, 1,
+    5 << 16 | 15, 4, 1, u32::from_le_bytes(*b"main"), 0,
+    3 << 16 | 16, 1, 7,
+    2 << 16 | 19, 2,
+    3 << 16 | 33, 3, 2,
+    5 << 16 | 54, 2, 1, 0, 3,
+    2 << 16 | 248, 4,
+    1 << 16 | 253,
+    1 << 16 | 56,
+];
+
 pub(in crate::device) struct VkPipeline {
     pub(in crate::device) device: vk::Device,
     program: Arc<Program>,
     slot: rendering::Slot,
     layout: Arc<pipeline::PipelineLayout>,
+    /// No triangle of it gets to the pixels.
+    discards: bool,
     bindings: Vec<BindingInfo>,
     attrs: Vec<abi::VertexAttr>,
     topology: u32,
@@ -358,7 +377,7 @@ pub(super) unsafe fn try_compile(
         .ok_or(UNSUPPORTED)?;
     let ops = vk_table(render).ok_or(UNSUPPORTED)?;
     let device = request.device;
-    if info.s_type != Ty::GRAPHICS_PIPELINE_CREATE_INFO || info.stage_count != 2 {
+    if info.s_type != Ty::GRAPHICS_PIPELINE_CREATE_INFO || !matches!(info.stage_count, 1 | 2) {
         return Err(UNSUPPORTED);
     }
     if info.render_pass == vk::RenderPass::null() || request.rendering.is_some() {
@@ -366,8 +385,7 @@ pub(super) unsafe fn try_compile(
     }
     let (color_formats, depth_format, rp_samples, slot) =
         unsafe { rendering::pass_vk_info(device, info.render_pass, info.subpass)? };
-    if color_formats.is_empty() && (depth_format.is_none() || info.p_depth_stencil_state.is_null())
-    {
+    if color_formats.is_empty() && depth_format.is_none() {
         return Err(INVALID);
     }
     if rp_samples != vk::SampleCountFlags::TYPE_1
@@ -453,11 +471,20 @@ pub(super) unsafe fn try_compile(
         let rs = &items(info.p_rasterization_state, 1)?[0];
         if rs.s_type != Ty::PIPELINE_RASTERIZATION_STATE_CREATE_INFO
             || rs.polygon_mode != vk::PolygonMode::FILL
-            || rs.rasterizer_discard_enable != 0
             || rs.depth_clamp_enable != 0
         {
             return Err(UNSUPPORTED);
         }
+        // The states behind the rasterizer can be anything then.
+        let discards = rs.rasterizer_discard_enable != 0;
+        let no_samples = vk::PipelineMultisampleStateCreateInfo::default();
+        let no_samples = no_samples.rasterization_samples(rp_samples);
+        let no_attachments =
+            [vk::PipelineColorBlendAttachmentState::default(); abi::MAX_COLOR_ATTACHMENTS];
+        let no_attachments = no_attachments.get(..color_formats.len()).ok_or(INVALID)?;
+        let no_blends = vk::PipelineColorBlendStateCreateInfo::default();
+        let no_blends = no_blends.attachments(no_attachments);
+        let no_depths = vk::PipelineDepthStencilStateCreateInfo::default();
         let mut depth_bias = match rs.depth_bias_enable {
             0 => Bias::None,
             _ => Bias::Fixed([rs.depth_bias_constant_factor, rs.depth_bias_slope_factor]),
@@ -469,7 +496,10 @@ pub(super) unsafe fn try_compile(
             0
         };
 
-        let ms = &items(info.p_multisample_state, 1)?[0];
+        let ms = match discards {
+            true => &no_samples,
+            false => &items(info.p_multisample_state, 1)?[0],
+        };
         if ms.s_type != Ty::PIPELINE_MULTISAMPLE_STATE_CREATE_INFO
             || !ms.flags.is_empty()
             || ms.rasterization_samples != rp_samples
@@ -477,7 +507,6 @@ pub(super) unsafe fn try_compile(
             || ms.alpha_to_coverage_enable > 1
             || (rp_samples == vk::SampleCountFlags::TYPE_1 && ms.alpha_to_coverage_enable != 0)
             || ms.alpha_to_one_enable != 0
-            || (depth_format.is_some() && info.p_depth_stencil_state.is_null())
         {
             return Err(UNSUPPORTED);
         }
@@ -492,15 +521,19 @@ pub(super) unsafe fn try_compile(
         };
 
         let (depth_test, depth_write, depth_compare, stencil_test, stencil, stencil_back) =
-            if depth_format.is_some() && !info.p_depth_stencil_state.is_null() {
-                let ds = &items(info.p_depth_stencil_state, 1)?[0];
+            if let Some(format) = depth_format {
+                let ds = match discards {
+                    true => &no_depths,
+                    false => &items(info.p_depth_stencil_state, 1)?[0],
+                };
                 if ds.s_type != Ty::PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO
                     || !ds.flags.is_empty()
                     || ds.depth_bounds_test_enable != 0
-                    || (depth_format == Some(vk::Format::D16_UNORM) && ds.stencil_test_enable != 0)
                 {
                     return Err(UNSUPPORTED);
                 }
+                // Without a stencil in the format every test of it passes.
+                let has_stencil = format == vk::Format::D24_UNORM_S8_UINT;
                 let mk_st = |f: vk::StencilOpState| abi::StencilDesc {
                     compare: f.compare_op.as_raw() as u32,
                     fail: f.fail_op.as_raw() as u32,
@@ -515,7 +548,7 @@ pub(super) unsafe fn try_compile(
                     ds.depth_test_enable != 0,
                     ds.depth_write_enable != 0,
                     ds.depth_compare_op.as_raw() as u32,
-                    ds.stencil_test_enable != 0,
+                    ds.stencil_test_enable != 0 && has_stencil,
                     mk_st(ds.front),
                     mk_st(ds.back),
                 )
@@ -530,9 +563,8 @@ pub(super) unsafe fn try_compile(
                 )
             };
 
-        let empty_blend = vk::PipelineColorBlendStateCreateInfo::default();
-        let cb = if color_formats.is_empty() && info.p_color_blend_state.is_null() {
-            &empty_blend
+        let cb = if discards || color_formats.is_empty() {
+            &no_blends
         } else {
             &items(info.p_color_blend_state, 1)?[0]
         };
@@ -606,24 +638,29 @@ pub(super) unsafe fn try_compile(
                 }
             }
         }
-        let vs_state = &items(info.p_viewport_state, 1)?[0];
-        if vs_state.viewport_count != 1 || vs_state.scissor_count != 1 {
-            return Err(UNSUPPORTED);
-        }
-        let static_viewport = if dyn_vp {
-            None
+        let (static_viewport, static_scissor) = if discards {
+            (None, None)
         } else {
-            let v = &items(vs_state.p_viewports, 1)?[0];
-            Some(([v.x, v.y, v.width, v.height], [v.min_depth, v.max_depth]))
-        };
-        let static_scissor = if dyn_sc {
-            None
-        } else {
-            Some(scissor(&items(vs_state.p_scissors, 1)?[0])?)
+            let of = &items(info.p_viewport_state, 1)?[0];
+            if of.viewport_count != 1 || of.scissor_count != 1 {
+                return Err(UNSUPPORTED);
+            }
+            let viewport = match dyn_vp {
+                true => None,
+                false => {
+                    let v = &items(of.p_viewports, 1)?[0];
+                    Some(([v.x, v.y, v.width, v.height], [v.min_depth, v.max_depth]))
+                }
+            };
+            let scissor = match dyn_sc {
+                true => None,
+                false => Some(scissor(&items(of.p_scissors, 1)?[0])?),
+            };
+            (viewport, scissor)
         };
 
         let mut stages = [None, None];
-        for st in items(info.p_stages, 2)? {
+        for st in items(info.p_stages, info.stage_count)? {
             if st.s_type != Ty::PIPELINE_SHADER_STAGE_CREATE_INFO || st.p_name.is_null() {
                 return Err(INVALID);
             }
@@ -638,15 +675,16 @@ pub(super) unsafe fn try_compile(
             }
             let values =
                 pipeline::specializations::collect(&module.words, st.p_specialization_info)?;
-            stages[idx] = Some((&module.words, st.p_name, values));
+            stages[idx] = Some((&module.words[..], CStr::from_ptr(st.p_name), values));
         }
-        let [Some((vw, vn, vertex)), Some((fw, fn_, fragment))] = stages else {
-            return Err(INVALID);
+        let [vertex, fragment] = stages;
+        let (words, name, values) = vertex.as_ref().ok_or(INVALID)?;
+        let first = (*words, *name, &values[..]);
+        let second = match &fragment {
+            Some((words, name, values)) => (*words, *name, &values[..]),
+            None => (&NOTHING[..], c"main", &[][..]),
         };
-        let key = cache::VkFastKey::new(&[
-            (vw, CStr::from_ptr(vn), &vertex),
-            (fw, CStr::from_ptr(fn_), &fragment),
-        ])?;
+        let key = cache::VkFastKey::new(&[first, second])?;
         let (program, _) = request
             .logical
             .vk_fast_cache
@@ -693,6 +731,7 @@ pub(super) unsafe fn try_compile(
             program,
             slot,
             layout: layout.clone(),
+            discards,
             bindings,
             attrs,
             topology,

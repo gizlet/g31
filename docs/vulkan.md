@@ -238,6 +238,9 @@ Pipelines can have a depth bias, fixed or dynamic, without the clamp.
 Vertices can come in all formats of 8, 16 and 32 bits per component that Vulkan
 has, normalized, scaled or whole, and in those of 10 bits.
 
+A pipeline can go without a fragment shader, for a pass that only writes depths,
+and it can discard all of its triangles. `vkcheck pipeline-` tests that.
+
 Both stages can read textures. A texture that both read is one entry in the
 table of the draw. Only the encoder above has a table for vertex shaders.
 

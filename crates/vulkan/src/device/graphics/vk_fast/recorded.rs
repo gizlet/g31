@@ -590,6 +590,9 @@ pub(in crate::device::graphics) fn record_draw(
     {
         return Err(INVALID);
     }
+    if p.discards {
+        return Ok(());
+    }
     let last = inside.drawn.last;
     // Often only the sets are other ones.
     let same = last.filter(|l| l.changes.state == state.changes.state && l.indexed == indexed);
