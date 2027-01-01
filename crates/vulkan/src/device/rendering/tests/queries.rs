@@ -17,8 +17,8 @@ pub(super) struct Core {
     pub(super) passes: Mutex<Vec<Vec<Option<usize>>>>,
     /// What each call has to transfer: where from, where to and how much.
     pub(super) transfers: Mutex<Vec<Vec<(From, u64, u64)>>>,
-    /// The clear colors that passes start with.
-    colors: Mutex<Vec<[u32; 4]>>,
+    /// For each pass what it does with its first color, and its clear color.
+    pub(super) starts: Mutex<Vec<(u32, [u32; 4])>>,
     /// Who wants to know when the GPU is done.
     wakers: Mutex<Vec<(g31_abi::MarkWake, usize)>>,
 }
@@ -86,7 +86,7 @@ unsafe extern "C" fn poll(
 unsafe extern "C" fn submit(session: Token, pass: *const abi::Steps) -> i32 {
     // SAFETY: the driver lends a description, whose arrays have as many entries
     // as it says.
-    let (steps, counters, colors) = unsafe {
+    let (steps, counters, start) = unsafe {
         let pass = &*pass;
         assert!(pass.coverage.is_null() && pass.resolve.is_null() && pass.clear_count == 0);
         let states = (*pass.pass).draw_count;
@@ -97,7 +97,7 @@ unsafe extern "C" fn submit(session: Token, pass: *const abi::Steps) -> i32 {
         (
             items(pass.steps, pass.step_count).unwrap(),
             counters,
-            items(pass.colors, (*pass.pass).color_count).unwrap(),
+            ((*(*pass.pass).colors).load_op, *pass.colors),
         )
     };
     let number = |step: &abi::Step| {
@@ -107,7 +107,7 @@ unsafe extern "C" fn submit(session: Token, pass: *const abi::Steps) -> i32 {
         Some(counter.number)
     };
     let core = core(session);
-    core.colors.lock().unwrap().push(colors[0]);
+    core.starts.lock().unwrap().push(start);
     let pass = steps.iter().map(number).collect();
     core.passes.lock().unwrap().push(pass);
     0
@@ -227,7 +227,7 @@ impl Test {
                 counters: AtomicUsize::new(0),
                 passes: Mutex::default(),
                 transfers: Mutex::default(),
-                colors: Mutex::default(),
+                starts: Mutex::default(),
                 wakers: Mutex::default(),
             }));
             let render = Arc::new(queue::Render {
@@ -285,13 +285,23 @@ impl Test {
     }
 
     pub(super) fn pass(&self, draws: impl FnOnce(&dyn Fn(u32))) {
-        let (d, cmd) = (&self.app.api, self.app.cmd);
         let begin = self.app.begin().clear_values(&[COLOR]);
+        self.pass_of(&begin, self.buffer, draws);
+    }
+
+    /// Any pass that the pipeline fits to, and where the vertices are.
+    pub(super) fn pass_of(
+        &self,
+        begin: &vk::RenderPassBeginInfo<'_>,
+        vertices: vk::Buffer,
+        draws: impl FnOnce(&dyn Fn(u32)),
+    ) {
+        let (d, cmd) = (&self.app.api, self.app.cmd);
         // SAFETY: valid commands, all objects of which live on.
         unsafe {
-            d.cmd_begin_render_pass(cmd, &begin, vk::SubpassContents::INLINE);
+            d.cmd_begin_render_pass(cmd, begin, vk::SubpassContents::INLINE);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
-            d.cmd_bind_vertex_buffers(cmd, 0, &[self.buffer], &[0]);
+            d.cmd_bind_vertex_buffers(cmd, 0, &[vertices], &[0]);
             draws(&|count| d.cmd_draw(cmd, count, 1, 0, 0));
             d.cmd_end_render_pass(cmd);
         }
@@ -374,8 +384,8 @@ fn a_pass_hands_over_all_bits_of_its_clear_color() {
     test.submit();
     // SAFETY: the queue belongs to this test.
     unsafe { test.app.api.device_wait_idle().unwrap() };
-    let color = clear_words(COLOR);
-    assert_eq!(*test.core.colors.lock().unwrap(), [color; 2]);
+    let start = (abi::LOAD_OP_CLEAR, clear_words(COLOR));
+    assert_eq!(*test.core.starts.lock().unwrap(), [start; 2]);
 }
 
 #[test]

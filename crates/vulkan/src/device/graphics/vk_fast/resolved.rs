@@ -357,29 +357,96 @@ impl ResolvedPass {
             .collect()
     }
 
-    /// All memory that the draws read.
-    fn memories(&self) -> impl Iterator<Item = &Arc<memory::Allocation>> {
+    /// Everything that the draws read.
+    fn reads(&self) -> impl Iterator<Item = (&Arc<memory::Allocation>, Range<u64>)> {
         let states = self.states.iter().filter_map(|entry| match entry {
             ResolvedEntry::Draws(state) => Some(state),
             ResolvedEntry::Clear(_) => None,
         });
         let vertices = states.flat_map(|state| {
-            let indices = state.index.iter().map(|(memory, ..)| memory);
-            state
-                .vbs
-                .iter()
-                .map(|(_, memory, ..)| memory)
-                .chain(indices)
+            let indices = state.index.iter();
+            let indices = indices.map(|(memory, start, end, _)| (memory, *start..*end));
+            let vbs = state.vbs.iter();
+            let vertices = vbs.map(|(_, memory, start, end)| (memory, *start..*end));
+            vertices.chain(indices)
         });
         let lists = self.lists.iter().flat_map(|lists| {
-            let textures = lists.textures.iter().map(|t| t.memory());
-            lists.ubos.iter().map(|u| &u.memory).chain(textures)
+            let textures = lists.textures.iter().map(|t| (t.memory(), t.range()));
+            let ubos = lists.ubos.iter();
+            ubos.map(|u| (&u.memory, u.offset..u.offset + u.range))
+                .chain(textures)
         });
         let numbers = self.indirect.iter().flat_map(|(_, place)| {
             let counter = place.counter.iter().map(|(memory, _)| memory);
-            std::iter::once(&place.buffer).chain(counter)
+            let both = std::iter::once(&place.buffer).chain(counter);
+            both.map(|memory| (memory, 0..u64::MAX))
         });
         vertices.chain(lists).chain(numbers)
+    }
+
+    /// All memory that the draws read.
+    fn memories(&self) -> impl Iterator<Item = &Arc<memory::Allocation>> {
+        self.reads().map(|(memory, _)| memory)
+    }
+
+    /// Begin with a clear of an image in front of the pass, if that is the same
+    /// as to carry it out before.
+    pub(crate) fn start_with(&mut self, clear: &ResolvedClear) -> bool {
+        let same = |image: &image::Binding| {
+            let own = &clear.image;
+            Arc::ptr_eq(&image.backing.memory, &own.backing.memory)
+                && image.backing.offset == clear.offset
+                && image.size == clear.size
+                && image.stride as u32 == clear.stride
+                && image.samples == own.samples
+        };
+        // Draws that read the image need what the clear writes to it.
+        let cleared = clear.access().bytes;
+        let read = self.reads().any(|(memory, range)| {
+            Arc::ptr_eq(memory, &clear.image.backing.memory) && overlap(&range, &cleared)
+        });
+        if read {
+            return false;
+        }
+        let begins = |load: &mut u32| match *load {
+            abi::LOAD_OP_LOAD => {
+                *load = abi::LOAD_OP_CLEAR;
+                true
+            }
+            // The pass writes to all of it, or nobody asks what was there.
+            _ => false,
+        };
+        match clear.to {
+            ClearTo::Color(format, words) => {
+                let own = self.colors.iter_mut().find(|(image, ..)| same(image));
+                let Some((_, load, value)) = own.filter(|(image, ..)| image.format == format)
+                else {
+                    return false;
+                };
+                if begins(load) {
+                    *value = words;
+                }
+                true
+            }
+            ClearTo::Depth { depth, stencil } => {
+                let own = self.depth.as_mut().filter(|(image, ..)| same(image));
+                let own = own.filter(|(image, ..)| image.format == clear.image.format);
+                let Some((_, load, stencil_load, z, s)) = own else {
+                    return false;
+                };
+                if let Some(depth) = depth
+                    && begins(load)
+                {
+                    *z = depth;
+                }
+                if let Some(stencil) = stencil
+                    && begins(stencil_load)
+                {
+                    *s = stencil;
+                }
+                true
+            }
+        }
     }
 
     pub(crate) fn belongs_to(&self, render: &Arc<Render>) -> bool {

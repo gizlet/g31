@@ -282,6 +282,18 @@ impl Active {
             }
             Work::VkClear(clear) => {
                 let s = vk_session.ok_or(Error::DeviceLost)?;
+                // A pass behind it that loads the image can start with the
+                // clear. Clears of other images may lie between them.
+                let other = |job: &Work| match job {
+                    Work::VkClear(next) => !next.overlaps(clear),
+                    _ => false,
+                };
+                let next = rest.as_mut_slice().iter_mut().find(|job| !other(job));
+                if let Some(Work::VkPass(pass)) = next
+                    && pass.start_with(clear)
+                {
+                    return Ok(None);
+                }
                 clear.execute(s)?;
                 *flight = Flight::Own;
                 return Ok(None);

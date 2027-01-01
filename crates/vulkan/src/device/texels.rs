@@ -125,6 +125,11 @@ pub(super) struct Resolved {
 }
 
 impl Resolved {
+    pub fn range(&self) -> std::ops::Range<u64> {
+        let bytes = u64::from(self.texels) * u64::from(bytes(self.format).unwrap_or(0));
+        self.offset..self.offset + bytes
+    }
+
     /// The application can write to the memory at any time, so the GPU has to
     /// read the texels where they are.
     pub fn describe(&self) -> abi::BoundTexture {

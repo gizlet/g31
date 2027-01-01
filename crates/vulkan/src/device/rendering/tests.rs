@@ -10,6 +10,7 @@ mod msaa;
 mod queries;
 mod repeats;
 mod secondary;
+mod starts;
 mod subpass;
 mod transfers;
 
