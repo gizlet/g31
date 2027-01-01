@@ -4659,7 +4659,8 @@ fn try_build_general_var_tex_fp16(
     for lane in 0..4 {
         let (inner, clamped) = strip_unit_clamp(root.idx[lane]);
         let (w0, w1, b) = parse_linear(nodes, &live_lks, lane, inner, 0)?;
-        if !fp16_ok(w0) || !fp16_ok(w1) || !fp16_ok(b) {
+        let weighs = |w| fp16_ok(w) && super::samples::fp16_weighs(w, b);
+        if !weighs(w0) || !weighs(w1) || !fp16_ok(b) {
             return None;
         }
         if clamped && (w0 < 0.0 || w1 < 0.0 || b < 0.0) {
