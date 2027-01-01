@@ -3,6 +3,7 @@ use super::*;
 use crate::glsl::graphics::general::{
     CounterBuffer, Deed, FIRST_COUNTERS, Image, ImageWord, STORAGE, WORKGROUPS,
 };
+use std::borrow::Cow;
 
 /// What the driver has to put into a word of the uniforms for each dispatch.
 /// Buffers have the numbers that they have in `Kernel::buffers`, followed by those
@@ -76,6 +77,23 @@ pub struct Kernel {
 
 /// Compile a shader that `compile_general_shader` has read.
 pub fn link_compute(shader: &Shader<'_>) -> Result<Program> {
+    let first = link_once(shader);
+    let Err(why) = &first else {
+        return first;
+    };
+    let mut shader = Cow::Borrowed(shader);
+    while needs_memory(why)
+        && let Some(more) = shader.in_memory()
+    {
+        shader = Cow::Owned(more);
+        if let Ok(program) = link_once(&shader) {
+            return Ok(program);
+        }
+    }
+    first
+}
+
+fn link_once(shader: &Shader<'_>) -> Result<Program> {
     if shader.stage != Stage::Compute {
         return Err(error(1, "not a compute shader"));
     }

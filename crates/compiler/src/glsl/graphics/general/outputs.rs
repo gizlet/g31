@@ -9,6 +9,7 @@ enum Kind {
     Position,
     PointSize,
     Depth,
+    SampleMask,
     /// `gl_FragColor`, or `gl_FragData` with its elements.
     Color(Builtin),
     /// `gl_SecondaryFragColorEXT`
@@ -31,6 +32,7 @@ pub(super) struct Finished {
     pub position: Option<Value>,
     pub point_size: Option<usize>,
     pub frag_depth: Option<usize>,
+    pub sample_mask: Option<usize>,
 }
 
 const COLOR: Ty = Ty {
@@ -39,6 +41,15 @@ const COLOR: Ty = Ty {
     columns: 1,
     struct_id: None,
     array: Lengths::NONE,
+};
+
+/// One bit for each sample of a pixel.
+const SAMPLES: Ty = Ty {
+    class: Class::Sint,
+    width: 1,
+    columns: 1,
+    struct_id: None,
+    array: Lengths::one(1),
 };
 
 impl<'a> Reader<'a> {
@@ -89,6 +100,10 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         self.output("gl_FragDepth", scalar, Kind::Depth, 1)?;
+        if matches!(self.language, Language::Es(320..)) {
+            self.output("gl_SampleMask", SAMPLES, Kind::SampleMask, 1)?;
+            self.covered_samples()?;
+        }
         if matches!(self.language, Language::Es(300..)) {
             return Ok(());
         }
@@ -100,6 +115,21 @@ impl<'a> Reader<'a> {
             self.output("gl_FragDepthEXT", scalar, Kind::Depth, 1)?;
             self.output("gl_SecondaryFragColorEXT", COLOR, Kind::Secondary, 1)?;
         }
+        Ok(())
+    }
+
+    /// `gl_SampleMaskIn`, the samples that the primitive covers.
+    fn covered_samples(&mut self) -> Result<()> {
+        let all = self.p.push(Expr::Input(Type::U32, GENERAL_COVERAGE), 1)?;
+        let low = self.p.push(Expr::Literal(Type::U32, 0xffff), 1)?;
+        let mut samples = Value::of(SAMPLES.element());
+        samples.idx[0] = self.p.push(Expr::Bitwise(Bitwise::And, all, low), 1)?;
+        self.local_arrays.push(LocalArray {
+            name: "gl_SampleMaskIn",
+            elems: vec![samples],
+            after: self.names.len(),
+            constant: true,
+        });
         Ok(())
     }
 
@@ -159,6 +189,7 @@ impl<'a> Reader<'a> {
                     Kind::Position => finished.position = Some(value),
                     Kind::PointSize => finished.point_size = Some(value.idx[0]),
                     Kind::Depth => finished.frag_depth = Some(value.idx[0]),
+                    Kind::SampleMask => finished.sample_mask = Some(value.idx[0]),
                     Kind::Color(builtin) => {
                         let color = self.full_color(value, line)?;
                         self.outputs

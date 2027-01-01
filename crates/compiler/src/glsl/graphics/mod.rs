@@ -404,6 +404,9 @@ pub struct Shader<'a> {
     language: Language,
     /// The text comes from SPIR-V, whose stages match in another way.
     translated: bool,
+    /// The text of a general shader, and how often it has been compiled.
+    source: &'a str,
+    attempt: usize,
     uniforms: Vec<Decl<'a>>,
     blocks: blocks::Declarations,
     block_nodes: Vec<usize>,
@@ -433,6 +436,8 @@ pub struct Shader<'a> {
     trig_ops: Vec<(usize, usize, bool)>,
     point_size: Option<usize>,
     frag_depth: Option<usize>,
+    /// The samples of its pixel that a fragment keeps, if the shader says it.
+    sample_mask: Option<usize>,
     sample_point: bool,
     varying: Option<Value>,
     sampler: Option<&'a str>,
@@ -702,8 +707,15 @@ struct Reader<'a> {
     /// How many real loops the parser is in.
     real_loops: usize,
     tried_loops: Vec<general::Tried>,
+    /// Tokens that trials of loops have read.
+    loop_effort: usize,
     /// Variables and arrays that all functions see.
     globals: general::Scope,
+    /// Variables with so many scalars or more are in memory.
+    private_from: usize,
+    privates: Vec<general::Private<'a>>,
+    /// The first byte behind them.
+    private_top: u32,
     extensions: Extensions,
 }
 
@@ -1810,6 +1822,8 @@ impl<'a> Reader<'a> {
             stage: self.stage,
             language: self.language,
             translated: false,
+            source: "",
+            attempt: 0,
             uniforms: self.uniforms,
             blocks: self.blocks,
             block_nodes: self.block_nodes,
@@ -1838,6 +1852,7 @@ impl<'a> Reader<'a> {
             trig_ops: self.trig_ops,
             point_size: point_size.map(|v| v.idx[0]),
             frag_depth: None,
+            sample_mask: None,
             sample_point: self.sample_point,
             varying,
             sampler: self.sampler,
@@ -2084,7 +2099,11 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         loop_tmp_bounds: Vec::new(),
         real_loops: 0,
         tried_loops: Vec::new(),
-        globals: (0, 0, 0),
+        loop_effort: 0,
+        globals: general::Scope::default(),
+        private_from: usize::MAX,
+        privates: Vec::new(),
+        private_top: 0,
         extensions,
     }
     .parse()

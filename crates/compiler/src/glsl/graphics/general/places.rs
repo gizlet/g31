@@ -108,8 +108,11 @@ pub(super) fn path_end(tokens: &[Token<'_>], at: usize) -> usize {
 }
 
 impl<'a> Reader<'a> {
-    /// The innermost variable of this name.
+    /// The innermost variable of this name, unless it is in memory.
     pub(super) fn variable(&self, name: &str) -> Option<Root> {
+        if self.private(name).is_some() {
+            return None;
+        }
         let array = self.local_arrays.iter().rposition(|a| a.name == name);
         let plain = self.names.iter().rposition(|(n, _)| *n == name);
         match (plain, array) {
@@ -579,14 +582,25 @@ impl<'a> Reader<'a> {
             let name = self.language.identifier(&mut self.p)?;
             let ty = self.array_of(ty, shared, line)?;
             if ty.is_array() {
-                let elems = if self.p.eat("=") {
+                let value = if self.p.eat("=") {
                     let value = self.general_expr(0, depth + 1)?;
                     let ty = ty.closed(&value);
-                    split(&self.coerce_value(value, ty, line)?)
+                    Some(self.coerce_value(value, ty, line)?)
                 } else if constant || ty.array.is_open() {
                     return Err(error(line, "array requires an initializer"));
                 } else {
-                    vec![self.zero_value(ty.element(), line)?; ty.array.outer()]
+                    None
+                };
+                let whole = value.as_ref().map_or(ty, Value::ty);
+                if !constant && self.private_variable(name, whole, value.as_ref(), line)? {
+                    if !self.p.eat(",") {
+                        return self.p.expect(";");
+                    }
+                    continue;
+                }
+                let elems = match value {
+                    Some(value) => split(&value),
+                    None => vec![self.zero_value(ty.element(), line)?; ty.array.outer()],
                 };
                 self.local_arrays.push(LocalArray {
                     name,
@@ -597,11 +611,21 @@ impl<'a> Reader<'a> {
             } else {
                 let value = if self.p.eat("=") {
                     let value = self.general_expr(0, depth + 1)?;
-                    self.coerce_value(value, ty, line)?
+                    Some(self.coerce_value(value, ty, line)?)
                 } else if constant {
                     return Err(error(line, "const local requires initializer"));
                 } else {
-                    self.zero_value(ty, line)?
+                    None
+                };
+                if !constant && self.private_variable(name, ty, value.as_ref(), line)? {
+                    if !self.p.eat(",") {
+                        return self.p.expect(";");
+                    }
+                    continue;
+                }
+                let value = match value {
+                    Some(value) => value,
+                    None => self.zero_value(ty, line)?,
                 };
                 self.define(
                     Decl {

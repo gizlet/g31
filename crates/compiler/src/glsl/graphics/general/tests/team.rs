@@ -102,6 +102,7 @@ impl Thread {
                     .get_mut(&at)
                     .unwrap_or_else(|| panic!("{at:#x} is outside of all buffers")),
                 Place::Workgroup => &mut shared[at as usize / 4],
+                Place::Private => panic!("no other thread sees this"),
             };
             let old = *word;
             found[k as usize] = old;

@@ -9,7 +9,7 @@
 //! had. So a value from outside cannot get its home in there. Enough registers
 //! have to be free before that, and nobody knows how many before the code is
 //! there: see `Spilling::Always`.
-use super::{GenEmitter, Op, Result, Stage, TEMP_SENTINEL, error, joint};
+use super::{GenEmitter, Op, Result, Shader, Stage, StoredLane, TEMP_SENTINEL, error, joint};
 use crate::Expr;
 
 /// Where values may leave their registers before their last use.
@@ -33,13 +33,17 @@ pub(super) struct Spills {
     readers: Vec<Vec<usize>>,
     offsets: Vec<Option<u16>>,
     free: Vec<u16>,
+    /// The variables of the shader that are in memory come first.
+    start: u32,
     bytes: u32,
     /// Values that depend on uniforms only, and are not worth any memory.
     cheap: Vec<bool>,
 }
 
 impl Spills {
-    fn new(nodes: &[Expr], order: impl Iterator<Item = usize>) -> Self {
+    fn new(shader: &Shader<'_>, order: impl Iterator<Item = usize>) -> Self {
+        let nodes = &shader.nodes;
+        let start = shader.compute.private_bytes.next_multiple_of(4);
         let mut readers = vec![Vec::new(); nodes.len()];
         for (i, id) in order.enumerate() {
             for s in nodes[id].sources() {
@@ -50,7 +54,8 @@ impl Spills {
             readers,
             offsets: vec![None; nodes.len()],
             free: Vec::new(),
-            bytes: 0,
+            start,
+            bytes: start,
             cheap: vec![false; nodes.len()],
         }
     }
@@ -83,16 +88,20 @@ impl Spills {
     }
 
     fn assign(&mut self, node: usize, line: usize) -> Result<u16> {
-        let offset = if let Some(slot) = self.free.pop() {
-            slot
-        } else {
-            let slot = u16::try_from(self.bytes)
-                .map_err(|_| error(line, "spill offset exceeds the limit of private memory"))?;
-            self.bytes += 4;
-            slot
-        };
+        let offset = self.slot(line)?;
         self.offsets[node] = Some(offset);
         Ok(offset)
+    }
+
+    /// A word that nobody uses.
+    fn slot(&mut self, line: usize) -> Result<u16> {
+        if let Some(slot) = self.free.pop() {
+            return Ok(slot);
+        }
+        let slot = u16::try_from(self.bytes)
+            .map_err(|_| error(line, "spill offset exceeds the limit of private memory"))?;
+        self.bytes += 4;
+        Ok(slot)
     }
 
     pub(super) fn release(&mut self, node: usize) {
@@ -105,6 +114,7 @@ impl Spills {
     pub(super) fn return_to(&mut self, before: &Self) {
         self.offsets.clone_from(&before.offsets);
         let mut used = vec![false; self.bytes as usize / 4];
+        used[..self.start as usize / 4].fill(true);
         for offset in self.offsets.iter().flatten() {
             used[usize::from(offset / 4)] = true;
         }
@@ -120,7 +130,7 @@ impl GenEmitter<'_> {
     /// Let values leave their registers everywhere.
     pub(super) fn start_spilling(&mut self) {
         let nodes = &self.shader.nodes;
-        let mut spills = Spills::new(nodes, 0..nodes.len());
+        let mut spills = Spills::new(self.shader, 0..nodes.len());
         let mut cost = vec![u8::MAX; nodes.len()];
         for (i, &node) in nodes.iter().enumerate() {
             cost[i] = match node {
@@ -170,8 +180,8 @@ impl GenEmitter<'_> {
                     && !self.in_loop =>
             {
                 if self.spills.is_none() {
-                    let nodes = &self.shader.nodes;
-                    self.spills = Some(Spills::new(nodes, 0..nodes.len()));
+                    let all = 0..self.shader.nodes.len();
+                    self.spills = Some(Spills::new(self.shader, all));
                 }
             }
             _ => {
@@ -354,6 +364,131 @@ impl GenEmitter<'_> {
             self.refill(node, 0)?;
         }
         Ok(())
+    }
+
+    /// The lanes of a loop that get registers, and those that have to be in memory.
+    /// Its body needs some registers, too.
+    pub(super) fn lanes_in_registers(&self, phis: &[usize]) -> (Vec<usize>, Vec<usize>) {
+        const LEAST: usize = 8;
+        let all = (0..phis.len()).collect();
+        let Spilling::Always { room } = self.spilling else {
+            return (all, Vec::new());
+        };
+        let usable = |&&r: &&u8| {
+            self.reserved_mask & (1u64 << r) == 0
+                && match self.owner[usize::from(r)] {
+                    None => true,
+                    Some(TEMP_SENTINEL) => false,
+                    Some(node) => self.is_movable(node) || self.has_home(node),
+                }
+        };
+        let most = self.pool().iter().filter(usable).count();
+        let most = most.saturating_sub(LEAST.max(room.into()));
+        if phis.len() <= most {
+            return (all, Vec::new());
+        }
+        let mut chosen: Vec<usize> = all;
+        chosen.sort_by_key(|&j| std::cmp::Reverse(self.rem_uses[phis[j]]));
+        let mut rest = chosen.split_off(most);
+        chosen.sort_unstable();
+        rest.sort_unstable();
+        (chosen, rest)
+    }
+
+    /// Give the lane `phi` of a loop its place in memory, with the value of `init`.
+    pub(super) fn store_lane(&mut self, phi: usize, init: usize) -> Result<u16> {
+        let line = self.shader.lines[phi];
+        let (reg, temporary) = self.materialize(init, 0)?;
+        let spills = self.spills.as_mut();
+        let spills = spills.ok_or(error(line, "register without another place"))?;
+        let offset = spills.assign(phi, line)?;
+        self.emit(Op::ThreadLocal {
+            reg,
+            offset,
+            store: true,
+        })?;
+        if temporary {
+            self.free_temp(reg);
+        }
+        Ok(offset)
+    }
+
+    /// Copy the old values of lanes that become the new ones of `stored` to places
+    /// where the next iteration does not write.
+    pub(super) fn pass_on(
+        &mut self,
+        stored: &[StoredLane],
+        phis: &[usize],
+    ) -> Result<Vec<Option<u16>>> {
+        let mut passed = vec![None; stored.len()];
+        for (lane, place) in stored.iter().zip(&mut passed) {
+            if !phis.contains(&lane.next) {
+                continue;
+            }
+            let line = self.shader.lines[lane.phi];
+            let (reg, temporary) = self.materialize(lane.next, 0)?;
+            let spills = self.spills.as_mut().expect("lanes in memory");
+            let offset = spills.slot(line)?;
+            self.emit(Op::ThreadLocal {
+                reg,
+                offset,
+                store: true,
+            })?;
+            if temporary {
+                self.free_temp(reg);
+            }
+            *place = Some(offset);
+        }
+        Ok(passed)
+    }
+
+    /// Store the values for the next iteration. Registers in `pinned` have theirs.
+    pub(super) fn store_next(
+        &mut self,
+        stored: &[StoredLane],
+        passed: &[Option<u16>],
+        pinned: u64,
+    ) -> Result<()> {
+        // What only waits for its place has no other value to read any more.
+        let order = [false, true].into_iter().flat_map(|late| {
+            let lanes = stored.iter().zip(passed);
+            lanes.filter(move |(_, from)| from.is_some() == late)
+        });
+        for (lane, from) in order {
+            let (reg, temporary) = match *from {
+                None => self.materialize(lane.next, pinned)?,
+                Some(offset) => {
+                    let reg = self.alloc_temp(pinned, self.shader.lines[lane.phi])?;
+                    self.emit(Op::ThreadLocal {
+                        reg,
+                        offset,
+                        store: false,
+                    })?;
+                    (reg, true)
+                }
+            };
+            self.emit(Op::ThreadLocal {
+                reg,
+                offset: lane.slot,
+                store: true,
+            })?;
+            if temporary {
+                self.free_temp(reg);
+            }
+        }
+        Ok(())
+    }
+
+    /// The results of a loop are where its lanes were.
+    pub(super) fn leave_lanes(&mut self, stored: &[StoredLane]) {
+        for lane in stored {
+            let spills = self.spills.as_mut().expect("lanes in memory");
+            if self.rem_uses[lane.out] > 0 {
+                spills.offsets[lane.out] = spills.offsets[lane.phi].take();
+            } else {
+                spills.release(lane.phi);
+            }
+        }
     }
 
     /// Nobody needs the value any more.
@@ -544,7 +679,7 @@ impl GenEmitter<'_> {
         for i in schedule {
             order.extend_from_slice(&trees[i].members);
         }
-        self.spills = Some(Spills::new(nodes, order.iter().copied()));
+        self.spills = Some(Spills::new(self.shader, order.iter().copied()));
         order
     }
 }

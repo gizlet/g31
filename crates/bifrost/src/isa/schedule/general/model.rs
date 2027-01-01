@@ -500,6 +500,10 @@ fn holds(cmp: FloatCmp, [a, b]: [u32; 2]) -> bool {
 
 /// A float as its fraction from 0.75 to 1.5 and its exponent.
 fn split(number: f32) -> (f32, i32) {
+    if number == 0.0 {
+        // Then the logarithm is inf * (0 - 1) + 0.
+        return (0.0, 0);
+    }
     let e = (number / 0.75).log2().floor() as i32;
     (number / (e as f32).exp2(), e)
 }

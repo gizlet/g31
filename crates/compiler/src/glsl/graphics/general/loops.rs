@@ -84,7 +84,7 @@ pub(in crate::glsl::graphics) struct Tried {
 }
 
 /// Another plan can avoid these errors. All others are mistakes in the shader.
-const LIMITS: [&str; 4] = [
+pub(super) const LIMITS: [&str; 4] = [
     TOO_MANY_COPIES,
     TOO_MANY_LOOKUPS,
     acts::TOO_MANY_ACTS,
@@ -100,6 +100,9 @@ const TOO_MANY_COPIES: &str = "loop is too complex, or runs longer than 128 iter
 const FEW_LANES: usize = 12;
 /// Nodes that small constant copies may leave for run time.
 const MAX_COPIED_NODES: usize = 2400;
+/// Tokens that all trials together read before loops get no more than one trial, in the
+/// form that nearly every loop fits. Each loop around another one multiplies them.
+const MAX_EFFORT: usize = 200_000;
 
 /// Parser state that a failed attempt has to restore. Nodes and the lists that
 /// refer to them only grow, so their length is enough.
@@ -121,6 +124,7 @@ struct Snapshot<'a> {
     acts: usize,
     trig_ops: usize,
     block_nodes: usize,
+    privates: (usize, u32),
 }
 
 /// A scalar that a loop body may change.
@@ -137,7 +141,8 @@ enum Place {
 enum Built {
     Yes,
     No,
-    /// The body always leaves, so nothing repeats.
+    /// The body always leaves, so nothing repeats. Or no thread ever leaves, and
+    /// nobody can see what it does.
     Once,
     /// Only the assumed range of the counter was wrong.
     WrongRange,
@@ -162,7 +167,7 @@ impl Shader<'_> {
         let lane = slot - GENERAL_LOOP_OUT_BASE;
         self.general_loops
             .iter()
-            .rposition(|l| u16::from(l.first_lane) <= lane)
+            .rposition(|l| l.first_lane <= lane)
     }
 
     /// The lookup that a node is a result of.
@@ -283,6 +288,7 @@ impl<'a> Snapshot<'a> {
             acts: r.compute.acts.len(),
             trig_ops: r.trig_ops.len(),
             block_nodes: r.block_nodes.len(),
+            privates: (r.privates.len(), r.private_top),
         }
     }
 
@@ -305,6 +311,8 @@ impl<'a> Snapshot<'a> {
         r.compute.acts.truncate(self.acts);
         r.trig_ops.truncate(self.trig_ops);
         r.block_nodes.truncate(self.block_nodes);
+        r.privates.truncate(self.privates.0);
+        r.private_top = self.privates.1;
     }
 
     /// Whether every variable has the value it had.
@@ -417,39 +425,17 @@ impl<'a> Reader<'a> {
     }
 
     /// `int i = 0; i < 8; i++)` with literal numbers, or None without having
-    /// read anything. A counter that leaves the range of `int` is an error.
-    fn literal_counter(&mut self, line: usize) -> Result<Option<Counter<'a>>> {
+    /// read anything. Its counter ends and never leaves the range of `int`.
+    fn literal_counter(&mut self, line: usize) -> Option<Counter<'a>> {
         let saved = self.p.at;
-        let Some((name, start, end, step)) = self.literal_header() else {
+        let counter = self.literal_header(line);
+        if counter.is_none() {
             self.p.at = saved;
-            return Ok(None);
-        };
-        let bad = error(line, "loop counter exceeds the range of int");
-        let int = |v: i64| i32::try_from(v).map_err(|_| bad);
-        let (start, end) = (int(start)?, int(end)?.max(int(start)?));
-        let counter = Counter {
-            index: Decl {
-                name,
-                width: 1,
-                line,
-                interpolation: Interpolation::Implicit,
-            },
-            start,
-            end,
-            step: u32::try_from(int(step)?).map_err(|_| bad)?,
-        };
-        if counter.step == 0 {
-            return Err(bad);
         }
-        // It must still fit at the first failing comparison.
-        int(i64::from(start) + i64::from(counter.trips()) * step)?;
-        if counter.trips() > 1 << 16 {
-            return Err(error(line, "loop iteration limit"));
-        }
-        Ok(Some(counter))
+        counter
     }
 
-    fn literal_header(&mut self) -> Option<(&'a str, i64, i64, i64)> {
+    fn literal_header(&mut self, line: usize) -> Option<Counter<'a>> {
         self.p.eat("int").then_some(())?;
         let name = self.language.identifier(&mut self.p).ok()?;
         self.p.eat("=").then_some(())?;
@@ -470,7 +456,23 @@ impl<'a> Reader<'a> {
             self.p.eat("+=").then_some(())?;
             self.signed_literal().filter(|&v| v >= 0)?
         };
-        self.p.eat(")").then_some((name, start, end, step))
+        self.p.eat(")").then_some(())?;
+        let int = |v: i64| i32::try_from(v).ok();
+        let (start, end) = (int(start)?, int(end.max(start))?);
+        let counter = Counter {
+            index: Decl {
+                name,
+                width: 1,
+                line,
+                interpolation: Interpolation::Implicit,
+            },
+            start,
+            end,
+            step: u32::try_from(int(step)?).ok().filter(|&step| step != 0)?,
+        };
+        // It must still fit at the first failing comparison.
+        int(i64::from(start) + i64::from(counter.trips()) * step)?;
+        Some(counter)
     }
 
     fn signed_literal(&mut self) -> Option<i64> {
@@ -501,7 +503,7 @@ impl<'a> Reader<'a> {
         self.p.expect("(")?;
         let first = self.names.len();
         let header = self.p.at;
-        if let Some(counter) = self.literal_counter(line)? {
+        if let Some(counter) = self.literal_counter(line) {
             let source = Source {
                 counter: Some(counter),
                 trips: Some(counter.trips()),
@@ -704,6 +706,9 @@ impl<'a> Reader<'a> {
             Some(trips) => self.counted_plans(source, trips),
             None => self.open_plans(source),
         };
+        if self.loop_effort > MAX_EFFORT && source.trips.is_none() {
+            plans = vec![Plan::Loop { any: true }, Plan::Copies];
+        }
         // Start with what fitted before, and leave out what failed although it
         // had as much room as now.
         let place = (source.body, self.real_loops);
@@ -720,6 +725,7 @@ impl<'a> Reader<'a> {
         let saved = Snapshot::take(self, ret.clone(), *iterations);
         let mut failure = error(source.line, TOO_MANY_COPIES);
         for plan in plans {
+            self.loop_effort += source.after - source.start;
             let mut kept = false;
             let fits = match plan {
                 Plan::Unroll | Plan::Copies => {
@@ -991,6 +997,27 @@ impl<'a> Reader<'a> {
             ..outer
         };
         self.recompute_active(None, line)
+    }
+
+    /// Whether a node has the same value in all iterations of a loop that carries
+    /// `phis`. The nodes of the loop start at `from`.
+    fn is_invariant(&self, node: usize, from: usize, phis: &[usize]) -> bool {
+        let mut stack = vec![node];
+        let mut seen = Set::default();
+        while let Some(i) = stack.pop() {
+            if i < from || !seen.insert(i) {
+                continue;
+            }
+            let found = matches!(
+                self.p.nodes[i],
+                Expr::Input(_, GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END | GENERAL_LOOP_OUT_BASE..)
+            );
+            if found || phis.contains(&i) {
+                return false;
+            }
+            stack.extend(self.p.nodes[i].sources());
+        }
+        true
     }
 
     fn slot(&mut self, place: Place) -> &mut usize {
@@ -1286,9 +1313,9 @@ impl<'a> Reader<'a> {
         if !before.matches(self) {
             return Ok(Built::No);
         }
-        // Such a loop never ends.
+        // No thread ever leaves such a loop, so nobody sees what is behind it.
         if test.is_none() && broken.is_none() {
-            return Ok(Built::No);
+            return Ok(Built::Once);
         }
 
         // Give the changed lanes their final slots, and resolve placeholders
@@ -1310,18 +1337,19 @@ impl<'a> Reader<'a> {
                 kept.push(i);
             }
         }
-        if kept.is_empty()
-            || kept.len() > FEW_LANES && !any
-            || first_lane + kept.len() > MAX_LOOP_LANES
-        {
+        // With the same values again, a thread that stays once stays forever.
+        let phis: Vec<usize> = kept.iter().map(|&i| lanes[i].phi).collect();
+        let stays = |test| self.is_invariant(resolved[test], body_start, &phis);
+        if kept.is_empty() || broken.is_none() && acts.is_empty() && test.is_some_and(stays) {
+            return Ok(Built::Once);
+        }
+        if kept.len() > FEW_LANES && !any || first_lane + kept.len() > MAX_LOOP_LANES {
             return Ok(Built::No);
         }
-        let first_lane = first_lane as u8;
+        let first_lane = first_lane as u16;
         for (j, &i) in kept.iter().enumerate() {
-            self.p.nodes[lanes[i].phi] = Expr::Input(
-                lanes[i].ty,
-                GENERAL_LOOP_VAR_BASE + u16::from(first_lane) + j as u16,
-            );
+            self.p.nodes[lanes[i].phi] =
+                Expr::Input(lanes[i].ty, GENERAL_LOOP_VAR_BASE + first_lane + j as u16);
         }
         for node in &mut self.p.nodes[body_start..] {
             *node = node.remap(&resolved);
@@ -1349,7 +1377,7 @@ impl<'a> Reader<'a> {
         let mut outs = Vec::with_capacity(kept.len());
         let mut out_of = vec![None; lanes.len()];
         for (j, &i) in kept.iter().enumerate() {
-            let slot = GENERAL_LOOP_OUT_BASE + u16::from(first_lane) + j as u16;
+            let slot = GENERAL_LOOP_OUT_BASE + first_lane + j as u16;
             let node = self.p.push(Expr::Input(lanes[i].ty, slot), line)?;
             outs.push(node);
             out_of[i] = Some(node);

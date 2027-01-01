@@ -150,9 +150,38 @@ type Lookups = [usize; 2];
 /// Compare the graphs with all versions of the instructions. The error is what
 /// the compiler or the comparison says.
 fn check(vertex: &str, fragment: &str, seeds: u32) -> std::result::Result<Lookups, String> {
+    let (lookups, colors) = check_attempt(vertex, fragment, seeds, 0)?;
+    // The same with variables in memory.
+    for attempt in 1..ATTEMPTS.len() {
+        let (_, found) = check_attempt(vertex, fragment, seeds.min(4), attempt)
+            .map_err(|why| format!("attempt {attempt}: {why}"))?;
+        for (seed, pair) in found.iter().zip(&colors).enumerate() {
+            let same = match pair {
+                (Some(a), Some(b)) => close(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                return Err(format!("attempt {attempt}, seed {seed}: {pair:?}"));
+            }
+        }
+    }
+    Ok(lookups)
+}
+
+/// The color of a pixel, or None after `discard`.
+type Color = Option<Vec<f32>>;
+
+fn check_attempt(
+    vertex: &str,
+    fragment: &str,
+    seeds: u32,
+    attempt: usize,
+) -> std::result::Result<(Lookups, Vec<Color>), String> {
     let reason = |e: Diagnostic| format!("line {}: {}", e.line, e.reason);
-    let mut vertex = compile_general_shader(Stage::Vertex, vertex).map_err(reason)?;
-    let mut fragment = compile_general_shader(Stage::Fragment, fragment).map_err(reason)?;
+    let compile = |stage, source| compile_once(stage, source, false, attempt).map_err(reason);
+    let mut vertex = compile(Stage::Vertex, vertex)?;
+    let mut fragment = compile(Stage::Fragment, fragment)?;
     vertex.enable_fast_opt();
     fragment.enable_fast_opt();
     emit::VERSIONS.take();
@@ -175,6 +204,7 @@ fn check(vertex: &str, fragment: &str, seeds: u32) -> std::result::Result<Lookup
     let vertex_graph = faster[0].as_ref().unwrap_or(&vertex);
     let fragment_graph = faster[1].as_ref().unwrap_or(&fragment);
     let mut lookups = [0; 2];
+    let mut colors = Vec::new();
 
     for seed in 0..seeds {
         let mut inputs = Inputs::new(seed, &vertex, &fragment, &program);
@@ -269,8 +299,9 @@ fn check(vertex: &str, fragment: &str, seeds: u32) -> std::result::Result<Lookup
                 }
             }
         }
+        colors.push(color);
     }
-    Ok(lookups)
+    Ok((lookups, colors))
 }
 
 const FRAGMENT: &str = "#version 300 es

@@ -30,11 +30,15 @@ use g31_bifrost::isa::schedule::general as sched;
 pub use kernel::{DriverWord, Kernel, link_compute};
 use locations::Locations;
 use spill::Spilling;
+use std::borrow::Cow;
 pub use tiles::TilePosition;
 use varyings::PackedVarying;
 
 /// Samplers that the short form of a lookup can name.
 const SHORT_UNITS: u8 = 8;
+
+/// The samples of its pixel that a fragment covers.
+const COVERED: u8 = 60;
 
 /// 28 work registers (`r0..r15`, `r48..r59`); `r60` is reserved for `ATEST`.
 const POOL: [u8; 28] = [
@@ -230,7 +234,7 @@ struct GenEmitter<'a> {
     /// The same for the instruction that gave each node its register.
     bound_in: Vec<u8>,
     /// Loops around the current instruction, one bit for each.
-    open_loops: u8,
+    open_loops: u64,
     /// The jumps over blocks, and the registers that keep their value then.
     #[cfg(test)]
     jumps: Vec<(usize, u64)>,
@@ -247,6 +251,14 @@ struct LoopHead {
     loop_done: [bool; MAX_GENERAL_LOOPS],
     act_done: Vec<bool>,
     spills: Option<spill::Spills>,
+}
+
+/// A value that a loop carries in memory.
+struct StoredLane {
+    phi: usize,
+    next: usize,
+    out: usize,
+    slot: u16,
 }
 
 #[derive(Clone, Copy)]
@@ -498,10 +510,11 @@ impl<'a> GenEmitter<'a> {
         let live_idx: Vec<usize> = (0..lp.phis.len())
             .filter(|&j| self.live_nodes[lp.phis[j]])
             .collect();
-        let live_init: Vec<usize> = live_idx.iter().map(|&j| lp.init[j]).collect();
-        let live_phis: Vec<usize> = live_idx.iter().map(|&j| lp.phis[j]).collect();
-        let live_next: Vec<usize> = live_idx.iter().map(|&j| lp.next[j]).collect();
-        let live_outs: Vec<usize> = live_idx.iter().map(|&j| lp.outs[j]).collect();
+        let of = |list: &[usize]| live_idx.iter().map(|&j| list[j]).collect::<Vec<_>>();
+        let live_init = of(&lp.init);
+        let live_phis = of(&lp.phis);
+        let live_next = of(&lp.next);
+        let live_outs = of(&lp.outs);
 
         // Mark every SSA node that transitively depends on `live_phis` (`in_loop`).
         let in_loop = self.shader.changes_with(&live_phis, lid);
@@ -621,16 +634,31 @@ impl<'a> GenEmitter<'a> {
         pre_targets.extend(tests.iter().map(|&(cond, _)| cond));
         self.eval_phase(&pre_targets)?;
 
+        // Values that find no register are in memory.
+        let (chosen, rest) = self.lanes_in_registers(&live_phis);
+        let of =
+            |lanes: &[usize], list: &[usize]| lanes.iter().map(|&j| list[j]).collect::<Vec<_>>();
+        let mut stored = Vec::with_capacity(rest.len());
+        for j in rest {
+            let slot = self.store_lane(live_phis[j], live_init[j])?;
+            stored.push(StoredLane {
+                phi: live_phis[j],
+                next: live_next[j],
+                out: live_outs[j],
+                slot,
+            });
+        }
+        let phis = of(&chosen, &live_phis);
+
         // Allocate dedicated loop-carried registers and initialize them from `live_init`.
-        let m = live_phis.len();
-        let mut loop_regs = Vec::with_capacity(m);
+        let mut loop_regs = Vec::with_capacity(chosen.len());
         let mut loop_regs_mask = 0u64;
-        for _ in 0..m {
+        for _ in &chosen {
             let r = self.alloc_temp(loop_regs_mask, line)?;
             loop_regs.push(r);
             loop_regs_mask |= 1u64 << r;
         }
-        self.move_nodes_to_regs(&live_init, &loop_regs, line)?;
+        self.move_nodes_to_regs(&of(&chosen, &live_init), &loop_regs, line)?;
         for &init_n in &live_init {
             if !self.is_remat(self.shader.nodes[init_n]) {
                 self.dec_use(init_n);
@@ -659,14 +687,14 @@ impl<'a> GenEmitter<'a> {
             spills: self.spills.clone(),
         };
         self.reserved_mask |= inv_live_mask;
-        self.enter_loop(&head, &live_phis, &loop_regs);
+        self.enter_loop(&head, &phis, &loop_regs);
 
         let l_body = self.alloc_label();
         let l_check = self.alloc_label();
         let l_exit = self.alloc_label();
         let sure = self.sure;
         self.test_loop(&live_outs, l_exit, loop_regs_mask)?;
-        self.enter_loop(&head, &live_phis, &loop_regs);
+        self.enter_loop(&head, &phis, &loop_regs);
         // Loop rotation: jump once to the condition check at the bottom so each
         // loop iteration ends with a single conditional back-edge `BRANCHZ.ne`
         // (eliminating the per-iteration unconditional `JUMP`).
@@ -729,7 +757,10 @@ impl<'a> GenEmitter<'a> {
         if let Some((rb, _)) = brk_reg {
             self.reserved_mask |= 1u64 << rb;
         }
-        self.move_nodes_to_regs(&live_next, &loop_regs, line)?;
+        // Old values of the lanes leave before the new ones come.
+        let passed = self.pass_on(&stored, &live_phis)?;
+        self.move_nodes_to_regs(&of(&chosen, &live_next), &loop_regs, line)?;
+        self.store_next(&stored, &passed, loop_regs_mask)?;
         self.reserved_mask = reserved_mask;
 
         if let Some((rb, tb)) = brk_reg {
@@ -745,7 +776,7 @@ impl<'a> GenEmitter<'a> {
 
         // Reset temporary `in_loop` register state before `L_check` (which is also
         // entered directly from the pre-loop `Jump { target: l_check }`).
-        self.enter_loop(&head, &live_phis, &loop_regs);
+        self.enter_loop(&head, &phis, &loop_regs);
 
         self.emit(Op::Label(l_check))?;
         self.eval_phase(&[lp.cond])?;
@@ -778,11 +809,13 @@ impl<'a> GenEmitter<'a> {
                 }
             }
         }
-        for (j, &out_n) in live_outs.iter().enumerate() {
-            if self.rem_uses[out_n] > 0 {
-                self.bind_node(out_n, loop_regs[j]);
+        for (&j, &reg) in chosen.iter().zip(&loop_regs) {
+            let out = live_outs[j];
+            if self.rem_uses[out] > 0 {
+                self.bind_node(out, reg);
             }
         }
+        self.leave_lanes(&stored);
         Ok(())
     }
 
@@ -909,6 +942,49 @@ impl<'a> GenEmitter<'a> {
                     spills.release(node);
                 }
             }
+        }
+    }
+
+    /// Say how much memory the variables of a thread need that are not in registers.
+    fn declare_private_memory(&mut self) {
+        let bytes = self.shader.compute.private_bytes;
+        if bytes != 0 {
+            self.ops.push(Op::PrivateMemory { bytes });
+        }
+    }
+
+    /// What decides about a fragment whose colors are in the registers of
+    /// `pinned`: the samples that the shader keeps, the hardware's test of the
+    /// alpha and the depth.
+    fn tests(&mut self, pinned: u64) -> Result<()> {
+        let shader = self.shader;
+        if let Some(samples) = shader.sample_mask {
+            let (reg, temporary) = self.materialize(samples, pinned)?;
+            self.emit(Op::Arithmetic {
+                dst: COVERED,
+                op: Alu::Bitwise {
+                    left: COVERED,
+                    right: reg,
+                    op: g31_bifrost::isa::Bitwise::And,
+                },
+            })?;
+            self.let_go_of(samples, reg, temporary);
+        }
+        self.emit(Op::AlphaTest)?;
+        if let Some(z) = shader.frag_depth {
+            let (reg, temporary) = self.materialize(z, pinned)?;
+            self.emit(Op::EmitDepth(reg))?;
+            self.let_go_of(z, reg, temporary);
+        }
+        Ok(())
+    }
+
+    /// Somebody has read what `materialize` put into a register.
+    fn let_go_of(&mut self, node: usize, reg: u8, temporary: bool) {
+        if temporary {
+            self.free_temp(reg);
+        } else if !self.is_remat(self.shader.nodes[node]) {
+            self.dec_use(node);
         }
     }
 
@@ -1207,7 +1283,7 @@ impl<'a> GenEmitter<'a> {
         self.emit(Op::Arithmetic {
             dst: cov,
             op: Alu::Bitwise {
-                left: 60,
+                left: COVERED,
                 right: mask,
                 op: g31_bifrost::isa::Bitwise::And,
             },
@@ -4074,9 +4150,8 @@ fn general_roots(
             roots.push(d.left);
             roots.push(d.right);
         }
-        if let Some(z) = shader.frag_depth {
-            roots.push(z);
-        }
+        roots.extend(shader.frag_depth);
+        roots.extend(shader.sample_mask);
     }
     roots
 }
@@ -4097,7 +4172,11 @@ fn mark_general_live_roots(
     }
     let mut live_lookups = vec![false; shader.lookups.len()];
     let mut live_loops = vec![false; shader.general_loops.len()];
-    let mut live_phi_bits = vec![0u64; shader.general_loops.len()];
+    let lanes = shader
+        .general_loops
+        .iter()
+        .map(|l| vec![false; l.phis.len()]);
+    let mut live_lanes: Vec<Vec<bool>> = lanes.collect();
     let acts = &shader.compute.acts;
     let mut live_acts: Vec<bool> = acts.iter().map(Act::has_effect).collect();
     for (act, _) in acts.iter().zip(&live_acts).filter(|&(_, &active)| active) {
@@ -4152,9 +4231,9 @@ fn mark_general_live_roots(
                             added = true;
                         }
                         if let Some(j) = lp.outs.iter().position(|&o| o == i)
-                            && (live_phi_bits[lid] & (1u64 << j)) == 0
+                            && !live_lanes[lid][j]
                         {
-                            live_phi_bits[lid] |= 1u64 << j;
+                            live_lanes[lid][j] = true;
                             live[lp.init[j]] = true;
                             live[lp.phis[j]] = true;
                             live[lp.next[j]] = true;
@@ -4168,8 +4247,8 @@ fn mark_general_live_roots(
             if active {
                 let lp = &shader.general_loops[lid];
                 for j in 0..lp.phis.len() {
-                    if live[lp.phis[j]] && (live_phi_bits[lid] & (1u64 << j)) == 0 {
-                        live_phi_bits[lid] |= 1u64 << j;
+                    if live[lp.phis[j]] && !live_lanes[lid][j] {
+                        live_lanes[lid][j] = true;
                         live[lp.init[j]] = true;
                         live[lp.next[j]] = true;
                         added = true;
@@ -4206,9 +4285,8 @@ fn mark_general_live_roots(
     for (lid, &active) in live_loops.iter().enumerate() {
         if active {
             let lp = &shader.general_loops[lid];
-            let bits = live_phi_bits[lid];
             for (j, (&init_n, &next_n)) in lp.init.iter().zip(&lp.next).enumerate() {
-                if (bits & (1u64 << j)) != 0 {
+                if live_lanes[lid][j] {
                     rem_uses[init_n] += 1;
                     rem_uses[next_n] += 1;
                 }
@@ -4453,6 +4531,7 @@ fn try_build_general_var_tex_fp16(
         || shader.language == Language::Spirv
         || !shader.discards.is_empty()
         || shader.frag_depth.is_some()
+        || shader.sample_mask.is_some()
         || !shader.general_loops.is_empty()
         || colors.mask() != 1
         || colors.secondary.is_some()
@@ -4987,7 +5066,10 @@ fn build_general_stage(
     };
 
     let n = shader.nodes.len();
+    // What the shader does to memory, in the order of its text.
+    let effects = shader.has_effects(0..shader.compute.acts.len());
     let tex_skip_mask = if shader.stage == Stage::Fragment
+        && !effects
         && shader.discards.is_empty()
         && shader.general_loops.is_empty()
         && !shader.nodes.iter().any(|e| matches!(e, Expr::ClperOld(..)))
@@ -5029,19 +5111,21 @@ fn build_general_stage(
     let code_start = code.len();
     let mut fallback: Option<(StageBuilt, Vec<u8>, usize)> = None;
     let can_reorder = shader.stage == Stage::Fragment
+        && !effects
         && shader.general_loops.is_empty()
         && ubuf_slots.is_none()
         && shader.discards.is_empty()
         && shader.frag_depth.is_none()
+        && shader.sample_mask.is_none()
         && colors.iter().count() == 1
         && colors.secondary.is_none();
     // Retry narrow allocation on register exhaustion. The wide retry targets
     // spill traffic and only runs after saving a working wide program.
     let Exports { vectors, drawn } = exports;
     let roots = general_roots(shader, drawn, vectors, drawn);
-    // What compute shaders do to memory cannot be a part of a block yet.
+    // What changes memory cannot be a part of a block yet.
     let act_results = shader.act_results();
-    let demand = (shader.stage != Stage::Compute)
+    let demand = (shader.stage != Stage::Compute && !effects)
         .then(|| skips::Demand::new(shader, &live_nodes, &roots, fs_var_loc))
         .flatten();
     let first = [
@@ -5146,6 +5230,7 @@ fn build_general_stage(
         let mut message_preload_2 = 0;
         let emit_res: Result<()> = (|| {
             if shader.stage == Stage::Vertex {
+                emitter.emit_acts(0..shader.compute.acts.len(), None)?;
                 if joint_varyings {
                     let all_lanes: Vec<usize> = vectors
                         .iter()
@@ -5288,6 +5373,7 @@ fn build_general_stage(
                         }
                     }
                 }
+                emitter.emit_acts(0..shader.compute.acts.len(), None)?;
                 let targets: Vec<(u8, usize)> = colors.iter().collect();
                 if let ([(_, entry)], None) = (&targets[..], colors.secondary)
                     && let Some(color) = &shader.outputs.entries[*entry].value
@@ -5307,44 +5393,30 @@ fn build_general_stage(
                         let (rl, tl) = emitter.materialize(d.left, 0)?;
                         let (rr, tr) = emitter.materialize(d.right, 1u64 << rl)?;
                         emitter.emit(Op::Discard(d.cmp, rl, rr))?;
-                        if tl {
-                            emitter.free_temp(rl);
-                        } else if !emitter.is_remat(shader.nodes[d.left]) {
-                            emitter.dec_use(d.left);
-                        }
-                        if tr {
-                            emitter.free_temp(rr);
-                        } else if !emitter.is_remat(shader.nodes[d.right]) {
-                            emitter.dec_use(d.right);
-                        }
+                        emitter.let_go_of(d.left, rl, tl);
+                        emitter.let_go_of(d.right, rr, tr);
                     }
                 }
                 if targets.is_empty()
                     && colors.secondary.is_none()
                     && shader.discards.is_empty()
                     && shader.frag_depth.is_none()
+                    && shader.sample_mask.is_none()
                 {
                     return Err(error(1, "missing fragment color export"));
                 }
-                if let Some(z) = shader.frag_depth {
-                    emitter.eval_phase(&[z])?;
+                let others = [shader.frag_depth, shader.sample_mask];
+                let others: Vec<usize> = others.into_iter().flatten().collect();
+                if !others.is_empty() {
+                    emitter.eval_phase(&others)?;
                 }
-                if targets.is_empty()
-                    && colors.secondary.is_none()
-                    && let Some(z) = shader.frag_depth
-                {
-                    let (rz, tz) = emitter.materialize(z, 1u64 << 3)?;
+                if targets.is_empty() && colors.secondary.is_none() && !others.is_empty() {
+                    emitter.vacate_mask(1 << 3, 0, 1)?;
                     emitter.emit(Op::Literal {
                         dst: 3,
                         bits: 1.0f32.to_bits(),
                     })?;
-                    emitter.emit(Op::AlphaTest)?;
-                    emitter.emit(Op::EmitDepth(rz))?;
-                    if tz {
-                        emitter.free_temp(rz);
-                    } else if !emitter.is_remat(shader.nodes[z]) {
-                        emitter.dec_use(z);
-                    }
+                    emitter.tests(1 << 3)?;
                 }
                 if let Some(sec_i) = colors.secondary {
                     let sec_val = shader.outputs.entries[sec_i]
@@ -5391,16 +5463,7 @@ fn build_general_stage(
                             emitter.dec_use(n);
                         }
                     }
-                    emitter.emit(Op::AlphaTest)?;
-                    if let Some(z) = shader.frag_depth {
-                        let (rz, tz) = emitter.materialize(z, 0xff)?;
-                        emitter.emit(Op::EmitDepth(rz))?;
-                        if tz {
-                            emitter.free_temp(rz);
-                        } else if !emitter.is_remat(shader.nodes[z]) {
-                            emitter.dec_use(z);
-                        }
-                    }
+                    emitter.tests(0xff)?;
                     emitter.emit(Op::BlendTargetDual(0))?;
                 } else {
                     for (idx, (slot, entry_i)) in targets.iter().enumerate() {
@@ -5416,16 +5479,7 @@ fn build_general_stage(
                             1,
                         )?;
                         if idx == 0 {
-                            emitter.emit(Op::AlphaTest)?;
-                            if let Some(z) = shader.frag_depth {
-                                let (rz, tz) = emitter.materialize(z, 0x0f)?;
-                                emitter.emit(Op::EmitDepth(rz))?;
-                                if tz {
-                                    emitter.free_temp(rz);
-                                } else if !emitter.is_remat(shader.nodes[z]) {
-                                    emitter.dec_use(z);
-                                }
-                            }
+                            emitter.tests(0x0f)?;
                         }
                         if idx + 1 < targets.len() {
                             emitter.vacate_mask(sched::LOST_WITH_BLEND, 0x0f, 1)?;
@@ -5447,6 +5501,7 @@ fn build_general_stage(
             return Err(err);
         }
 
+        emitter.declare_private_memory();
         let encoded = sched::encode(&emitter.ops, shader.stage == Stage::Fragment, code);
         if compact_alu && !matches!(encoded, Ok(Some(_))) {
             continue;
@@ -5615,12 +5670,19 @@ fn build_general_idvs(
 ) -> Option<Halves> {
     let start = code.len();
     let n = vertex.nodes.len();
+    let act_results = vertex.act_results();
 
     // 1. Position VS (primary): only gl_Position, r58..r59 reserved for IDVS pos addr.
     let (pos_live_base, _, pos_rem_base) = mark_general_live_roots(vertex, true, &[], false);
     let mut pos_result: Option<(usize, bool, u32)> = None;
     let roots = general_roots(vertex, true, &[], false);
-    let demand = skips::Demand::new(vertex, &pos_live_base, &roots, &[]);
+    // What changes memory cannot be a part of a block yet.
+    let effects = vertex.has_effects(0..vertex.compute.acts.len());
+    let blocks = |live: &[bool], roots: &[usize]| {
+        let demand = (!effects).then(|| skips::Demand::new(vertex, live, roots, &[]));
+        demand.flatten()
+    };
+    let demand = blocks(&pos_live_base, &roots);
     for attempt in Attempt::of_half() {
         let Attempt {
             skips,
@@ -5660,8 +5722,8 @@ fn build_general_idvs(
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
             pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
             loop_done: [false; MAX_GENERAL_LOOPS],
-            act_done: Vec::new(),
-            act_results: &[],
+            act_done: vec![false; vertex.compute.acts.len()],
+            act_results: &act_results,
             own: Vec::new(),
             next_label: 0,
             in_loop: false,
@@ -5691,7 +5753,11 @@ fn build_general_idvs(
             pos_em.start_spilling();
         }
         let pos = vertex.main.clone();
-        if pos_em.place_outputs(&pos.idx[..4], false, 0x1f, 1).is_err() {
+        if pos_em
+            .emit_acts(0..vertex.compute.acts.len(), None)
+            .is_err()
+            || pos_em.place_outputs(&pos.idx[..4], false, 0x1f, 1).is_err()
+        {
             continue;
         }
         let perspective =
@@ -5760,6 +5826,7 @@ fn build_general_idvs(
             continue;
         }
         let pos_entry = code.len();
+        pos_em.declare_private_memory();
         if let Some(enc) = sched::encode(&pos_em.ops, false, code).ok().flatten() {
             #[cfg(test)]
             pos_em.keep_version(0);
@@ -5778,7 +5845,7 @@ fn build_general_idvs(
         mark_general_live_roots(vertex, false, packed_vs_varyings, false);
     let mut var_result: Option<(usize, bool, u32)> = None;
     let roots = general_roots(vertex, false, packed_vs_varyings, false);
-    let demand = skips::Demand::new(vertex, &var_live_base, &roots, &[]);
+    let demand = blocks(&var_live_base, &roots);
     for attempt in Attempt::of_half() {
         let Attempt {
             skips,
@@ -5818,8 +5885,8 @@ fn build_general_idvs(
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
             pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
             loop_done: [false; MAX_GENERAL_LOOPS],
-            act_done: Vec::new(),
-            act_results: &[],
+            act_done: vec![false; vertex.compute.acts.len()],
+            act_results: &act_results,
             own: Vec::new(),
             next_label: 0,
             in_loop: false,
@@ -5848,6 +5915,10 @@ fn build_general_idvs(
         if matches!(spilling, Spilling::Always { .. }) {
             var_em.start_spilling();
         }
+        let acts = 0..vertex.compute.acts.len();
+        if var_em.emit_acts(acts, None).is_err() {
+            continue;
+        }
         let mut var_ok = true;
         for (i, pv) in packed_vs_varyings.iter().enumerate() {
             if var_em.place_outputs(&pv.lanes, true, 0x7f, 1).is_err()
@@ -5864,6 +5935,7 @@ fn build_general_idvs(
             continue;
         }
         let var_entry = code.len();
+        var_em.declare_private_memory();
         if let Some(enc) = sched::encode(&var_em.ops, false, code).ok().flatten() {
             #[cfg(test)]
             var_em.keep_version(0);
@@ -6483,6 +6555,45 @@ pub(super) fn link_general(
     binding: impl Fn(&str) -> Option<(u32, u32)>,
     capture: Option<capture::Request>,
 ) -> Result<Program> {
+    let link = |vertex: &Shader<'_>, fragment: &Shader<'_>| {
+        link_once(vertex, fragment, mask, enabled, &binding, capture.clone())
+    };
+    let first = link(vertex, fragment);
+    let Err(why) = &first else {
+        return first;
+    };
+    // With more variables in memory there may be enough registers.
+    let (mut vertex, mut fragment) = (Cow::Borrowed(vertex), Cow::Borrowed(fragment));
+    while needs_memory(why) {
+        let more = [vertex.in_memory(), fragment.in_memory()];
+        if more.iter().all(Option::is_none) {
+            break;
+        }
+        let [v, f] = more;
+        vertex = v.map_or(vertex, Cow::Owned);
+        fragment = f.map_or(fragment, Cow::Owned);
+        if let Ok(program) = link(&vertex, &fragment) {
+            return Ok(program);
+        }
+    }
+    first
+}
+
+/// Whether a shader failed because it has too much at once for the registers.
+pub(super) fn needs_memory(why: &crate::glsl::Diagnostic) -> bool {
+    ["register", "instruction", "spill"]
+        .iter()
+        .any(|word| why.reason.contains(word))
+}
+
+fn link_once(
+    vertex: &Shader<'_>,
+    fragment: &Shader<'_>,
+    mask: u8,
+    enabled: u8,
+    binding: impl Fn(&str) -> Option<(u32, u32)>,
+    capture: Option<capture::Request>,
+) -> Result<Program> {
     if !vertex.general || !fragment.general {
         return Err(error(1, "both stages must use general profile"));
     }
@@ -7013,7 +7124,7 @@ pub(super) fn link_general(
         uv: None,
         depth_restore: false,
         clip_mask: 0,
-        user_discard: !fragment.discards.is_empty(),
+        user_discard: !fragment.discards.is_empty() || fragment.sample_mask.is_some(),
         quad_helpers: fs_built.quad_helpers,
         point_size: vertex.point_size.is_some(),
         flat_mask,

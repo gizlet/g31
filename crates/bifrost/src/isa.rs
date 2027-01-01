@@ -702,6 +702,11 @@ pub enum GraphicsOp {
     /// Nothing but the end of a shader whose last instruction may be skipped.
     /// Only encoded by `general::encode`.
     End,
+    /// The shader has so many bytes of private memory, from the offset zero on,
+    /// for accesses with computed addresses. Only encoded by `general::encode`.
+    PrivateMemory {
+        bytes: u32,
+    },
     /// A scalar spill or fill at an aligned byte offset in the current
     /// invocation's TL segment. Only encoded by `schedule::general`.
     ThreadLocal {
@@ -928,6 +933,8 @@ pub enum Place {
     Global,
     /// It is an offset in the memory that the threads of a workgroup share.
     Workgroup,
+    /// It is an offset in the memory that a thread has for itself.
+    Private,
 }
 
 impl GraphicsOp {
@@ -1060,6 +1067,7 @@ impl GraphicsOp {
             | Barrier
             | End
             | ThreadLocal { .. }
+            | PrivateMemory { .. }
             | LoadTile { .. }
             | Sample2DF16 { .. }
             | FMulV2F16Push { .. }
