@@ -164,8 +164,8 @@ unsafe extern "system" fn apply(
                     // Only the fields that such a descriptor has need to be
                     // initialized. An immutable sampler takes its place.
                     let ty = e.descriptor_type;
-                    let sampler = ty == Ty::SAMPLER
-                        || ty == Ty::COMBINED_IMAGE_SAMPLER && !plan.layout.immutable_sampler();
+                    let sampler = matches!(ty, Ty::SAMPLER | Ty::COMBINED_IMAGE_SAMPLER)
+                        && !plan.layout.has_samplers(e.dst_binding);
                     for (i, image) in images[..count].iter_mut().enumerate() {
                         let p = src.add(i * e.stride).cast::<vk::DescriptorImageInfo>();
                         if sampler {

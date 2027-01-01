@@ -1,6 +1,7 @@
 //! Descriptor metadata is stored in canonical binding order. Number gaps cost
 //! no space. Inline data is counted in bytes at the API, in words internally.
 use super::*;
+use g31_abi::vk::NEXT_ELEMENT;
 use vk::ShaderStageFlags as Stage;
 
 /// Descriptors of a kind that a stage can have, and all stages of a pipeline
@@ -96,12 +97,6 @@ impl Slot {
     pub fn inline(self) -> bool {
         self.ty == Ty::INLINE_UNIFORM_BLOCK
     }
-    pub fn separate_tex(self) -> bool {
-        matches!(
-            self.ty,
-            Ty::SAMPLED_IMAGE | Ty::SAMPLER | Ty::INPUT_ATTACHMENT | Ty::UNIFORM_TEXEL_BUFFER
-        )
-    }
     /// Images and texel buffers for loads and stores.
     pub fn stored(self) -> bool {
         matches!(self.ty, Ty::STORAGE_IMAGE | Ty::STORAGE_TEXEL_BUFFER)
@@ -113,6 +108,15 @@ impl Slot {
     }
 }
 
+/// A sampler that belongs to a layout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Fixed {
+    /// Its place among the values of a set.
+    at: usize,
+    handle: vk::Sampler,
+    settings: sampling::Settings,
+}
+
 #[derive(Default, PartialEq, Eq)]
 pub(in crate::device) struct Layout {
     pub device: vk::Device,
@@ -122,8 +126,7 @@ pub(in crate::device) struct Layout {
     pub late: bool,
     pub sampled: bool,
     pub(super) update_pool: bool,
-    sampler: vk::Sampler,
-    pub(super) immutable: Option<sampling::Settings>,
+    fixed: Vec<Fixed>,
     slots: Vec<Slot>,
     pub(super) charge: pool::Counts,
     pub(super) values: u16,
@@ -133,8 +136,15 @@ impl Object for vk::DescriptorSetLayout {
     type Data = Arc<Layout>;
 }
 impl Layout {
-    pub(in crate::device) fn immutable_sampler(&self) -> bool {
-        self.immutable.is_some()
+    /// The sampler that the layout itself has for a place among the values.
+    pub(super) fn fixed(&self, at: usize) -> Option<sampling::Settings> {
+        let fixed = self.fixed.iter().find(|fixed| fixed.at == at);
+        fixed.map(|fixed| fixed.settings)
+    }
+    /// Whether nobody gives this binding any samplers.
+    pub(in crate::device) fn has_samplers(&self, binding: u32) -> bool {
+        let first = self.slot(binding).map(|s| usize::from(s.first));
+        first.is_some_and(|at| self.fixed(at).is_some())
     }
     pub(super) fn slots(&self) -> &[Slot] {
         &self.slots
@@ -147,9 +157,18 @@ impl Layout {
             .find(|s| s.name == name && s.count != 0)
     }
 
+    /// The type, the number and the stages of the descriptors in a binding, as a shader
+    /// names one of them.
     pub(in crate::device) fn descriptor(&self, name: u32) -> Option<(Ty, u32, Stage)> {
-        let s = self.slot(name)?;
+        let (s, _) = self.place(name)?;
         Some((s.ty, u32::from(s.count), s.stages))
+    }
+
+    /// The same, and the place of this descriptor among the values.
+    pub(super) fn place(&self, name: u32) -> Option<(Slot, usize)> {
+        let (element, name) = (name / NEXT_ELEMENT, name % NEXT_ELEMENT);
+        let s = self.slot(name).filter(|s| element < s.count.into())?;
+        Some((s, usize::from(s.first) + element as usize))
     }
 
     pub(in crate::device) fn uniform(
@@ -319,6 +338,7 @@ pub(super) unsafe fn parse_layout(
         })?;
         let d = device.get()?;
         let general = d.kernels.is_some();
+        let mut fixed = Vec::new();
         for (s, b) in layout.slots.iter_mut().zip(bindings) {
             s.name = b.binding;
             s.ty = b.descriptor_type;
@@ -345,26 +365,26 @@ pub(super) unsafe fn parse_layout(
                 if s.count > 256 || !s.count.is_multiple_of(4) {
                     return Err(UNSUPPORTED);
                 }
-            } else if s.stored() {
-                if s.count != 1 || !general && s.stages != Stage::COMPUTE {
-                    return Err(UNSUPPORTED);
-                }
-            } else if s.separate_tex() {
-                if s.count != 1 || s.stages.is_empty() {
-                    return Err(UNSUPPORTED);
-                }
-                if s.ty == Ty::SAMPLER && !b.p_immutable_samplers.is_null() {
-                    return Err(UNSUPPORTED);
-                }
-            } else if s.combined() {
+            } else if !general {
+                // The first compilers know neither arrays nor every stage.
                 let draws = Stage::VERTEX | Stage::FRAGMENT;
-                if s.count != 1 || !general && !s.stages.intersects(draws) {
+                let known = match s.ty {
+                    _ if s.uniform() => true,
+                    _ if s.count != 1 => false,
+                    _ if s.stored() => s.stages == Stage::COMPUTE,
+                    _ if s.combined() => s.stages.intersects(draws),
+                    _ if s.storage() => s.stages.contains(Stage::COMPUTE),
+                    _ => s.ty != Ty::SAMPLER || b.p_immutable_samplers.is_null(),
+                };
+                if !known {
                     return Err(UNSUPPORTED);
                 }
-            } else if s.storage()
-                && (s.count != 1 || !general && !s.stages.contains(Stage::COMPUTE))
+            }
+            if matches!(s.ty, Ty::SAMPLER | Ty::COMBINED_IMAGE_SAMPLER)
+                && !b.p_immutable_samplers.is_null()
             {
-                return Err(UNSUPPORTED);
+                let samplers = items(b.p_immutable_samplers, b.descriptor_count)?;
+                fixed.push((s.name, samplers));
             }
         }
         // The first compilers know a single buffer or texture and only that.
@@ -382,18 +402,12 @@ pub(super) unsafe fn parse_layout(
         if textures + buffers > 1 {
             let known = general
                 || d.vk_fast && textures <= 16 && buffers <= 4 && (textures == 0 || buffers == 0);
-            if !known
-                || primary.any(|(s, b)| s.late || s.combined() && !b.p_immutable_samplers.is_null())
-            {
+            if !known || primary.any(|(s, _)| s.late) || !general && !fixed.is_empty() {
                 return Err(UNSUPPORTED);
             }
-        } else if let Some((s, b)) = primary.next() {
+        } else if let Some((s, _)) = primary.next().filter(|(s, _)| s.count == 1) {
             layout.binding = Some(s.name);
             layout.late = s.late;
-            if s.combined() && !b.p_immutable_samplers.is_null() {
-                layout.sampler = items(b.p_immutable_samplers, 1)?[0];
-                layout.immutable = Some(sampling::Sampler::immutable(device, layout.sampler)?);
-            }
         }
         let slots = &mut layout.slots;
         slots.sort_unstable_by_key(|s| s.name);
@@ -419,6 +433,17 @@ pub(super) unsafe fn parse_layout(
                     s.dynamic_index = next_delta;
                     next_delta += s.count as u8;
                 }
+            }
+        }
+        for (name, samplers) in fixed {
+            let first = layout.slot(name).ok_or(INVALID)?.first.into();
+            for (at, &handle) in (first..).zip(samplers) {
+                let settings = sampling::Sampler::immutable(device, handle)?;
+                layout.fixed.push(Fixed {
+                    at,
+                    handle,
+                    settings,
+                });
             }
         }
         layout.charge = pool::charge(&layout)?;

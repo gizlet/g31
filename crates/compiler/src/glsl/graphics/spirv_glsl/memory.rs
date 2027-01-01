@@ -188,7 +188,7 @@ impl<'a> Emitter<'a> {
             return Ok(None);
         }
         if !matches!(self.m.types.get(&g.pointee), Some(Ty::Struct(_))) {
-            return Err(error(1, "unsupported array of buffers"));
+            return Err(error(1, "a buffer without a structure"));
         }
         let d = self.m.dec(g.id).cloned().unwrap_or_default();
         let buffer = SpirvBuffer {

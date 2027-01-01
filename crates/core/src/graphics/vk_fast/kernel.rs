@@ -10,6 +10,7 @@ use std::ops::Range;
 
 const _: () = assert!(TRANSLATED_BUFFERS as usize <= abi::MAX_KERNEL_BUFFERS);
 const _: () = assert!(MAX_IMAGES == abi::MAX_KERNEL_IMAGES);
+const _: () = assert!(g31_compiler::graphics::NEXT_ELEMENT == abi::NEXT_ELEMENT);
 const _: () = {
     assert!(STAGE_BUFFERS == abi::MAX_STAGE_BUFFERS);
     assert!(MAX_GROUPS == abi::MAX_KERNEL_GROUPS);

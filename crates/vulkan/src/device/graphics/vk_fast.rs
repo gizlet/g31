@@ -672,12 +672,10 @@ pub(super) unsafe fn try_compile(
                 if !request.logical.input_attachments
                     || binding.has_sampler != 0
                     || !slot.accepts(binding.smp_binding)
-                    || descriptor
-                        != Some((
-                            vk::DescriptorType::INPUT_ATTACHMENT,
-                            1,
-                            vk::ShaderStageFlags::FRAGMENT,
-                        ))
+                    || descriptor.is_none_or(|(ty, _, stages)| {
+                        ty != vk::DescriptorType::INPUT_ATTACHMENT
+                            || stages != vk::ShaderStageFlags::FRAGMENT
+                    })
                 {
                     return Err(INVALID);
                 }

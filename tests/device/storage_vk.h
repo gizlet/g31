@@ -230,7 +230,7 @@ static void stored_counts(int small) {
 
 // A picture goes to and fro between two images: a lookup in one, a store to the other. Passes
 // draw into them in between, if they can.
-enum { PASSED, PASSED_DRAWN, PASSED_ALONE, PASSED_WAYS };
+enum { TURN_PLAIN, TURN_DRAWN, TURN_ALONE, TURN_WAYS };
 static const char *const passed_ways[] = {"", "-drawn", "-alone"};
 static void passed_on(struct image *from, struct image *to, const int by[2]) {
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
@@ -242,7 +242,7 @@ static void stored_passed(int way) {
     enum { ROUNDS = 12 };
     struct desk d = desk(PASSED_CS, sizeof PASSED_CS, 2, (const int[]){A_PICTURE, AN_IMAGE}, 8);
     VkDescriptorSet sets[2] = {d.s, d.other};
-    VkImageUsageFlags usage = STORED | VK_IMAGE_USAGE_SAMPLED_BIT | (way == PASSED_DRAWN ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0);
+    VkImageUsageFlags usage = STORED | VK_IMAGE_USAGE_SAMPLED_BIT | (way == TURN_DRAWN ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0);
     struct image *t[2] = {image(&formats[RGBA8], usage, 1), image(&formats[RGBA8], usage, 1)};
     struct pass pass[2];
     struct pipe p = PIPE(RECT_VS, COLOR_FS);
@@ -251,7 +251,7 @@ static void stored_passed(int way) {
     VkSampler s = part_sampler(VK_FILTER_NEAREST);
     for (int i = 0; i < 2; i++) {
         lay(sets[i], 0, A_PICTURE, t[i]->v, s), lay(sets[i], 1, AN_IMAGE, t[!i]->v, 0);
-        if (way == PASSED_DRAWN) pass[i] = make_pass(t[i], 0, 0, 1), cells[i] = build(&p, &pass[i]);
+        if (way == TURN_DRAWN) pass[i] = make_pass(t[i], 0, 0, 1), cells[i] = build(&p, &pass[i]);
     }
     struct buffer in = buffer(W * H * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0);
     for (int i = 0; i < W * H; i++) for (int k = 0; k < 4; k++) {
@@ -264,7 +264,7 @@ static void stored_passed(int way) {
     vkCmdCopyBufferToImage(cmd, in.b, t[0]->i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &whole);
     for (int round = 0; round < ROUNDS; round++) {
         struct image *from = t[round % 2], *to = t[!(round % 2)];
-        if (way == PASSED_DRAWN) {
+        if (way == TURN_DRAWN) {
             color c = {(float)round / ROUNDS, 0.5f, 1 - (float)round / ROUNDS, 1};
             int at = round * 5 % 16;
             move(from, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -280,7 +280,7 @@ static void stored_passed(int way) {
         vkCmdPushConstants(cmd, d.l, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, by);
         work(&d, sets[round % 2], W / 8, H / 8, 1);
         passed_on(from, to, by);
-        if (way == PASSED_ALONE) run(), begin();
+        if (way == TURN_ALONE) run(), begin();
     }
     run();
     compare(t[0], "the first image"), compare(t[1], "the second image");
@@ -292,5 +292,5 @@ static void add_storage(void) {
     add(stored_places, 1, "storage-places-small");
     add(stored_counts, 0, "storage-atomics");
     add(stored_counts, 1, "storage-atomics-small");
-    for (int i = 0; i < PASSED_WAYS; i++) add(stored_passed, i, "storage-passed%s", passed_ways[i]);
+    for (int i = 0; i < TURN_WAYS; i++) add(stored_passed, i, "storage-passed%s", passed_ways[i]);
 }

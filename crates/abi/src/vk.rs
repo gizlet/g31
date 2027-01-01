@@ -23,6 +23,10 @@ pub const MAX_MIPS: usize = 15;
 /// A core without them compiles no program that has any.
 pub const PUSH_SET: u32 = u32::MAX;
 
+/// The bindings in these records have the number of an element in their upper bits, which
+/// is zero for a descriptor that is in no array.
+pub const NEXT_ELEMENT: u32 = 1 << 20;
+
 /// Storage buffers that a shader can have.
 pub const MAX_STAGE_BUFFERS: u32 = 16;
 /// Storage and uniform buffers of a compute shader.

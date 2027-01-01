@@ -332,7 +332,7 @@ unsafe extern "system" fn create_view(
             if target.usage.contains(U::DEPTH_STENCIL_ATTACHMENT) {
                 depth_format_vk(d.get()?, info.format)?;
             }
-        } else if !target.usage.contains(U::SAMPLED) {
+        } else if !target.usage.intersects(U::SAMPLED | U::STORAGE) {
             if vk_fast {
                 color_format_vk(info.format)?;
             } else {

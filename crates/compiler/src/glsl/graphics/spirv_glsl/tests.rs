@@ -367,6 +367,7 @@ fn logical_vector_guards_lower_per_component() {
         types: HashMap::from([(1, Ty::Scalar(ScalarTy::Bool)), (2, Ty::Vec(1, 2))]),
         next_id: 0,
         globals: Vec::new(),
+        arrays: HashMap::new(),
         global_by_id: HashMap::new(),
         decs: HashMap::new(),
         funcs: HashMap::new(),
