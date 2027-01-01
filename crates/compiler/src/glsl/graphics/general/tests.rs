@@ -617,6 +617,32 @@ fn a_loop_that_fits_no_form_is_an_error() {
 }
 
 #[test]
+fn attributes_without_a_use_do_not_count() {
+    let program = |used: usize| {
+        let declared: String = (0..20)
+            .map(|i| format!("in vec4 a{i}; in mat2 m{i};"))
+            .collect();
+        let declared = &declared[..declared.find("in vec4 a14").unwrap()];
+        let sum: String = (0..used).map(|i| format!(" + a{}", (i * 5) % 14)).collect();
+        let source = format!(
+            "#version 300 es
+            {declared} void main() {{ gl_Position = m9[1].xyxy{sum}; }}"
+        );
+        let vertex = compile_general_shader(Stage::Vertex, &source).unwrap();
+        let fragment = "#version 300 es
+            precision highp float; out vec4 color; void main() { color = vec4(1.0); }";
+        let fragment = compile_general_shader(Stage::Fragment, fragment).unwrap();
+        let attributes = link(&vertex, &fragment)?.general_attributes().to_vec();
+        Ok::<_, crate::glsl::Diagnostic>(attributes.into_iter().map(|a| a.name).collect::<Vec<_>>())
+    };
+    assert_eq!(program(2).unwrap(), ["a0", "a5", "m9"]);
+    let mut names = program(14).unwrap();
+    assert_eq!(names.len(), 15);
+    names.dedup();
+    assert_eq!(names.len(), 15);
+}
+
+#[test]
 fn stages_can_have_as_many_inputs_and_samplers_as_the_limits_say() {
     let mut vertex = String::from("#version 300 es\n");
     let mut fragment = String::from("#version 300 es\nprecision highp float; out vec4 color;\n");

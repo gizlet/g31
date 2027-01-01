@@ -438,6 +438,39 @@ fn a_gathered_mesh_keeps_its_instances_apart() {
 }
 
 #[test]
+fn a_gathered_mesh_has_the_bits_of_integers() {
+    // Arrays with and without a sign, and constants of both kinds.
+    let mut arrays = Arrays::default();
+    for (location, ty, size) in [(2, 0x1404, 2), (3, 0x1400, 4), (4, 0x1405, 1)] {
+        let mut attr = attribute(0);
+        (attr.ty, attr.size, attr.integer) = (ty, size, true);
+        let numbers = (0..16).map(|v| v * 1000 - 8000);
+        lock(attr.buffer.as_ref().unwrap()).data = match ty {
+            0x1400 => (0..16u8).map(|v| v.wrapping_sub(8)).collect(),
+            _ => numbers.flat_map(i32::to_le_bytes).collect(),
+        };
+        arrays.zero.attrs[location] = attr;
+    }
+    arrays.values[6] = Value::Signed([-5, 6, i32::MIN, 7]);
+    arrays.values[7] = Value::Unsigned([5, u32::MAX, 0x7fa0_0001, 1]);
+    let loc = crate::gl::locations([2, 3, 4, 6, 7]);
+    let mut order = order(3, vec![0, 1, 2], 1);
+    // SAFETY: nothing reads client memory.
+    let mesh = unsafe { arrays.general_mesh_from_gather(5, loc, &mut order) };
+    let mesh = mesh.unwrap().unwrap();
+    for vertex in 0..3i32 {
+        let read = |slot| mesh.read_vec4(vertex as usize, 0, slot).map(f32::to_bits);
+        let number = |i: i32| (i * 1000 - 8000) as u32;
+        let byte = |i: i32| (4 * vertex + i - 8) as u32;
+        assert_eq!(read(0), [number(2 * vertex), number(2 * vertex + 1), 0, 1]);
+        assert_eq!(read(1), [byte(0), byte(1), byte(2), byte(3)]);
+        assert_eq!(read(2), [number(vertex), 0, 0, 1]);
+        assert_eq!(read(3), [-5i32 as u32, 6, 0x8000_0000, 7]);
+        assert_eq!(read(4), [5, u32::MAX, 0x7fa0_0001, 1]);
+    }
+}
+
+#[test]
 fn a_mesh_is_found_again_beside_indices_that_it_does_not_read() {
     let mut arrays = Arrays::default();
     let position = attribute(0);

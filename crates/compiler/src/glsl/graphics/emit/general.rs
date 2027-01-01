@@ -19,7 +19,8 @@ use crate::glsl::graphics::{
         GENERAL_LOOKUP_BASE, GENERAL_LOOKUP_END, GENERAL_LOOP_VAR_BASE, GENERAL_POINT_COORD,
         GENERAL_ROW_SIGN, GENERAL_THREAD_BASE, GENERAL_TILE_BASE, GENERAL_UBO_TAG,
         GENERAL_VARYING_BASE, GeneralUniform, Lengths, Lookups, MAX_ATTRIBUTES,
-        MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS, MAX_SAMPLERS, MAX_VARYINGS, Varying,
+        MAX_DECLARED_ATTRIBUTES, MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS, MAX_SAMPLERS,
+        MAX_VARYINGS, Varying,
     },
     lookups,
     terms::Terms,
@@ -179,7 +180,7 @@ struct GenEmitter<'a> {
     frag_coord_y_slot: Option<u8>,
     /// Optional `VS_PUSH` word index holding base `gl_InstanceID` offset (`Push::InstanceId`).
     instance_id_slot: Option<u8>,
-    attr_done: [bool; MAX_ATTRIBUTES],
+    attr_done: [bool; MAX_DECLARED_ATTRIBUTES],
     var_done: [bool; MAX_VARYINGS],
     lookup_done: [bool; MAX_GENERAL_LOOKUPS],
     /// Dead-lane register bits for in-flight texture lookups (cleared when any
@@ -1368,7 +1369,7 @@ impl<'a> GenEmitter<'a> {
             // Pre-issue concurrent vertex attribute loads when register pressure is low
             // so Bifrost hardware overlaps all LD_ATTR messages across scoreboard slots.
             if self.shader.stage == Stage::Vertex {
-                let mut attr_need = [false; MAX_ATTRIBUTES];
+                let mut attr_need = [false; MAX_DECLARED_ATTRIBUTES];
                 let mut attr_lanes = 0usize;
                 for (i, &e) in self.shader.nodes.iter().enumerate() {
                     if need[i]
@@ -5608,7 +5609,7 @@ fn build_general_stage(
                 | u64::from(plan.thread_words) << 55,
             frag_coord_y_slot,
             instance_id_slot,
-            attr_done: [false; MAX_ATTRIBUTES],
+            attr_done: [false; MAX_DECLARED_ATTRIBUTES],
             var_done: [false; MAX_VARYINGS],
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
             pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
@@ -6147,7 +6148,7 @@ fn build_general_idvs(
             reserved_mask: (1u64 << 58) | (1u64 << 59),
             frag_coord_y_slot: None,
             instance_id_slot,
-            attr_done: [false; MAX_ATTRIBUTES],
+            attr_done: [false; MAX_DECLARED_ATTRIBUTES],
             var_done: [false; MAX_VARYINGS],
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
             pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
@@ -6303,7 +6304,7 @@ fn build_general_idvs(
             reserved_mask: 0,
             frag_coord_y_slot: None,
             instance_id_slot,
-            attr_done: [false; MAX_ATTRIBUTES],
+            attr_done: [false; MAX_DECLARED_ATTRIBUTES],
             var_done: [false; MAX_VARYINGS],
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
             pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],

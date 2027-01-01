@@ -494,7 +494,7 @@ impl<'a> Reader<'a> {
         let mut parts = Vec::new();
         self.vectors(item.ty, 0, &mut parts);
         let first = self.general_attrs.len();
-        if first + parts.len() > MAX_ATTRIBUTES {
+        if first + parts.len() > MAX_DECLARED_ATTRIBUTES {
             return Err(error(item.line, "too many vertex attributes"));
         }
         let decl = Decl {

@@ -160,10 +160,13 @@ impl Demand {
             }
             _ => None,
         };
-        let mut all = [Terms::MAX; if MAX_ATTRIBUTES > MAX_VARYINGS {
-            MAX_ATTRIBUTES
-        } else {
-            MAX_VARYINGS
+        let mut all = [Terms::MAX; {
+            let [attributes, varyings] = [MAX_DECLARED_ATTRIBUTES, MAX_VARYINGS];
+            if attributes > varyings {
+                attributes
+            } else {
+                varyings
+            }
         }];
         for pass in 0..2 {
             for (i, &node) in shader.nodes.iter().enumerate().filter(|&(i, _)| live[i]) {

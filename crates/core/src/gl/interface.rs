@@ -31,7 +31,13 @@ impl Bindings {
         Ok(())
     }
 
-    pub fn resolve(&self, program: &Program) -> std::result::Result<Locations, String> {
+    /// With `shared`, several attributes can have the same location. A shader
+    /// then uses no more than one of them in any path through it.
+    pub fn resolve(
+        &self,
+        program: &Program,
+        shared: bool,
+    ) -> std::result::Result<Locations, String> {
         let [position, uv, color] = program.attribute_locations();
         let flat = program
             .flat_integer_location()
@@ -79,7 +85,7 @@ impl Bindings {
                     input.name
                 ));
             };
-            if taken.contains(&true) {
+            if taken.contains(&true) && !shared {
                 return Err(format!("active attributes overlap at location {slot}"));
             }
             taken.fill(true);
