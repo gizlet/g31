@@ -35,7 +35,7 @@ pub(super) struct Demand {
     /// Values that a node can be, with selections in the arms of selections.
     leaves: Vec<u32>,
     /// The loops that a node belongs to, one bit for each.
-    bodies: Vec<u8>,
+    bodies: Vec<u64>,
     loops: Vec<Whole>,
 }
 
@@ -231,7 +231,7 @@ impl Demand {
         held: Terms,
     ) -> [u32; Terms::BITS as usize] {
         let mut weights = [0; Terms::BITS as usize];
-        let mut counted = (0 as Lookups, 0u32);
+        let mut counted = (0 as Lookups, 0u64);
         for i in nodes {
             let mut terms = self.terms[i] & !held;
             if terms == 0 {
@@ -247,7 +247,7 @@ impl Demand {
     }
 
     /// `counted` holds the lookups and loops that have been counted already.
-    fn weight(&self, shader: &Shader<'_>, i: usize, counted: &mut (Lookups, u32)) -> u32 {
+    fn weight(&self, shader: &Shader<'_>, i: usize, counted: &mut (Lookups, u64)) -> u32 {
         let node = shader.nodes[i];
         if let Expr::Input(_, slot) = node
             && shader.lookup_of(node).is_some()

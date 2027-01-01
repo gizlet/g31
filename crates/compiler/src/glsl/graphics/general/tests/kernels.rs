@@ -102,7 +102,15 @@ impl Scene {
 /// `tight`, there are only so many registers at first.
 fn dispatch(source: &str, scene: &Scene, tight: &[usize]) -> Result<Vec<Vec<u32>>> {
     let shader = compile_general_shader(Stage::Compute, source)?;
-    run_shader(&shader, source, scene, tight)
+    let expected = run_shader(&shader, source, scene, tight)?;
+    for attempt in 1..ATTEMPTS.len() {
+        let shader = compile_once(Stage::Compute, source, false, attempt)?;
+        if shader.compute.private_bytes != 0 {
+            let found = run_shader(&shader, source, scene, tight)?;
+            assert_eq!(found, expected, "attempt {attempt}\n{source}");
+        }
+    }
+    Ok(expected)
 }
 
 /// The same for a module. The binding of a block is the number of its buffer.

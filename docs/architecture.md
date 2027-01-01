@@ -272,6 +272,16 @@ shader once and makes a graph of scalar values of it.
   cost a few instructions on uniforms. Such a value keeps its place in memory.
   So it can go and come back in every block and every round of a loop, without
   another store. The checks `spill-*` of `glcheck` look for that.
+- An index that only the running shader knows is a choice between all elements of
+  an array. If a shader does not fit like that, the compiler
+  [tries again](../crates/compiler/src/glsl/graphics/general/private.rs) with arrays
+  and other large variables in the private memory of the thread, and in the end with
+  all variables there. Values that a loop changes can be in memory as well. All
+  attempts mean the same. If a shader has to go to memory often, or has many
+  choices, the compiler makes more than one version and takes the one that
+  [costs least](../crates/compiler/src/glsl/graphics/emit/general/cost.rs).
+- A loop can go on for as long as it likes. One without any way out runs once,
+  because its thread has no result.
 - A variable that is read before it has a value is zero.
 - Messages to other units of the GPU overlap where the
   [scheduler](../crates/bifrost/src/isa/schedule/general.rs) finds room, except
@@ -285,10 +295,11 @@ shader once and makes a graph of scalar values of it.
 | vectors between the stages | 16 |
 | samplers of both stages | 16 |
 | texture lookups in a shader | 128 |
-| loops of a shader that run on the GPU | 8 |
-| values that these loops change | 36 |
+| loops of a shader that run on the GPU | 64 |
+| values that these loops change | 1,024 |
 | copies of loops in a function | 128 |
 | elements of an array | 1,024 |
+| bytes of variables in private memory | 16,384 |
 
 A shader beyond a limit is refused, and the info log names the reason.
 `glGetActiveUniform` and the functions like it show the names that the shader

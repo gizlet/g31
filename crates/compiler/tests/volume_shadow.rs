@@ -145,7 +145,7 @@ fn spirv_3d_and_dref_implicit_lod_keep_separate_bindings() {
 }
 
 #[test]
-fn signed_shadow_kernel_matches_explicit_taps_and_rejects_overflow() {
+fn signed_shadow_kernel_matches_explicit_taps() {
     let vs =
         "#version 300 es\nin vec2 p; out vec2 uv; void main(){uv=p;gl_Position=vec4(p,0.0,1.0);}";
     let header = "#version 300 es\nprecision highp float; precision highp int; in vec2 uv;
@@ -173,16 +173,15 @@ fn signed_shadow_kernel_matches_explicit_taps_and_rejects_overflow() {
         f.enable_fast_opt();
         link(&v, &f).unwrap()
     };
-    let compiled = build(&loops);
-    assert_eq!(compiled.code(), build(&explicit).code());
-    for bad in [
+    assert_eq!(build(&loops).code(), build(&explicit).code());
+    // These go round for a very long time or for ever, as they say.
+    for long in [
         "int x=-2147483649;x<2;++x",
         "int x=0;x<=2147483647;++x",
         "int x=2147483646;x<2147483647;x+=2",
         "int x=-2147483648;x<2147483647;++x",
     ] {
-        let invalid = loops.replace("int x=-1;x<2;++x", bad);
-        assert!(compile_general_shader(Stage::Fragment, &invalid).is_err());
+        build(&loops.replace("int x=-1;x<2;++x", long));
     }
 }
 

@@ -3,6 +3,7 @@ use super::*;
 use crate::glsl::graphics::general::{
     CounterBuffer, Deed, FIRST_COUNTERS, Image, ImageWord, STORAGE, WORKGROUPS,
 };
+use std::borrow::Cow;
 
 /// What the driver has to put into a word of the uniforms for each dispatch.
 /// Buffers have the numbers that they have in `Kernel::buffers`, followed by those
@@ -76,6 +77,34 @@ pub struct Kernel {
 
 /// Compile a shader that `compile_general_shader` has read.
 pub fn link_compute(shader: &Shader<'_>) -> Result<Program> {
+    let mut linked = link_once(shader);
+    let short = linked.as_ref().err().is_some_and(needs_memory);
+    let mut shader = Cow::Borrowed(shader);
+    while short
+        && linked.is_err()
+        && let Some(more) = shader.in_memory()
+    {
+        shader = Cow::Owned(more);
+        linked = link_once(&shader).or(linked);
+    }
+    let (mut program, mut cost) = linked?;
+    let often = shader.chooses_often();
+    while (cost.is_high() || often)
+        && let Some(more) = shader.in_memory().filter(|shader| !shader.is_last_try())
+    {
+        let same = more.private_bytes() == shader.private_bytes();
+        shader = Cow::Owned(more);
+        if !same
+            && let Ok((other, other_cost)) = link_once(&shader)
+            && other_cost.all < cost.all
+        {
+            (program, cost) = (other, other_cost);
+        }
+    }
+    Ok(program)
+}
+
+fn link_once(shader: &Shader<'_>) -> Result<(Program, Cost)> {
     if shader.stage != Stage::Compute {
         return Err(error(1, "not a compute shader"));
     }
@@ -133,7 +162,8 @@ pub fn link_compute(shader: &Shader<'_>) -> Result<Program> {
         &mut code,
     )?;
     let barrier = |act: &Act| act.deed == Deed::Barrier;
-    Ok(Program {
+    let cost = built.cost;
+    let program = Program {
         fragment_entry: code.len(),
         code,
         uniforms,
@@ -163,5 +193,6 @@ pub fn link_compute(shader: &Shader<'_>) -> Result<Program> {
         })),
         id: next_program_id(),
         ..Program::default()
-    })
+    };
+    Ok((program, cost))
 }

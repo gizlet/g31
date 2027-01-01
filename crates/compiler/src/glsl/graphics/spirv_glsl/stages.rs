@@ -26,6 +26,13 @@ pub(super) struct Group {
 /// Locations of which several variables have a part, in both directions.
 pub(super) type Shared = HashSet<(bool, u32)>;
 
+/// What `main` does first and last with variables that the text has in another form.
+#[derive(Default)]
+pub(super) struct Copies {
+    pub before: String,
+    pub after: String,
+}
+
 impl SpvModule {
     /// How many locations a variable has.
     fn locations(&self, ty: u32) -> u32 {
@@ -137,9 +144,22 @@ impl SpvModule {
     pub(super) fn shared_locations(&self) -> Shared {
         let parts = self.exchanged().into_iter();
         let parts = parts.filter(|(_, piece)| piece.component != 0);
-        parts
-            .map(|(output, piece)| (output, piece.location))
-            .collect()
+        let all = parts.flat_map(|(output, piece)| {
+            let locations = piece.location..piece.location + self.locations(piece.ty);
+            locations.map(move |location| (output, location))
+        });
+        all.collect()
+    }
+
+    /// The elements of an array, also of one in arrays, with their subscripts.
+    fn elements(&self, of: Piece, name: &str, out: &mut Vec<(Piece, String)>) {
+        match self.types.get(&of.ty) {
+            Some(&Ty::Array { len, .. }) => {
+                let parts = (0..len).filter_map(|k| Some((k, self.element_of(of, k)?)));
+                parts.for_each(|(k, part)| self.elements(part, &format!("{name}[{k}]"), out));
+            }
+            _ => out.push((of, name.into())),
+        }
     }
 }
 
@@ -154,9 +174,21 @@ impl Emitter<'_> {
         }
     }
 
+    /// Whether `main` has an array of its own for this one. No attribute is an array,
+    /// and elements can share their locations with other variables.
+    fn is_copied(&self, output: bool, piece: Piece) -> bool {
+        let mut locations = piece.location..piece.location + self.m.locations(piece.ty);
+        matches!(self.m.types.get(&piece.ty), Some(Ty::Array { .. }))
+            && (self.m.stage == Stage::Vertex && !output
+                || locations.any(|location| self.shared.contains(&(output, location))))
+    }
+
     /// An expression for one of these variables.
     fn piece_name(&self, output: bool, piece: Piece) -> Result<String> {
         let name = self.location_name(output, piece);
+        if self.is_copied(output, piece) {
+            return Ok(format!("{name}c{}", piece.component));
+        }
         if !self.shared.contains(&(output, piece.location)) {
             return Ok(name);
         }
@@ -249,12 +281,37 @@ impl Emitter<'_> {
     }
 
     /// Declare all of them. Gives the location, the size and the kind of each input of a
-    /// vertex.
-    pub(super) fn declare_exchanged(&mut self, out: &mut String) -> Result<Vec<(u32, u8, bool)>> {
+    /// vertex, and what `main` has to do with arrays.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn declare_exchanged(
+        &mut self,
+        out: &mut String,
+    ) -> Result<(Vec<(u32, u8, bool)>, Copies)> {
         let mut inputs = Vec::new();
         let mut shared: BTreeMap<(bool, u32), Piece> = BTreeMap::new();
         let vertex = self.m.stage == Stage::Vertex;
+        let mut copies = Copies::default();
+        let mut pieces = Vec::new();
         for (output, piece) in self.m.exchanged() {
+            if !self.is_copied(output, piece) {
+                pieces.push((output, piece));
+                continue;
+            }
+            let name = self.piece_name(output, piece)?;
+            let decl = self.m.glsl_var_decl(piece.ty, &name, &mut self.structs)?;
+            let _ = writeln!(copies.before, "    {decl};");
+            let mut elements = Vec::new();
+            self.m.elements(piece, &name, &mut elements);
+            for (element, own) in elements {
+                let other = self.piece_name(output, element)?;
+                let _ = match output {
+                    true => writeln!(copies.after, "    {other} = {own};"),
+                    false => writeln!(copies.before, "    {own} = {other};"),
+                };
+                pieces.push((output, element));
+            }
+        }
+        for (output, piece) in pieces {
             let Piece { location, ty, .. } = piece;
             if self.shared.contains(&(output, location)) {
                 let all = shared.entry((output, location)).or_insert(piece);
@@ -291,7 +348,7 @@ impl Emitter<'_> {
             self.declare_location(out, output, piece, false, &decl);
         }
         inputs.sort_by_key(|&(location, ..)| location);
-        Ok(inputs)
+        Ok((inputs, copies))
     }
 
     fn declare_location(

@@ -26,6 +26,7 @@ mod members;
 mod memory;
 mod outputs;
 mod places;
+mod private;
 mod qualifiers;
 mod textures;
 pub(super) use acts::{Act, Deed, GENERAL_ACT_BASE};
@@ -39,6 +40,7 @@ pub(super) use memory::{Compute, GENERAL_THREAD_BASE};
 pub use memory::{MAX_GROUPS, MAX_LOCAL, MAX_SHARED, MAX_THREADS, STORAGE, WORKGROUPS};
 pub(super) use outputs::OutputVariable;
 use places::{Subscript, Swizzle, Target, assigns, path_end, split};
+pub(super) use private::{ATTEMPTS, Private};
 #[cfg(test)]
 pub(super) mod tests;
 mod values;
@@ -67,10 +69,10 @@ pub(super) const GENERAL_INSTANCE_ID: u16 = GENERAL_LOOKUP_END + 7;
 /// no instances.
 pub(super) const GENERAL_ROW_SIGN: u16 = GENERAL_INSTANCE_ID;
 pub(super) const GENERAL_TILE_BASE: u16 = GENERAL_LOOKUP_END + 8;
-pub(super) const MAX_GENERAL_LOOPS: usize = 8;
+pub(super) const MAX_GENERAL_LOOPS: usize = 64;
 /// Values that all loops of a shader together carry from one iteration to the
 /// next. Each one has a slot in the loop and a slot for its final value.
-pub(super) const MAX_LOOP_LANES: usize = 36;
+pub(super) const MAX_LOOP_LANES: usize = 1024;
 /// The samples of the pixel that the primitive covers, in the lower half. Fragments only.
 pub(super) const GENERAL_COVERAGE: u16 = GENERAL_TILE_BASE + 4;
 pub(super) const GENERAL_LOOP_VAR_BASE: u16 = GENERAL_COVERAGE + 1;
@@ -91,7 +93,7 @@ pub(super) struct GeneralLoop {
     pub early_break: bool,
     pub outs: Vec<usize>,
     /// Number of its first slot. The loops are in the order of their slots.
-    pub first_lane: u8,
+    pub first_lane: u16,
     /// What the body does to memory, with the loops in it.
     pub acts: std::ops::Range<usize>,
     pub line: usize,
@@ -185,7 +187,7 @@ impl Lengths {
         of: [0; Self::MOST],
         count: 0,
     };
-    pub fn one(length: usize) -> Self {
+    pub const fn one(length: usize) -> Self {
         let mut lengths = Self::NONE;
         lengths.of[0] = length as u16;
         lengths.count = 1;
@@ -445,28 +447,77 @@ pub(super) struct CtrlFlow {
 
 /// Compile a vertex or fragment shader with the general GLSL frontend.
 pub fn compile_general_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
-    compile_tokens(stage, lex(source)?, false)
+    compile(stage, source, false)
 }
 
 /// The same for the text that the translator of SPIR-V writes. It has a name
 /// for every value, and statements that GLSL does not have.
 pub(super) fn compile_translated(stage: Stage, source: &str) -> Result<Shader<'_>> {
-    compile_tokens(stage, lex(source)?, true)
+    compile(stage, source, true)
 }
 
-fn compile_tokens<'a>(
+fn compile(stage: Stage, source: &str, translated: bool) -> Result<Shader<'_>> {
+    let first = compile_once(stage, source, translated, 0);
+    match first {
+        Err(e) if loops::LIMITS.contains(&e.reason) => {
+            let more = (1..ATTEMPTS.len()).map(|n| compile_once(stage, source, translated, n));
+            more.flatten().next().ok_or(e)
+        }
+        first => first,
+    }
+}
+
+impl<'a> Shader<'a> {
+    /// Whether subscripts choose from so many elements that it is worth a try to have these
+    /// in memory. There is an instruction for each of them, unless it is known after all.
+    pub(super) fn chooses_often(&self) -> bool {
+        self.choices > 1000
+    }
+
+    /// The size of its variables in memory.
+    pub(super) fn private_bytes(&self) -> u32 {
+        self.compute.private_bytes
+    }
+
+    /// Whether all of its variables are in memory. That only makes sense if nothing else
+    /// does.
+    pub(super) fn is_last_try(&self) -> bool {
+        self.attempt + 1 == ATTEMPTS.len()
+    }
+
+    /// The same shader with more of its variables in memory, if that is possible.
+    pub(super) fn in_memory(&self) -> Option<Self> {
+        let more = (self.attempt + 1..ATTEMPTS.len()).filter(|_| self.general);
+        let more = more.flat_map(|n| compile_once(self.stage, self.source, self.translated, n));
+        let more = more.map(|shader| Shader {
+            mesh_alu: self.mesh_alu,
+            fast_opt: self.fast_opt,
+            disable_fp16_blend: self.disable_fp16_blend || shader.disable_fp16_blend,
+            fixed_function_mrt: self.fixed_function_mrt,
+            fragment_alu: self.fragment_alu,
+            sample_alu: self.sample_alu,
+            alpha_test: self.alpha_test,
+            trig: self.trig.clone(),
+            ..shader
+        });
+        more.fuse().next()
+    }
+}
+
+fn compile_once(
     stage: Stage,
-    tokens: Vec<super::super::Token<'a>>,
+    source: &str,
     translated: bool,
-) -> Result<Shader<'a>> {
+    attempt: usize,
+) -> Result<Shader<'_>> {
     let max_names = if translated { 8192 } else { 1024 };
-    let (p, language, extensions) = preamble_tokens(stage, tokens, true)?;
+    let (p, language, extensions) = preamble_tokens(stage, lex(source)?, true)?;
     let default_precision = !matches!(language, Language::Es(_)) || stage != Stage::Fragment;
     let mut blocks = blocks::Declarations::new(stage, language, 72);
     if translated {
         blocks.most_storage = blocks::TRANSLATED_BUFFERS;
     }
-    Reader {
+    let shader = Reader {
         p,
         stage,
         language,
@@ -524,10 +575,20 @@ fn compile_tokens<'a>(
         loop_tmp_bounds: Vec::new(),
         real_loops: 0,
         tried_loops: Vec::new(),
-        globals: (0, 0, 0),
+        loop_effort: 0,
+        globals: Scope::default(),
+        private_from: ATTEMPTS[attempt],
+        choices: 0,
+        privates: Vec::new(),
+        private_top: 0,
         extensions,
     }
-    .parse_general()
+    .parse_general()?;
+    Ok(Shader {
+        source,
+        attempt,
+        ..shader
+    })
 }
 
 /// Columns and rows of a matrix type.
@@ -1052,6 +1113,9 @@ impl<'a> Reader<'a> {
             stage: self.stage,
             language: self.language,
             translated: self.translated,
+            source: "",
+            attempt: 0,
+            choices: self.choices,
             uniforms: Vec::new(),
             blocks: self.blocks,
             block_nodes: Vec::new(),
@@ -1080,6 +1144,7 @@ impl<'a> Reader<'a> {
             trig_ops: self.trig_ops,
             point_size: finished.point_size,
             frag_depth: finished.frag_depth,
+            sample_mask: finished.sample_mask,
             sample_point: self.sample_point,
             varying: None,
             sampler: None,
@@ -1307,7 +1372,7 @@ impl<'a> Reader<'a> {
     /// Find out which global variables every function can change, also through
     /// the functions that it calls.
     fn find_changes(&mut self) {
-        let names = (0..self.globals.0).filter(|&i| self.general_locals[i]);
+        let names = (0..self.globals.names).filter(|&i| self.general_locals[i]);
         let mut globals: Vec<&'a str> = names.map(|i| self.names[i].0).collect();
         let arrays = self.local_arrays.iter().filter(|a| !a.constant);
         globals.extend(arrays.map(|a| a.name));
@@ -2089,9 +2154,14 @@ impl<'a> Reader<'a> {
                 Subscript::Constant(i) => Ok(self.local_arrays[k].elems[i].clone()),
                 Subscript::Node(node) => {
                     let elems = self.local_arrays[k].elems.clone();
-                    self.element(elems, node, t.line)
+                    self.element(elems.into_iter(), node, t.line)
                 }
             };
+        }
+        if self.private(t.text).is_some()
+            && let Some(value) = self.memory_value(depth)?
+        {
+            return Ok(value);
         }
         if let Some(value) = self.uniform_array(depth)? {
             return Ok(value);
@@ -2363,14 +2433,17 @@ impl<'a> Reader<'a> {
         let saved_names = std::mem::take(&mut self.names);
         let saved_locals = self.general_locals.clone();
         let saved_arrays = std::mem::take(&mut self.local_arrays);
+        let saved_privates = self.privates.clone();
+        let private_top = self.private_top;
         let saved_cf = self.cf;
         let saved_returns = self.returns;
         let globals = self.globals;
 
-        self.names.extend_from_slice(&saved_names[..globals.0]);
+        self.names.extend_from_slice(&saved_names[..globals.names]);
         self.local_arrays
-            .extend_from_slice(&saved_arrays[..globals.1]);
-        self.general_locals[globals.0..].fill(false);
+            .extend_from_slice(&saved_arrays[..globals.arrays]);
+        self.privates.truncate(globals.privates);
+        self.general_locals[globals.names..].fill(false);
         // A loop in the helper must know which threads do not call it.
         self.path_conds
             .extend(saved_cf.active.map(|active| (active, true)));
@@ -2408,6 +2481,8 @@ impl<'a> Reader<'a> {
         let names = std::mem::replace(&mut self.names, saved_names);
         let arrays = std::mem::replace(&mut self.local_arrays, saved_arrays);
         self.general_locals = saved_locals;
+        self.privates = saved_privates;
+        self.private_top = private_top;
         self.cf = saved_cf;
         self.returns = saved_returns;
         if saved_cf.active.is_some() {
@@ -2417,14 +2492,14 @@ impl<'a> Reader<'a> {
         done?;
 
         // What the function left in global variables, for threads that called it.
-        for i in (0..globals.0)
+        for i in (0..globals.names)
             .filter(|&i| self.general_locals[i])
             .collect::<Vec<_>>()
         {
             let old = self.names[i].1.clone();
             self.names[i].1 = self.predicate_value(old, names[i].1.clone(), line)?;
         }
-        for (k, array) in arrays[..globals.1].iter().enumerate() {
+        for (k, array) in arrays[..globals.arrays].iter().enumerate() {
             for (e, new) in array.elems.iter().enumerate() {
                 let old = self.local_arrays[k].elems[e].clone();
                 self.local_arrays[k].elems[e] = self.predicate_value(old, new.clone(), line)?;

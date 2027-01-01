@@ -2,6 +2,7 @@
 //! vertex, before or after optimization. Loops run the way `emit_loop` lays
 //! them out. The code generator is not covered.
 use super::{super::*, team::Thread};
+use g31_bifrost::isa::Place;
 use std::{collections::HashMap, ops::Range};
 
 /// What one invocation reads.
@@ -61,6 +62,8 @@ struct Machine<'s, 'a> {
     carried: Vec<(usize, Vec<u32>)>,
     /// The last results of each access to memory.
     loaded: Vec<[u32; 4]>,
+    /// The memory that the thread has for itself.
+    private: Vec<u32>,
 }
 
 fn f(word: u32) -> f32 {
@@ -132,7 +135,7 @@ impl Machine<'_, '_> {
                 let thread = self.env.thread.as_ref().unwrap();
                 thread.words[usize::from(slot - GENERAL_THREAD_BASE)]
             }
-            (Stage::Compute, GENERAL_ACT_BASE..) => {
+            (_, GENERAL_ACT_BASE..) => {
                 let k = usize::from(slot - GENERAL_ACT_BASE);
                 self.loaded[k / 4][k % 4]
             }
@@ -253,12 +256,35 @@ impl Machine<'_, '_> {
                 // Those that only wait have no address.
                 let words: Vec<_> = act.sources().map(|n| self.node(n)).collect();
                 let address = words.first().copied().unwrap_or(0);
-                let data = words.into_iter().skip(1).collect();
+                let data: Vec<_> = words.into_iter().skip(1).collect();
+                if act.memory == Place::Private {
+                    self.loaded[k] = self.own_memory(act.deed, address, &data);
+                    k += 1;
+                    continue;
+                }
                 let thread = self.env.thread.as_ref().unwrap();
                 self.loaded[k] = thread.act(act.deed, act.memory, address, data);
             }
             k += 1;
         }
+    }
+
+    fn own_memory(&mut self, deed: Deed, address: u32, data: &[u32]) -> [u32; 4] {
+        assert!(address.is_multiple_of(4), "address of a word");
+        let at = address as usize / 4;
+        let mut found = [0; 4];
+        match deed {
+            Deed::Load(words) => {
+                let words = usize::from(words);
+                found[..words].copy_from_slice(&self.private[at..at + words]);
+            }
+            Deed::Store(words) => {
+                let words = usize::from(words);
+                self.private[at..at + words].copy_from_slice(&data[..words]);
+            }
+            other => panic!("{other:?} in private memory"),
+        }
+        found
     }
 
     fn node(&mut self, id: usize) -> u32 {
@@ -391,6 +417,10 @@ impl Machine<'_, '_> {
 }
 
 pub(super) fn split(number: f32) -> (f32, i32) {
+    if number == 0.0 {
+        // Then the logarithm is inf * (0 - 1) + 0.
+        return (0.0, 0);
+    }
     let e = (number / 0.75).log2().floor() as i32;
     (number / (e as f32).exp2(), e)
 }
@@ -412,6 +442,7 @@ pub(super) fn run(shader: &Shader<'_>, env: &Env) -> Outcome {
         outs: vec![None; shader.general_loops.len()],
         carried: Vec::new(),
         loaded: vec![[0; 4]; shader.compute.acts.len()],
+        private: vec![0x7fc0_beef; shader.compute.private_bytes.div_ceil(4) as usize],
     };
     m.act(0..shader.compute.acts.len(), None);
     for d in &shader.discards {
@@ -438,6 +469,7 @@ pub(super) fn run(shader: &Shader<'_>, env: &Env) -> Outcome {
             roots.extend_from_slice(&value.idx[..value.len]);
         }
         roots.extend(shader.frag_depth);
+        roots.extend(shader.sample_mask);
     }
     Outcome {
         values: Some(roots.into_iter().map(|n| m.node(n)).collect()),
@@ -453,7 +485,26 @@ pub(in crate::glsl::graphics) fn outputs(
 ) -> Vec<Option<Vec<f32>>> {
     let shader =
         compile_general_shader(stage, source).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
-    evaluate(&shader, source, envs)
+    let expected = evaluate(&shader, source, envs);
+    // The same with variables in memory.
+    for attempt in 1..ATTEMPTS.len() {
+        let shader = compile_once(stage, source, false, attempt);
+        let shader = shader.unwrap_or_else(|e| panic!("attempt {attempt}: {e:?}\n{source}"));
+        let found = evaluate(&shader, source, envs);
+        let same = found.iter().zip(&expected).all(|pair| match pair {
+            (Some(a), Some(b)) => a.iter().zip(b).all(|(a, b)| {
+                let close = (a - b).abs() <= 1e-4 * a.abs().max(1.0);
+                a.to_bits() == b.to_bits() || close
+            }),
+            (None, None) => true,
+            _ => false,
+        });
+        assert!(
+            same,
+            "attempt {attempt}: {found:?} instead of {expected:?}\n{source}"
+        );
+    }
+    expected
 }
 
 /// The same for a shader that has been compiled from `source`.

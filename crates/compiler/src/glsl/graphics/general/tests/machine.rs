@@ -127,6 +127,21 @@ impl Machine<'_> {
         self.regs[usize::from(reg)] = word;
     }
 
+    /// `data` has as many words as the message.
+    fn own_memory(&mut self, store: bool, address: u32, data: &[u32]) -> [u32; 4] {
+        let mut found = [0; 4];
+        for (k, &word) in data.iter().enumerate() {
+            let at = u16::try_from(address as usize + 4 * k).expect("a short offset");
+            if store {
+                self.memory.insert(at, word);
+            } else {
+                // Like `private` in the other model.
+                found[k] = self.memory.get(&at).copied().unwrap_or(0x7fc0_beef);
+            }
+        }
+        found
+    }
+
     fn alu(&self, op: Alu) -> u32 {
         let i = |r: u8| self.get(r);
         let v = |r: u8| f(self.get(r));
@@ -250,7 +265,7 @@ fn written(op: Op) -> std::ops::Range<u8> {
         Op::WorkgroupAddress { dst, .. } => dst..dst + 1,
         Op::Atomic { reg, .. } => reg..reg + 2,
         Op::Exchange { compare, reg, .. } => reg..reg + 1 + u8::from(compare),
-        Op::ThreadLocal { store: true, .. } => 0..0,
+        Op::ThreadLocal { store: true, .. } | Op::Fence | Op::Barrier => 0..0,
         Op::Label(_) | Op::BranchIfZero { .. } | Op::BranchIfAll { .. } | Op::Jump { .. } => 0..0,
         op => panic!("{op:?} in a block"),
     }
@@ -518,9 +533,13 @@ impl<'a> Run<'a> {
                 } else {
                     Deed::Load(words)
                 };
-                let data = (reg..reg + words).map(|r| m.get(r)).collect();
-                let (thread, _) = start.thread.unwrap();
-                let found = thread.act(deed, place, m.get(address), data);
+                let data: Vec<_> = (reg..reg + words).map(|r| m.get(r)).collect();
+                let found = if place == Place::Private {
+                    m.own_memory(store, m.get(address), &data)
+                } else {
+                    let (thread, _) = start.thread.unwrap();
+                    thread.act(deed, place, m.get(address), data)
+                };
                 if !store {
                     for (r, &word) in (reg..reg + words).zip(&found) {
                         m.set(r, word);
@@ -561,7 +580,7 @@ impl<'a> Run<'a> {
                 let old = thread.act(Deed::Change(op), place, m.get(address), data)[0];
                 m.set(reg, old);
             }
-            Op::Fence => {}
+            Op::Fence | Op::PrivateMemory { .. } => {}
             Op::Barrier => start.thread.unwrap().0.wait(),
             Op::End => return Flow::End,
             Op::BlendTarget(target) => {

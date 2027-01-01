@@ -227,7 +227,10 @@ impl GenEmitter<'_> {
                 }
             } else if uses[i] == 0 || !open(i) {
                 continue;
-            } else if whole(i) && shader.lookup_of(node).is_none() && shader.loop_of(node).is_none()
+            } else if whole(i)
+                && shader.lookup_of(node).is_none()
+                && shader.loop_of(node).is_none()
+                && !self.comes_with_others(node)
             {
                 own[i] = true;
                 node.sources().for_each(|s| uses[s] += 1);
@@ -243,6 +246,23 @@ impl GenEmitter<'_> {
             own,
             inputs,
             late,
+        }
+    }
+
+    /// Whether the lanes of a vector come together, some of them perhaps for somebody
+    /// else. A tile and the place in a point are vectors, too.
+    fn comes_with_others(&self, node: Expr) -> bool {
+        let Expr::Input(_, slot) = node else {
+            return false;
+        };
+        match self.shader.stage {
+            Stage::Vertex => (ATTRIBUTE_BASE..ATTRIBUTE_END).contains(&slot),
+            Stage::Fragment => {
+                (GENERAL_VARYING_BASE..GENERAL_LOOKUP_BASE).contains(&slot)
+                    || (GENERAL_POINT_COORD..GENERAL_POINT_COORD + 2).contains(&slot)
+                    || (GENERAL_TILE_BASE..GENERAL_TILE_BASE + 4).contains(&slot)
+            }
+            _ => false,
         }
     }
 

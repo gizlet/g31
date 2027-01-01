@@ -108,8 +108,11 @@ pub(super) fn path_end(tokens: &[Token<'_>], at: usize) -> usize {
 }
 
 impl<'a> Reader<'a> {
-    /// The innermost variable of this name.
+    /// The innermost variable of this name, unless it is in memory.
     pub(super) fn variable(&self, name: &str) -> Option<Root> {
+        if self.private(name).is_some() {
+            return None;
+        }
         let array = self.local_arrays.iter().rposition(|a| a.name == name);
         let plain = self.names.iter().rposition(|(n, _)| *n == name);
         match (plain, array) {
@@ -158,16 +161,26 @@ impl<'a> Reader<'a> {
         self.p.push(Expr::FCompare(FloatCmp::IEq, node, k), line)
     }
 
+    /// Note that a subscript chooses from variables in registers. In memory they would take
+    /// one access.
+    fn choose_from(&mut self, scalars: usize) {
+        if self.private_from == usize::MAX {
+            self.choices += scalars << (3 * self.real_loops.min(3));
+        }
+    }
+
     /// The element of `elements` that a subscript names. The first one stands
     /// for all numbers that are out of range.
     pub(super) fn element(
         &mut self,
-        elements: impl IntoIterator<Item = Value>,
+        elements: impl ExactSizeIterator<Item = Value>,
         node: usize,
         line: usize,
     ) -> Result<Value> {
-        let mut elements = elements.into_iter().enumerate();
+        let count = elements.len();
+        let mut elements = elements.enumerate();
         let (_, mut chosen) = elements.next().ok_or(error(line, "empty array"))?;
+        self.choose_from(count * chosen.len);
         for (k, element) in elements {
             let hit = self.is_element(node, k, line)?;
             chosen = self.merge_value(hit, element, chosen, line)?;
@@ -218,6 +231,7 @@ impl<'a> Reader<'a> {
                         }
                     }
                     Subscript::Node(node) => {
+                        self.choose_from(target.ty.lanes());
                         let outer = std::mem::take(&mut target.parts);
                         for k in 0..count {
                             let hit = self.is_element(node, k, line)?;
@@ -579,14 +593,25 @@ impl<'a> Reader<'a> {
             let name = self.language.identifier(&mut self.p)?;
             let ty = self.array_of(ty, shared, line)?;
             if ty.is_array() {
-                let elems = if self.p.eat("=") {
+                let value = if self.p.eat("=") {
                     let value = self.general_expr(0, depth + 1)?;
                     let ty = ty.closed(&value);
-                    split(&self.coerce_value(value, ty, line)?)
+                    Some(self.coerce_value(value, ty, line)?)
                 } else if constant || ty.array.is_open() {
                     return Err(error(line, "array requires an initializer"));
                 } else {
-                    vec![self.zero_value(ty.element(), line)?; ty.array.outer()]
+                    None
+                };
+                let whole = value.as_ref().map_or(ty, Value::ty);
+                if !constant && self.private_variable(name, whole, value.as_ref(), line)? {
+                    if !self.p.eat(",") {
+                        return self.p.expect(";");
+                    }
+                    continue;
+                }
+                let elems = match value {
+                    Some(value) => split(&value),
+                    None => vec![self.zero_value(ty.element(), line)?; ty.array.outer()],
                 };
                 self.local_arrays.push(LocalArray {
                     name,
@@ -597,11 +622,21 @@ impl<'a> Reader<'a> {
             } else {
                 let value = if self.p.eat("=") {
                     let value = self.general_expr(0, depth + 1)?;
-                    self.coerce_value(value, ty, line)?
+                    Some(self.coerce_value(value, ty, line)?)
                 } else if constant {
                     return Err(error(line, "const local requires initializer"));
                 } else {
-                    self.zero_value(ty, line)?
+                    None
+                };
+                if !constant && self.private_variable(name, ty, value.as_ref(), line)? {
+                    if !self.p.eat(",") {
+                        return self.p.expect(";");
+                    }
+                    continue;
+                }
+                let value = match value {
+                    Some(value) => value,
+                    None => self.zero_value(ty, line)?,
                 };
                 self.define(
                     Decl {

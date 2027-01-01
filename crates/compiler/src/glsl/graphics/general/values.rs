@@ -2,41 +2,54 @@
 //! values, and afterwards each thread selects those of its own arm.
 use super::*;
 
-/// Numbers of the variables, arrays and structures that exist outside of a
-/// statement.
-pub(in crate::glsl::graphics) type Scope = (usize, usize, usize);
+/// What exists outside of a statement: numbers of variables, arrays, structures and
+/// variables in memory, and the bytes of the last.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::glsl::graphics) struct Scope {
+    pub names: usize,
+    pub arrays: usize,
+    pub structs: usize,
+    pub privates: usize,
+    pub private_top: u32,
+}
 
 impl<'a> Reader<'a> {
     pub(super) fn scope(&self) -> Scope {
-        (
-            self.names.len(),
-            self.local_arrays.len(),
-            self.structs.len(),
-        )
+        Scope {
+            names: self.names.len(),
+            arrays: self.local_arrays.len(),
+            structs: self.structs.len(),
+            privates: self.privates.len(),
+            private_top: self.private_top,
+        }
     }
 
     pub(super) fn close_scope(&mut self, scope: Scope) {
-        self.general_locals[scope.0..self.names.len()].fill(false);
-        self.names.truncate(scope.0);
-        self.local_arrays.truncate(scope.1);
+        self.general_locals[scope.names..self.names.len()].fill(false);
+        self.names.truncate(scope.names);
+        self.local_arrays.truncate(scope.arrays);
+        self.privates.truncate(scope.privates);
+        self.private_top = scope.private_top;
         // Values can still refer to a structure by its number.
-        for hidden in &mut self.structs[scope.2..] {
+        for hidden in &mut self.structs[scope.structs..] {
             hidden.name = "";
         }
     }
 
     /// Everything that a statement can change, in a fixed order.
     fn values(&self, scope: Scope, ret: &Option<Value>) -> Vec<Option<Value>> {
-        let names = self.names[..scope.0].iter().map(|(_, v)| v);
-        let elements = self.local_arrays[..scope.1].iter().flat_map(|a| &a.elems);
+        let names = self.names[..scope.names].iter().map(|(_, v)| v);
+        let elements = self.local_arrays[..scope.arrays]
+            .iter()
+            .flat_map(|a| &a.elems);
         let known = names.chain(elements).cloned().map(Some);
         known.chain([ret.clone()]).collect()
     }
 
     fn set_values(&mut self, scope: Scope, ret: &mut Option<Value>, values: Vec<Option<Value>>) {
         let mut values = values.into_iter();
-        let names = self.names[..scope.0].iter_mut().map(|(_, v)| v);
-        let arrays = self.local_arrays[..scope.1].iter_mut();
+        let names = self.names[..scope.names].iter_mut().map(|(_, v)| v);
+        let arrays = self.local_arrays[..scope.arrays].iter_mut();
         for v in names.chain(arrays.flat_map(|a| &mut a.elems)) {
             *v = values.next().flatten().unwrap();
         }

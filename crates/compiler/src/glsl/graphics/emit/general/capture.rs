@@ -16,6 +16,7 @@ enum Word {
 }
 
 /// What an application has asked for.
+#[derive(Clone)]
 pub(in crate::glsl::graphics::emit) struct Request {
     varyings: Vec<FeedbackVarying>,
     /// Those in front of the words of the next vertex in each buffer.

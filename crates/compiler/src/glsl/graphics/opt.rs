@@ -2789,9 +2789,8 @@ fn exports(shader: &Shader<'_>) -> Vec<usize> {
     if let Some(ps) = shader.point_size {
         roots.push(ps);
     }
-    if let Some(fd) = shader.frag_depth {
-        roots.push(fd);
-    }
+    roots.extend(shader.frag_depth);
+    roots.extend(shader.sample_mask);
     for c in shader.clip.into_iter().flatten() {
         roots.push(c);
     }
@@ -2886,8 +2885,9 @@ fn write_roots(shader: &mut Shader<'_>, roots: &[usize]) {
     if let Some(ps) = &mut shader.point_size {
         *ps = next();
     }
-    if let Some(fd) = &mut shader.frag_depth {
-        *fd = next();
+    let last = [&mut shader.frag_depth, &mut shader.sample_mask];
+    for node in last.into_iter().flatten() {
+        *node = next();
     }
     for slot in shader.clip.iter_mut().flatten() {
         *slot = next();
@@ -3030,6 +3030,9 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         stage: shader.stage,
         language: shader.language,
         translated: shader.translated,
+        source: shader.source,
+        attempt: shader.attempt,
+        choices: shader.choices,
         uniforms: shader.uniforms.clone(),
         blocks: shader.blocks.clone(),
         block_nodes: Vec::new(),
@@ -3058,6 +3061,7 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         trig_ops: Vec::new(),
         point_size: shader.point_size,
         frag_depth: shader.frag_depth,
+        sample_mask: shader.sample_mask,
         sample_point: shader.sample_point,
         varying: shader.varying.clone(),
         sampler: shader.sampler,

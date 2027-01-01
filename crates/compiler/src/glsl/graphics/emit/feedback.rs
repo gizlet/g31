@@ -11,7 +11,7 @@ pub struct FeedbackOutput {
     pub offset: u32,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FeedbackVarying {
     pub name: String,
     pub scalar: blocks::Scalar,

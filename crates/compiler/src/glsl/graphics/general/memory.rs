@@ -43,6 +43,8 @@ pub(in crate::glsl::graphics) struct Compute<'a> {
     /// Bytes that the threads of a workgroup share.
     pub shared_bytes: u32,
     shared: Vec<Shared<'a>>,
+    /// Bytes that each thread has for variables that are not in registers.
+    pub private_bytes: u32,
     pub counters: counters::Counters,
     /// Those of `THREAD_INPUTS` that the shader names.
     pub inputs: Vec<&'static str>,
@@ -91,6 +93,18 @@ impl Reference {
         }
     }
 
+    /// A variable in the private memory of a thread.
+    pub(super) fn private(place: Place) -> Self {
+        Self {
+            memory: Memory::Private,
+            place,
+            moving: None,
+            vector: None,
+            reads: true,
+            writes: true,
+        }
+    }
+
     pub(super) fn home(&self) -> (Memory, usize) {
         (self.memory, self.place.block)
     }
@@ -114,7 +128,7 @@ impl Vector {
     }
 }
 
-fn class_of(scalar: blocks::Scalar) -> Class {
+pub(super) fn class_of(scalar: blocks::Scalar) -> Class {
     match scalar {
         blocks::Scalar::Float => Class::Float,
         blocks::Scalar::Int => Class::Sint,
@@ -368,12 +382,15 @@ impl<'a> Reader<'a> {
     /// shader can change.
     pub(super) fn reference(&mut self, depth: usize) -> Result<Option<Reference>> {
         let name = self.p.current();
+        let private = self.private(name.text).cloned();
         let none = self.stage != Stage::Compute && !self.translated;
-        if none || self.variable(name.text).is_some() {
+        if private.is_none() && (none || self.variable(name.text).is_some()) {
             return Ok(None);
         }
         let shared = self.compute.shared.iter().find(|s| s.name == name.text);
-        let (mut reference, dimensions) = if let Some(shared) = shared {
+        let (mut reference, dimensions) = if let Some(place) = private {
+            (Reference::private(place), Vec::new())
+        } else if let Some(shared) = shared {
             let place = shared.place.clone();
             (
                 Reference {
@@ -577,8 +594,9 @@ impl<'a> Reader<'a> {
             }
             Subscript::Node(node) => node,
         };
-        // What lies behind the memory of a workgroup belongs to another one.
-        let node = if reference.memory == Memory::Workgroup {
+        // What lies behind the memory of a workgroup belongs to another one, and a
+        // thread could lose other variables.
+        let node = if reference.memory != Memory::Global {
             let input = self.as_unsigned(node, line)?;
             self.inside(input, count, line)?
         } else {
@@ -618,7 +636,7 @@ impl<'a> Reader<'a> {
         ty.value(line)
     }
 
-    /// All scalars of a value, in its order.
+    /// All scalars of a value, in its order. Those of each part can be in one access.
     fn memory_lanes(reference: &Reference) -> Vec<Vec<Lane>> {
         fn vectors(place: &Place, base: u32, out: &mut Vec<Vec<Lane>>) {
             let at = place.offset - base;
@@ -666,7 +684,11 @@ impl<'a> Reader<'a> {
             Some(vector) => columns(vector, 0, &mut out),
             None => vectors(&reference.place, reference.place.offset, &mut out),
         }
-        out
+        // Nobody else sees how many accesses it takes to copy a variable of a thread.
+        match reference.memory {
+            Memory::Private => vec![out.concat()],
+            _ => out,
+        }
     }
 
     /// What the driver says about the buffer of a block.
@@ -693,7 +715,7 @@ impl<'a> Reader<'a> {
                 _ => self.p.push(sum, line)?,
             };
         }
-        if reference.memory == Memory::Workgroup {
+        if reference.memory != Memory::Global {
             return Ok(offset);
         }
         let block = reference.place.block;
@@ -935,7 +957,12 @@ fn runs(vector: &[Lane], same: impl Fn(usize, usize) -> bool) -> Vec<&[Lane]> {
     let mut out = Vec::new();
     let mut start = 0;
     for k in 1..=vector.len() {
-        if k == vector.len() || vector[k].at != vector[k - 1].at + 4 || !same(k - 1, k) {
+        if k == vector.len()
+            || vector[k].at != vector[k - 1].at + 4
+            || vector[k].scalar != vector[k - 1].scalar
+            || k - start == 4
+            || !same(k - 1, k)
+        {
             out.push(&vector[start..k]);
             start = k;
         }

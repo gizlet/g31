@@ -472,8 +472,7 @@ fn span(first: u8, count: u8) -> u64 {
     ((1 << count) - 1) << first
 }
 
-/// Two bits for global memory and two for that of the workgroup, and one for an
-/// access that waits for every other.
+/// Two bits for each `Place`, and one for an access that waits for every other.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Access(u8);
 impl Access {
@@ -481,17 +480,17 @@ impl Access {
     const WRITES: Self = Self(2);
 
     fn fenced(self, fenced: bool) -> Self {
-        Self(self.0 | u8::from(fenced) << 4)
+        Self(self.0 | u8::from(fenced) << 6)
     }
     /// Whether it cannot start before an `earlier` one has ended.
     fn follows(self, earlier: Self) -> bool {
-        let reads = 0b0101;
+        let reads = 0b01_01_01;
         // Only two reads can change places.
         let writes = |a: Self| a.0 >> 1 & reads;
         let any = |a: Self| (a.0 | a.0 >> 1) & reads;
         writes(self) & any(earlier) != 0
             || any(self) & writes(earlier) != 0
-            || self.0 >> 4 != 0 && any(earlier) != 0
+            || self.0 >> 6 != 0 && any(earlier) != 0
     }
 }
 
@@ -594,8 +593,8 @@ impl MsgKind {
             Discard { left, right, .. } => left.mask() | right.mask(),
             BranchZ { cond, .. } => 1u64 << cond,
             Jump { .. } => 0,
-            AlphaTest => 1u64 << 3,
-            AlphaTestF16 { src, .. } => 1u64 << src,
+            AlphaTest => 1u64 << 3 | 1u64 << 60,
+            AlphaTestF16 { src, .. } => 1u64 << src | 1u64 << 60,
             EmitDepth(z) => 1u64 << z,
             Blend(_) => 0x000f,
             BlendDual(_) => 0x00ff,
@@ -726,11 +725,16 @@ impl MsgKind {
 
     /// What this does to memory that other threads see, too.
     fn access(self) -> Access {
-        let of = |place, writes| match (place, writes) {
-            (Place::Global, false) => Access::READS,
-            (Place::Global, true) => Access::WRITES,
-            (Place::Workgroup, false) => Access(Access::READS.0 << 2),
-            (Place::Workgroup, true) => Access(Access::WRITES.0 << 2),
+        let of = |place, writes| {
+            let access = match writes {
+                true => Access::WRITES,
+                false => Access::READS,
+            };
+            match place {
+                Place::Global => access,
+                Place::Workgroup => Access(access.0 << 2),
+                Place::Private => Access(access.0 << 4),
+            }
         };
         match self {
             Self::Memory {
@@ -781,6 +785,7 @@ enum Lowered {
     Msg(MsgKind),
     Label(u16),
     Fence,
+    Private(u32),
 }
 
 fn lower_alu(dst: u8, op: Alu, replace: Option<(u8, Src)>) -> Option<AluInst> {
@@ -1083,7 +1088,10 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
             reg,
             address,
             place,
-        } if (1..=4).contains(&words) && reg + words <= 60 && is_work_reg(address) => {
+        } if (1..=4).contains(&words)
+            && (reg + words <= 60 || reg > 60 && reg + words <= 64)
+            && is_work_reg(address) =>
+        {
             Lowered::Msg(MsgKind::Memory {
                 store,
                 words,
@@ -1123,6 +1131,7 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
             Lowered::Msg(MsgKind::WorkgroupAddress { dst, src })
         }
         Fence => Lowered::Fence,
+        PrivateMemory { bytes } => Lowered::Private(bytes),
         Barrier => Lowered::Msg(MsgKind::Barrier),
         End => Lowered::Msg(MsgKind::End),
         LoadUniform {
@@ -3084,6 +3093,7 @@ fn pack_tuple_bits(
                 let segment = match place {
                     Place::Global => 1 << 6,
                     Place::Workgroup => 2 << 6,
+                    Place::Private => 7 << 6,
                 };
                 sizes[usize::from(words) - 1] | segment | sel_of(srcs[0]) | (sel_of(srcs[1]) << 3)
             }
@@ -5856,6 +5866,12 @@ fn plan(ops: &[GraphicsOp], is_fragment: bool) -> Result<Option<Plan>, Error> {
                 cur_labels.push(id);
             }
             Lowered::Fence => fence = true,
+            Lowered::Private(bytes) => {
+                let words = bytes.div_ceil(4) as usize;
+                if words > initialized.len() {
+                    initialized.resize(words, false);
+                }
+            }
             Lowered::Alu(inst) => {
                 // Vertex shaders reserve r61..r63 for hardware inputs (vertex/instance ID).
                 if !is_fragment && inst.dst > 60 {
@@ -6872,6 +6888,39 @@ mod tests {
     }
 
     #[test]
+    fn computed_addresses_of_private_memory_have_an_order_of_their_own() {
+        use GraphicsOp::*;
+        let access = |store, reg, place| Memory {
+            store,
+            words: 1,
+            reg,
+            address: 20,
+            place,
+        };
+        let (global, own) = (Place::Global, Place::Private);
+        let ops = [
+            access(true, 0, own),
+            access(false, 1, global),
+            access(false, 2, own),
+            access(false, 3, own),
+            access(true, 4, own),
+            End,
+        ];
+        let clauses = messages(&ops);
+        let header = |i: usize| clauses[i] >> 83;
+        let slot = |i| header(i) >> 32 & 7;
+        // A clause has the slots that the next one waits for.
+        let waits = |i: usize| header(i - 1) >> 24 & 0xff;
+        assert_eq!([1, 3].map(waits), [0, 0]);
+        assert_eq!(waits(2), 1 << slot(0));
+        assert_eq!(waits(4), 1 << slot(2) | 1 << slot(3));
+        let mut code = Vec::new();
+        let space = PrivateMemory { bytes: 100 };
+        let encoded = encode(&[ops[0], ops[5], space], false, &mut code);
+        assert_eq!(encoded.unwrap().unwrap().tls_per_thread, 100);
+    }
+
+    #[test]
     fn a_store_that_moves_on_leaves_its_neighbor_behind() {
         use GraphicsOp::*;
         let private = |reg, offset, store| ThreadLocal { reg, offset, store };
@@ -6891,6 +6940,24 @@ mod tests {
         ];
         let model = model::Model::new(&ops, false).unwrap().to_string();
         assert!(model.contains("r52 = FMul(r2, r3)"), "{model}");
+    }
+
+    #[test]
+    fn what_a_shader_leaves_of_the_coverage_reaches_the_alpha_test() {
+        use GraphicsOp::*;
+        let and = Alu::Bitwise {
+            op: Bitwise::And,
+            left: 60,
+            right: 5,
+        };
+        let ops = [Arithmetic { dst: 60, op: and }, AlphaTest, BlendTarget(0)];
+        let mut code = Vec::new();
+        encode(&ops, true, &mut code).unwrap().unwrap();
+        let whole = code.len();
+        let mut code = Vec::new();
+        encode(&ops[1..], true, &mut code).unwrap().unwrap();
+        // The instruction is there, in front of the test and not beside it.
+        assert!(whole >= code.len() + 16, "{whole} {}", code.len());
     }
 
     #[test]

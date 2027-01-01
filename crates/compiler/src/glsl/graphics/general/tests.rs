@@ -14,6 +14,7 @@ pub(in crate::glsl::graphics) mod interp;
 mod kernels;
 mod machine;
 mod pairs;
+mod private;
 mod programs;
 mod qualifiers;
 mod team;
@@ -687,20 +688,27 @@ fn a_program_knows_which_inputs_are_integers() {
 }
 
 #[test]
-fn a_loop_that_fits_no_form_is_an_error() {
+fn nobody_waits_for_a_loop_that_never_ends() {
     for body in [
-        // Endless.
         "for (;;) s += 1.0;",
         "while (true) { s += 1.0; if (s < 0.0) continue; }",
-        // The counter wraps around.
-        "for (int i = 0; i <= 2147483647; i++) s += 1.0;",
-        "for (int i = 0; i < 5; i += 0) s += 1.0;",
+        "while (gl_FragCoord.x < 7.0) s += 1.0;",
+        "while (gl_FragCoord.x < 7.0) { while (gl_FragCoord.y < 3.0) { } }",
+        "do { while (gl_FragCoord.y > 2.0) { } } while (gl_FragCoord.x > 5.0);",
     ] {
         let source = format!("{HEAD}void main() {{ float s = 0.0; {body} color = vec4(s); }}");
-        assert!(
-            compile_general_shader(Stage::Fragment, &source).is_err(),
-            "{body}"
-        );
+        let shader = compile_general_shader(Stage::Fragment, &source);
+        let shader = shader.unwrap_or_else(|e| panic!("{body}: {e:?}"));
+        assert!(shader.general_loops.is_empty(), "{body}");
+    }
+    // These end, late.
+    for body in [
+        "for (int i = 0; i < 100000; i++) s += 1.0;",
+        "for (int i = 0; i <= 2147483647; i++) { s += 1.0; if (s > 9.0) break; }",
+    ] {
+        let source = format!("{HEAD}void main() {{ float s = 0.0; {body} color = vec4(s); }}");
+        let shader = compile_general_shader(Stage::Fragment, &source).unwrap();
+        assert_eq!(shader.general_loops.len(), 1, "{body}");
     }
 }
 

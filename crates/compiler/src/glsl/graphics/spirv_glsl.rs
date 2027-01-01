@@ -958,6 +958,12 @@ impl SpvModule {
         }
     }
 
+    /// A constant subscript of something with `count` parts. One that is outside,
+    /// which no thread may use, means the last part.
+    fn part(&self, index: u32, count: u32) -> Option<u32> {
+        Some(self.const_u32(index)?.min(count.saturating_sub(1)))
+    }
+
     fn type_size_bytes(&self, ty_id: u32) -> Result<u32> {
         self.type_size_bytes_with_mat(ty_id, None)
     }
@@ -1924,6 +1930,7 @@ impl<'a> Emitter<'a> {
                             15 => "gl_FragCoord".into(),
                             16 => "gl_PointCoord".into(),
                             17 => "gl_FrontFacing".into(),
+                            SAMPLE_MASK => "_covered".into(),
                             23 => "gl_HelperInvocation".into(),
                             42 if unsigned => "uint(gl_VertexID)".into(),
                             42 => "gl_VertexID".into(),
@@ -1963,6 +1970,8 @@ impl<'a> Emitter<'a> {
                         Addr::Expr("gl_PointSize".into(), g.pointee)
                     } else if d.builtin == Some(22) {
                         Addr::Expr("gl_FragDepth".into(), g.pointee)
+                    } else if d.builtin == Some(SAMPLE_MASK) {
+                        Addr::Expr("_kept".into(), g.pointee)
                     } else if self.m.is_per_vertex(g.pointee) {
                         Addr::PerVertex(g.pointee)
                     } else {
@@ -2404,18 +2413,22 @@ impl<'a> Emitter<'a> {
                                         }
                                     }
                                 }
-                                Some(Ty::Array { elem, .. }) => {
-                                    let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
-                                    let _ = write!(base, "[{ie}]");
-                                    Addr::Expr(base, *elem)
+                                Some(
+                                    &(Ty::Array {
+                                        elem: part,
+                                        len: count,
+                                    }
+                                    | Ty::Mat(part, count)),
+                                ) => {
+                                    let index = match self.m.part(idx_id, count) {
+                                        Some(known) => known.to_string(),
+                                        None => self.val_expr(idx_id, &ctx.env)?.0,
+                                    };
+                                    let _ = write!(base, "[{index}]");
+                                    Addr::Expr(base, part)
                                 }
-                                Some(Ty::Mat(ct, _)) => {
-                                    let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
-                                    let _ = write!(base, "[{ie}]");
-                                    Addr::Expr(base, *ct)
-                                }
-                                Some(Ty::Vec(et, _)) => {
-                                    if let Some(c) = self.m.const_u32(idx_id) {
+                                Some(Ty::Vec(et, n)) => {
+                                    if let Some(c) = self.m.part(idx_id, *n) {
                                         let ch = COMP_CHARS[c as usize];
                                         let _ = write!(base, ".{ch}");
                                     } else {
@@ -2456,13 +2469,13 @@ impl<'a> Emitter<'a> {
                                         vec_stride: 4,
                                     }
                                 }
-                                Some(Ty::Array { elem, .. }) => {
+                                Some(Ty::Array { elem, len }) => {
                                     let stride = self
                                         .m
                                         .dec(pointee_ty)
                                         .and_then(|d| d.array_stride)
                                         .unwrap_or(16);
-                                    if let Some(c) = self.m.const_u32(idx_id) {
+                                    if let Some(c) = self.m.part(idx_id, *len) {
                                         base_bytes += c * stride;
                                     } else {
                                         let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
@@ -2477,11 +2490,11 @@ impl<'a> Emitter<'a> {
                                         vec_stride: 4,
                                     }
                                 }
-                                Some(Ty::Mat(ct, _)) => {
+                                Some(Ty::Mat(ct, columns)) => {
                                     let stride = mat_layout.map_or(16, |ml| ml.stride);
                                     let row_major = mat_layout.is_some_and(|ml| ml.row_major);
                                     if row_major {
-                                        if let Some(c) = self.m.const_u32(idx_id) {
+                                        if let Some(c) = self.m.part(idx_id, *columns) {
                                             base_bytes += c * 4;
                                         } else {
                                             let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
@@ -2496,7 +2509,7 @@ impl<'a> Emitter<'a> {
                                             vec_stride: stride,
                                         }
                                     } else {
-                                        if let Some(c) = self.m.const_u32(idx_id) {
+                                        if let Some(c) = self.m.part(idx_id, *columns) {
                                             base_bytes += c * stride;
                                         } else {
                                             let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
@@ -2512,8 +2525,8 @@ impl<'a> Emitter<'a> {
                                         }
                                     }
                                 }
-                                Some(Ty::Vec(et, _)) => {
-                                    if let Some(c) = self.m.const_u32(idx_id) {
+                                Some(Ty::Vec(et, n)) => {
+                                    if let Some(c) = self.m.part(idx_id, *n) {
                                         base_bytes += c * vec_stride;
                                     } else {
                                         let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
@@ -3047,8 +3060,10 @@ impl<'a> Emitter<'a> {
         };
         if let Some(&pointer) = operands.get(1).filter(|_| ins.op == 12) {
             let to = self.resolve_val(pointer, &ctx.env)?;
-            let Val::Addr(Addr::Expr(_, pointee)) = to else {
-                return Err(error(1, "unsupported pointer for a second result"));
+            let pointee = match &to {
+                Val::Addr(Addr::Expr(_, ty)) => *ty,
+                Val::Addr(Addr::Memory(place)) => place.ty,
+                _ => return Err(error(1, "unsupported pointer for a second result")),
             };
             let value = cast(self, second, of_second, pointee);
             self.store(to, &value, indent)?;
@@ -3923,6 +3938,32 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// The samples that a fragment covers and those that it keeps, which can be
+    /// signed or not.
+    fn sample_masks(&mut self, copies: &mut stages::Copies) -> Result<()> {
+        for g in &self.m.globals {
+            let builtin = self.m.dec(g.id).and_then(|d| d.builtin);
+            if self.m.stage != Stage::Fragment || builtin != Some(SAMPLE_MASK) {
+                continue;
+            }
+            let Some(&Ty::Array { elem, .. }) = self.m.types.get(&g.pointee) else {
+                return Err(error(1, "a sample mask that is no array"));
+            };
+            let name = if g.sc == 1 { "_covered" } else { "_kept" };
+            let decl = self.m.glsl_var_decl(g.pointee, name, &mut self.structs)?;
+            let _ = writeln!(copies.before, "    {decl};");
+            if g.sc == 1 {
+                let samples = self.to_integers("gl_SampleMaskIn[0]".into(), true, elem);
+                let _ = writeln!(copies.before, "    _covered[0] = {samples};");
+            } else {
+                copies
+                    .after
+                    .push_str("    gl_SampleMask[0] = int(_kept[0]);\n");
+            }
+        }
+        Ok(())
+    }
+
     fn finish(mut self) -> Result<Text> {
         // Initialize all Private globals as `main()` locals.
         let mut priv_decls = String::new();
@@ -4010,15 +4051,18 @@ impl<'a> Emitter<'a> {
             let ty = sampler_type(s.kind, s.texels);
             let _ = writeln!(out, "uniform highp {ty} {};", s.name);
         }
-        let inputs = self.declare_exchanged(&mut out)?;
+        let (inputs, mut copies) = self.declare_exchanged(&mut out)?;
+        self.sample_masks(&mut copies)?;
         out.push_str("void main() {\n");
         if self.m.stage == Stage::Vertex {
             out.push_str("    vec4 _pos = vec4(0.0, 0.0, 0.0, 1.0);\n");
         }
         self.clear_memory(local_size.iter().product(), &mut out);
+        out.push_str(&copies.before);
         out.push_str(&priv_decls);
         out.push_str(&self.local_decls);
         out.push_str(&self.body);
+        out.push_str(&copies.after);
         if self.m.stage == Stage::Vertex {
             let _ = writeln!(out, "    {POSITION}");
         }
@@ -4036,6 +4080,9 @@ impl<'a> Emitter<'a> {
         })
     }
 }
+
+/// The number of the builtin variables with the samples of a pixel.
+const SAMPLE_MASK: u32 = 20;
 
 /// The end of a vertex shader. Its depth goes from 0 to w in Vulkan and from -w
 /// to w in OpenGL, whose viewport the core has for both.

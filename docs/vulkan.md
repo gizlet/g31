@@ -289,6 +289,9 @@ follow the merge blocks of SPIR-V:
   (`NoContraction`, which is `precise` in GLSL). In the text such an operation stands
   in `_exact()`, which [stays in the graph](../crates/compiler/src/lib.rs) as
   `Expr::Exact`, so that it rounds its own result.
+- `gl_SampleMaskIn` and `gl_SampleMask` are the samples that the triangle covers,
+  and those that the shader leaves of them. The shader changes the register of the
+  coverage in front of its last test. `vkcheck samplemask-` tests that.
 
 [glslang](https://github.com/KhronosGroup/glslang) can check all of this with
 random programs. The test compares the results with a model of their source code,
