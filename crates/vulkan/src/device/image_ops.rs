@@ -387,6 +387,23 @@ fn disjoint(regions: &[(u32, GraphicsRegion)]) -> Result {
     Ok(())
 }
 
+/// What a copy of these aspects leaves as it is, for `BlitDesc::filter`. Depths
+/// have the first three bytes of a texel with both, and stencils the last.
+fn kept(image: &Binding, aspects: vk::ImageAspectFlags) -> u32 {
+    let without = |aspect, bytes| match aspects.contains(aspect) {
+        true => 0,
+        false => bytes,
+    };
+    let bytes = match image.format {
+        vk::Format::D24_UNORM_S8_UINT => {
+            without(vk::ImageAspectFlags::DEPTH, 0b0111)
+                | without(vk::ImageAspectFlags::STENCIL, 0b1000)
+        }
+        _ => 0,
+    };
+    bytes << g31_abi::vk::BLIT_KEEPS
+}
+
 /// The regions of a copy, with one layer each.
 fn each_layer(
     regions: impl ExactSizeIterator<Item = Result<vk::ImageCopy>>,
@@ -453,21 +470,22 @@ unsafe fn image_copy<const RESOLVE: bool>(
                 return Err(INVALID);
             }
             let block = from;
-            let use_afbc_blit = !RESOLVE
-                && (a.afbc || b.afbc || (a.vk_fast && b.vk_fast && a.format == b.format))
-                && a.samples == Samples::TYPE_1
-                && matches!(
-                    a.format,
+            let colors = |image: &Binding| {
+                matches!(
+                    image.format,
                     vk::Format::R8G8B8A8_UNORM
                         | vk::Format::B8G8R8A8_UNORM
                         | vk::Format::A8B8G8R8_UNORM_PACK32
                 )
-                && matches!(
-                    b.format,
-                    vk::Format::R8G8B8A8_UNORM
-                        | vk::Format::B8G8R8A8_UNORM
-                        | vk::Format::A8B8G8R8_UNORM_PACK32
-                );
+            };
+            let packed = |image: &Binding| image.format == vk::Format::D24_UNORM_S8_UINT;
+            if packed(a) != packed(b) {
+                return Err(INVALID);
+            }
+            let use_afbc_blit = !RESOLVE
+                && (a.afbc || b.afbc || (a.vk_fast && b.vk_fast && a.format == b.format))
+                && a.samples == Samples::TYPE_1
+                && (colors(a) && colors(b) || packed(a));
             if !RESOLVE && use_afbc_blit && regions.len() == 1 {
                 let r = regions[0];
                 let _src = Plane::image(a, r.src_subresource, r.src_offset, r.extent)?;
@@ -496,7 +514,7 @@ unsafe fn image_copy<const RESOLVE: bool>(
                         src_rect: srect,
                         dst_rect: drect,
                         extra_rects: Vec::new(),
-                        filter: 0,
+                        filter: kept(a, r.src_subresource.aspect_mask),
                     })
                     .map_err(error);
             }
@@ -521,8 +539,10 @@ unsafe fn image_copy<const RESOLVE: bool>(
                     return Err(INVALID);
                 }
                 let sub = r.dst_subresource;
-                rects.push((b.part(sub.mip_level, sub.base_array_layer), region));
-                places.push((from, to));
+                // Regions of different aspects can have the same place.
+                let part = b.part(sub.mip_level, sub.base_array_layer);
+                rects.push((part * 8 + sub.aspect_mask.as_raw(), region));
+                places.push((from, to, kept(a, r.src_subresource.aspect_mask)));
                 if !RESOLVE && !use_afbc_blit {
                     for sample in 0..a.samples.as_raw() {
                         src.sample(a, sample).rows(
@@ -536,7 +556,7 @@ unsafe fn image_copy<const RESOLVE: bool>(
             }
             disjoint(&rects)?;
             if RESOLVE {
-                for ((_, r), (_, (dst, mip))) in rects.into_iter().zip(places) {
+                for ((_, r), (_, (dst, mip), _)) in rects.into_iter().zip(places) {
                     stream
                         .graphics(graphics::Recorded::explicit_resolve_mip(a, &dst, r, mip))
                         .map_err(error)?;
@@ -544,7 +564,8 @@ unsafe fn image_copy<const RESOLVE: bool>(
                 Ok(())
             } else if use_afbc_blit {
                 let mut batch: Option<graphics::vk_fast::RecordedBlit> = None;
-                for ((_, r), ((src, src_mip), (dst, dst_mip))) in rects.into_iter().zip(places) {
+                let all = rects.into_iter().zip(places);
+                for ((_, r), ((src, src_mip), (dst, dst_mip), filter)) in all {
                     let srect = [
                         r.src[0] as i32,
                         r.src[1] as i32,
@@ -561,6 +582,7 @@ unsafe fn image_copy<const RESOLVE: bool>(
                     if let Some(cur) = batch.as_mut()
                         && cur.src_mip == src_mip
                         && cur.dst_mip == dst_mip
+                        && cur.filter == filter
                         && same(&cur.src, &src)
                         && same(&cur.dst, &dst)
                     {
@@ -581,7 +603,7 @@ unsafe fn image_copy<const RESOLVE: bool>(
                         src_rect: srect,
                         dst_rect: drect,
                         extra_rects: Vec::new(),
-                        filter: 0,
+                        filter,
                     });
                 }
                 if let Some(prev) = batch {

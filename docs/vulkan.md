@@ -361,7 +361,12 @@ it leaves a compressed image compressed. A clear of depth or stencil alone
 keeps the other. Other images, levels and layers get their texels from the CPU
 or the copy job, like an upload.
 
-`vkcheck clear-` tests this on a board. The color of a clear has a table of its
+Copies between images with 8 bits for each channel are passes, too, and so are
+those between images with depth and stencil. A copy of one of the two leaves the
+bytes of the other in the texels as they are (`BLIT_KEEPS`).
+
+`vkcheck clear- starts-` tests this on a board. `starts-*` has random clears,
+passes and copies of depths and stencils. The color of a clear has a table of its
 own on the way to the core (`GraphicsVkClearWords`), with 32 bits for each
 channel. A core without this table gets eight.
 

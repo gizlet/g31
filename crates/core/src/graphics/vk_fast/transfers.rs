@@ -470,6 +470,7 @@ fn transfer_all(session: &VkSession, all: &[Transfer<'_>]) -> io::Result<()> {
     let mut idle = Idle::default();
     let mut failure = Ok(());
     for transfer in all {
+        st.depth_uniform.remove(&transfer.to.mapping().reservation);
         let quick = transfer.is_quick(st, &batch, &mut idle);
         if !(quick && transfer.by_cpu(st).is_ok()) {
             let added = batch.transfer(session, st, transfer, rest);

@@ -516,6 +516,9 @@ pub struct BlitRect {
     pub dst_rect: [i32; 4],
 }
 
+/// See [`BlitDesc::filter`].
+pub const BLIT_KEEPS: u32 = 8;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct BlitDesc {
@@ -534,7 +537,8 @@ pub struct BlitDesc {
     /// `[x0, y0, x1, y1]`.
     pub src_rect: [i32; 4],
     pub dst_rect: [i32; 4],
-    /// `0 = NEAREST, 1 = LINEAR`.
+    /// `0 = NEAREST, 1 = LINEAR`. From bit [`BLIT_KEEPS`] on, four bits name the
+    /// bytes of the texels in the target that stay as they are.
     pub filter: u32,
     /// Additional batched rectangles sharing the same src/dst image, mip, and filter.
     pub extra_count: u32,
