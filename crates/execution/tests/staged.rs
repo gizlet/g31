@@ -54,6 +54,7 @@ impl Gpu {
                         Ok(end.load(Ordering::Acquire))
                     }))
                 },
+                || (),
             )
             .unwrap();
         Work {
@@ -287,6 +288,7 @@ fn a_failure_in_either_part_reaches_every_ticket() {
                             Ok(Box::new(|| Ok(true)))
                         },
                         || Ok(Box::new(|| Err(Error::FenceFailed(-5)))),
+                        || (),
                     )
                     .unwrap();
                 if !encode {
@@ -310,8 +312,97 @@ fn a_panic_on_the_calling_thread_loses_the_device() {
             true,
             || panic!("expected by the test"),
             || Ok(Box::new(|| Ok(true))),
+            || (),
         )
     });
     assert!(catch_unwind(run).is_err());
     assert_eq!(dev.cancellation().check(), Err(Error::DeviceLost));
+}
+
+#[test]
+fn work_that_ends_at_once_is_finished_by_the_thread_that_made_it() {
+    for gpu in devices() {
+        let log = gpu.log.clone();
+        let ticket = gpu.dev.submit_staged(
+            Submit::default(),
+            true,
+            || Ok(Box::new(|| Ok(true))),
+            move || {
+                log.send(("end", thread::current().id())).unwrap();
+                Ok(Box::new(|| Ok(true)))
+            },
+            || (),
+        );
+        assert_eq!(ticket.unwrap().status(), Some(Ok(())));
+        assert_eq!(gpu.expect("end"), thread::current().id());
+        assert_eq!((gpu.dev.stats().pending, gpu.dev.stats().active), (0, 0));
+    }
+}
+
+#[test]
+fn nobody_asks_for_work_that_goes_on_before_a_wake() {
+    for gpu in devices() {
+        let a = gpu.submit("a", Submit::default(), true);
+        assert_eq!((a.ticket.status(), gpu.dev.stats().active), (None, 0));
+        // The next one is behind it.
+        let b = gpu.submit("b", Submit::default(), true);
+        gpu.end(&b);
+        assert_eq!(b.ticket.wait(QUIET), Err(Error::Timeout));
+        let polls = a.polls.load(Ordering::Acquire);
+        assert_eq!(a.ticket.wait(QUIET), Err(Error::Timeout));
+        assert_eq!(a.polls.load(Ordering::Acquire), polls);
+        gpu.end(&a);
+        b.ticket.wait(LIMIT).unwrap();
+        assert_eq!(a.ticket.status(), Some(Ok(())));
+    }
+}
+
+#[test]
+fn a_wake_during_the_first_poll_is_not_lost() {
+    for gpu in devices() {
+        let waker = gpu.dev.waker();
+        let mut ended = false;
+        let ticket = gpu.dev.submit_staged(
+            Submit::default(),
+            true,
+            || Ok(Box::new(|| Ok(true))),
+            move || {
+                Ok(Box::new(move || {
+                    waker.wake();
+                    Ok(std::mem::replace(&mut ended, true))
+                }))
+            },
+            || (),
+        );
+        ticket.unwrap().wait(LIMIT).unwrap();
+    }
+}
+
+#[test]
+fn a_thread_that_always_waits_at_once_does_so_where_it_submits() {
+    for gpu in devices() {
+        // A busy machine can stop the thread between the two calls.
+        let waited = (0..1000).any(|_| {
+            let ended = Arc::new(AtomicBool::new(false));
+            let (end, here) = (ended.clone(), AtomicBool::new(false));
+            let ticket = gpu.dev.submit_staged(
+                Submit::default(),
+                true,
+                || Ok(Box::new(|| Ok(true))),
+                move || Ok(Box::new(move || Ok(end.load(Ordering::Acquire)))),
+                || {
+                    here.store(true, Ordering::Relaxed);
+                    ended.store(true, Ordering::Release);
+                },
+            );
+            let ticket = ticket.unwrap();
+            assert_eq!(ticket.status().is_some(), here.load(Ordering::Relaxed));
+            let _ = ticket.wait(Duration::from_nanos(1));
+            ended.store(true, Ordering::Release);
+            gpu.dev.waker().wake();
+            ticket.wait(LIMIT).unwrap();
+            here.into_inner()
+        });
+        assert!(waited);
+    }
 }

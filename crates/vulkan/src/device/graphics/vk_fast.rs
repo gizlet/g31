@@ -63,6 +63,16 @@ impl Session {
         }
     }
 
+    /// As long as the result lives, this thread sees to the end of its own jobs when it
+    /// waits for the session.
+    pub(crate) fn own_jobs(&self) -> OwnJobs {
+        (self.steps.own_vk_jobs)(true);
+        OwnJobs {
+            end: self.steps.own_vk_jobs,
+            here: std::marker::PhantomData,
+        }
+    }
+
     /// Mark the end of all passes so far, or wait for it if the core has no
     /// marks to give.
     pub(crate) fn mark(self: &Arc<Self>) -> std::result::Result<Option<Mark>, Error> {
@@ -242,6 +252,18 @@ impl Drop for Counter {
     fn drop(&mut self) {
         // SAFETY: the only reference.
         unsafe { (self.ops.destroy_vk_counter)(self.raw) };
+    }
+}
+
+pub(crate) struct OwnJobs {
+    end: extern "C" fn(bool),
+    /// It belongs to its thread.
+    here: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for OwnJobs {
+    fn drop(&mut self) {
+        (self.end)(false);
     }
 }
 

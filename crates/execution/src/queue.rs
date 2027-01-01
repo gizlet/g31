@@ -6,8 +6,9 @@
 //! hands the work to the GPU, the other follows it to its end. So the next
 //! submission can be prepared while the GPU still works on this one.
 
-use crate::Error;
+use crate::{Error, Habit};
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     sync::{
         Arc, Condvar, Mutex, OnceLock, Weak,
@@ -89,6 +90,9 @@ impl Ticket {
     }
 
     pub fn wait(&self, timeout: Duration) -> Result<(), Error> {
+        if !timeout.is_zero() {
+            HABIT.with_borrow_mut(|habit| habit.wait(&self.id()));
+        }
         let status = self.result.status.lock().unwrap();
         if let Some(result) = *status {
             return result;
@@ -101,10 +105,19 @@ impl Ticket {
         guard.unwrap_or(Err(Error::Timeout))
     }
 
+    /// Different from that of all others that are still there.
+    fn id(&self) -> usize {
+        Arc::as_ptr(&self.result).addr()
+    }
+
     fn finish(&self, result: Result<(), Error>) {
         *self.result.status.lock().unwrap() = Some(result);
         self.result.done.notify_all();
     }
+}
+
+std::thread_local! {
+    static HABIT: RefCell<Habit<usize>> = RefCell::default();
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -231,6 +244,8 @@ struct Job {
     stage: Stage,
     ticket: Ticket,
     start: Option<Work>,
+    /// Its poll has found the work unfinished. There is no point in asking before a wake.
+    asleep: bool,
     accepted: Instant,
 }
 
@@ -255,6 +270,8 @@ struct State {
     stats: QueueStats,
     /// A finishing job may have come to its end since the last poll.
     woken: bool,
+    /// How often that was so.
+    wakes: u64,
 }
 
 impl State {
@@ -266,6 +283,7 @@ impl State {
         self.jobs.iter().enumerate().position(|(i, job)| {
             duty.covers(job.stage)
                 && job.start.is_some()
+                && !job.asleep
                 && job.submit.ready()
                 && !self.jobs.iter().take(i).any(|j| {
                     j.submit.queue == job.submit.queue
@@ -289,7 +307,10 @@ impl State {
 struct Shared {
     state: Mutex<State>,
     cancel: Cancellation,
+    /// The thread that does all but encoding waits here.
     changed: Condvar,
+    /// Threads of the application wait here for values of timelines.
+    reached: Condvar,
     /// The thread that only encodes waits here, if there is one.
     encode: Option<Condvar>,
     max_pending: usize,
@@ -304,7 +325,10 @@ impl Waker {
     /// From any thread, also under locks of the backend: no callback runs.
     pub fn wake(&self) {
         if let Some(shared) = self.0.upgrade() {
-            shared.state.lock().unwrap_or_else(|e| e.into_inner()).woken = true;
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.woken = true;
+            state.wakes += 1;
+            drop(state);
             shared.changed.notify_all();
         }
     }
@@ -313,7 +337,10 @@ impl Waker {
 impl Shared {
     /// Wake everyone that what just changed may concern.
     fn notify(&self, state: &State) {
-        self.changed.notify_all();
+        self.reached.notify_all();
+        if !state.jobs.is_empty() {
+            self.changed.notify_all();
+        }
         if let Some(encode) = &self.encode
             && state
                 .jobs
@@ -336,6 +363,7 @@ impl Shared {
         state.stats.pending = 0;
         drop(state);
         self.changed.notify_all();
+        self.reached.notify_all();
         if let Some(encode) = &self.encode {
             encode.notify_all();
         }
@@ -349,9 +377,15 @@ impl Shared {
     }
 
     fn complete(&self, ticket: &Ticket) {
+        self.complete_for(ticket, None);
+    }
+
+    /// Complete a job for a thread that would like to do `next` as well. Returns its work if
+    /// it may, and how often a poll has been woken so far.
+    fn complete_for(&self, ticket: &Ticket, next: Option<&Ticket>) -> Option<(Work, u64)> {
         let mut state = self.state.lock().unwrap();
         if self.cancel.check().is_err() {
-            return;
+            return None;
         }
         let index = state
             .jobs
@@ -364,7 +398,17 @@ impl Shared {
             signal.timeline.value.store(signal.value, Ordering::Release);
         }
         ticket.finish(Ok(()));
-        self.notify(&state);
+        let index = next.and_then(|next| {
+            let index = state.next(self.max_active, Duty::Rest)?;
+            (state.jobs[index].ticket.id() == next.id()).then_some(index)
+        });
+        let work = index.and_then(|index| state.jobs[index].start.take());
+        // Nobody else waits for what has changed if this is the only job.
+        if work.is_none() || state.jobs.len() > 1 {
+            self.notify(&state);
+        }
+        state.stats.active += usize::from(work.is_some());
+        work.map(|work| (work, state.wakes))
     }
 
     fn progress(&self, duty: Duty) {
@@ -379,9 +423,9 @@ impl Shared {
                 if self.cancel.check().is_err() {
                     return;
                 }
-                if duty != Duty::Encode {
-                    // The polls below see everything that came before.
-                    state.woken = false;
+                // The polls below see everything that came before.
+                if duty != Duty::Encode && std::mem::take(&mut state.woken) {
+                    state.jobs.iter_mut().for_each(|job| job.asleep = false);
                 }
                 if let Some(index) = state.next(self.max_active, duty) {
                     let job = &mut state.jobs[index];
@@ -468,6 +512,17 @@ pub struct Device {
     workers: Vec<JoinHandle<()>>,
 }
 
+/// Stops the device if a callback panics on a thread of the application.
+struct Guard<'a>(Option<&'a Shared>);
+
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        if let Some(shared) = self.0 {
+            shared.stop(Error::DeviceLost);
+        }
+    }
+}
+
 impl Device {
     /// One thread does everything.
     pub fn new(max_pending: usize, max_active: usize) -> Result<Self, Error> {
@@ -490,9 +545,11 @@ impl Device {
                     jobs: VecDeque::new(),
                     stats: QueueStats::default(),
                     woken: false,
+                    wakes: 0,
                 }),
                 cancel: Cancellation(Arc::default()),
                 changed: Condvar::new(),
+                reached: Condvar::new(),
                 encode,
                 max_pending,
                 max_active,
@@ -579,7 +636,7 @@ impl Device {
         let state = self.shared.state.lock().unwrap();
         let (_state, _) = self
             .shared
-            .changed
+            .reached
             .wait_timeout_while(state, timeout, |_| {
                 self.shared.cancel.check().is_ok() && !satisfied()
             })
@@ -631,6 +688,7 @@ impl Device {
             stage: Stage::Whole,
             ticket: ticket.clone(),
             start: Some(Box::new(start)),
+            asleep: false,
             accepted: Instant::now(),
         });
         state.stats.pending += 1;
@@ -647,12 +705,31 @@ impl Device {
     /// follows the work to its end, once everything earlier in the queue has
     /// ended. When its poll finds the work unfinished, it has arranged for a
     /// call of [`Waker::wake`]. Then come the signals and the ticket.
+    ///
+    /// The calling thread also does the second part if the work that it has handed over
+    /// ends at once. A thread that always waits for its work right after this call does so
+    /// here instead, with `wait`.
     pub fn submit_staged(
+        &self,
+        submit: Submit,
+        inline: bool,
+        encode: impl FnOnce() -> Result<Poll, Error> + Send + 'static,
+        finish: impl FnOnce() -> Result<Poll, Error> + Send + 'static,
+        wait: impl FnOnce(),
+    ) -> Result<Ticket, Error> {
+        let waits = HABIT.with_borrow(|habit| habit.waits());
+        let ticket = self.staged_work(submit, inline, encode, finish, waits.then_some(wait))?;
+        HABIT.with_borrow_mut(|habit| habit.handed_over(ticket.id()));
+        Ok(ticket)
+    }
+
+    fn staged_work(
         &self,
         mut submit: Submit,
         inline: bool,
         encode: impl FnOnce() -> Result<Poll, Error> + Send + 'static,
         finish: impl FnOnce() -> Result<Poll, Error> + Send + 'static,
+        wait: Option<impl FnOnce()>,
     ) -> Result<Ticket, Error> {
         let mut state = self.shared.state.lock().unwrap();
         let (waits, after) = self.admit(&mut state, &mut submit)?;
@@ -687,6 +764,7 @@ impl Device {
             stage: Stage::Encode,
             ticket: handed.clone(),
             start,
+            asleep: false,
             accepted,
         });
         state.jobs.push_back(Job {
@@ -694,13 +772,16 @@ impl Device {
             stage: Stage::Finish,
             ticket: ended.clone(),
             start: Some(Box::new(finish)),
+            asleep: false,
             accepted,
         });
         if let Some(encode) = here {
             state.stats.active += 1;
             state.stats.peak_active = state.stats.peak_active.max(state.stats.active);
             drop(state);
-            self.run_here(&handed, encode);
+            if let Some((finish, wakes)) = self.run_here(&handed, encode, &ended) {
+                self.finish_here(&ended, finish, wakes, wait);
+            }
         } else {
             state.stats.pending += 1;
             state.stats.peak_pending = state.stats.peak_pending.max(state.stats.pending);
@@ -714,15 +795,13 @@ impl Device {
 
     /// Run a job that holds its place among the active ones. It drops what it
     /// owns before its ticket completes, and stops the device if it fails.
-    fn run_here(&self, ticket: &Ticket, start: impl FnOnce() -> Result<Poll, Error>) {
-        struct Guard<'a>(Option<&'a Shared>);
-        impl Drop for Guard<'_> {
-            fn drop(&mut self) {
-                if let Some(shared) = self.0 {
-                    shared.stop(Error::DeviceLost);
-                }
-            }
-        }
+    /// Returns the work of `next` if this thread may go on with it.
+    fn run_here(
+        &self,
+        ticket: &Ticket,
+        start: impl FnOnce() -> Result<Poll, Error>,
+        next: &Ticket,
+    ) -> Option<(Work, u64)> {
         let mut guard = Guard(Some(&self.shared));
         let result = start().and_then(|mut poll| {
             while !poll()? {
@@ -732,8 +811,44 @@ impl Device {
         });
         guard.0 = None;
         match result {
-            Ok(()) => self.shared.complete(ticket),
-            Err(error) => self.shared.stop(error),
+            Ok(()) => self.shared.complete_for(ticket, Some(next)),
+            Err(error) => {
+                self.shared.stop(error);
+                None
+            }
+        }
+    }
+
+    /// Follow work to its end, which may have come already. Otherwise the other thread goes
+    /// on once the poll is woken.
+    fn finish_here(&self, ticket: &Ticket, start: Work, wakes: u64, wait: Option<impl FnOnce()>) {
+        let mut guard = Guard(Some(&self.shared));
+        let result = start().and_then(|mut poll| {
+            let mut ended = poll()?;
+            if !ended && let Some(wait) = wait {
+                wait();
+                ended = poll()?;
+            }
+            Ok((!ended).then_some(poll))
+        });
+        guard.0 = None;
+        let poll = match result {
+            Ok(None) => return self.shared.complete(ticket),
+            Ok(Some(poll)) => poll,
+            Err(error) => return self.shared.stop(error),
+        };
+        let mut state = self.shared.state.lock().unwrap();
+        if self.shared.cancel.check().is_err() {
+            return;
+        }
+        state.stats.active -= 1;
+        let asleep = state.wakes == wakes;
+        let job = state.jobs.iter_mut().find(|j| j.ticket.id() == ticket.id());
+        let job = job.unwrap();
+        job.start = Some(Box::new(move || Ok(poll)));
+        job.asleep = asleep;
+        if !asleep || state.jobs.len() > 1 {
+            self.shared.notify(&state);
         }
     }
 

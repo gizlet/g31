@@ -1202,6 +1202,7 @@ impl SessionState {
             }
         }
         self.clear_fences();
+        g31_linux::OwnJobs::leave();
         let start = Instant::now();
         for attempt in 0u32..200 {
             match bo.begin_image_write(None) {

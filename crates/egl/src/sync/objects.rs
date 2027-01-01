@@ -3,7 +3,8 @@
 //! go to `glGetError`.
 use super::*;
 use crate::gl::report;
-use std::{collections::BTreeMap, sync::MutexGuard};
+use g31_execution::Habit;
+use std::{cell::Cell, collections::BTreeMap, sync::MutexGuard};
 
 const INVALID_ENUM: u32 = 0x500;
 const INVALID_VALUE: u32 = 0x501;
@@ -12,6 +13,11 @@ const ALREADY_SIGNALED: u32 = 0x911a;
 const TIMEOUT_EXPIRED: u32 = 0x911b;
 const CONDITION_SATISFIED: u32 = 0x911c;
 const WAIT_FAILED: u32 = 0x911d;
+
+std::thread_local! {
+    /// The names of the fences that this thread makes.
+    static HABIT: Cell<Habit<usize>> = Cell::default();
+}
 
 struct Fence {
     /// None if all commands before it were done when it was made.
@@ -22,11 +28,12 @@ struct Fence {
 }
 impl Fence {
     /// Behind all commands of the current context. These go to the GPU now, so
-    /// that nobody has to flush them later.
-    fn new() -> Result<Self> {
+    /// that nobody has to flush them later. If the thread will wait for them at once,
+    /// it can just as well do so here, without a detour over other threads.
+    fn new(wait: bool) -> Result<Self> {
         let (display_key, context) = state::current_binding()?;
         let mut sync = None;
-        if !cfg!(any(test, debug_assertions)) {
+        if !wait && !cfg!(any(test, debug_assertions)) {
             state::async_flush_current()?;
             let device = display(display_key, |s| s.ready())?;
             let table = state::interop()?;
@@ -81,12 +88,15 @@ extern "C" fn create(condition: u32, flags: u32) -> P {
         });
         return null_mut();
     }
-    match Fence::new() {
+    let mut habit = HABIT.get();
+    match Fence::new(habit.waits()) {
         Ok(fence) => {
             let mut fences = fences();
             // They look like pointers, but are never followed.
             let name = fences.last_key_value().map_or(0, |(last, _)| *last) + 16;
             fences.insert(name, Arc::new(fence));
+            habit.handed_over(name);
+            HABIT.set(habit);
             std::ptr::without_provenance_mut(name)
         }
         Err(e) => {
@@ -109,6 +119,11 @@ extern "C" fn client_wait(name: P, flags: u32, timeout: u64) -> u32 {
         report(INVALID_VALUE);
         return WAIT_FAILED;
     };
+    if timeout != 0 {
+        let mut habit = HABIT.get();
+        habit.wait(&name.addr());
+        HABIT.set(habit);
+    }
     let waited = match fence.wait(0) {
         Ok(true) => return ALREADY_SIGNALED,
         Ok(false) if timeout != 0 => fence.wait(timeout),

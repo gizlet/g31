@@ -137,6 +137,9 @@ pub const FRAME_DECLINED: i32 = 1;
 /// Sentinel target for `FrameHandoff::try_bind` requesting an asynchronous
 /// flush of the currently bound user framebuffer without changing bindings.
 pub const FRAME_FLUSH_ASYNC: u32 = 0;
+/// The name that goes with it if the caller will wait for the pass right afterwards. A core
+/// can decline then, if nothing else is on its way.
+pub const FRAME_WAITS: u32 = 1;
 /// Sentinel target for `FrameHandoff::try_bind` that says that the window is
 /// going to show what has been drawn. Its depth and stencil have no meaning
 /// after that. Always declined.
@@ -637,6 +640,10 @@ pub struct GraphicsVkSteps {
         unsafe extern "C" fn(program: Handle, buffers: *mut vk::ProgramBuffers) -> bool,
     /// A blit that takes more than a place in a plane.
     pub mix_vk_image: unsafe extern "C" fn(session: Handle, mix: *const vk::Mix) -> i32,
+    /// From a call with true to the matching one with false, the calling thread itself sees
+    /// to the end of the jobs that it submits, when it waits for the session. Others that wait
+    /// for them have to be patient until the second call.
+    pub own_vk_jobs: extern "C" fn(begin: bool),
 }
 
 impl Api {

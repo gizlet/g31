@@ -186,6 +186,10 @@ fn transition(c: &mut Binding, target: u32, name: u32) -> Result<i32> {
                 vertex::handoff::ready(c, false)?;
                 return Ok(0);
             }
+            if name == g31_abi::FRAME_WAITS && !vertex::handoff::pending(c) {
+                // No other thread could be faster.
+                return Ok(DECLINE);
+            }
             return flush_draw_async(c);
         }
         if target == READ {

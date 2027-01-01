@@ -108,7 +108,13 @@ static VK_STEPS: g31_abi::GraphicsVkSteps = g31_abi::GraphicsVkSteps {
     image_to_rows: vk_fast::image_to_rows,
     vk_program_buffers: vk_fast::vk_program_buffers,
     mix_vk_image: vk_fast::mix_vk_image,
+    own_vk_jobs,
 };
+
+extern "C" fn own_vk_jobs(begin: bool) {
+    g31_linux::OwnJobs::set(begin);
+}
+
 pub extern "C" fn table() -> *const Graphics {
     std::ptr::from_ref(&VK_STEPS).cast()
 }

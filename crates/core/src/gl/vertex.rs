@@ -3456,6 +3456,7 @@ pub(super) fn flush_target_mode(
     if !wait && current(|c| Ok(audited() || c.inputs.draws_whole())) {
         return stream::launch(device, colors, depth, flip_y);
     }
+    let _own = g31_linux::OwnJobs::new();
     let job = match current(|c| Ok(Some(submit_bound(c, device, colors, depth, flip_y, false)))) {
         Some(Ok(job)) => job,
         Some(Err(error)) => {
@@ -3496,6 +3497,7 @@ pub(super) fn flush_bound(
     {
         return g31_abi::INVALID_LAYOUT;
     }
+    let _own = g31_linux::OwnJobs::new();
     match submit_bound(c, device, colors, depth, flip_y, false) {
         Ok(job) => job.wait(|| lose(c)),
         Err(OUT_OF_MEMORY) => g31_abi::NO_MEMORY,
