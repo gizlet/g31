@@ -23,6 +23,7 @@ pub use packed::{
     f16_to_f32, is_packable_draw, is_packable_draw_state, is_packable_program,
 };
 mod pool;
+pub(crate) use pool::retire_heap;
 pub use pool::{BatchPool, MeshFrame, PackedClearOp};
 mod tiles;
 mod tls;

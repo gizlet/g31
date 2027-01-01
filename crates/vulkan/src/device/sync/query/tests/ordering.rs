@@ -28,7 +28,8 @@ fn ready_batches_yield_at_the_budget_and_an_active_fence_yields_immediately() {
         while !poll().unwrap() {
             rounds += 1;
         }
-        assert_eq!(rounds, 16);
+        // 64 of the 1024 commands each time, and a look at the end.
+        assert_eq!(rounds, 17);
         drop(poll);
         c.clock.check_retired(512, 512);
         c.clock.stalled.store(true, SeqCst);

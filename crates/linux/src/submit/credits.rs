@@ -30,6 +30,11 @@ impl Drop for Scope<'_> {
 }
 
 impl Progress {
+    /// Whether any job is on its way, as far as the CPU knows.
+    pub(super) fn is_busy(&self) -> bool {
+        self.count.load(Ordering::Acquire) != 0
+    }
+
     pub(super) fn slice(&self, n: usize) -> io::Result<Option<Scope<'_>>> {
         if self.credits.worker != std::thread::current().id()
             || self.credits.left.load(Ordering::Acquire) != IDLE

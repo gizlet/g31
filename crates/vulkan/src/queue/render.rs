@@ -463,17 +463,9 @@ pub(super) fn encode(
         None => Flight::None,
     };
     cancel.check()?;
-    let mut active = match rest.next() {
-        Some(first) => Active::begin(
-            first,
-            &mut rest,
-            submit_id,
-            vk_session.as_ref(),
-            &mut flight,
-        )?,
-        None => None,
-    };
-    Ok(Box::new(move || {
+    let session = vk_session.clone();
+    let mut active: Option<Active> = None;
+    let mut proceed = move || {
         // A running fence gets one poll. Synchronous resets and already
         // retired work can progress without a 1 ms sleep per command.
         // Bound non-Vk steps so legacy synchronous work still yields regularly;
@@ -509,6 +501,15 @@ pub(super) fn encode(
             }
         }
         Ok(false)
+    };
+    Ok(Box::new(move || {
+        // Small passes of one submission go to the kernel together.
+        let collected = session.as_ref().map(|s| s.collect()).transpose()?;
+        let done = proceed()?;
+        if let Some(passes) = collected {
+            passes.submit()?;
+        }
+        Ok(done)
     }))
 }
 

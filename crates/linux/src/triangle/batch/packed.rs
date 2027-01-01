@@ -543,6 +543,7 @@ mod heap;
 mod indexed;
 pub(super) mod trace;
 pub(in crate::triangle) use heap::heap_bytes;
+pub(in crate::triangle::batch) use heap::part_bytes;
 pub use indexed::{IndexedMesh, ListDraw};
 #[cfg(test)]
 mod tests;

@@ -1253,7 +1253,14 @@ impl SessionState {
         for &res in writes {
             self.depth_uniform.remove(&res);
         }
-        self.inflight.push_back(fence);
+        // Passes of one chain share their fence.
+        if self
+            .inflight
+            .back()
+            .is_none_or(|last| last.id() != fence.id())
+        {
+            self.inflight.push_back(fence);
+        }
     }
 }
 
@@ -5335,6 +5342,19 @@ pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
 
 pub(super) unsafe extern "C" fn destroy_vk_session(session: Handle) {
     unsafe { release(session.cast::<VkSession>()) }
+}
+
+pub(super) unsafe extern "C" fn collect_vk_passes(session: Handle, begin: bool) -> i32 {
+    if session.is_null() || !session.cast::<VkSession>().is_aligned() {
+        return -1;
+    }
+    // SAFETY: the caller keeps its session alive.
+    let s = unsafe { &*session.cast::<VkSession>() };
+    if begin {
+        s.pooled.collect_passes();
+        return s.health();
+    }
+    s.outcome("a chain of render passes", s.pooled.submit_collected())
 }
 
 pub(super) unsafe extern "C" fn wait_vk_session(session: Handle) -> i32 {

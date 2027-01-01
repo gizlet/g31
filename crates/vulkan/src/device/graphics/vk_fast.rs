@@ -73,6 +73,15 @@ impl Session {
         }
     }
 
+    /// Until the result ends, small passes may wait for others, to go to the kernel together.
+    pub(crate) fn collect(&self) -> std::result::Result<Collected<'_>, Error> {
+        // SAFETY: the session is live.
+        match unsafe { (self.steps.collect_vk_passes)(self.raw, true) } {
+            0 => Ok(Collected(self)),
+            _ => Err(Error::DeviceLost),
+        }
+    }
+
     /// Mark the end of all passes so far, or wait for it if the core has no
     /// marks to give.
     pub(crate) fn mark(self: &Arc<Self>) -> std::result::Result<Option<Mark>, Error> {
@@ -264,6 +273,31 @@ pub(crate) struct OwnJobs {
 impl Drop for OwnJobs {
     fn drop(&mut self) {
         (self.end)(false);
+    }
+}
+
+/// Small passes that wait for others.
+pub(crate) struct Collected<'a>(&'a Session);
+
+impl Collected<'_> {
+    /// Nothing waits any more.
+    pub(crate) fn submit(self) -> std::result::Result<(), Error> {
+        match std::mem::ManuallyDrop::new(self).end() {
+            0 => Ok(()),
+            _ => Err(Error::DeviceLost),
+        }
+    }
+
+    fn end(&self) -> i32 {
+        // SAFETY: the session is live, and each one ends once.
+        unsafe { (self.0.steps.collect_vk_passes)(self.0.raw, false) }
+    }
+}
+
+impl Drop for Collected<'_> {
+    fn drop(&mut self) {
+        // What went wrong before matters more.
+        self.end();
     }
 }
 

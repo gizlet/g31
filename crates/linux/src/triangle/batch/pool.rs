@@ -472,7 +472,7 @@ impl FastCache {
             );
             let code =
                 Self::take_code_locked(g, d, code_len, source, program_id, program_ids, code_hash);
-            let heap = if shared_heaps.is_none() {
+            let heap = if shared_heaps.is_none() && heap_needed != 0 {
                 Self::pop_bo(
                     &mut g.heaps,
                     &mut g.heap_bytes,
@@ -486,7 +486,9 @@ impl FastCache {
             };
             (geom, frag, code, heap)
         };
-        if let Some(sh) = shared_heaps {
+        if let Some(sh) = shared_heaps
+            && heap_needed != 0
+        {
             heap_cand = SharedHeaps::pop_or_wait(sh, d, heap_needed, heap_max, heap_target);
         }
 
@@ -853,7 +855,7 @@ impl FastCache {
         geometry: Buffer,
         fragment: Buffer,
         code: Buffer,
-        heap: Buffer,
+        heap: impl Into<Option<Buffer>>,
         source: Vec<u8>,
         program_id: Option<u64>,
         program_ids: Vec<u64>,
@@ -884,8 +886,8 @@ impl FastCache {
                 &mut dropped,
             );
             if shared_heaps.is_some() {
-                shared_heap_to_push = Some(heap);
-            } else {
+                shared_heap_to_push = heap.into();
+            } else if let Some(heap) = heap.into() {
                 Self::push_data(
                     &mut g.heaps,
                     &mut g.heap_bytes,
@@ -2881,7 +2883,7 @@ impl Cache<'_> {
         geometry: &Buffer,
         fragment: &Buffer,
         code: Buffer,
-        heap: Buffer,
+        heap: impl Into<Option<Buffer>>,
         finish: &Fence,
     ) {
         if let Some(pool) = self.pool
@@ -2911,9 +2913,11 @@ impl Cache<'_> {
                 code,
                 // Never shorten or replace either physical job's pin.
                 // Over-limit heaps follow the original transient path.
-                heap: (!self.sizes.separate_heap
-                    || pool.mesh == MeshMode::Retain && (LIMIT..=PER_HEAP).contains(&heap.size()))
-                .then_some(heap),
+                heap: heap.into().filter(|heap| {
+                    !self.sizes.separate_heap
+                        || pool.mesh == MeshMode::Retain
+                            && (LIMIT..=PER_HEAP).contains(&heap.size())
+                }),
                 finish: finish.clone(),
                 sizes: self.sizes,
                 source: self.source,
@@ -2946,7 +2950,7 @@ impl OwnedCache {
         geometry: &Buffer,
         fragment: &Buffer,
         code: Buffer,
-        heap: Buffer,
+        heap: impl Into<Option<Buffer>>,
         finish: &Fence,
     ) {
         let Some(pool) = self.pool else {
@@ -2998,17 +3002,52 @@ fn eligible_fast(plan: &Plan<'_>, external: bool, inputs: &[&Fence]) -> bool {
         && plan.queries.buffers().len() == 0
 }
 
+/// The size of the heap that a pass needs, or the one that it has already.
+pub(super) enum Heap {
+    Needed(u32),
+    Given(Buffer),
+}
+
+/// Keep a heap for later passes. Those that use it have `finish`.
+pub(crate) fn retire_heap(device: &Device, heap: Buffer, finish: &Fence) {
+    let pool = device.1.pool.as_ref();
+    let Some((pool, fast)) = pool.and_then(|pool| Some((pool, pool.fast.as_ref()?))) else {
+        return;
+    };
+    match pool.shared_heaps.as_deref() {
+        Some(shared) => SharedHeaps::insert(shared, heap, finish.clone()),
+        None => {
+            let mut dropped = Vec::new();
+            let mut cache = fast.lock().unwrap_or_else(|e| e.into_inner());
+            let cache = &mut *cache;
+            FastCache::push_data(
+                &mut cache.heaps,
+                &mut cache.heap_bytes,
+                heap,
+                finish.clone(),
+                FAST_HEAP_SLOTS,
+                FAST_HEAP_BUDGET,
+                &mut dropped,
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn acquire_fast<'a>(
     device: &'a Device,
     geometry: u32,
     fragment: u32,
-    heap: u32,
+    heap: Heap,
     code_len: usize,
     program_id: Option<u64>,
     program_ids: Option<&[u64]>,
     allocate: impl FnMut(u32, MemoryKind) -> io::Result<Buffer>,
 ) -> io::Result<Scratch<'a>> {
+    let (heap, given) = match heap {
+        Heap::Needed(bytes) => (bytes, None),
+        Heap::Given(heap) => (0, Some(heap)),
+    };
     let sizes = Lengths {
         geometry,
         fragment,
@@ -3019,6 +3058,7 @@ pub(super) fn acquire_fast<'a>(
     checkout_with(
         device,
         sizes,
+        given,
         code_len,
         &[],
         program_id,
@@ -3065,6 +3105,7 @@ pub(super) fn acquire<'a>(
     checkout_with(
         device,
         sizes,
+        None,
         plan.code_len(),
         &plan.code,
         plan.single_program_id(),
@@ -3111,6 +3152,7 @@ pub(super) fn acquire_tiled<'a>(
     checkout_with(
         device,
         sizes,
+        None,
         plan.code_len(),
         &plan.code,
         plan.single_program_id(),
@@ -3131,6 +3173,7 @@ fn checkout<'a>(
     checkout_with(
         device,
         sizes,
+        None,
         source.len(),
         source,
         None,
@@ -3154,6 +3197,7 @@ fn size_class(bytes: u32) -> u32 {
 fn checkout_with<'a>(
     device: &'a Device,
     sizes: Lengths,
+    given_heap: Option<Buffer>,
     code_len: usize,
     source: &[u8],
     program_id: Option<u64>,
@@ -3216,7 +3260,7 @@ fn checkout_with<'a>(
             Some(hit) => hit,
             None => (allocate(code_len as u32, MemoryKind::Code)?, false),
         };
-        let heap = match pick.heap {
+        let heap = match given_heap.or(pick.heap) {
             Some(bo) => bo,
             None => allocate(sizes.heap, MemoryKind::TilerHeap)?,
         };

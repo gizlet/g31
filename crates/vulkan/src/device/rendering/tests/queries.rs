@@ -23,6 +23,9 @@ pub(super) struct Core {
     pub(super) starts: Mutex<Vec<(u32, [u32; 4])>>,
     /// Who wants to know when the GPU is done.
     wakers: Mutex<Vec<(g31_abi::MarkWake, usize)>>,
+    /// Whether small passes may wait for others, and how many chains have ended.
+    collects: AtomicBool,
+    pub(super) chains: AtomicUsize,
 }
 
 /// The bytes of a texel, the place and the pitch in the buffer, the place of the level in the
@@ -113,6 +116,10 @@ unsafe extern "C" fn submit(session: Token, pass: *const abi::Steps) -> i32 {
         Some(counter.number)
     };
     let core = core(session);
+    assert!(
+        core.collects.load(SeqCst),
+        "every submission collects its passes"
+    );
     core.starts.lock().unwrap().push(start);
     let pass = steps.iter().map(number).collect();
     core.passes.lock().unwrap().push(pass);
@@ -184,6 +191,12 @@ unsafe extern "C" fn transfer(bo: Token, at: u64, data: *mut u8, len: usize, wri
     0
 }
 unsafe extern "C" fn destroy(_: Token) {}
+unsafe extern "C" fn collect(session: Token, begin: bool) -> i32 {
+    let core = core(session);
+    assert_ne!(core.collects.swap(begin, SeqCst), begin);
+    core.chains.fetch_add(usize::from(!begin), SeqCst);
+    0
+}
 unsafe extern "C" fn no_cached_memory(_: Token) -> bool {
     false
 }
@@ -201,6 +214,7 @@ extern "C" fn table() -> *const g31_abi::Graphics {
         };
         all.submit_vk_steps = submit;
         all.transfer_vk = carry_out;
+        all.collect_vk_passes = collect;
         all.has_cached_memory = no_cached_memory;
         let table = &mut all.base.base.base;
         let marks = &mut table.base;
@@ -255,6 +269,8 @@ impl Test {
                 copies: Mutex::default(),
                 starts: Mutex::default(),
                 wakers: Mutex::default(),
+                collects: AtomicBool::new(false),
+                chains: AtomicUsize::new(0),
             }));
             let render = Arc::new(queue::Render {
                 api: &core.api,
