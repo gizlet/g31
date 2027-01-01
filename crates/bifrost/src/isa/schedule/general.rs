@@ -258,7 +258,8 @@ struct AluInst {
     kind: AluKind,
     srcs: [Src; 4],
     nsrcs: u8,
-    /// Bifrost clamp modifier (`0` = none, `1` = `clamp_0_inf`, `3` = `clamp_0_1`).
+    /// Bifrost clamp modifier (`0` = none, `1` = `clamp_0_inf`, `2` = `clamp_m1_1`,
+    /// `3` = `clamp_0_1`).
     clamp: u8,
     /// Per-source `abs` modifier bitmask (bit `k` sets `abs` on `srcs[k]`).
     abs: u8,
@@ -1370,6 +1371,22 @@ fn fold_fau_moves(ops: &mut Vec<AluInst>, live_out: u64, defer_shared: bool) -> 
     deferred
 }
 
+/// The operation that reads the result of `ops[i]`, if there is only one and nothing
+/// behind the block needs the result.
+fn only_use(ops: &[AluInst], i: usize, live_out: u64) -> Option<usize> {
+    let r = 1 << ops[i].dst;
+    let mut found = None;
+    for (j, next) in ops.iter().enumerate().skip(i + 1) {
+        if next.reg_mask() & r != 0 && found.replace(j).is_some() {
+            return None;
+        }
+        if 1 << next.dst == r {
+            return found;
+        }
+    }
+    found.filter(|_| live_out & r == 0)
+}
+
 /// Peephole-optimize a single basic block of ALU instructions without altering
 /// any live-out register values.
 fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
@@ -1736,6 +1753,39 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
                     };
                     ops[j].srcs[0] = Src::Reg(xr);
                 }
+            }
+        }
+    }
+
+    // 2b4. Fold `FMin(FMax(x, -1.0), 1.0)` -> `.clamp_m1_1` onto the producer of `x`.
+    for i in 0..ops.len() {
+        if !ops[i].kind.supports_clamp() || ops[i].clamp != 0 {
+            continue;
+        }
+        let limits = |op: &AluInst, kind: AluKind, r: u8, limit: f32| {
+            let pair = [Src::Reg(r), Src::Lit(limit.to_bits())];
+            let srcs = [op.srcs[0], op.srcs[1]];
+            op.kind == kind
+                && op.clamp == 0
+                && op.abs == 0
+                && (srcs == pair || srcs == [pair[1], pair[0]])
+        };
+        if let Some(j) = only_use(ops, i, live_out)
+            && limits(&ops[j], AluKind::FMax, ops[i].dst, -1.0)
+            && let Some(k) = only_use(ops, j, live_out)
+            && limits(&ops[k], AluKind::FMin, ops[j].dst, 1.0)
+        {
+            ops[i].clamp = 2;
+            for (at, from) in [(j, ops[i].dst), (k, ops[j].dst)] {
+                let zero = Src::Reg(0);
+                ops[at] = AluInst {
+                    dst: ops[at].dst,
+                    kind: AluKind::Move,
+                    srcs: [Src::Reg(from), zero, zero, zero],
+                    nsrcs: 1,
+                    clamp: 0,
+                    abs: 0,
+                };
             }
         }
     }
@@ -6449,6 +6499,35 @@ mod tests {
                 .collect();
             assert_eq!(found, [ResolvedSrc::Reg(1); 2], "{before}");
         }
+    }
+
+    #[test]
+    fn limits_around_zero_cost_nothing_behind_a_product() {
+        let literal = |dst, v: f32| {
+            alu(GraphicsOp::Literal {
+                dst,
+                bits: v.to_bits(),
+            })
+        };
+        let limited = |low: f32, high: f32, live_out: u64| {
+            let mut ops = vec![
+                lower_alu(0, Alu::Fma(4, 5, 6), None).unwrap(),
+                literal(8, low),
+                lower_alu(1, Alu::FMax(0, 8), None).unwrap(),
+                literal(9, high),
+                lower_alu(2, Alu::FMin(9, 1), None).unwrap(),
+            ];
+            peephole_block(&mut ops, live_out);
+            let found = ops.iter().map(|op| (op.kind, op.clamp));
+            found.collect::<Vec<_>>()
+        };
+        assert_eq!(limited(-1., 1., 1 << 2), [(AluKind::Fma, 2)]);
+        assert_eq!(limited(0., 1., 1 << 2), [(AluKind::Fma, 3)]);
+        // Other limits, or a use of what comes before them, keep all three.
+        assert_eq!(limited(-1., 2., 1 << 2).len(), 3);
+        assert_eq!(limited(-2., 1., 1 << 2).len(), 3);
+        assert_eq!(limited(-1., 1., 1 << 2 | 1).len(), 3);
+        assert_eq!(limited(-1., 1., 1 << 2 | 1 << 1).len(), 3);
     }
 
     #[test]

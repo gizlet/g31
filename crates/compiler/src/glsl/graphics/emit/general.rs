@@ -6,6 +6,7 @@ use crate::Type;
 mod acts;
 pub(super) mod capture;
 mod kernel;
+mod locations;
 mod offset;
 mod skips;
 mod spill;
@@ -27,6 +28,7 @@ use crate::glsl::graphics::{
 };
 use g31_bifrost::isa::schedule::general as sched;
 pub use kernel::{DriverWord, Kernel, link_compute};
+use locations::Locations;
 use spill::Spilling;
 pub use tiles::TilePosition;
 use varyings::PackedVarying;
@@ -4539,7 +4541,7 @@ impl Samplers {
                 self.places.push(SamplerPlace::default());
             }
             let place = &mut self.places[at];
-            agree(&mut place.location, sampler.location, 1)?;
+            place.location = place.location.or(sampler.location);
             agree(&mut place.unit, sampler.unit, 1)?;
         }
         if self.names.len() > MAX_SAMPLERS {
@@ -4782,7 +4784,6 @@ fn allocate_linked_uniform(
         .enumerate()
         .find(|(_, old)| old.name == u.name)
     {
-        agree(&mut old.location, u.location, u.line)?;
         if usize::from(old.components) != u.width
             || usize::from(old.columns) != u.columns
             || usize::from(old.array_len) != u.array_len
@@ -6939,20 +6940,6 @@ fn hide_last(uniforms: &mut Vec<Uniform>, lists: &mut [&mut Vec<usize>]) {
     uniforms.sort_by_key(|u| super::is_hidden(&u.name));
 }
 
-/// `single` are those of samplers and images, which are listed one by one.
-fn check_locations(uniforms: &[Uniform], single: impl Iterator<Item = Option<u16>>) -> Result<()> {
-    let uniforms = uniforms.iter();
-    let mut taken: Vec<_> = uniforms
-        .filter_map(|u| Some((u.location?, u.array_len)))
-        .chain(single.filter_map(|location| Some((location?, 1))))
-        .collect();
-    taken.sort_unstable();
-    if taken.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
-        return Err(error(1, "two uniforms have the same location"));
-    }
-    Ok(())
-}
-
 /// Give the words of all uniform blocks in use a place behind the other
 /// uniforms. Each stage comes with the nodes that it needs. Returns where the
 /// parts of blocks start that it loads from.
@@ -7250,7 +7237,7 @@ pub(super) fn link_general(
     let Samplers {
         names: samplers,
         kinds: sampler_kinds,
-        places: sampler_places,
+        places: mut sampler_places,
     } = samplers;
     let mut vs_attr_live = vec![false; vertex.general_attrs.len()];
     for (i, &e) in vertex.nodes.iter().enumerate() {
@@ -7329,8 +7316,13 @@ pub(super) fn link_general(
     });
     let form_plan = form_plan.transpose()?;
 
-    let places = sampler_places.iter().map(|sampler| sampler.location);
-    check_locations(&uniforms, places)?;
+    let locations = Locations::new(&[vertex, fragment])?;
+    for uniform in &mut uniforms {
+        uniform.location = locations.of(&uniform.name);
+    }
+    for (place, name) in sampler_places.iter_mut().zip(&samplers) {
+        place.location = locations.of(name);
+    }
     let lists = &mut [&mut ubuf_vertex_uniforms, &mut ubuf_fragment_uniforms];
     hide_last(&mut uniforms, lists);
 

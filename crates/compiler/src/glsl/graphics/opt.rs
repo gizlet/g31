@@ -408,13 +408,19 @@ impl Builder {
             cache.insert(x, s);
             s
         };
-        if cosine {
+        let value = if cosine {
             let base = self.push(Expr::FMul(shared.cos_tbl, shared.m), line)?;
-            self.push(Expr::FNma(shared.e, shared.sin_tbl, base), line)
+            self.push(Expr::FNma(shared.e, shared.sin_tbl, base), line)?
         } else {
             let base = self.push(Expr::FMul(shared.sin_tbl, shared.m), line)?;
-            self.push(Expr::Fma(shared.e, shared.cos_tbl, base), line)
-        }
+            self.push(Expr::Fma(shared.e, shared.cos_tbl, base), line)?
+        };
+        // For angles above some hundred thousand, `e` is no small number any more. The
+        // hardware limits a product without another instruction.
+        let least = self.lit(-1.0, line)?;
+        let most = self.lit(1.0, line)?;
+        let value = self.push(Expr::FMax(value, least), line)?;
+        self.push(Expr::FMin(value, most), line)
     }
 
     fn simplify(&mut self, expr: Expr, line: usize, uses: &[u32]) -> Option<usize> {
