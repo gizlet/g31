@@ -254,6 +254,7 @@ fn d24_bias_and_size_addresses_remain_private_in_a_mixed_chain() {
             depth_bias: Some(DepthBias {
                 factor: -1.5,
                 units: 0.25,
+                clamp: -0.125,
             }),
             alpha_to_coverage: true,
             ..Default::default()
@@ -288,7 +289,7 @@ fn d24_bias_and_size_addresses_remain_private_in_a_mixed_chain() {
         if i == 2 {
             assert_eq!(
                 (w(b, 532), w(b, 536), w(b, 540)),
-                (0x3f00_0000, 0xbfc0_0000, 0)
+                (0x3f00_0000, 0xbfc0_0000, 0xbe00_0000)
             );
             assert_eq!(w(b, 548), 0x3002_0000);
         } else {
@@ -452,14 +453,22 @@ fn invalid_primitive_contracts_never_encode_a_draw() {
         DepthBias {
             factor: f32::NAN,
             units: 0.,
+            clamp: 0.,
         },
         DepthBias {
             factor: 0.,
             units: f32::INFINITY,
+            clamp: 0.,
         },
         DepthBias {
             factor: 1.,
             units: f32::MAX,
+            clamp: 0.,
+        },
+        DepthBias {
+            factor: 1.,
+            units: 1.,
+            clamp: f32::NAN,
         },
     ] {
         assert!(

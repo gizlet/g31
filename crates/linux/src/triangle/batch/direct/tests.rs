@@ -627,6 +627,7 @@ fn states() -> Vec<RasterState> {
             depth_bias: Some(DepthBias {
                 factor: 1.5,
                 units: -2.0,
+                clamp: 0.25,
             }),
             ..plain
         },

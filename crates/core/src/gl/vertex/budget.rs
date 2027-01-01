@@ -5,7 +5,7 @@ use super::*;
 use g31_linux::ClearColor;
 use g31_linux::RenderOp;
 
-const MAX_BYTES: usize = 34 << 20;
+const MAX_BYTES: usize = 35 << 20;
 
 /// Primitives that can be recorded. More than one pass can do of them are
 /// submitted in parts.

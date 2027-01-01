@@ -242,12 +242,15 @@ with whatever else the application keeps there. Only their bytes must not
 overlap. An image that the driver compresses is the exception, but it only does
 that if the allocation has nothing else in it.
 
-Pipelines can have a depth bias, fixed or dynamic, without the clamp. Its constant
-part counts in the smallest steps of the depths. OpenGL counts in two of them, and
-so does the structure for the hardware.
+Pipelines can have a depth bias, fixed or dynamic. Its constant part counts in the
+smallest steps of the depths. OpenGL counts in two of them, and so does the
+structure for the hardware. A limit for the whole offset (`depthBiasClamp`) is a
+depth.
 
 Lines are rectangles around the ideal line (`strictLines`), not the diamonds of
-OpenGL.
+OpenGL, and can be up to 4095 pixels wide. Points have the size that the vertex
+shader gives them, up to 4094 pixels, or one pixel. `gl_PointCoord` starts at the
+top left. `vkcheck points- lines- depthbias-` tests these.
 
 A pipeline can read 16 attributes from 16 buffers, in all formats of 8, 16 and 32
 bits per component that Vulkan has, normalized, scaled or whole, and in those of 10

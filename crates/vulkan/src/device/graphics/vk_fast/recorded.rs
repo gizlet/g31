@@ -45,7 +45,8 @@ pub(super) struct RecordedState {
     pub index: Option<(Weak<memory::Backing>, u64, u64, u32)>,
     pub viewport: ([f32; 4], [f32; 2]),
     pub scissor: [i32; 4],
-    pub depth_bias: Option<[f32; 2]>,
+    pub depth_bias: Option<[f32; 3]>,
+    pub line_width: f32,
     pub blend_constants: [f32; 4],
     pub stencil: abi::StencilDesc,
     pub stencil_back: abi::StencilDesc,
@@ -114,7 +115,8 @@ struct Captured<'a> {
     index: Option<&'a (Input, u32)>,
     viewport: ([f32; 4], [f32; 2]),
     scissor: [i32; 4],
-    depth_bias: Option<[f32; 2]>,
+    depth_bias: Option<[f32; 3]>,
+    line_width: f32,
     blend_constants: [f32; 4],
     stencil: abi::StencilDesc,
     stencil_back: abi::StencilDesc,
@@ -133,6 +135,7 @@ impl Captured<'_> {
             && self.viewport == state.viewport
             && self.scissor == state.scissor
             && self.depth_bias == state.depth_bias
+            && self.line_width == state.line_width
             && self.blend_constants == state.blend_constants
             && self.stencil == state.stencil
             && self.stencil_back == state.stencil_back
@@ -157,6 +160,7 @@ impl Captured<'_> {
             viewport: self.viewport,
             scissor: self.scissor,
             depth_bias: self.depth_bias,
+            line_width: self.line_width,
             blend_constants: self.blend_constants,
             stencil: self.stencil,
             stencil_back: self.stencil_back,
@@ -786,6 +790,11 @@ fn capture<'a>(
         Bias::Fixed(factors) => Some(factors),
         Bias::Dynamic => Some(state.dyn_depth_bias.unwrap_or_default()),
     };
+    // It is nothing for other primitives, which may leave any number there.
+    let line_width = match p.topology {
+        1 | 2 => p.line_width.or(state.dyn_line_width).unwrap_or(1.),
+        _ => 1.,
+    };
     let blend_constants = if p.dyn_blend_constants {
         state.dyn_blend_constants.unwrap_or(p.blend_constants)
     } else {
@@ -824,6 +833,7 @@ fn capture<'a>(
         viewport,
         scissor,
         depth_bias,
+        line_width,
         blend_constants,
         stencil,
         stencil_back,

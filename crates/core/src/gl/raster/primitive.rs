@@ -323,7 +323,13 @@ extern "C" fn offset(factor: f32, units: f32) {
         if !factor.is_finite() || !(2. * units).is_finite() {
             return Err(INVALID_VALUE);
         }
-        Change::Bias(DepthBias { factor, units }).issue(c)
+        let clamp = 0.;
+        Change::Bias(DepthBias {
+            factor,
+            units,
+            clamp,
+        })
+        .issue(c)
     })
 }
 extern "C" fn polygon(face: u32, mode: u32) {

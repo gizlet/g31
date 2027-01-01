@@ -126,7 +126,8 @@ impl RasterState {
         if let Some(bias) = self.depth_bias
             && (self.primitive != Primitive::Triangles
                 || !bias.factor.is_finite()
-                || !(2. * bias.units).is_finite())
+                || !(2. * bias.units).is_finite()
+                || !bias.clamp.is_finite())
         {
             return Err(Error::InvalidTarget);
         }
@@ -216,7 +217,7 @@ impl RasterState {
         // Scale units for fixed-point depth (D24), per pan_cmdstream.c.
         word(b, 532, (2. * bias.units).to_bits());
         word(b, 536, bias.factor.to_bits());
-        word(b, 540, 0);
+        word(b, 540, bias.clamp.to_bits());
         let flags = (get(b, 548) & 0x0fff_ffff)
             | ((u32::from(self.depth_bias.is_some()) * 3) << 28)
             | (u32::from(line && !msaa && !self.rectangular_lines) << 30);

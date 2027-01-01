@@ -224,8 +224,9 @@ pub(super) struct State {
     pub(super) vk_viewport: Option<([f32; 4], [f32; 2])>,
     scissor: Option<[u32; 4]>,
     pub(super) dyn_blend_constants: Option<[f32; 4]>,
-    /// The constant and the slope factor.
-    pub(super) dyn_depth_bias: Option<[f32; 2]>,
+    /// The constant factor, the slope factor and the limit.
+    pub(super) dyn_depth_bias: Option<[f32; 3]>,
+    pub(super) dyn_line_width: Option<f32>,
     pub(super) dyn_stencil_compare_mask: [Option<u8>; 2],
     pub(super) dyn_stencil_write_mask: [Option<u8>; 2],
     pub(super) dyn_stencil_reference: [Option<u8>; 2],
@@ -997,20 +998,16 @@ unsafe extern "system" fn set_depth_bias(
 ) {
     unsafe {
         command::record_graphics(cmd, |_, s, _| {
-            if clamp != 0. {
-                return Err(UNSUPPORTED);
-            }
-            s.dyn_depth_bias = Some([constant, slope]);
+            s.dyn_depth_bias = Some([constant, slope, clamp]);
             Ok(())
         })
     }
 }
-/// No other width is possible without the feature for it.
 unsafe extern "system" fn set_line_width(cmd: vk::CommandBuffer, width: f32) {
     unsafe {
-        command::record_graphics(cmd, |_, _, _| match width {
-            1. => Ok(()),
-            _ => Err(UNSUPPORTED),
+        command::record_graphics(cmd, |_, s, _| {
+            s.dyn_line_width = Some(width);
+            Ok(())
         })
     }
 }

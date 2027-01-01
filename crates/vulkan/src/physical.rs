@@ -271,6 +271,9 @@ pub(super) fn base_features(physical: Option<&Physical>) -> vk::PhysicalDeviceFe
         .sampler_anisotropy(sampled && physical.is_some_and(Physical::vk_fast))
         .image_cube_array(physical.is_some_and(Physical::kernels))
         .independent_blend(sampled && physical.is_some_and(Physical::vk_fast))
+        .large_points(physical.is_some_and(Physical::vk_fast))
+        .wide_lines(physical.is_some_and(Physical::vk_fast))
+        .depth_bias_clamp(physical.is_some_and(Physical::vk_fast))
         .multi_draw_indirect(indirect)
         .draw_indirect_first_instance(indirect)
         .shader_int16(other_integers)
@@ -414,7 +417,7 @@ unsafe extern "system" fn properties(
         };
         l.max_viewports = 1;
         l.max_viewport_dimensions = [l.max_image_dimension2_d; 2];
-        raster_limits(l);
+        raster_limits(l, device.vk_fast());
         l.framebuffer_color_sample_counts =
             vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4;
         l.standard_sample_locations = vk::TRUE;
@@ -515,7 +518,7 @@ fn general_limits(l: &mut vk::PhysicalDeviceLimits) {
 
 /// Limits that follow from the hardware. Applications align to some of them
 /// and divide by others, so none may stay zero.
-fn raster_limits(l: &mut vk::PhysicalDeviceLimits) {
+fn raster_limits(l: &mut vk::PhysicalDeviceLimits, sizes: bool) {
     // The GPU rounds positions to 1/256 pixel, and has as many steps between
     // two texels and two mip levels.
     l.sub_pixel_precision_bits = 8;
@@ -527,6 +530,12 @@ fn raster_limits(l: &mut vk::PhysicalDeviceLimits) {
     // Without the features largePoints and wideLines.
     l.point_size_range = [1.; 2];
     l.line_width_range = [1.; 2];
+    if sizes {
+        l.point_size_range[1] = g31_abi::vk::MAX_POINT_SIZE;
+        l.line_width_range[1] = g31_abi::vk::MAX_LINE_WIDTH;
+        l.point_size_granularity = 1. / 16.;
+        l.line_width_granularity = 1. / 16.;
+    }
     l.strict_lines = vk::TRUE;
     l.discrete_queue_priorities = 2;
     // A cache line.
@@ -778,7 +787,7 @@ mod tests {
             max_image_dimension2_d: 4096,
             ..Default::default()
         };
-        raster_limits(&mut l);
+        raster_limits(&mut l, false);
         for bits in [
             l.sub_pixel_precision_bits,
             l.sub_texel_precision_bits,
@@ -795,6 +804,13 @@ mod tests {
             l.optimal_buffer_copy_row_pitch_alignment,
         ] {
             assert!(alignment.is_power_of_two() && alignment <= 256);
+        }
+        // With larger points and lines.
+        raster_limits(&mut l, true);
+        let points = (l.point_size_range, l.point_size_granularity, 64.);
+        let lines = (l.line_width_range, l.line_width_granularity, 8.);
+        for ([least, most], step, needed) in [points, lines] {
+            assert!(least == 1. && most >= needed - step && step <= 1.);
         }
     }
 

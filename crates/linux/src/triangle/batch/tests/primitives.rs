@@ -88,6 +88,7 @@ fn mixed_topologies_retain_the_vs_size_output_but_only_points_may_read_it() {
             depth_bias: Some(DepthBias {
                 factor: 1.25,
                 units: -2.5,
+                clamp: 0.,
             }),
             ..point
         };

@@ -589,6 +589,30 @@ pub struct VertexLists {
     pub attr_count: u32,
 }
 
+/// What [`StateMore`] and the shaders can ask for. Both start at one pixel.
+pub const MAX_POINT_SIZE: f32 = 4094.;
+pub const MAX_LINE_WIDTH: f32 = 4095.;
+
+/// What a state has beside its description.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StateMore {
+    /// How wide lines are, in pixels.
+    pub line_width: f32,
+    /// The largest offset of depths, or the smallest one if it is negative. Zero if there
+    /// is no limit.
+    pub depth_bias_clamp: f32,
+}
+
+impl Default for StateMore {
+    fn default() -> Self {
+        Self {
+            line_width: 1.,
+            depth_bias_clamp: 0.,
+        }
+    }
+}
+
 /// A pass whose draws lie apart from what they have in common.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -616,6 +640,8 @@ pub struct Steps {
     pub resolve: *const ColorAttachment,
     /// One for each state, or null if the descriptions have room for all.
     pub vertices: *const VertexLists,
+    /// One for each state, or null if all are as by default.
+    pub more: *const StateMore,
 }
 
 impl Default for Steps {

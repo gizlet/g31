@@ -87,7 +87,8 @@ static void open_device(uint32_t version, const void *more) {
     VkDeviceQueueCreateInfo q = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &one};
     VkPhysicalDeviceFeatures want = {.robustBufferAccess = has.robustBufferAccess, .drawIndirectFirstInstance = has.drawIndirectFirstInstance,
                                      .multiDrawIndirect = has.multiDrawIndirect, .independentBlend = has.independentBlend, .textureCompressionETC2 = has.textureCompressionETC2,
-                                     .occlusionQueryPrecise = has.occlusionQueryPrecise, .samplerAnisotropy = has.samplerAnisotropy, .imageCubeArray = has.imageCubeArray};
+                                     .occlusionQueryPrecise = has.occlusionQueryPrecise, .samplerAnisotropy = has.samplerAnisotropy, .imageCubeArray = has.imageCubeArray,
+                                     .largePoints = has.largePoints, .wideLines = has.wideLines, .depthBiasClamp = has.depthBiasClamp};
     VkDeviceCreateInfo d = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = more, .queueCreateInfoCount = 1, .pQueueCreateInfos = &q, .pEnabledFeatures = &want,
                             .enabledExtensionCount = extension_count, .ppEnabledExtensionNames = extensions};
     must(vkCreateDevice(gpu, &d, 0, &dev), "vkCreateDevice");
@@ -397,8 +398,9 @@ struct pipe {
     VkPipelineLayout layout;
     VkViewport view; // the whole target if empty
     VkRect2D clip; // the same
-    float bias, slope;
-    int dynamic; // the depth bias, and what else needs no feature
+    float bias, slope, limit;
+    float width; // of lines, 1 if nothing is given
+    int dynamic; // the depth bias, the width of lines and the depth bounds
     VkSampleMask mask; // the samples to write, or 0 for all
     int nothing; // its triangles end before they are pixels
 };
@@ -435,8 +437,8 @@ static VkPipeline build(struct pipe *p, struct pass *pass) { // without a fragme
     VkRect2D all = {{0, 0}, {pass->w, pass->h}};
     if (p->clip.extent.width) all = p->clip;
     VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .pViewports = &view, .scissorCount = 1, .pScissors = &all};
-    VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1, .rasterizerDiscardEnable = !!p->nothing,
-        .depthBiasEnable = p->dynamic || p->bias || p->slope, .depthBiasConstantFactor = p->bias, .depthBiasSlopeFactor = p->slope};
+    VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = p->width ? p->width : 1, .rasterizerDiscardEnable = !!p->nothing,
+        .depthBiasEnable = p->dynamic || p->bias || p->slope, .depthBiasConstantFactor = p->bias, .depthBiasSlopeFactor = p->slope, .depthBiasClamp = p->limit};
     static const VkDynamicState states[] = {VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_LINE_WIDTH, VK_DYNAMIC_STATE_DEPTH_BOUNDS};
     VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 3, .pDynamicStates = states};
     VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = pass->samples ? pass->samples : pass->colors ? pass->c[0]->samples : 1,
@@ -3610,6 +3612,7 @@ static void lanes(int small) {
 #include "samples_vk.h"
 #include "memory_vk.h"
 #include "linear_vk.h"
+#include "sizes_vk.h"
 
 // The limits that Vulkan 1.0 asks of every device. Optional features that the
 // device does not have need no limit.
@@ -3643,7 +3646,7 @@ static struct limit limit(int i, int *count) {
         AT_LEAST(minUniformBufferOffsetAlignment, 1), AT_MOST(minStorageBufferOffsetAlignment, 256), AT_LEAST(minStorageBufferOffsetAlignment, 1),
         AT_MOST(minTexelOffset, -8), AT_LEAST(maxTexelOffset, 7), AT_LEAST(maxFramebufferWidth, 4096), AT_LEAST(maxFramebufferLayers, 256),
         AT_LEAST(maxColorAttachments, 4), AT_LEAST(maxSampleMaskWords, 1), AT_LEAST(discreteQueuePriorities, 2),
-        AT_MOST(pointSizeRange[0], 1), AT_LEAST(pointSizeRange[1], 1), AT_MOST(lineWidthRange[0], 1), AT_LEAST(lineWidthRange[1], 1),
+        AT_MOST(pointSizeRange[0], 1), AT_LEAST(pointSizeRange[1], has.largePoints ? 64 - l->pointSizeGranularity : 1), AT_MOST(lineWidthRange[0], 1), AT_LEAST(lineWidthRange[1], has.wideLines ? 8 - l->lineWidthGranularity : 1),
         AT_LEAST(optimalBufferCopyOffsetAlignment, 1), AT_LEAST(optimalBufferCopyRowPitchAlignment, 1),
         AT_LEAST(nonCoherentAtomSize, 1), AT_MOST(nonCoherentAtomSize, 256),
     };
@@ -3733,6 +3736,7 @@ int main(int argc, char **argv) {
     add_mixes();
     add_stages();
     add_vertices();
+    add_sizes();
     add_samples();
     add_memory();
     add_linear();

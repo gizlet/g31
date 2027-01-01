@@ -352,12 +352,12 @@ pub(in crate::device) struct InlineClear {
     pub stencil: Option<u8>,
 }
 
-/// What a pipeline adds to the depth of its triangles: the constant and the
-/// slope factor.
+/// What a pipeline adds to the depth of its triangles: the constant factor, the
+/// slope factor and the limit.
 #[derive(Clone, Copy)]
 enum Bias {
     None,
-    Fixed([f32; 2]),
+    Fixed([f32; 3]),
     Dynamic,
 }
 
@@ -395,6 +395,8 @@ pub(in crate::device) struct VkPipeline {
     depth_write: bool,
     depth_compare: u32,
     depth_bias: Bias,
+    /// Of lines, none if the command buffer has it.
+    line_width: Option<f32>,
     stencil_test: bool,
     stencil: abi::StencilDesc,
     stencil_back: abi::StencilDesc,
@@ -535,8 +537,13 @@ pub(super) unsafe fn try_compile(
         let no_depths = vk::PipelineDepthStencilStateCreateInfo::default();
         let mut depth_bias = match rs.depth_bias_enable {
             0 => Bias::None,
-            _ => Bias::Fixed([rs.depth_bias_constant_factor, rs.depth_bias_slope_factor]),
+            _ => Bias::Fixed([
+                rs.depth_bias_constant_factor,
+                rs.depth_bias_slope_factor,
+                rs.depth_bias_clamp,
+            ]),
         };
+        let mut line_width = Some(rs.line_width);
         let cull_mode = rs.cull_mode.as_raw();
         let front_face = if rs.front_face == vk::FrontFace::CLOCKWISE {
             1
@@ -686,10 +693,9 @@ pub(super) unsafe fn try_compile(
                     vk::DynamicState::DEPTH_BIAS if rs.depth_bias_enable != 0 => {
                         depth_bias = Bias::Dynamic;
                     }
-                    // Lines are one pixel wide, and there are no depth bounds.
-                    vk::DynamicState::DEPTH_BIAS
-                    | vk::DynamicState::LINE_WIDTH
-                    | vk::DynamicState::DEPTH_BOUNDS => {}
+                    vk::DynamicState::LINE_WIDTH => line_width = None,
+                    // There are no depth bounds.
+                    vk::DynamicState::DEPTH_BIAS | vk::DynamicState::DEPTH_BOUNDS => {}
                     _ => return Err(UNSUPPORTED),
                 }
             }
@@ -799,6 +805,7 @@ pub(super) unsafe fn try_compile(
             depth_write,
             depth_compare,
             depth_bias,
+            line_width,
             stencil_test,
             stencil,
             stencil_back,
