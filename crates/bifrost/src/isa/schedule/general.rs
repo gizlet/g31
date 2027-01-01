@@ -279,6 +279,18 @@ impl AluInst {
         &mut self.srcs[..usize::from(self.nsrcs)]
     }
 
+    /// Leaves a register as it is.
+    fn nothing(reg: u8) -> Self {
+        Self {
+            dst: reg,
+            kind: AluKind::Move,
+            srcs: [Src::Reg(reg), Src::Reg(0), Src::Reg(0), Src::Reg(0)],
+            nsrcs: 1,
+            clamp: 0,
+            abs: 0,
+        }
+    }
+
     fn reg_mask(&self) -> u64 {
         let mut m = 0u64;
         for &s in self.srcs() {
@@ -1387,6 +1399,16 @@ fn only_use(ops: &[AluInst], i: usize, live_out: u64) -> Option<usize> {
     found.filter(|_| live_out & r == 0)
 }
 
+/// Whether somebody behind `ops[i]` reads what the register `r` has there. That can
+/// be the one that writes to it next.
+fn read_behind(ops: &[AluInst], i: usize, r: u8, live_out: u64) -> bool {
+    let touches = |op: &&AluInst| op.reg_mask() >> r & 1 != 0 || op.dst == r;
+    match ops[i + 1..].iter().find(touches) {
+        Some(op) => op.reg_mask() >> r & 1 != 0,
+        None => live_out >> r & 1 != 0,
+    }
+}
+
 /// Peephole-optimize a single basic block of ALU instructions without altering
 /// any live-out register values.
 fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
@@ -1483,12 +1505,7 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
                 break;
             }
             if (ab_mask & (1u64 << next.dst)) != 0 {
-                let later_use = ops[j + 1..]
-                    .iter()
-                    .take_while(|x| x.dst != c)
-                    .any(|x| x.reg_mask() & (1 << c) != 0)
-                    || (!ops[j + 1..].iter().any(|x| x.dst == c) && (live_out & (1 << c)) != 0);
-                if later_use {
+                if read_behind(ops, j, c, live_out) {
                     ok = false;
                 } else {
                     overwritten = true;
@@ -1502,6 +1519,9 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
                 ops[j].srcs = [a, b, yes, no];
                 ops[j].nsrcs = 4;
             }
+            // Nobody needs the result any more. It must not take the place of what
+            // has been compared.
+            ops[i] = AluInst::nothing(c);
         }
     }
 
@@ -1574,6 +1594,8 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
                 ops[j].kind = AluKind::ShiftBitwise { right, op };
                 ops[j].srcs = [val, other, shift, Src::Reg(0)];
                 ops[j].nsrcs = 3;
+                // The value to shift must still be there.
+                ops[i] = AluInst::nothing(r);
             }
         }
     }
@@ -1595,6 +1617,9 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
             continue;
         };
         let r = ops[i].dst;
+        if r == xr {
+            continue;
+        }
         for next in ops.iter_mut().skip(i + 1) {
             if next.reg_mask() & (1 << r) != 0
                 && next.kind == AluKind::Bitwise(Bitwise::Xor)
@@ -1672,13 +1697,7 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
                 break;
             }
             if next.dst == xr {
-                let later_use = ops[j + 1..]
-                    .iter()
-                    .take_while(|inst| inst.dst != r)
-                    .any(|inst| inst.reg_mask() & (1 << r) != 0)
-                    || (!ops[j + 1..].iter().any(|inst| inst.dst == r)
-                        && (live_out & (1 << r)) != 0);
-                if later_use {
+                if read_behind(ops, j, r, live_out) {
                     ok = false;
                 } else {
                     overwritten = true;
@@ -1730,13 +1749,7 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
                 break;
             }
             if next.dst == xr {
-                let later_use = ops[j + 1..]
-                    .iter()
-                    .take_while(|inst| inst.dst != r)
-                    .any(|inst| inst.reg_mask() & (1 << r) != 0)
-                    || (!ops[j + 1..].iter().any(|inst| inst.dst == r)
-                        && (live_out & (1 << r)) != 0);
-                if later_use {
+                if read_behind(ops, j, r, live_out) {
                     ok = false;
                 } else {
                     overwritten = true;
@@ -6528,6 +6541,59 @@ mod tests {
         assert_eq!(limited(-2., 1., 1 << 2).len(), 3);
         assert_eq!(limited(-1., 1., 1 << 2 | 1).len(), 3);
         assert_eq!(limited(-1., 1., 1 << 2 | 1 << 1).len(), 3);
+    }
+
+    fn bits(dst: u8, left: u8, right: u8, op: Bitwise) -> AluInst {
+        lower_alu(dst, Alu::Bitwise { left, right, op }, None).unwrap()
+    }
+
+    #[test]
+    fn joined_instructions_find_what_the_first_one_has_read() {
+        let select = Alu::FSelect {
+            cond: 0,
+            yes: 1,
+            no: 3,
+        };
+        let pairs = [
+            [
+                lower_alu(0, Alu::FCompare(FloatCmp::Gt, 0, 1), None).unwrap(),
+                lower_alu(2, select, None).unwrap(),
+            ],
+            [bits(0, 0, 1, Bitwise::Shl), bits(2, 0, 3, Bitwise::And)],
+        ];
+        for pair in pairs {
+            let mut ops = pair.to_vec();
+            peephole_block(&mut ops, 1 << 2);
+            // The second one reads register 0 again, so nothing may write to it.
+            let last = ops.pop().unwrap();
+            assert_ne!(last.kind, pair[1].kind);
+            assert!(last.srcs().contains(&Src::Reg(0)));
+            assert!(ops.iter().all(|op| op.srcs() == [Src::Reg(op.dst)]));
+        }
+        // The first selection takes the place of what has been compared. The second
+        // one still needs the result, whose place it takes.
+        let select =
+            |dst, yes, no| lower_alu(dst, Alu::FSelect { cond: 4, yes, no }, None).unwrap();
+        let mut ops = vec![
+            lower_alu(4, Alu::FCompare(FloatCmp::SGt, 0, 1), None).unwrap(),
+            select(0, 2, 3),
+            select(4, 5, 6),
+        ];
+        peephole_block(&mut ops, 1 | 1 << 4);
+        assert!(ops.len() == 3 && matches!(ops[0].kind, AluKind::FCompare(_)));
+        // An exclusive or with all ones would need the value from before it.
+        let ones = alu(GraphicsOp::Literal {
+            dst: 8,
+            bits: u32::MAX,
+        });
+        let mut ops = vec![
+            ones,
+            bits(0, 0, 8, Bitwise::Xor),
+            bits(2, 3, 0, Bitwise::Xor),
+        ];
+        peephole_block(&mut ops, 1 << 2);
+        let kinds: Vec<_> = ops.iter().map(|op| op.kind).collect();
+        assert_eq!(kinds, [AluKind::Bitwise(Bitwise::Xor); 2]);
     }
 
     #[test]
