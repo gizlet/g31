@@ -259,11 +259,7 @@ impl SharedHeaps {
         }
         if let Some(first) = dropped.first() {
             let dev = first.owner_device();
-            let _fault_guard = dev
-                .0
-                .heap_fault_gate
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
+            let _fault_guard = dev.0.pass_gate();
             drop(dropped);
         }
     }
@@ -788,11 +784,7 @@ impl FastCache {
         }
         if let Some(first) = dropped.first() {
             let dev = first.heap.owner_device();
-            let _fault_guard = dev
-                .0
-                .heap_fault_gate
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
+            let _fault_guard = dev.0.pass_gate();
             drop(dropped);
         }
     }
@@ -942,11 +934,7 @@ impl FastCache {
         }
         if let Some(first) = dropped.first() {
             let dev = first.owner_device();
-            let _fault_guard = dev
-                .0
-                .heap_fault_gate
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
+            let _fault_guard = dev.0.pass_gate();
             drop(dropped);
         }
     }

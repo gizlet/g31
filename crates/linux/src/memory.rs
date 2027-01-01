@@ -410,11 +410,7 @@ impl Device {
             flags,
             ..Default::default()
         };
-        let _fault_guard = self
-            .0
-            .heap_fault_gate
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let _fault_guard = self.0.pass_gate();
         let mut table = self.0.buffers.lock().unwrap_or_else(|e| e.into_inner());
         if drm::CREATE_BO.call(&self.0.fd, &mut arg).is_err() {
             // There is memory that only waits for its next use.

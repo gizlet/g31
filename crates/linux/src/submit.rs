@@ -12,7 +12,7 @@ use std::{
     io,
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -363,8 +363,8 @@ impl SlotGate {
 
     /// Wait for all previously submitted GPU work tracked by `SlotGate` to
     /// retire so an unfaulted `PANFROST_BO_HEAP` completes its one-time 2 MiB
-    /// MMU fault with the GPU otherwise quiescent. Caller holds
-    /// `heap_fault_gate.write()`, so no new submitters can enter concurrently.
+    /// MMU fault with the GPU otherwise quiescent. Caller has closed the gate, so
+    /// no new submitters can enter concurrently.
     fn drain(&self) {
         loop {
             let pending: Vec<Fence> = {
@@ -2500,6 +2500,27 @@ impl Render {
             service.wake();
         }
     }
+
+    /// Nobody can submit a new tiler heap as long as the result lives.
+    pub(super) fn pass_gate(&self) -> RwLockReadGuard<'_, ()> {
+        if let Ok(open) = self.heap_fault_gate.try_read() {
+            return open;
+        }
+        // Who has closed the gate waits for all jobs, also for those that this thread keeps.
+        OwnJobs::leave();
+        let open = self.heap_fault_gate.read();
+        open.unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Nobody else can submit anything as long as the result lives.
+    fn close_gate(&self) -> RwLockWriteGuard<'_, ()> {
+        if let Ok(closed) = self.heap_fault_gate.try_write() {
+            return closed;
+        }
+        OwnJobs::leave();
+        let closed = self.heap_fault_gate.write();
+        closed.unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 impl Device {
@@ -2670,11 +2691,7 @@ impl Device {
             requirements: 0,
             ..Default::default()
         };
-        let _fault_read = self
-            .0
-            .heap_fault_gate
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let _fault_read = self.0.pass_gate();
         let mut locks: [Option<_>; 4] = std::array::from_fn(|_| None);
         for (slot, bo) in locks.iter_mut().zip(&pending.buffers) {
             if bo.is_heap() || bo.is_sealed() || bo.is_client_ordered() {
@@ -2795,11 +2812,7 @@ impl Device {
             requirements: 0,
             ..Default::default()
         };
-        let _fault_read = self
-            .0
-            .heap_fault_gate
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let _fault_read = self.0.pass_gate();
         let mut stack_locks: [Option<_>; 16] = std::array::from_fn(|_| None);
         let mut heap_locks = Vec::new();
         if pending.buffers.len() <= stack_locks.len() {
@@ -3147,23 +3160,11 @@ impl Device {
             .find(|b| b.is_heap() && !b.is_heap_warm())
             .cloned();
         let (_fault_read, _fault_write) = if fresh_heap.is_some() {
-            let w = self
-                .0
-                .heap_fault_gate
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let w = self.0.close_gate();
             self.0.slot_gate.drain();
             (None, Some(w))
         } else {
-            (
-                Some(
-                    self.0
-                        .heap_fault_gate
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner()),
-                ),
-                None,
-            )
+            (Some(self.0.pass_gate()), None)
         };
         let mut stack_locks: [Option<_>; 16] = std::array::from_fn(|_| None);
         let mut heap_locks = Vec::new();
@@ -3436,23 +3437,11 @@ impl Device {
             None
         };
         let (_fault_read, _fault_write) = if fresh_heap.is_some() {
-            let w = self
-                .0
-                .heap_fault_gate
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let w = self.0.close_gate();
             self.0.slot_gate.drain();
             (None, Some(w))
         } else {
-            (
-                Some(
-                    self.0
-                        .heap_fault_gate
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner()),
-                ),
-                None,
-            )
+            (Some(self.0.pass_gate()), None)
         };
         // Hold map locks in handle order so a CPU transfer cannot start
         // between its WAIT_BO check and the job entering the reservation.
