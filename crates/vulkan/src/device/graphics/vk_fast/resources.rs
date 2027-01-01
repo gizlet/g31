@@ -72,6 +72,46 @@ impl<'a> Sets<'a> {
         view.map_err(|_| Error::StaleObject)
     }
 
+    /// The texels for an image of a compute shader, which needs so many bytes for each.
+    pub(in crate::device) fn stored(&self, of: &abi::KernelImage) -> Resolve<Stored> {
+        let stale = |_| Error::StaleObject;
+        let set = self.set(of.set)?;
+        if of.buffer != 0 {
+            let texels = set.texels(of.binding, self.device).map_err(stale)?;
+            if texels.texel_bytes() != of.bytes {
+                return Err(Error::InvalidRange);
+            }
+            return Ok(Stored {
+                bound: texels.stored(),
+                memory: texels.memory,
+                image: None,
+            });
+        }
+        let view = set.stored_view(of.binding).map_err(stale)?;
+        let image = view.stored(self.device).map_err(stale)?;
+        let fits = image::Block::of_vk(image.format).is_ok_and(|b| b.bytes == of.bytes.into());
+        let level = image.level(view.first).ok().filter(|_| fits);
+        let level = level.ok_or(Error::InvalidRange)?;
+        let (layers, apart) = match image.volume_depth {
+            Some(_) => (level.depth, level.bytes),
+            None => (view.layer_count, image.layer_stride),
+        };
+        let narrow = |bytes: u64| u32::try_from(bytes).map_err(|_| Error::InvalidRange);
+        let bound = abi::BoundImage {
+            bo: image.backing.memory.bo,
+            offset: image.backing.offset + image.offset_of(level, view.base_layer),
+            bytes: u64::from(layers - 1) * apart + level.bytes,
+            size: [level.size[0], level.size[1], layers],
+            row: narrow(level.stride)?,
+            layer: narrow(apart)?,
+        };
+        Ok(Stored {
+            bound,
+            memory: image.backing.memory.clone(),
+            image: Some(image),
+        })
+    }
+
     /// `input` checks an input attachment and finds its image.
     pub(in crate::device) fn texture(
         &mut self,
@@ -133,6 +173,27 @@ impl<'a> Sets<'a> {
             view,
             sampler,
         })
+    }
+}
+
+/// Texels that a compute shader loads and stores one by one. It holds the memory.
+pub(in crate::device) struct Stored {
+    pub bound: abi::BoundImage,
+    pub memory: Arc<memory::Allocation>,
+    /// None for those of a buffer.
+    image: Option<Arc<image::Binding>>,
+}
+
+// SAFETY: the address is that of a buffer object, which the memory keeps.
+unsafe impl Send for Stored {}
+unsafe impl Sync for Stored {}
+
+impl Stored {
+    /// A dispatch changes them. Those that sample the image have to look again.
+    pub(in crate::device) fn written(&self) {
+        if let Some(image) = &self.image {
+            image.written();
+        }
     }
 }
 

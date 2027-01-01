@@ -1,0 +1,21 @@
+#version 450
+// Atomic operations on the texels of images and of a buffer.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(r32ui, binding = 0) uniform uimage2D counts;
+layout(r32i, binding = 1) uniform iimageBuffer limits;
+layout(std430, binding = 2) buffer Out { uint before[]; };
+void main() {
+    uint n = gl_GlobalInvocationID.x + 64u * gl_GlobalInvocationID.y;
+    int v = int(n * 7u % 4096u) - 2000;
+    before[n] = imageAtomicAdd(counts, ivec2(0), 1u);
+    imageAtomicOr(counts, ivec2(1, 0), 1u << (n & 31u));
+    imageAtomicAnd(counts, ivec2(2, 0), ~(1u << (n & 31u)));
+    imageAtomicXor(counts, ivec2(3, 0), n);
+    imageAtomicMax(counts, ivec2(n & 7u, 1), n);
+    imageAtomicAdd(counts, ivec2(-1, 0), 1u); // not there
+    imageAtomicMin(limits, 0, v);
+    imageAtomicMax(limits, 1, v);
+    imageAtomicAdd(limits, 2, v);
+    if (imageAtomicCompSwap(limits, 3, -1, int(n)) == -1) imageAtomicAdd(limits, 4, 1);
+    imageAtomicExchange(limits, 5 + int(n & 3u), int(n));
+}

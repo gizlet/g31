@@ -20,7 +20,7 @@ pub(crate) use recorded::RecordedPass;
 pub(super) use recorded::record_draw;
 pub(in crate::device) use recorded::{Changes, ColorTarget, DepthTarget, Inside, ScopeData};
 pub(crate) use resolved::ResolvedPass;
-pub(in crate::device) use resources::{Sets, Texture, used_sets};
+pub(in crate::device) use resources::{Sets, Stored, Texture, used_sets};
 
 pub(crate) struct Session {
     render: Arc<Render>,

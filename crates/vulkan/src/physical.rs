@@ -76,6 +76,16 @@ impl Physical {
     fn kernels(&self) -> bool {
         crate::device::graphics::kernels(&self.render).is_some()
     }
+    fn image_caps(&self) -> super::device::image::ImageCaps {
+        use crate::device::graphics;
+        super::device::image::ImageCaps {
+            volume: graphics::volume_support(&self.render),
+            d16: graphics::d16_support(&self.render),
+            vector: self.vector(),
+            msaa: graphics::msaa_support(&self.render),
+            kernels: self.kernels(),
+        }
+    }
     pub(super) fn dual_src_blend(&self) -> bool {
         self.graphics() && self.transfers() && self.vk_fast()
     }
@@ -470,6 +480,8 @@ fn general_limits(l: &mut vk::PhysicalDeviceLimits) {
     l.max_descriptor_set_samplers = most.samplers.all;
     l.max_per_stage_descriptor_sampled_images = most.sampled.stage;
     l.max_descriptor_set_sampled_images = most.sampled.all;
+    l.max_per_stage_descriptor_storage_images = most.storage_images.stage;
+    l.max_descriptor_set_storage_images = most.storage_images.all;
     l.max_per_stage_resources = l.max_color_attachments
         + l.max_per_stage_descriptor_uniform_buffers
         + l.max_per_stage_descriptor_storage_buffers
@@ -512,15 +524,11 @@ unsafe extern "system" fn format_properties(
     if !out.is_null() {
         let props = if let Some(dev) = unsafe { get(device) }.filter(|d| d.transfers()) {
             let mut v = if dev.vk_fast() {
-                super::device::image::formats_vk(
-                    format,
-                    crate::device::graphics::volume_support(&dev.render),
-                    crate::device::graphics::d16_support(&dev.render),
-                )
+                super::device::image::formats_vk(format, dev.image_caps())
             } else {
                 super::device::image::formats(format)
             };
-            if format == vk::Format::R8G8B8A8_UNORM && dev.vector() {
+            if format == vk::Format::R8G8B8A8_UNORM && dev.vector() && !dev.kernels() {
                 v.optimal_tiling_features |= vk::FormatFeatureFlags::STORAGE_IMAGE;
             }
             if !dev.graphics() {
@@ -593,12 +601,7 @@ unsafe extern "system" fn image_properties(
             usage,
             flags,
             device.buffer_limit(),
-            super::device::image::ImageCaps {
-                volume: crate::device::graphics::volume_support(&device.render),
-                d16: crate::device::graphics::d16_support(&device.render),
-                vector: device.vector(),
-                msaa: crate::device::graphics::msaa_support(&device.render),
-            },
+            device.image_caps(),
         )
     } else {
         super::device::image::properties(format, ty, tiling, usage, flags, device.buffer_limit())

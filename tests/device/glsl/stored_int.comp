@@ -1,0 +1,13 @@
+#version 450
+// stored.comp for numbers with a sign.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba32i, binding = 0) uniform readonly iimage2D from;
+layout(rgba32i, binding = 1) uniform writeonly iimage2D to;
+layout(std430, binding = 2) writeonly buffer Out { ivec4 found[]; };
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec4 texel = imageLoad(from, p);
+    found[p.x + imageSize(from).x * p.y] = texel;
+    imageStore(to, p.yx, texel);
+    imageStore(to, p + ivec2(0, imageSize(to).y), ivec4(1)); // not there
+}

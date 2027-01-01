@@ -47,7 +47,7 @@ pub(crate) const GENERAL: Limits = Limits {
     storage_dynamic: Limit::total(4),
     samplers: Limit::each(g31_abi::vk::MAX_SAMPLERS as u32),
     sampled: Limit::each(g31_abi::vk::MAX_SAMPLERS as u32),
-    storage_images: Limit::total(4),
+    storage_images: Limit::each(g31_abi::vk::MAX_KERNEL_IMAGES as u32),
     inputs: Limit::total(g31_abi::vk::MAX_INPUT_ATTACHMENTS),
     inline: Limit::total(4),
 };
@@ -59,6 +59,7 @@ const PLAIN: Limits = Limits {
     storage_dynamic: NONE,
     samplers: NONE,
     sampled: NONE,
+    storage_images: Limit::total(4),
     ..GENERAL
 };
 /// The dynamic offsets of a set.
@@ -100,6 +101,10 @@ impl Slot {
             self.ty,
             Ty::SAMPLED_IMAGE | Ty::SAMPLER | Ty::INPUT_ATTACHMENT | Ty::UNIFORM_TEXEL_BUFFER
         )
+    }
+    /// Images and texel buffers for loads and stores.
+    pub fn stored(self) -> bool {
+        matches!(self.ty, Ty::STORAGE_IMAGE | Ty::STORAGE_TEXEL_BUFFER)
     }
     pub fn range(self) -> std::ops::Range<usize> {
         let first = usize::from(self.first);
@@ -243,7 +248,7 @@ pub(in crate::device) fn validate_layouts<'a>(
         (&|s| s.storage() && s.dynamic(), most.storage_dynamic),
         (&|s| s.combined() || s.ty == Ty::SAMPLER, most.samplers),
         (&|s| s.combined() || texture(s), most.sampled),
-        (&|s| s.ty == Ty::STORAGE_IMAGE, images),
+        (&Slot::stored, images),
         (&|s| s.ty == Ty::INPUT_ATTACHMENT, most.inputs),
         (&Slot::inline, most.inline),
     ];
@@ -322,7 +327,8 @@ pub(super) unsafe fn parse_layout(
             let late = match s.ty {
                 Ty::STORAGE_BUFFER | Ty::STORAGE_BUFFER_DYNAMIC => d.update_after_bind,
                 Ty::COMBINED_IMAGE_SAMPLER if d.sampled => d.sampled_update,
-                Ty::STORAGE_IMAGE if d.vector_ops().is_some() => false,
+                Ty::STORAGE_IMAGE if general || d.vector_ops().is_some() => false,
+                Ty::STORAGE_TEXEL_BUFFER if general => false,
                 Ty::SAMPLED_IMAGE | Ty::SAMPLER | Ty::UNIFORM_TEXEL_BUFFER if d.vk_fast => false,
                 Ty::INPUT_ATTACHMENT if d.input_attachments && s.stages == Stage::FRAGMENT => false,
                 Ty::UNIFORM_BUFFER | Ty::UNIFORM_BUFFER_DYNAMIC => d.uniform_update,
@@ -339,8 +345,8 @@ pub(super) unsafe fn parse_layout(
                 if s.count > 256 || !s.count.is_multiple_of(4) {
                     return Err(UNSUPPORTED);
                 }
-            } else if s.ty == Ty::STORAGE_IMAGE {
-                if s.count != 1 || s.stages != Stage::COMPUTE {
+            } else if s.stored() {
+                if s.count != 1 || !general && s.stages != Stage::COMPUTE {
                     return Err(UNSUPPORTED);
                 }
             } else if s.separate_tex() {

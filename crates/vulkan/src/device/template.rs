@@ -39,7 +39,7 @@ impl Source {
             | Ty::SAMPLER
             | Ty::INPUT_ATTACHMENT
             | Ty::STORAGE_IMAGE => Self::Images,
-            Ty::UNIFORM_TEXEL_BUFFER => Self::Views,
+            Ty::UNIFORM_TEXEL_BUFFER | Ty::STORAGE_TEXEL_BUFFER => Self::Views,
             _ => return None,
         })
     }

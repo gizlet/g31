@@ -1,0 +1,40 @@
+#version 450
+// Images of every shape, a level of each. All texels get numbers of their own, and the first
+// ones are read again.
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 2) in;
+layout(r32ui, binding = 0) coherent uniform uimage1D line;
+layout(r32ui, binding = 1) coherent uniform uimage1DArray lines;
+layout(r32ui, binding = 2) coherent uniform uimage2DArray layers;
+layout(r32ui, binding = 3) coherent uniform uimageCube sides;
+layout(r32ui, binding = 4) coherent uniform uimage3D slices;
+layout(r32ui, binding = 5) coherent uniform uimageBuffer row;
+layout(std430, binding = 6) buffer Out { uint found[4][6]; uint sums[6]; };
+layout(push_constant) uniform Push { uint first; };
+void main() {
+    ivec3 p = ivec3(gl_GlobalInvocationID);
+    uint n = first + uint(p.x) + 64u * uint(p.y) + 4096u * uint(p.z);
+    imageStore(line, p.x + 16 * p.y + 256 * p.z, uvec4(n));
+    imageStore(lines, ivec2(p.x + 16 * p.z, p.y), uvec4(n + 1u));
+    imageStore(layers, p, uvec4(n + 2u));
+    imageStore(sides, p, uvec4(n + 3u));
+    imageStore(slices, p, uvec4(n + 4u));
+    imageStore(row, p.x + 16 * p.y + 256 * p.z, uvec4(n + 5u));
+    if (p == ivec3(0)) {
+        ivec2 s = imageSize(lines);
+        found[0] = uint[](uint(imageSize(line)), uint(s.x), uint(imageSize(layers).x), uint(imageSize(sides).x), uint(imageSize(slices).x), uint(imageSize(row)));
+        found[1] = uint[](1u, uint(s.y), uint(imageSize(layers).y), uint(imageSize(sides).y), uint(imageSize(slices).y), 1u);
+        found[2] = uint[](1u, 1u, uint(imageSize(layers).z), 6u, uint(imageSize(slices).z), 1u);
+    }
+    memoryBarrierImage();
+    barrier();
+    ivec3 q = ivec3(gl_WorkGroupID) * ivec3(4, 4, 2) + ivec3(3, 2, 1) - ivec3(gl_LocalInvocationID.xy, 0);
+    q = max(q, ivec3(0));
+    if (gl_WorkGroupID == uvec3(0) && gl_LocalInvocationID.z == 0u && gl_LocalInvocationID.y < 3u) {
+        atomicAdd(sums[0], imageLoad(line, q.x + 16 * q.y + 256 * q.z).x);
+        atomicAdd(sums[1], imageLoad(lines, ivec2(q.x + 16 * q.z, q.y)).x);
+        atomicAdd(sums[2], imageLoad(layers, q).x);
+        atomicAdd(sums[3], imageLoad(sides, q).x);
+        atomicAdd(sums[4], imageLoad(slices, q).x);
+        atomicAdd(sums[5], imageLoad(row, q.x + 16 * q.y + 256 * q.z).x);
+    }
+}

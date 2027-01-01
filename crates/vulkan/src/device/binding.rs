@@ -387,7 +387,14 @@ impl LockedBound<'_> {
     pub(super) fn texels(&self, binding: u32, device: vk::Device) -> Result<texels::Resolved> {
         let s = self.layout.slot(binding).ok_or(INVALID)?;
         match &self.data.values[usize::from(s.first)] {
-            Some(Value::Texels(view)) => view.upgrade().ok_or(INVALID)?.resolve(device),
+            Some(Value::Texels(view)) => view.upgrade().ok_or(INVALID)?.resolve(device, s.stored()),
+            _ => Err(INVALID),
+        }
+    }
+    pub(super) fn stored_view(&self, binding: u32) -> Result<Arc<rendering::View>> {
+        let s = self.layout.slot(binding).ok_or(INVALID)?;
+        match &self.data.values[usize::from(s.first)] {
+            Some(Value::StorageImage(v)) => v.upgrade().ok_or(INVALID),
             _ => Err(INVALID),
         }
     }

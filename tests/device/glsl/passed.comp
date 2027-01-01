@@ -1,0 +1,11 @@
+#version 450
+// One picture goes through two images: a lookup in the first one, a store to the second.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D from;
+layout(rgba8, binding = 1) uniform writeonly image2D to;
+layout(push_constant) uniform Push { ivec2 by; };
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = textureSize(from, 0);
+    vec2 at = (vec2((p + by) % size) + 0.5) / vec2(size);
+    imageStore(to, p, textureLod(from, at, 0.0).gbra);
+}

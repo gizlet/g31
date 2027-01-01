@@ -95,9 +95,17 @@ const FILTER: Use = 2;
 const DRAW: Use = 4;
 const BLEND: Use = 8;
 const DEPTH: Use = 16;
+/// Compute shaders load and store single ones.
+const STORE: Use = 32;
 
 /// The bytes of a texel, and what images of such texels can be used for.
 fn texel(format: F) -> Option<(u64, Use)> {
+    let (bytes, uses) = plain_texel(format)?;
+    let stored = if stored(format) { STORE } else { 0 };
+    Some((bytes, uses | stored))
+}
+
+fn plain_texel(format: F) -> Option<(u64, Use)> {
     const SMOOTH: Use = READ | FILTER;
     const TARGET: Use = SMOOTH | DRAW | BLEND;
     Some(match format {
@@ -147,6 +155,33 @@ fn texel(format: F) -> Option<(u64, Use)> {
     })
 }
 
+/// Whether compute shaders can load and store single texels of an image or of a buffer.
+pub(crate) fn stored(format: F) -> bool {
+    matches!(
+        format,
+        F::R8G8B8A8_UNORM
+            | F::R8G8B8A8_SNORM
+            | F::R8G8B8A8_UINT
+            | F::R8G8B8A8_SINT
+            | F::A8B8G8R8_UNORM_PACK32
+            | F::A8B8G8R8_SNORM_PACK32
+            | F::A8B8G8R8_UINT_PACK32
+            | F::A8B8G8R8_SINT_PACK32
+            | F::R16G16B16A16_UINT
+            | F::R16G16B16A16_SINT
+            | F::R16G16B16A16_SFLOAT
+            | F::R32_UINT
+            | F::R32_SINT
+            | F::R32_SFLOAT
+            | F::R32G32_UINT
+            | F::R32G32_SINT
+            | F::R32G32_SFLOAT
+            | F::R32G32B32A32_UINT
+            | F::R32G32B32A32_SINT
+            | F::R32G32B32A32_SFLOAT
+    )
+}
+
 /// Whether the texels are depths, perhaps with a stencil.
 pub(crate) fn is_depth(format: F) -> bool {
     matches!(format, F::D16_UNORM | F::D32_SFLOAT) || packs_depth(format)
@@ -191,7 +226,13 @@ fn feeds_vertices(format: F) -> bool {
     ) || matches!(format.as_raw(), 9..=14 | 16..=21 | 23..=28 | 37..=42 | 64..=109)
 }
 
-pub(crate) fn formats_vk(format: F, volume: bool, d16: bool) -> vk::FormatProperties {
+pub(crate) fn formats_vk(format: F, caps: ImageCaps) -> vk::FormatProperties {
+    let ImageCaps {
+        volume,
+        d16,
+        kernels,
+        ..
+    } = caps;
     let transfer = Feature::TRANSFER_SRC | Feature::TRANSFER_DST;
     let mut result = vk::FormatProperties::default();
     // Without the interface for volumes nobody can read depths either.
@@ -215,6 +256,15 @@ pub(crate) fn formats_vk(format: F, volume: bool, d16: bool) -> vk::FormatProper
         ] {
             if uses & bit != 0 {
                 features |= feature;
+            }
+        }
+        let atomic = matches!(format, F::R32_UINT | F::R32_SINT);
+        if kernels && uses & STORE != 0 {
+            features |= Feature::STORAGE_IMAGE;
+            result.buffer_features |= Feature::STORAGE_TEXEL_BUFFER;
+            if atomic {
+                features |= Feature::STORAGE_IMAGE_ATOMIC;
+                result.buffer_features |= Feature::STORAGE_TEXEL_BUFFER_ATOMIC;
             }
         }
         result.optimal_tiling_features = features;
@@ -264,6 +314,8 @@ pub(crate) struct ImageCaps {
     pub d16: bool,
     pub vector: bool,
     pub msaa: bool,
+    /// Compute shaders load and store texels of any shape of images.
+    pub kernels: bool,
 }
 
 pub(crate) fn properties_vk(
@@ -273,15 +325,17 @@ pub(crate) fn properties_vk(
     usage: Usage,
     flags: vk::ImageCreateFlags,
     max_bytes: u64,
-    ImageCaps {
+    caps: ImageCaps,
+) -> Result<vk::ImageFormatProperties> {
+    let ImageCaps {
         volume,
-        d16,
         vector,
         msaa,
-    }: ImageCaps,
-) -> Result<vk::ImageFormatProperties> {
+        kernels,
+        ..
+    } = caps;
     let block = Block::of_vk(format)?;
-    if usage.contains(Usage::STORAGE) {
+    if usage.contains(Usage::STORAGE) && !kernels {
         let allowed = Usage::STORAGE | Usage::SAMPLED | Usage::TRANSFER_SRC | Usage::TRANSFER_DST;
         if !vector
             || format != F::R8G8B8A8_UNORM
@@ -308,8 +362,8 @@ pub(crate) fn properties_vk(
     }
     let optimal = tiling == vk::ImageTiling::OPTIMAL;
     let features = match tiling {
-        vk::ImageTiling::OPTIMAL => formats_vk(format, volume, d16).optimal_tiling_features,
-        vk::ImageTiling::LINEAR => formats_vk(format, volume, d16).linear_tiling_features,
+        vk::ImageTiling::OPTIMAL => formats_vk(format, caps).optimal_tiling_features,
+        vk::ImageTiling::LINEAR => formats_vk(format, caps).linear_tiling_features,
         _ => return Err(BAD_FORMAT),
     };
     let flat = ty == vk::ImageType::TYPE_2D;
@@ -319,6 +373,9 @@ pub(crate) fn properties_vk(
     let mut supported = Usage::TRANSFER_SRC | Usage::TRANSFER_DST;
     if features.contains(Feature::SAMPLED_IMAGE) {
         supported |= Usage::SAMPLED;
+    }
+    if features.contains(Feature::STORAGE_IMAGE) {
+        supported |= Usage::STORAGE;
     }
     if color {
         supported |= Usage::COLOR_ATTACHMENT | Usage::INPUT_ATTACHMENT;
@@ -368,6 +425,7 @@ pub(crate) fn properties_vk(
     if optimal
         && (layered_color || layered_depth)
         && !input
+        && !usage.contains(Usage::STORAGE)
         && flags.is_empty()
         && max_size >= 4 * ALIGNMENT
     {
@@ -519,7 +577,7 @@ mod tests {
                     .contains(four)
             );
             assert!(
-                formats_vk(fmt, false, false)
+                formats_vk(fmt, ImageCaps::default())
                     .optimal_tiling_features
                     .contains(Feature::COLOR_ATTACHMENT_BLEND)
             );
@@ -602,7 +660,12 @@ mod tests {
         let ty = Ty::TYPE_2D;
         let flags = Flags::empty();
         for (volume, d16) in [(false, false), (false, true), (true, false), (true, true)] {
-            let f = formats_vk(fmt, volume, d16);
+            let caps = ImageCaps {
+                volume,
+                d16,
+                ..Default::default()
+            };
+            let f = formats_vk(fmt, caps);
             assert_eq!(
                 f.optimal_tiling_features
                     .contains(Feature::DEPTH_STENCIL_ATTACHMENT),
@@ -701,7 +764,12 @@ mod tests {
             (F::D16_UNORM, true),
             (F::D32_SFLOAT, true),
         ] {
-            let features = formats_vk(format, true, true).optimal_tiling_features;
+            let caps = ImageCaps {
+                volume: true,
+                d16: true,
+                ..Default::default()
+            };
+            let features = formats_vk(format, caps).optimal_tiling_features;
             let name = format.as_raw();
             assert!(features.contains(Feature::SAMPLED_IMAGE), "{name}");
             assert_eq!(features.contains(smooth), filters, "{name}");
@@ -736,9 +804,15 @@ mod tests {
             assert!(query(Usage::SAMPLED, true).is_ok());
             assert_eq!(query(usage, true).is_ok(), fmt == F::D24_UNORM_S8_UINT);
             assert!(
-                formats_vk(fmt, true, false)
-                    .optimal_tiling_features
-                    .contains(Feature::SAMPLED_IMAGE_FILTER_LINEAR)
+                formats_vk(
+                    fmt,
+                    ImageCaps {
+                        volume: true,
+                        ..Default::default()
+                    },
+                )
+                .optimal_tiling_features
+                .contains(Feature::SAMPLED_IMAGE_FILTER_LINEAR)
             );
             let block = Block::of_vk(fmt).unwrap();
             assert_eq!(block.bytes, bytes);

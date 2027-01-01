@@ -3,7 +3,7 @@
 //! The other kernels are for what this compiler does not have.
 use super::*;
 use crate::{
-    device::graphics::vk_fast::{Session, Sets, Texture, used_sets},
+    device::graphics::vk_fast::{Session, Sets, Stored, Texture, used_sets},
     queue::Render,
 };
 use g31_abi::{GraphicsVkKernels, Handle as Token, vk as abi};
@@ -43,6 +43,7 @@ impl Program {
         // SAFETY: the shader is live, and there is room for what it uses.
         let known = unsafe { (ops.vk_kernel_info)(raw, &mut program.info) };
         let fits = program.info.buffer_count as usize <= abi::MAX_KERNEL_BUFFERS
+            && program.info.image_count as usize <= abi::MAX_KERNEL_IMAGES
             && program.info.sampler_count as usize <= abi::MAX_SAMPLERS
             && program.info.push_bytes as usize <= MAX_PUSH;
         (known && fits)
@@ -52,6 +53,10 @@ impl Program {
 
     fn buffers(&self) -> &[abi::KernelBuffer] {
         &self.info.buffers[..self.info.buffer_count as usize]
+    }
+
+    fn images(&self) -> &[abi::KernelImage] {
+        &self.info.images[..self.info.image_count as usize]
     }
 
     fn samplers(&self) -> &[abi::SamplerBinding] {
@@ -84,6 +89,15 @@ impl Kernel {
                 return Err(INVALID);
             }
         }
+        for i in program.images() {
+            let expected = match i.buffer {
+                0 => Ty::STORAGE_IMAGE,
+                _ => Ty::STORAGE_TEXEL_BUFFER,
+            };
+            if kind(i.set, i.binding)? != expected {
+                return Err(INVALID);
+            }
+        }
         for s in program.samplers() {
             let image = match kind(s.img_set, s.img_binding)? {
                 Ty::UNIFORM_TEXEL_BUFFER => s.kind == abi::KIND_TEXEL_BUFFER,
@@ -102,8 +116,9 @@ impl Kernel {
             }
         }
         let buffers = program.buffers().iter().map(|b| b.set);
+        let images = program.images().iter().map(|i| i.set);
         Ok(Self {
-            sets: used_sets(buffers, program.samplers())?,
+            sets: used_sets(buffers.chain(images), program.samplers())?,
             layout,
             program,
         })
@@ -159,6 +174,8 @@ impl Recorded {
         let buffers = kernel.program.buffers().iter();
         let buffers = buffers.map(|b| sets.buffer(b.set, b.binding, b.uniform != 0));
         let buffers = buffers.collect::<std::result::Result<_, _>>()?;
+        let images = kernel.program.images().iter().map(|i| sets.stored(i));
+        let images = images.collect::<std::result::Result<_, _>>()?;
         let textures = kernel.program.samplers().iter();
         let textures = textures.map(|s| sets.texture(s, |_| Err(Error::InvalidRange)));
         let textures = textures.collect::<std::result::Result<_, _>>()?;
@@ -174,6 +191,7 @@ impl Recorded {
             push: self.push.clone(),
             groups: self.groups,
             buffers,
+            images,
             textures,
             arguments,
         })
@@ -186,6 +204,7 @@ pub(crate) struct Resolved {
     push: Arc<[u8]>,
     groups: [u32; 3],
     buffers: Vec<View>,
+    images: Vec<Stored>,
     textures: Vec<Texture>,
     arguments: Option<(Arc<memory::Allocation>, u64)>,
 }
@@ -202,6 +221,7 @@ impl Resolved {
             owner.is_some_and(|owner| Arc::ptr_eq(owner, render))
         };
         self.buffers.iter().all(|b| owned(&b.memory))
+            && self.images.iter().all(|i| owned(&i.memory))
             && self.textures.iter().all(|t| owned(t.memory()))
             && self.arguments.iter().all(|(memory, _)| owned(memory))
     }
@@ -222,15 +242,27 @@ impl Resolved {
         };
         let buffers = all.iter().flat_map(|d| &d.buffers).map(bound);
         let buffers: Vec<_> = buffers.collect();
-        let textures = all.iter().flat_map(|d| &d.textures);
-        let textures = textures.map(Texture::describe);
-        let textures: Vec<_> = textures.collect::<std::result::Result<_, _>>()?;
-        let (mut next_buffer, mut next_texture) = (&buffers[..], &textures[..]);
+        let images = all.iter().flat_map(|d| &d.images);
+        let images: Vec<_> = images.map(|image| image.bound).collect();
+        let mut textures = Vec::new();
+        for dispatch in all {
+            for texture in &dispatch.textures {
+                textures.push(texture.describe()?);
+            }
+            let used = dispatch.images.iter().zip(dispatch.kernel.program.images());
+            used.filter(|(_, image)| image.changed != 0)
+                .for_each(|(stored, _)| stored.written());
+        }
+        let mut next_buffer = &buffers[..];
+        let mut next_image = &images[..];
+        let mut next_texture = &textures[..];
         let dispatches: Vec<_> = all
             .iter()
             .map(|d| {
                 let (buffers, rest) = next_buffer.split_at(d.buffers.len());
                 next_buffer = rest;
+                let (images, rest) = next_image.split_at(d.images.len());
+                next_image = rest;
                 let (textures, rest) = next_texture.split_at(d.textures.len());
                 next_texture = rest;
                 let (arguments, arguments_offset) = match &d.arguments {
@@ -245,8 +277,10 @@ impl Resolved {
                     arguments,
                     arguments_offset,
                     buffers: buffers.as_ptr(),
+                    images: images.as_ptr(),
                     textures: textures.as_ptr(),
                     buffer_count: buffers.len() as u32,
+                    image_count: images.len() as u32,
                     texture_count: textures.len() as u32,
                 }
             })

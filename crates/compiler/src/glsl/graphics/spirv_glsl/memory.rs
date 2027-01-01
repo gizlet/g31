@@ -371,29 +371,53 @@ impl<'a> Emitter<'a> {
         let (&pointer, rest) = operands.split_first().ok_or_else(missing)?;
         let (_scope, rest) = rest.split_first().ok_or_else(missing)?;
         let (&semantics, rest) = rest.split_first().ok_or_else(missing)?;
-        let Val::Addr(Addr::Memory(place)) = self.resolve_val(pointer, &ctx.env)? else {
-            return Err(error(1, "unsupported pointer of an atomic instruction"));
+        let wants_sign = match ins.op {
+            236 | 238 => Some(true),
+            237 | 239 => Some(false),
+            _ => None,
         };
-        let signed = match ins.op {
-            236 | 238 => true,
-            237 | 239 => false,
-            _ => self.m.is_int_or_ivec(place.ty) == Some(true),
+        let (word, class) = match self.resolve_val(pointer, &ctx.env)? {
+            Val::Addr(Addr::Memory(place)) => {
+                let own = self.m.is_int_or_ivec(place.ty) == Some(true);
+                let signed = wants_sign.unwrap_or(own);
+                let word = place.scalars(ScalarTy::Int(32, signed), 1)?;
+                let class = match signed {
+                    true => TexelClass::Sint,
+                    false => TexelClass::Uint,
+                };
+                (images::Word::Memory(word), class)
+            }
+            Val::Addr(Addr::Texel(texel)) => {
+                let word = images::Word::of(&self.images, texel);
+                let images::Word::Image(_, class) = word else {
+                    unreachable!()
+                };
+                // The type of the image says how GLSL compares.
+                if wants_sign.is_some_and(|signed| signed != (class == TexelClass::Sint)) {
+                    return Err(error(1, "an atomic instruction with another sign"));
+                }
+                (word, class)
+            }
+            _ => return Err(error(1, "unsupported pointer of an atomic instruction")),
         };
-        let word = place.scalars(ScalarTy::Int(32, signed), 1)?;
+        let signed = class == TexelClass::Sint;
         let mut operand = |i: usize| {
             let &id = rest.get(i).ok_or_else(missing)?;
-            self.integers(id, signed, &ctx.env)
+            match class {
+                TexelClass::Float => Ok(self.val_expr(id, &ctx.env)?.0),
+                _ => self.integers(id, signed, &ctx.env),
+            }
         };
         let minus = if signed { "(-1)" } else { "4294967295u" };
         let text = match ins.op {
-            227 => word,
-            228 => format!("{word} = {}", operand(0)?),
-            229 => format!("atomicExchange({word}, {})", operand(0)?),
+            227 => word.load(),
+            228 => word.store(&operand(0)?),
+            229 => word.change("Exchange", &operand(0)?),
             // Another semantics is in front of the value and what to compare with.
-            230 => format!("atomicCompSwap({word}, {}, {})", operand(2)?, operand(1)?),
-            232 => format!("atomicAdd({word}, {})", if signed { "1" } else { "1u" }),
-            233 => format!("atomicAdd({word}, {minus})"),
-            235 => format!("atomicAdd({word}, (-{}))", operand(0)?),
+            230 => word.change("CompSwap", &format!("{}, {}", operand(2)?, operand(1)?)),
+            232 => word.change("Add", if signed { "1" } else { "1u" }),
+            233 => word.change("Add", minus),
+            235 => word.change("Add", &format!("(-{})", operand(0)?)),
             234 | 236..=242 => {
                 let name = match ins.op {
                     234 => "Add",
@@ -403,7 +427,7 @@ impl<'a> Emitter<'a> {
                     241 => "Or",
                     _ => "Xor",
                 };
-                format!("atomic{name}({word}, {})", operand(0)?)
+                word.change(name, &operand(0)?)
             }
             _ => return Err(error(1, "unsupported atomic instruction")),
         };
@@ -414,7 +438,10 @@ impl<'a> Emitter<'a> {
         }
         match result {
             Some((ty, id)) => {
-                let text = self.to_integers(text, signed, ty);
+                let text = match class {
+                    TexelClass::Float => text,
+                    _ => self.to_integers(text, signed, ty),
+                };
                 let name = format!("_e{}_{id}", ctx.call_id);
                 let ty_name = self.m.glsl_type(ty, &mut self.structs)?;
                 let _ = writeln!(self.body, "{indent}{ty_name} {name} = {text};");

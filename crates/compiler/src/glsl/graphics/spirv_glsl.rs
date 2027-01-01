@@ -10,9 +10,11 @@ use super::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 mod flow;
+mod images;
 mod live;
 mod memory;
 mod variants;
+pub use images::SpirvImage;
 pub use memory::SpirvBuffer;
 
 /// Location of the input that wants the number of the vertex, as a float. No
@@ -74,6 +76,8 @@ pub struct SpirvKernel {
     pub texture_sizes: Vec<SpirvTextureSize>,
     /// The buffers of `Kernel::buffers`, in the same order.
     pub buffers: Vec<SpirvBuffer>,
+    /// The images that have their place here as the binding in `Kernel::images`.
+    pub images: Vec<SpirvImage>,
     /// The text of the translator, in tests and debug builds.
     pub glsl: String,
 }
@@ -116,6 +120,7 @@ enum Ty {
         arrayed: bool,
         ms: bool,
     },
+    Storage(images::Storage),
     Subpass,
     Sampler,
     SampledImage(u32),
@@ -469,14 +474,13 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                 m.types.insert(a[0], Ty::Subpass);
             }
             25 if a.len() >= 8 => {
-                m.types.insert(
-                    a[0],
-                    Ty::Image {
-                        dim: a[2],
-                        arrayed: a[4] != 0,
-                        ms: a[5] != 0,
-                    },
-                );
+                let storage = images::Storage::parse(m.texels(a[1]), &a[2..])?;
+                let sampled = Ty::Image {
+                    dim: a[2],
+                    arrayed: a[4] != 0,
+                    ms: a[5] != 0,
+                };
+                m.types.insert(a[0], storage.map_or(sampled, Ty::Storage));
             }
             26 if a.len() == 1 => {
                 m.types.insert(a[0], Ty::Sampler);
@@ -1208,6 +1212,9 @@ enum Addr {
     },
     PerVertex(u32),
     Memory(memory::Place),
+    /// The number of an image.
+    Storage(usize),
+    Texel(images::Texel),
 }
 
 #[derive(Clone, Debug)]
@@ -1240,6 +1247,8 @@ enum Val {
         set: u32,
         binding: u32,
     },
+    /// The number of an image.
+    Storage(usize),
 }
 
 /// Bits of the mask in front of the optional operands of an image instruction.
@@ -1288,6 +1297,7 @@ impl<'a> ImageOperands<'a> {
                 1,
                 match what {
                     "OpImageFetch" => "unsupported operands of OpImageFetch",
+                    "OpImageRead" | "OpImageWrite" => "unsupported operands of an image",
                     _ => "unsupported operands of a texture lookup",
                 },
             )),
@@ -1305,6 +1315,7 @@ struct Text {
     /// Location, components and whether they are integers.
     inputs: Vec<(u32, u8, bool)>,
     buffers: Vec<SpirvBuffer>,
+    images: Vec<SpirvImage>,
 }
 
 struct Emitter<'a> {
@@ -1324,6 +1335,7 @@ struct Emitter<'a> {
     /// How many blocks the text has.
     blocks: usize,
     memory: memory::Memory,
+    images: images::Images,
     body: String,
     local_decls: String,
 }
@@ -1446,6 +1458,7 @@ impl<'a> Emitter<'a> {
             next_id: m.next_id,
             blocks: 0,
             memory: memory::Memory::default(),
+            images: images::Images::default(),
             body: String::new(),
             local_decls: String::new(),
         })
@@ -1726,6 +1739,13 @@ impl<'a> Emitter<'a> {
                             .input_attachment
                             .ok_or(error(1, "missing InputAttachmentIndex"))?,
                     }),
+                    Some(&Ty::Storage(storage)) => {
+                        if self.m.stage != Stage::Compute {
+                            return Err(error(1, "a storage image outside of a compute shader"));
+                        }
+                        let image = storage.at(d.set.unwrap_or(0), d.binding.unwrap_or(0));
+                        Addr::Storage(self.images.find(image, storage))
+                    }
                     Some(Ty::Image { .. }) => Addr::ImageVar {
                         set: d.set.unwrap_or(0),
                         binding: d.binding.unwrap_or(0),
@@ -2132,6 +2152,10 @@ impl<'a> Emitter<'a> {
                             Val::Expr(t, ty_id)
                         }
                         Val::Addr(Addr::Input(input)) => Val::Input(input),
+                        Val::Addr(Addr::Storage(image)) => Val::Storage(image),
+                        Val::Addr(Addr::Texel(_)) => {
+                            return Err(error(1, "a load of a texel that is not atomic"));
+                        }
                         Val::Addr(Addr::ImageVar { set, binding, kind }) => {
                             Val::Image { set, binding, kind }
                         }
@@ -2505,7 +2529,13 @@ impl<'a> Emitter<'a> {
                 103 | 104 if w.len() >= 3 => {
                     // OpImageQuerySizeLod (103) / OpImageQuerySize (104)
                     let (ty_id, res, img_id) = (w[0], w[1], w[2]);
-                    let (set, binding, kind) = match self.resolve_val(img_id, &ctx.env)? {
+                    let image = self.resolve_val(img_id, &ctx.env)?;
+                    if let Val::Storage(image) = image {
+                        let size = self.image_size(image, ty_id)?;
+                        ctx.env.insert(res, Val::Expr(size, ty_id));
+                        continue;
+                    }
+                    let (set, binding, kind) = match image {
                         Val::Image { set, binding, kind } => (set, binding, kind),
                         Val::Sampled {
                             img_set,
@@ -2626,13 +2656,21 @@ impl<'a> Emitter<'a> {
                     let ty = self.m.glsl_type(w[0], &mut self.structs)?;
                     ctx.env.insert(w[1], Val::Expr(format!("{ty}(4)"), w[0]));
                 }
-                98 if w.len() == 4 || (w.len() == 5 && w[4] == 0) => {
+                60 if w.len() == 5 => self.texel_pointer(ins, ctx)?,
+                99 if w.len() >= 3 => self.emit_image_write(ins, ctx, indent)?,
+                98 if w.len() >= 4 => {
                     // OpImageRead on a single-sample SubpassData image uses the
                     // current framebuffer pixel plus a mandatory zero coordinate.
-                    let Val::Input(input) = self.resolve_val(w[2], &ctx.env)? else {
-                        return Err(error(1, "unsupported OpImageRead source"));
+                    let input = match self.resolve_val(w[2], &ctx.env)? {
+                        Val::Storage(image) => {
+                            self.emit_image_read(image, ins, ctx, indent)?;
+                            continue;
+                        }
+                        Val::Input(input) => input,
+                        _ => return Err(error(1, "unsupported OpImageRead source")),
                     };
                     if !self.m.subpass_coord(w[3])
+                        || !matches!(w[4..], [] | [0])
                         || self.m.glsl_type(w[0], &mut self.structs)? != "vec4"
                     {
                         return Err(error(1, "unsupported subpass read operands"));
@@ -3923,6 +3961,7 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(out, "uniform uint _tl{set}_{binding};");
         }
         self.declare_memory(&mut out);
+        self.images.declare(&mut out);
         // Emit UBO declarations.
         for plan in self.ubo_plans.values() {
             if plan.use_push {
@@ -4020,6 +4059,7 @@ impl<'a> Emitter<'a> {
             sized,
             inputs,
             buffers: self.memory.buffers,
+            images: self.images.all(),
         })
     }
 }
@@ -4282,6 +4322,7 @@ pub fn link_spirv_compute(words: &[u32], entry: &str) -> Result<SpirvKernel> {
         uniform_copies,
         texture_sizes,
         buffers: text.buffers,
+        images: text.images,
         glsl: match cfg!(any(test, debug_assertions)) {
             true => source,
             false => String::new(),

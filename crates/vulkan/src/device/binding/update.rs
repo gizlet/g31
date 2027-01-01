@@ -78,7 +78,7 @@ unsafe fn write(dst: &Set, w: &vk::WriteDescriptorSet<'_>) -> Result {
                 let info = info.add(index);
                 let handle = ptr::addr_of!((*info).image_view).read();
                 let view = handle.get()?;
-                view.storage(d)?;
+                view.stored(d)?;
                 *slot = Some(Value::StorageImage(Arc::downgrade(view)));
             }
         } else if matches!(s.ty, Ty::SAMPLED_IMAGE | Ty::INPUT_ATTACHMENT) {
@@ -111,11 +111,11 @@ unsafe fn write(dst: &Set, w: &vk::WriteDescriptorSet<'_>) -> Result {
                 sampler.settings(d)?;
                 *slot = Some(Value::Sampler(Arc::downgrade(sampler)));
             }
-        } else if s.ty == Ty::UNIFORM_TEXEL_BUFFER {
+        } else if matches!(s.ty, Ty::UNIFORM_TEXEL_BUFFER | Ty::STORAGE_TEXEL_BUFFER) {
             let views = items(w.p_texel_buffer_view, w.descriptor_count)?;
             for (slot, view) in data.values[span].iter_mut().zip(views) {
                 let view = view.get()?;
-                view.resolve(d)?;
+                view.resolve(d, s.ty == Ty::STORAGE_TEXEL_BUFFER)?;
                 *slot = Some(Value::Texels(Arc::downgrade(view)));
             }
         } else {
