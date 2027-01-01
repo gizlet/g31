@@ -2015,7 +2015,14 @@ impl Draw {
         c.inputs
             .feedback
             .validate_mode(geometry.as_ref().map_or(class, |g| g.output_class()))?;
+        // Indices could come from what the same draw writes.
+        if index.is_some() && c.client == Client::Es && c.inputs.feedback_running() {
+            return Err(INVALID_OPERATION);
+        }
         if primitives == 0 || instances == 0 {
+            if !discard {
+                c.frames.require_draw_slots()?;
+            }
             return c.inputs.vaos.validate_empty_draw(index.is_some());
         }
         let apart = c.captures_apart();

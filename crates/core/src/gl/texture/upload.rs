@@ -169,9 +169,34 @@ pub(super) struct Definition {
     half: bool,
 }
 
+/// Whether texels with this layout have the channels of a format of colors, normalized
+/// or half floats.
+fn has_channels_of(internal: u32, format: u32) -> bool {
+    matches!(
+        (internal, format),
+        (RGBA | RGBA8 | RGBA4 | RGB5_A1 | SRGB8_ALPHA8, RGBA | BGRA)
+            | (RGB | RGB8 | RGB565 | SRGB8, RGB)
+            | (RED | R8, RED)
+            | (RG | RG8 | RG16F, RG)
+            | (RGBA16F, RGBA)
+    )
+}
+
+/// Whether such texels can change a part of a level. Only desktop OpenGL converts
+/// between colors with different channels.
+fn can_change(client: Client, internal: u32, rows: &Rows) -> bool {
+    if legacy_color(internal) || legacy_color(rows.format) {
+        return internal == rows.format;
+    }
+    client == Client::Desktop || rows.raw.is_some() || has_channels_of(internal, rows.format)
+}
+
 impl Definition {
     /// Whether these texels fit to the format.
     pub fn new(c: &Binding, asked: u32, format: u32, ty: u32, src: *const c_void) -> Result<Self> {
+        if !known_texels(c.client, format, ty) {
+            return Err(INVALID_ENUM);
+        }
         let internal = kept_as(c.client, asked);
         if internal != asked && format != BGRA {
             return Err(INVALID_OPERATION);
@@ -203,15 +228,7 @@ impl Definition {
             || rgtc.is_some()
             || is_depth
             || ext_accepted
-            || matches!(
-                (internal, format),
-                (RGBA | RGBA8 | RGBA4 | RGB5_A1 | SRGB8_ALPHA8, RGBA | BGRA)
-                    | (RGB | RGB8 | RGB565 | SRGB8, RGB)
-                    | (RED | R8, RED)
-                    | (RG | RG8, RG)
-                    | (RG16F, RG)
-                    | (RGBA16F, RGBA)
-            );
+            || has_channels_of(internal, format);
         if !accepted
             && !(c.client == Client::Desktop
                 && matches!(
@@ -423,7 +440,7 @@ pub(super) unsafe extern "C" fn image(
                 if vertex::has_unpack(c) {
                     return Err(INVALID_OPERATION);
                 }
-                let src_bpp = depth_src_bpp(ty).ok_or(INVALID_ENUM)?;
+                let src_bpp = depth_src_bpp(ty).ok_or(INVALID_OPERATION)?;
                 let [uw, uh] = size.map(|n| n as usize);
                 let pitch = (uw * src_bpp).next_multiple_of(c.textures.unpack.alignment);
                 let total = pitch.checked_mul(uh).ok_or(INVALID_VALUE)?;
@@ -514,6 +531,9 @@ pub(super) unsafe extern "C" fn sub(
         }
         let size = extent(w, h)?;
         let at = [x as u32, y as u32];
+        if !known_texels(c.client, format, ty) {
+            return Err(INVALID_ENUM);
+        }
         if misplaced(c, ty, src) {
             return Err(INVALID_OPERATION);
         }
@@ -872,9 +892,8 @@ fn patch_by_draw(
                 .checked_add(size[i])
                 .is_some_and(|end| end <= old.size[i])
         };
-        let legacy = legacy_color(old.internal) || legacy_color(rows.format);
         if !patchable(old.internal)
-            || legacy && old.internal != rows.format
+            || !can_change(c.client, old.internal, rows)
             || plane.samples != 0
             || plane.format == framebuffer::RGBA4_FOURCC
             || size == old.size
@@ -977,7 +996,7 @@ fn patch_level(
     if !raw_matches
         || is_depth_format(old.internal)
         || half_float_bpp(old.internal).is_some() != rows.half_float
-        || (legacy_color(old.internal) || legacy_color(rows.format)) && old.internal != rows.format
+        || !can_change(c.client, old.internal, rows)
     {
         return Err(INVALID_OPERATION);
     }

@@ -719,7 +719,11 @@ pub(super) unsafe extern "C" fn image(
 /// The images that a change of a part of a level is about, and its format.
 fn part(c: &Binding, target: u32, level: i32, z: i32, count: i32) -> Result<(Vec<Slot>, u32)> {
     let slot = bound(c, target)?;
-    if !(0..=14).contains(&level) || z < 0 || count < 0 {
+    let last = match target {
+        TEXTURE_3D => MAX_3D.ilog2() as i32,
+        _ => 14,
+    };
+    if !(0..=last).contains(&level) || z < 0 || count < 0 {
         return Err(INVALID_VALUE);
     }
     let mut texture = lock(&slot);
@@ -762,12 +766,16 @@ pub(super) unsafe extern "C" fn sub(
     src: *const c_void,
 ) {
     current(|c| {
-        let (images, internal) = part(c, target, level, z, depth)?;
+        bound(c, target)?;
         if x < 0 || y < 0 {
             return Err(INVALID_VALUE);
         }
         let size = extent(w, h)?;
+        let (images, internal) = part(c, target, level, z, depth)?;
         let at = [x as u32, y as u32];
+        if !known_texels(c.client, format, ty) {
+            return Err(INVALID_ENUM);
+        }
         if integers::are_in(format) != Integers::of(internal).is_some()
             || upload::misplaced(c, ty, src)
         {
@@ -841,11 +849,14 @@ pub(super) unsafe extern "C" fn compressed_sub(
 ) {
     current(|c| {
         let spec = blocks::supported(c.client, internal).ok_or(INVALID_ENUM)?;
-        let (images, _) = part(c, target, level, z, depth)?;
+        let (images, actual) = part(c, target, level, z, depth)?;
         if x < 0 || y < 0 {
             return Err(INVALID_VALUE);
         }
         let size = extent(w, h)?;
+        if actual != internal {
+            return Err(INVALID_OPERATION);
+        }
         let patch = blocks::Patch::new(target, level, internal, [x as u32, y as u32], size);
         for image in &images {
             let image = lock(image);
@@ -961,9 +972,15 @@ pub(super) fn fill_mipmaps(c: &mut Binding, target: u32) -> Result<()> {
     if target == TEXTURE_3D {
         return halve_volume(c, &slot, window, &images);
     }
-    let base = lock(&images[0]).at(window.0).map(|base| base.size);
-    if target == TEXTURE_CUBE_MAP && base.is_some_and(|[w, h]| w != h) {
-        return Err(INVALID_OPERATION);
+    if target == TEXTURE_CUBE_MAP {
+        // All sides belong together.
+        let sides = images.iter().map(|side| lock(side).at(window.0).cloned());
+        let sides: Option<Vec<_>> = sides.collect();
+        let sides = sides.ok_or(INVALID_OPERATION)?;
+        let [w, h] = sides[0].size;
+        if w != h || sides.iter().any(|side| !side.fits(&sides[0], 0)) {
+            return Err(INVALID_OPERATION);
+        }
     }
     for image in &images {
         super::fill_mipmaps(c, image, window)?;

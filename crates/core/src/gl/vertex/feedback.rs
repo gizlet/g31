@@ -341,15 +341,7 @@ fn resumable(c: &Binding) -> Result<()> {
 }
 extern "C" fn end() {
     command(|c| {
-        if c.inputs
-            .feedback
-            .object()
-            .run
-            .as_ref()
-            .is_some_and(|r| r.paused)
-        {
-            resumable(c)?
-        }
+        // This also ends a paused one, whatever program there is by now.
         c.inputs
             .feedback
             .object_mut()

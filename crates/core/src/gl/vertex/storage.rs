@@ -681,7 +681,7 @@ unsafe extern "C" fn integer64(name: u32, out: *mut i64) {
             let value = c
                 .raster
                 .blend_color
-                .map(|v| (v as f64 * i64::MAX as f64).round() as i64);
+                .map(|v| (f64::from(v) * f64::from(i32::MAX)).round() as i64);
             // SAFETY: four normalized GLints promoted to 64-bit components.
             unsafe { out.cast::<[i64; 4]>().write_unaligned(value) }
             return Ok(());

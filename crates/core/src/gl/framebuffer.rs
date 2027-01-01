@@ -1525,21 +1525,39 @@ struct Names<T> {
     last: u32,
 }
 impl<T> Names<T> {
+    const MOST: usize = 65536;
+    /// Names that nobody has, one after the other.
     fn reserve(&mut self, n: usize) -> Result<u32> {
         if n == 0 {
             return Ok(0);
         }
-        if self.map.len().saturating_add(n) > 65536 {
+        if self.map.len().saturating_add(n) > Self::MOST {
             return Err(OUT_OF_MEMORY);
         }
         self.map.try_reserve(n).map_err(|_| OUT_OF_MEMORY)?;
-        let end = self.last.checked_add(n as u32).ok_or(OUT_OF_MEMORY)?;
-        let first = self.last + 1;
-        for i in first..=end {
-            self.map.insert(i, None);
+        let mut free = 0;
+        while free < n {
+            self.last = self.last.checked_add(1).ok_or(OUT_OF_MEMORY)?;
+            free = match self.map.contains_key(&self.last) {
+                true => 0,
+                false => free + 1,
+            };
         }
-        self.last = end;
+        let first = self.last - (n as u32 - 1);
+        self.map
+            .extend((first..=self.last).map(|name| (name, None)));
         Ok(first)
+    }
+    /// What has this name. Programs for OpenGL ES can bind names that they have
+    /// chosen themselves.
+    fn bound(&mut self, name: u32, client: Client) -> Result<&mut Option<T>> {
+        if client == Client::Es && !self.map.contains_key(&name) {
+            if self.map.len() >= Self::MOST || self.map.try_reserve(1).is_err() {
+                return Err(OUT_OF_MEMORY);
+            }
+            self.map.insert(name, None);
+        }
+        self.map.get_mut(&name).ok_or(INVALID_OPERATION)
     }
 }
 #[derive(Default)]
@@ -1560,17 +1578,15 @@ pub(super) struct Bindings {
     pub(super) default_zs_clear: Option<(f32, u8)>,
 }
 impl Bindings {
-    /// Whether a framebuffer has this name. A name that nobody has bound before
-    /// becomes one now.
-    fn exists(&mut self, name: u32, client: Client) -> bool {
-        let Some(frame) = self.names.map.get_mut(&name) else {
-            return false;
-        };
-        frame.get_or_insert_with(|| Frame {
-            desktop: client == Client::Desktop,
-            ..Default::default()
-        });
-        true
+    /// Make a framebuffer for a name that nobody has bound before.
+    fn prepare(&mut self, name: u32, client: Client) -> Result<()> {
+        self.names
+            .bound(name, client)?
+            .get_or_insert_with(|| Frame {
+                desktop: client == Client::Desktop,
+                ..Default::default()
+            });
+        Ok(())
     }
     pub(super) fn default_bound(&self) -> bool {
         self.draw == 0
@@ -2070,8 +2086,8 @@ extern "C" fn bind(target: u32, name: u32) {
     }
     current(|c| {
         c.frames.id(target)?;
-        if name != 0 && !c.frames.exists(name, c.client) {
-            return Err(INVALID_OPERATION);
+        if name != 0 {
+            c.frames.prepare(name, c.client)?;
         }
         if target != READ {
             c.frames.draw = name;
@@ -2214,12 +2230,7 @@ extern "C" fn bind_renderbuffer(target: u32, name: u32) {
             None
         } else {
             let mut group = lock(&c.objects);
-            let slot = group
-                .renderbuffers
-                .0
-                .map
-                .get_mut(&name)
-                .ok_or(INVALID_OPERATION)?;
+            let slot = group.renderbuffers.0.bound(name, c.client)?;
             let object = slot.get_or_insert_with(|| {
                 Arc::new(Mutex::new(Renderbuffer {
                     name,
@@ -2239,7 +2250,11 @@ extern "C" fn renderbuffer_ms(target: u32, requested: i32, format: u32, w: i32, 
         return;
     }
     current(|c| {
-        let format = texture::kept_as(c.client, format);
+        // Blue comes first only for the texels that a program gives.
+        let format = match texture::kept_as(c.client, format) {
+            kept if kept != format => RGBA8,
+            _ => format,
+        };
         if target != RBO
             || !(is_color_renderbuffer(format)
                 || matches!(format, D24S8 | DEPTH24 | DEPTH16 | STENCIL8))
@@ -2357,6 +2372,9 @@ extern "C" fn attach_buffer(target: u32, attachment: u32, kind: u32, id: u32) {
 }
 extern "C" fn attach_texture(target: u32, attachment: u32, kind: u32, id: u32, level: i32) {
     attach_image(target, attachment, id, |tex| {
+        if !texture::is_flat_image(kind) {
+            return Err(INVALID_ENUM);
+        }
         if kind == texture::MULTISAMPLED {
             let Multisampled(image) = texture::multisampled(&tex, level)?;
             return Ok(Attachment::Buffer(image));
@@ -2470,6 +2488,9 @@ unsafe fn invalidate_inner(
                     DEPTH_STENCIL => {
                         discard_depth = true;
                         discard_stencil = true;
+                    }
+                    _ if (COLOR7 + 1..=COLOR0 + 31).contains(&att) => {
+                        return Err(INVALID_OPERATION);
                     }
                     _ => return Err(INVALID_ENUM),
                 }

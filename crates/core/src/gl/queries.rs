@@ -94,6 +94,7 @@ pub(super) fn answer(c: &Binding, name: u32) -> Result<Option<Answer>> {
         Some(answer) => Some(answer),
         None => match name {
             0x0c22 => Some(Answer::normalized(c.clear_color)),
+            0x80aa => Some(Answer::numbers([c.raster.samples.value])),
             0x0d52..=0x0d57 => Some(Answer::numbers([c.frames.bits(name - 0x0d52)?])),
             _ => Hints::slot(c.client, name)
                 .ok()
