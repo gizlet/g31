@@ -2108,6 +2108,13 @@ uses a temporary plane for the tiler. GL 3.3 checks for missing selected
 read and draw attachments. The ES path discards writes to unbound slots.
 Two simultaneous destinations sharing a write lease are unsupported.
 
+The tile memory holds 4 KiB of colors for each tile, so that more than 16
+bytes for a pixel make the [tiles](../crates/bifrost/src/tile.rs) smaller than
+the 16×16 blocks of compressed images and depths. A pass loads and stores such
+a block once for each tile in it. Its descriptor tells the GPU to do that in
+order, or else a tile reads a block that its neighbor is just storing. The
+checks `keptcolors-*` of `glcheck` look for that.
+
 The [PIPE-17 application](../crates/egl/tests/mrt.c) compares all eight
 images after masked writes, a stencil increment, sparse draws and a
 scissored broadcast. It also tests four-sample resolves, desktop
