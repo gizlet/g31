@@ -228,7 +228,7 @@ impl<'a> Shared<'a> {
                 && first != constant
                 && let Some(a) = arithmetic(desc.blends[i], constants)
             {
-                let opaque = lacks_alpha(format);
+                let opaque = targets::lacks_alpha(format);
                 blends[i] = BlendMode::Arithmetic(if opaque { a.for_opaque_target() } else { a });
             }
         }

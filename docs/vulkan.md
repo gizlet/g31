@@ -400,6 +400,23 @@ passes and copies of depths and stencils. The color of a clear has a table of it
 own on the way to the core (`GraphicsVkClearWords`), with 32 bits for each
 channel. A core without this table gets eight.
 
+## What passes draw to
+
+Passes and blits write [every color format](../crates/core/src/graphics/vk_fast/targets.rs)
+that Vulkan asks for, and a few more: normalized numbers with 8 and 16 bits, also
+with a sign, RGB565, RGB5A1, RGB10A2, integers and floats with 8 to 32 bits for a
+channel, R11G11B10, and sRGB with red or blue first. The tiles hold some of them in
+a form of their own, and all others as they are in memory,
+[as in OpenGL ES](architecture.md#textures-of-integers). Blending works in all but
+the integers.
+
+Images with eight bits for each channel have the shortest ways to the GPU, and only
+they can be compressed. All other formats go the way that passes with several
+targets take. The colors of clears and borders can be any numbers.
+
+`vkcheck target-` tests each format on a board, with draws, blending, masks and
+loads.
+
 ## Levels and layers
 
 An image has a layout for each level of each layer. Passes and blits know only

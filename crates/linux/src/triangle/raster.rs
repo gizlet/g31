@@ -541,6 +541,25 @@ pub fn raw_of_fourcc(value: u32) -> Option<crate::RawFormat> {
     crate::RawFormat::ALL.get(usize::from(number)).copied()
 }
 
+/// The code for a look at what passes have written.
+pub(super) fn target_fourcc(format: crate::TargetFormat, bgra: bool) -> [u8; 4] {
+    use crate::TargetFormat as Target;
+    match format {
+        Target::Rgba8 if bgra => *b"AR24",
+        Target::Rgba8 => *b"AB24",
+        Target::R8 => *b"R8  ",
+        Target::Rg8 => *b"GR88",
+        Target::Rgb565 => *b"RG16",
+        Target::Rgb10A2 => *b"AB30",
+        Target::Bgr5A1 => *b"AR15",
+        Target::Srgb8Alpha8 if bgra => *b"SR24",
+        Target::Srgb8Alpha8 => *b"SB24",
+        Target::Rg16Float => *b"RF16",
+        Target::Rgba16Float => *b"AB4H",
+        Target::Raw(raw) => raw_fourcc(raw).to_le_bytes(),
+    }
+}
+
 fn fourcc(value: u32) -> io::Result<(Format, bool)> {
     if let Some(raw) = raw_of_fourcc(value) {
         return Ok((raw.texture(), false));
@@ -548,6 +567,7 @@ fn fourcc(value: u32) -> io::Result<(Format, bool)> {
     match &value.to_le_bytes() {
         b"AB24" => Ok((Format::Rgba8, false)),
         b"SB24" => Ok((Format::Rgba8, true)),
+        b"SR24" => Ok((Format::Bgra8, true)),
         b"XB24" => Ok((Format::Rgbx8, false)),
         b"AR24" => Ok((Format::Bgra8, false)),
         b"XR24" => Ok((Format::Bgrx8, false)),
@@ -555,6 +575,7 @@ fn fourcc(value: u32) -> io::Result<(Format, bool)> {
         b"GR88" => Ok((Format::Rg8Unorm, false)),
         b"RG16" => Ok((Format::Rgb565, false)),
         b"RA44" => Ok((Format::Rgba4444, false)),
+        b"AR15" => Ok((Format::Bgr5A1, false)),
         b"AB30" => Ok((Format::Rgb10A2Unorm, false)),
         b"RF16" => Ok((Format::Rg16Float, false)),
         b"AB4H" => Ok((Format::Rgba16Float, false)),
@@ -565,6 +586,44 @@ fn fourcc(value: u32) -> io::Result<(Format, bool)> {
         b"Z32S" => Ok((Format::Z32X32, false)),
         b"Z32I" => Ok((Format::Texel(crate::TexelFormat::Rg32Uint), false)),
         _ => Err(invalid("unsupported linear texture FourCC")),
+    }
+}
+
+/// Whether a texture can be a single plane in rows with such texels.
+fn is_plane(format: Format, srgb: bool) -> bool {
+    match format {
+        Format::Rgba8 | Format::Bgra8 | Format::Rgbx8 | Format::Bgrx8 => true,
+        Format::R8Unorm
+        | Format::Rg8Unorm
+        | Format::R8Snorm
+        | Format::Rg8Snorm
+        | Format::Rgba8Snorm
+        | Format::R16Unorm
+        | Format::Rg16Unorm
+        | Format::Rgba16Unorm
+        | Format::R16Snorm
+        | Format::Rg16Snorm
+        | Format::Rgba16Snorm
+        | Format::Rgb565
+        | Format::Rgba4444
+        | Format::Bgr5A1
+        | Format::Rgb10A2Unorm
+        | Format::Rgb10A2Uint
+        | Format::R11fG11fB10f
+        | Format::Rgb9E5Float
+        | Format::R16Float
+        | Format::Rg16Float
+        | Format::Rgba16Float
+        | Format::Rgbx16Float
+        | Format::R32Float
+        | Format::Rg32Float
+        | Format::Rgba32Float
+        | Format::Texel(_)
+        | Format::Z16
+        | Format::Z24X8
+        | Format::Z32
+        | Format::Z32X32 => !srgb,
+        _ => false,
     }
 }
 
@@ -847,46 +906,7 @@ impl TextureInfo {
             layout: Layout::Linear { pitch: 0 },
         }; MAX_MIPS];
         if let Some(plane) = self.plane() {
-            if (self.srgb && plane.depth_pair)
-                || !matches!(
-                    (format, self.srgb),
-                    (
-                        Format::Rgba8 | Format::Bgra8 | Format::Rgbx8 | Format::Bgrx8,
-                        _
-                    ) | (
-                        Format::R8Unorm
-                            | Format::Rg8Unorm
-                            | Format::R8Snorm
-                            | Format::Rg8Snorm
-                            | Format::Rgba8Snorm
-                            | Format::R16Unorm
-                            | Format::Rg16Unorm
-                            | Format::Rgba16Unorm
-                            | Format::R16Snorm
-                            | Format::Rg16Snorm
-                            | Format::Rgba16Snorm
-                            | Format::Rgb565
-                            | Format::Rgba4444
-                            | Format::Rgb10A2Unorm
-                            | Format::Rgb10A2Uint
-                            | Format::R11fG11fB10f
-                            | Format::Rgb9E5Float
-                            | Format::R16Float
-                            | Format::Rg16Float
-                            | Format::Rgba16Float
-                            | Format::Rgbx16Float
-                            | Format::R32Float
-                            | Format::Rg32Float
-                            | Format::Rgba32Float
-                            | Format::Texel(_)
-                            | Format::Z16
-                            | Format::Z24X8
-                            | Format::Z32
-                            | Format::Z32X32,
-                        false
-                    )
-                )
-            {
+            if self.srgb && plane.depth_pair || !is_plane(format, self.srgb) {
                 return Err(invalid("unsupported linear texture plane format"));
             }
             let offset = u64::from(plane.offset);
@@ -1411,6 +1431,22 @@ mod tests {
     };
     fn read(b: &[u8], at: usize) -> u32 {
         u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn every_target_can_be_loaded_again() {
+        for format in crate::TargetFormat::all() {
+            for bgra in [false, true] {
+                let code = u32::from_le_bytes(target_fourcc(format, bgra));
+                let (texture, srgb) = fourcc(code).unwrap();
+                assert!(is_plane(texture, srgb), "{format:?}");
+                assert_eq!(
+                    texture.block_bytes(),
+                    format.bytes_per_pixel(),
+                    "{format:?}"
+                );
+            }
+        }
     }
 
     #[test]

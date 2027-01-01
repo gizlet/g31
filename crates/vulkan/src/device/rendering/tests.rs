@@ -317,7 +317,7 @@ fn classic_and_dynamic_copy_the_same_logical_clear_and_partial_area() {
             }
             assert!(dynamic_scope(app.cmd, &info.layer_count(2)).is_err());
             colors[0].clear_value = words[0];
-            assert_eq!(clear_word(colors[0].clear_value), Ok(0));
+            assert_eq!(clear_word(colors[0].clear_value), 0);
             assert_eq!(dynamic.clear, Some(u32::from_le_bytes([255, 128, 0, 255])));
             assert_eq!(scope.clear, dynamic.clear);
             assert!(Arc::ptr_eq(&dynamic.target, &scope.target));
@@ -493,4 +493,12 @@ fn feature_flags_pairing_and_ended_object_lifetimes_are_enforced() {
         app.view = vk::ImageView::null();
         assert!(target.resolve().is_err());
     }
+}
+
+#[test]
+fn a_clear_color_can_have_any_number() {
+    let float32 = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5];
+    let color = vk::ClearColorValue { float32 };
+    let word = clear_word(vk::ClearValue { color });
+    assert_eq!(word.to_le_bytes(), [0, 255, 0, 128]);
 }

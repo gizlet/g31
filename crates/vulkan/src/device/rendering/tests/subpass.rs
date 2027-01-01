@@ -540,7 +540,7 @@ fn general_graphics_preserves_viewport_and_intersects_render_area_for_every_draw
         let alone = batch.inside.color_clears(1).unwrap();
         let clear = g31_abi::AttachmentClear {
             rect: scope.area,
-            color: clear_word(COLOR).unwrap().to_le_bytes(),
+            color: clear_word(COLOR).to_le_bytes(),
             samples: 1,
         };
         assert_eq!(alone, [clear]);

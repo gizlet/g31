@@ -3592,6 +3592,8 @@ static void lanes(int small) {
 #include "transfers_vk.h"
 #include "starts_vk.h"
 #include "images_vk.h"
+#include "targets_vk.h"
+#include "clears_vk.h"
 #include "storage_vk.h"
 #include "arrays_vk.h"
 
@@ -3708,6 +3710,8 @@ int main(int argc, char **argv) {
     add_transfers();
     add_starts();
     add_images();
+    add_targets();
+    add_clears();
     add_storage();
     add_arrays();
     add(many_indirect, 65, "indirect-65");
