@@ -23,6 +23,9 @@ pub enum Layout {
     AfbcTiled { ytr: bool },
 }
 
+/// Width and height of a compressed block.
+const AFBC_BLOCK: u32 = 16;
+
 /// Bifrost v7 AFBC Tiled (16x16 superblocks, 8x8 tiled headers) allocation and
 /// descriptor parameters for a single-sample 32-bit surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -592,6 +595,10 @@ impl MrtPass<'_> {
             widths[slot] = rt.map_or(0, |t| t.clear.tile_cpp() as u8);
         }
         let tile = TileLayout::select(&widths, self.samples)?;
+        // Several tiles share a compressed block then. The GPU has to be told
+        // so, or else it reads a block for one of them while it stores it for
+        // another.
+        let parts_blocks = tile.width.min(tile.height) < AFBC_BLOCK;
         let count = self.colors.len().max(1) as u32;
         let layered = if self.samples == Samples::One { 0 } else { 3 };
         let mut zs_flags = 1 << 16;
@@ -647,10 +654,11 @@ impl MrtPass<'_> {
         out[..samples_at].fill(0);
         let mut base = 192;
         if let Some((plane, format)) = depth_store {
+            let in_order = u32::from(parts_blocks && plane.afbc.is_some());
             word(
                 out,
                 base + 12,
-                format | (plane.block << 4) | (layered << 8) | (1 << 10),
+                format | (plane.block << 4) | (layered << 8) | (1 << 10) | (in_order << 14),
             );
             if let Some((body_offset, _)) = plane.afbc {
                 double(out, base + 16, plane.gpu);
@@ -690,7 +698,8 @@ impl MrtPass<'_> {
             if let Some((body_offset, ytr)) = plane.afbc {
                 double(out, pos + 16, plane.gpu);
                 word(out, pos + 24, plane.row);
-                word(out, pos + 28, u32::from(ytr) << 17);
+                let in_order = u32::from(parts_blocks);
+                word(out, pos + 28, (u32::from(ytr) << 17) | (in_order << 20));
                 double(out, pos + 32, plane.gpu + u64::from(body_offset));
                 word(out, pos + 40, 0);
             } else {
@@ -1435,6 +1444,44 @@ mod tests {
             u32::from_le_bytes(tex[76..80].try_into().unwrap()),
             1_331_200
         );
+    }
+
+    #[test]
+    fn tiles_that_share_a_compressed_block_take_turns() {
+        let bytes = afbc_tiled_layout([64, 64], 4).unwrap().total_bytes;
+        let surface = |at: u64, layout| Surface {
+            gpu: (64 + at) << 20,
+            bytes: bytes.into(),
+            layout,
+        };
+        let color = |at, layout| Target {
+            surface: surface(at, layout),
+            clear: Color::Rgba8([0; 4]),
+            resolve: false,
+        };
+        let packed = Layout::AfbcTiled { ytr: true };
+        let rows = Layout::Linear { pitch: 256 };
+        // Four colors leave tiles of sixteen pixels in both directions, and the
+        // fifth does not.
+        for (count, order) in [(4, 0), (5, 1)] {
+            let colors: Vec<_> = (0..count as u64)
+                .map(|i| Some(color(i, if i == 0 { rows } else { packed })))
+                .collect();
+            let pass = MrtPass {
+                extent: [64, 64],
+                samples: Samples::One,
+                colors: &colors,
+                depth: Some((surface(9, packed), Depth::D24S8(1.0, 0))),
+            };
+            let mut job = [0; crate::MAX_CLEAR_BYTES];
+            pass.encode_for_tiler(40 << 20, 44 << 20, &mut job).unwrap();
+            let read = |at: usize| u32::from_le_bytes(job[at..at + 4].try_into().unwrap());
+            assert_eq!(read(192 + 12) >> 14 & 1, order);
+            assert_eq!(read(256 + 28), 0, "these are rows");
+            for i in 1..count {
+                assert_eq!(read(256 + 64 * i + 28), 1 << 17 | order << 20);
+            }
+        }
     }
 
     #[test]
