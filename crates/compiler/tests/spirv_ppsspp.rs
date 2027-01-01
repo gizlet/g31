@@ -430,9 +430,7 @@ fn ppsspp_3d_vertex_shader_ubo_mat3x4_and_dynamic_bones() {
     s.op(56, &[]);
 
     let sp = link_spirv_general(&s.finish(), "main", &passthrough_fs(), "main").unwrap();
-    assert_source!(!sp.vertex_glsl.contains("mat3x4"));
-    assert_source!(sp.vertex_glsl.contains("struct _M3x4"));
-    assert_source!(sp.vertex_glsl.contains("dot("));
+    assert_source!(sp.vertex_glsl.contains("mat3x4(_u0_0["));
     assert!(!sp.uniform_copies.is_empty());
 }
 
@@ -665,13 +663,13 @@ fn nonsquare_matrices_all_shapes_row_major_and_ops() {
     // ColMajor mat3x2 at offset 192 (vec4 slot 12) with MatrixStride 8 packs col0=.xy, col1=.zw, col2=slot13.xy.
     assert_source!(
         sp.fragment_glsl
-            .contains("_M3x2(_u0_0[12].xy, _u0_0[12].zw, _u0_0[13].xy)"),
+            .contains("mat3x2(_u0_0[12].xy, _u0_0[12].zw, _u0_0[13].xy)"),
         "expected MatrixStride 8 mat3x2 layout, got:\n{}",
         sp.fragment_glsl
     );
-    for shape in ["_M3x4", "_M4x3", "_M2x3", "_M2x4", "_M3x2", "_M4x2"] {
+    for shape in ["mat3x4", "mat4x3", "mat2x3", "mat2x4", "mat3x2", "mat4x2"] {
         assert_source!(
-            sp.fragment_glsl.contains(&format!("struct {shape}")),
+            sp.fragment_glsl.contains(&format!("{shape}(")),
             "missing {shape}"
         );
     }

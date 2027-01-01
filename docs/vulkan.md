@@ -265,6 +265,11 @@ follow the merge blocks of SPIR-V:
 - Blocks can use what an earlier block has computed, even if the braces around
   its text are closed. The variables of such values are declared in front of
   everything else.
+- Each location between the stages is [one vector](../crates/compiler/src/glsl/graphics/spirv_glsl/stages.rs),
+  whatever lies there: a block, a part of a structure, an element of an array, a
+  column of a matrix, or several variables with a few components each. The vertex
+  shader fills the vectors at its end, and the fragment shader takes them apart at
+  its start.
 
 [glslang](https://github.com/KhronosGroup/glslang) can check all of this with
 random programs. The test compares the results with a model of their source code,

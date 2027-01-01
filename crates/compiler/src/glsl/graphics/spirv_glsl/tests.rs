@@ -5,6 +5,7 @@ use super::*;
 mod flow;
 mod integers;
 mod lanes;
+mod stages;
 
 // Ids that every module here has.
 const MAIN: u32 = 1;
