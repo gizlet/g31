@@ -1,16 +1,49 @@
 //! A pass of a submission. It holds all objects that its draws name, and
 //! describes the pass to the core.
-use super::recorded::{Drawn, Entry, RecordedPass, RecordedState, Split};
+use super::recorded::{Drawn, Entry, RecordedLists, RecordedPass, RecordedState, Split};
 use super::*;
 
 type Resolve<T> = std::result::Result<T, Error>;
 
-struct ResolvedUbo {
-    set: u32,
-    binding: u32,
-    memory: Arc<memory::Allocation>,
-    offset: u64,
-    range: u64,
+/// The buffers that shaders read, one list after the other, and the memory behind them.
+struct Buffers {
+    all: InlineVec<abi::BoundUbo, 2>,
+    memories: SmallList<Arc<memory::Allocation>, 2>,
+}
+
+// SAFETY: the addresses are those of buffer objects, which the memories keep.
+unsafe impl Send for Buffers {}
+unsafe impl Sync for Buffers {}
+
+impl Buffers {
+    fn with_capacity(count: usize) -> Self {
+        Self {
+            all: InlineVec::with_cap(count),
+            memories: SmallList::with_capacity(count.min(1)),
+        }
+    }
+
+    fn push(&mut self, set: u32, binding: u32, view: memory::View) {
+        self.all.push(abi::BoundUbo {
+            set,
+            binding,
+            bo: view.memory.bo,
+            offset: view.offset,
+            range: view.range,
+        });
+        // Programs have few allocations. To keep one twice does no harm.
+        const FEW: usize = 4;
+        let known = self.memories.iter().take(FEW);
+        if !known.into_iter().any(|m| Arc::ptr_eq(m, &view.memory)) {
+            self.memories.push(view.memory);
+        }
+    }
+
+    /// Whether any of them is in this part of the memory.
+    fn overlap(&self, memory: &memory::Allocation, range: &Range<u64>) -> bool {
+        let mut all = self.all.as_slice().iter();
+        all.any(|b| b.bo == memory.bo && overlap(&(b.offset..b.offset + b.range), range))
+    }
 }
 
 /// What draws have besides numbers, push constants and descriptors.
@@ -26,9 +59,11 @@ enum ResolvedEntry {
     Clear(InlineClear),
 }
 
+/// Where the buffers and the textures of some draws are in the lists of the pass.
+#[derive(Clone, Default)]
 struct ResolvedLists {
-    ubos: SmallList<ResolvedUbo, 2>,
-    textures: SmallList<Texture, 2>,
+    buffers: Range<usize>,
+    textures: Range<usize>,
 }
 
 /// An image, what becomes of it at the start, and the color for that.
@@ -52,6 +87,8 @@ pub(crate) struct ResolvedPass {
     drawn: Arc<Drawn>,
     states: SmallList<ResolvedEntry, 2>,
     lists: SmallList<ResolvedLists, 2>,
+    buffers: Buffers,
+    textures: SmallList<Texture, 2>,
     indirect: Vec<(u32, Place<Arc<memory::Allocation>>)>,
     queries: Vec<Step>,
 }
@@ -174,24 +211,31 @@ impl RecordedPass {
                 }
             });
         }
+        let pipeline = |lists: &RecordedLists| match states.get(lists.state as usize) {
+            Some(ResolvedEntry::Draws(state)) => Some(&state.pipeline),
+            // A secondary command buffer had these for draws outside of the pass.
+            _ => None,
+        };
+        let mut counts = [0; 2];
+        for p in drawn.lists.iter().filter_map(pipeline) {
+            let info = &p.program.info;
+            counts[0] += info.ubo_count as usize + p.program.buffers.len();
+            counts[1] += info.sampler_count as usize;
+        }
         let mut lists = SmallList::with_capacity(drawn.lists.len());
+        let mut buffers = Buffers::with_capacity(counts[0]);
+        let mut textures = SmallList::with_capacity(counts[1]);
         for of in &drawn.lists {
-            let Some(ResolvedEntry::Draws(state)) = states.get(of.state as usize) else {
-                // A secondary command buffer had these for draws outside of the
-                // pass.
-                lists.push(ResolvedLists {
-                    ubos: SmallList::with_capacity(0),
-                    textures: SmallList::with_capacity(0),
-                });
+            let Some(p) = pipeline(of) else {
+                lists.push(ResolvedLists::default());
                 continue;
             };
-            let p = &state.pipeline;
+            let start = [buffers.all.len(), textures.len()];
             let own = &drawn.sets[of.sets.start as usize..of.sets.end as usize];
             let bound = |i: usize| own.iter().find(|(j, _)| *j as usize == i).map(|(_, b)| b);
             let mut sets = Sets::lock(p.sets, &p.layout, bound)?;
             let pinfo = &p.program.info;
             let far = &p.program.buffers;
-            let mut ubos = SmallList::with_capacity(pinfo.ubo_count as usize + far.len());
             let near = pinfo.ubos[..pinfo.ubo_count as usize].iter();
             let near = near.map(|u| (u.set, u.binding, true));
             let far = far.iter().map(|b| (b.set, b.binding, b.uniform != 0));
@@ -199,16 +243,8 @@ impl RecordedPass {
                 if set == abi::PUSH_SET {
                     continue;
                 }
-                let view = sets.buffer(set, binding, uniform)?;
-                ubos.push(ResolvedUbo {
-                    set,
-                    binding,
-                    memory: view.memory,
-                    offset: view.offset,
-                    range: view.range,
-                });
+                buffers.push(set, binding, sets.buffer(set, binding, uniform)?);
             }
-            let mut textures = SmallList::with_capacity(pinfo.sampler_count as usize);
             for s in &pinfo.samplers[..pinfo.sampler_count as usize] {
                 textures.push(sets.texture(s, |view| {
                     let target = inputs
@@ -226,7 +262,10 @@ impl RecordedPass {
                 })?);
             }
             drop(sets);
-            lists.push(ResolvedLists { ubos, textures });
+            lists.push(ResolvedLists {
+                buffers: start[0]..buffers.all.len(),
+                textures: start[1]..textures.len(),
+            });
         }
         let mut indirect = Vec::with_capacity(drawn.indirect.len());
         for (step, place) in &drawn.indirect {
@@ -250,6 +289,8 @@ impl RecordedPass {
             drawn: drawn.clone(),
             states,
             lists,
+            buffers,
+            textures,
             indirect,
             queries,
         })
@@ -349,13 +390,13 @@ impl ResolvedPass {
     /// Where the images start that the draws read.
     #[cfg(test)]
     pub(in crate::device) fn read_offsets(&self) -> Vec<u64> {
-        let textures = self.lists.iter().flat_map(|lists| lists.textures.iter());
+        let textures = self.textures.iter();
         textures
             .map(|t| t.describe().unwrap().mip_offsets[0])
             .collect()
     }
 
-    /// Everything that the draws read.
+    /// Everything that the draws read, besides what is in `buffers`.
     fn reads(&self) -> impl Iterator<Item = (&Arc<memory::Allocation>, Range<u64>)> {
         let states = self.states.iter().filter_map(|entry| match entry {
             ResolvedEntry::Draws(state) => Some(state),
@@ -368,23 +409,19 @@ impl ResolvedPass {
             let vertices = vbs.map(|(_, memory, start, end)| (memory, *start..*end));
             vertices.chain(indices)
         });
-        let lists = self.lists.iter().flat_map(|lists| {
-            let textures = lists.textures.iter().map(|t| (t.memory(), t.range()));
-            let ubos = lists.ubos.iter();
-            ubos.map(|u| (&u.memory, u.offset..u.offset + u.range))
-                .chain(textures)
-        });
+        let textures = self.textures.iter().map(|t| (t.memory(), t.range()));
         let numbers = self.indirect.iter().flat_map(|(_, place)| {
             let counter = place.counter.iter().map(|(memory, _)| memory);
             let both = std::iter::once(&place.buffer).chain(counter);
             both.map(|memory| (memory, 0..u64::MAX))
         });
-        vertices.chain(lists).chain(numbers)
+        vertices.chain(textures).chain(numbers)
     }
 
     /// All memory that the draws read.
     fn memories(&self) -> impl Iterator<Item = &Arc<memory::Allocation>> {
-        self.reads().map(|(memory, _)| memory)
+        let others = self.reads().map(|(memory, _)| memory);
+        self.buffers.memories.iter().chain(others)
     }
 
     /// Begin with a clear of an image in front of the pass, if that is the same
@@ -400,9 +437,10 @@ impl ResolvedPass {
         };
         // Draws that read the image need what the clear writes to it.
         let cleared = clear.access().bytes;
-        let read = self.reads().any(|(memory, range)| {
-            Arc::ptr_eq(memory, &clear.image.backing.memory) && overlap(&range, &cleared)
-        });
+        let own = &clear.image.backing.memory;
+        let read = self.buffers.overlap(own, &cleared)
+            || (self.reads())
+                .any(|(memory, range)| Arc::ptr_eq(memory, own) && overlap(&range, &cleared));
         if read {
             return false;
         }
@@ -650,34 +688,22 @@ impl ResolvedPass {
             }
             None => None,
         };
-        let count = |of: fn(&ResolvedLists) -> usize| self.lists.iter().map(of).sum();
-        let mut ubos: InlineVec<abi::BoundUbo, 8> = InlineVec::with_cap(count(|l| l.ubos.len()));
         let mut textures: InlineVec<abi::BoundTexture, 8> =
-            InlineVec::with_cap(count(|l| l.textures.len()));
-        for lists in self.lists.iter() {
-            for ubo in lists.ubos.iter() {
-                ubos.push(abi::BoundUbo {
-                    set: ubo.set,
-                    binding: ubo.binding,
-                    bo: ubo.memory.bo,
-                    offset: ubo.offset,
-                    range: ubo.range,
-                });
-            }
-            for texture in lists.textures.iter() {
-                textures.push(texture.describe()?);
-            }
+            InlineVec::with_cap(self.textures.len());
+        for texture in self.textures.iter() {
+            textures.push(texture.describe()?);
         }
         let mut lists: InlineVec<abi::Lists, 4> = InlineVec::with_cap(self.lists.len());
-        let mut at = [0, 0];
         for own in self.lists.iter() {
-            let [from, first] = at;
-            at = [from + own.ubos.len(), first + own.textures.len()];
+            let ResolvedLists {
+                buffers: of_buffers,
+                textures: of_textures,
+            } = own.clone();
             lists.push(abi::Lists {
-                ubos: ubos.as_slice()[from..at[0]].as_ptr(),
-                textures: textures.as_slice()[first..at[1]].as_ptr(),
-                ubo_count: own.ubos.len() as u32,
-                texture_count: own.textures.len() as u32,
+                ubo_count: of_buffers.len() as u32,
+                texture_count: of_textures.len() as u32,
+                ubos: self.buffers.all.as_slice()[of_buffers].as_ptr(),
+                textures: textures.as_slice()[of_textures].as_ptr(),
             });
         }
         let mut states: InlineVec<abi::DrawDesc, 4> = InlineVec::with_cap(self.states.len());
