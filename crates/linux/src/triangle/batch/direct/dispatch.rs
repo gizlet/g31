@@ -2,7 +2,6 @@
 //! constants and textures where those of a draw find them. The addresses of
 //! its buffers are among the constants.
 use super::*;
-use capture::{image_buffers, put_tables};
 use encode::Memory;
 use g31_bifrost::draw::{self, DISPATCH_JOB_BYTES, Grid, KernelState};
 use g31_bifrost::{Scratch, Workgroups};
@@ -34,6 +33,8 @@ struct Plan {
     /// Words of uniforms that the shader loads.
     loaded: usize,
     views: usize,
+    /// Bytes of the tables of its textures.
+    textures: usize,
 }
 
 impl Plan {
@@ -74,6 +75,10 @@ impl Plan {
                 false => 0,
             },
             views: of.image.map_or(0, SampledImage::view_count),
+            textures: match of.image {
+                Some(image) => textures::room(device, image)?,
+                None => 0,
+            },
         })
     }
 
@@ -82,7 +87,7 @@ impl Plan {
         draw::STATE_BYTES
             + DISPATCH_JOB_BYTES
             + 64 * 4
-            + 2 * TEXTURE * self.views
+            + self.textures
             + 4 * self.loaded
             + 32
             + 5 * 64
@@ -150,7 +155,10 @@ impl Device {
             let mut storage = [0; 64];
             storage[..32].copy_from_slice(&scratch.map_err(io::Error::other)?);
             let storage = to.put(&storage, 64);
-            let [textures, samplers] = put_tables(&mut to, self, d.image)?;
+            let [textures, samplers] = match d.image {
+                Some(image) => textures::place(image, None, &mut to)?,
+                None => [0; 2],
+            };
             let loaded = match plan.loaded {
                 0 => 0,
                 // SAFETY: floats are words of the same size.
@@ -202,7 +210,7 @@ impl Device {
             buffer.invalidate_crc();
             kept.push(buffer);
         }
-        let images = image_buffers(dispatches.iter().filter_map(|d| d.image));
+        let images = textures::buffers(dispatches.iter().filter_map(|d| d.image))?;
         let images: Vec<&Buffer> = images.iter().chain(read.iter().copied()).collect();
         let readers = crate::submit::Readers {
             images: &images,

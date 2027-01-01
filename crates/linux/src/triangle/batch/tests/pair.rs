@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     Filter, SampledImage, Sampler, SamplerParams, Wrap,
     submit::faults,
-    triangle::raster::{Plane, TextureSource},
+    triangle::raster::{ImageView, Plane, TextureSource},
 };
 use g31_bifrost::texture::Format;
 use g31_compiler::graphics::{compile_sampled_fragment, compile_uv_vertex, link};
@@ -117,7 +117,7 @@ fn independent_mips_filtering_and_shared_sources_survive_both_job_slots() {
 fn plane(d: &Device, id: u32) -> SampledImage {
     let b = Buffer::retirement_fixture_at(d, id);
     let texels = Buffer::retirement_fixture_at(d, id + 1);
-    SampledImage {
+    SampledImage::new(ImageView {
         info: TextureInfo {
             source: TextureSource::Plane(Plane {
                 mapping: texels.mapping(),
@@ -133,7 +133,7 @@ fn plane(d: &Device, id: u32) -> SampledImage {
         source: Some(texels),
         second: None,
         attachment_load: false,
-    }
+    })
 }
 #[test]
 fn pairs_reject_foreign_or_nested_views_and_pin_each_plane_only_during_use() {

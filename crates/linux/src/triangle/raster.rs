@@ -9,12 +9,17 @@ use g31_bifrost::{
     triangle::{CONTEXT, SampleMode, StoreOrder},
 };
 use samples::SAMPLES;
-use std::io;
+use std::{
+    io,
+    sync::{Arc, OnceLock},
+};
+pub(super) use tables::Tables;
 mod compress;
 mod images;
 mod mips;
 pub(super) mod pair;
 mod samples;
+pub(super) mod tables;
 mod texels;
 mod upload;
 mod utiled;
@@ -24,8 +29,33 @@ pub use upload::{BlockSupport, texture_bytes};
 pub use utiled::{Packing, afbc_texture_bytes, utiled_texture_bytes};
 
 #[derive(Clone, Debug)]
-pub struct SampledImage {
-    pub(super) second: Option<std::sync::Arc<SampledImage>>,
+pub struct SampledImage(Arc<Shared>);
+
+/// What all copies of a view share.
+#[derive(Debug)]
+struct Shared {
+    view: ImageView,
+    tables: OnceLock<Tables>,
+}
+
+impl Clone for Shared {
+    fn clone(&self) -> Self {
+        self.view.clone().into()
+    }
+}
+
+impl From<ImageView> for Shared {
+    fn from(view: ImageView) -> Self {
+        Self {
+            view,
+            tables: OnceLock::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ImageView {
+    pub(super) second: Option<SampledImage>,
     pub(super) buffer: Buffer,
     pub(super) source: Option<Buffer>,
     pub(super) info: TextureInfo,
@@ -35,7 +65,61 @@ pub struct SampledImage {
     pub(super) attachment_load: bool,
 }
 
+impl std::ops::Deref for SampledImage {
+    type Target = ImageView;
+    fn deref(&self) -> &ImageView {
+        &self.0.view
+    }
+}
+
+impl std::ops::DerefMut for SampledImage {
+    /// From here on it is not the same view as its copies.
+    fn deref_mut(&mut self) -> &mut ImageView {
+        let shared = Arc::make_mut(&mut self.0);
+        shared.tables = OnceLock::new();
+        &mut shared.view
+    }
+}
+
 impl SampledImage {
+    pub(super) fn new(view: ImageView) -> Self {
+        Self(Arc::new(view.into()))
+    }
+
+    /// Tells views apart. Copies of one have the same.
+    pub(super) fn address(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    /// Whether somebody has a copy.
+    pub(super) fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.0) != 1
+    }
+
+    /// What the GPU reads of the view besides its texels. Only the first call
+    /// looks at all of the view.
+    pub(super) fn tables(&self, device: &Device) -> io::Result<&Tables> {
+        if let Some(tables) = self.0.tables.get()
+            && tables.file == device.id()
+        {
+            // Nothing else can change.
+            let usable = |b: &Buffer| b.transfer_data();
+            if !usable(&self.buffer) || !self.source.as_ref().is_none_or(usable) {
+                return Err(invalid("invalid or failed sampled storage"));
+            }
+            return Ok(tables);
+        }
+        self.validate_view(device)?;
+        let tables = Tables::of(self, device)?;
+        Ok(self.0.tables.get_or_init(|| tables))
+    }
+
+    /// The same for a view that `tables` has looked at before.
+    pub(super) fn known_tables(&self) -> io::Result<&Tables> {
+        let tables = self.0.tables.get();
+        tables.ok_or_else(|| invalid("a texture that nobody has looked at"))
+    }
+
     /// Monotonic generation ID of this image's immutable descriptor BO.
     #[inline]
     pub fn descriptor_generation(&self) -> u64 {
@@ -44,10 +128,7 @@ impl SampledImage {
 
     /// Bind a reservation exactly once to the freshly allocated descriptor
     /// BO. A rebound sampler's source already owns the texel reservation.
-    pub fn with_texture_charge(
-        mut self,
-        charge: &std::sync::Arc<crate::TextureCharge>,
-    ) -> io::Result<Self> {
+    pub fn with_texture_charge(mut self, charge: &Arc<crate::TextureCharge>) -> io::Result<Self> {
         if self.second.is_some() || self.attachment_load || self.info.shared() {
             return Err(invalid("attachment views do not own texture storage"));
         }
@@ -56,7 +137,8 @@ impl SampledImage {
             self.buffer.mapping(),
             self.source.as_ref().map(Buffer::mapping),
         )?;
-        self.buffer.charge_texture(charge, self.source.as_ref())?;
+        let view: &mut ImageView = &mut self;
+        view.buffer.charge_texture(charge, view.source.as_ref())?;
         Ok(self)
     }
     pub(super) fn sampled_plane(&self) -> Option<&Buffer> {
@@ -77,7 +159,7 @@ impl SampledImage {
     }
 
     pub(super) fn views(&self) -> impl Iterator<Item = &SampledImage> {
-        std::iter::successors(Some(self), |cur| cur.second.as_deref())
+        std::iter::successors(Some(self), |cur| cur.second.as_ref())
     }
     pub(super) fn view_count(&self) -> usize {
         self.views().count()
@@ -1180,13 +1262,13 @@ impl Device {
         };
         let descriptor = info.descriptor_with_features(self.info().texture_features)?;
         buffer.initialize_data(plan.bytes, |out| plan.write(out, &descriptor))?;
-        Ok(SampledImage {
+        Ok(SampledImage::new(ImageView {
             second: None,
             buffer,
             source: None,
             info,
             attachment_load: false,
-        })
+        }))
     }
 
     /// Reuse the exact pixel allocation with different sampler state.
@@ -1355,13 +1437,13 @@ impl Device {
             depth_pair: false,
         };
         let (buffer, info) = self.cached_view_descriptor(key, size, sampler, plane)?;
-        Ok(SampledImage {
+        Ok(SampledImage::new(ImageView {
             second: None,
             buffer,
             source: Some(local),
             info,
             attachment_load: false,
-        })
+        }))
     }
     pub(super) fn depth_pair(
         &self,
@@ -1396,13 +1478,13 @@ impl Device {
             depth_pair: true,
         };
         let (buffer, info) = self.cached_view_descriptor(key, size, Sampler::NEAREST, plane)?;
-        Ok(SampledImage {
+        Ok(SampledImage::new(ImageView {
             second: None,
             buffer,
             source: Some(bo.clone()),
             info,
             attachment_load: true,
-        })
+        }))
     }
 }
 

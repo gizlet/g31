@@ -105,13 +105,13 @@ impl Device {
         let offset = sampled::AFBC_PIXELS as u32;
         let load = ColorLoad::Clear(ClearColor::default());
         let fence = device.render_pass_at(target, offset, load, &[op], None, &[])?;
-        let copy = SampledImage {
+        let copy = SampledImage::new(ImageView {
             buffer,
             info,
             second: None,
             source: None,
             attachment_load: false,
-        };
+        });
         Ok((copy, fence))
     }
 }

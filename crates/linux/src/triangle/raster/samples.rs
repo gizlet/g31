@@ -85,13 +85,13 @@ impl Device {
         let features = self.info().texture_features;
         buffer.write(0, &info.descriptor_with_features(features)?)?;
         buffer.seal();
-        Ok(SampledImage {
+        Ok(SampledImage::new(ImageView {
             second: None,
             buffer,
             source: Some(image.clone()),
             info,
             attachment_load: false,
-        })
+        }))
     }
 }
 

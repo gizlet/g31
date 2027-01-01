@@ -380,7 +380,7 @@ impl<'a> Plan<'a> {
                 self.multi_textures[index] = Some((infos, count));
             }
         } else {
-            let second = src.second.as_deref().map(|v| &v.info);
+            let second = src.second.as_ref().map(|v| &v.info);
             if second.is_some() && self.secondary.is_empty() {
                 self.secondary
                     .try_reserve_exact(self.draws.len())
@@ -5361,13 +5361,13 @@ mod tests {
         use crate::{
             Sampler, SamplerParams,
             submit::faults,
-            triangle::raster::{Plane, SampledImage, TextureSource},
+            triangle::raster::{ImageView, Plane, SampledImage, TextureSource},
         };
         use g31_bifrost::texture::Format;
         let device = faults::fixture();
         let source = Buffer::retirement_fixture(&device);
         let descriptor = Buffer::retirement_fixture_at(&device, 2);
-        let tex = SampledImage {
+        let tex = SampledImage::new(ImageView {
             second: None,
             source: Some(source.clone()),
             buffer: descriptor.clone(),
@@ -5383,7 +5383,7 @@ mod tests {
                 }),
                 ..TextureInfo::probe(descriptor.mapping())
             },
-        };
+        });
         let mut other = tex.clone();
         other.buffer = Buffer::retirement_fixture_at(&device, 3);
         other.info = tex.info.rebound(

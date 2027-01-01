@@ -4,7 +4,7 @@ mod xyuv;
 use crate::{
     BlendMode, Primitive, SampledImage,
     submit::faults,
-    triangle::{INPUT, ptr},
+    triangle::{INPUT, ptr, raster::ImageView},
 };
 use g31_compiler::graphics::{compile_sampled_fragment, compile_uv_vertex, link};
 use outputs::check_live_outputs;
@@ -31,13 +31,13 @@ fn mapping(handle: u32, size: u64) -> Mapping {
 
 fn image(handle: u32) -> SampledImage {
     let device = faults::fixture();
-    SampledImage {
+    SampledImage::new(ImageView {
         second: None,
         buffer: Buffer::retirement_fixture_at(&device, handle),
         source: None,
         attachment_load: false,
         info: TextureInfo::probe(mapping(handle, 4096)),
-    }
+    })
 }
 
 fn shader(colored: bool) -> Program {
@@ -350,7 +350,7 @@ fn packed_forward_replacements_pin_both_textures_and_protect_the_blended_tail() 
     let fs=compile_sampled_fragment("#version 300 es\nprecision highp float;in vec2 v;uniform sampler2D a;uniform sampler2D b;out vec4 color;void main(){color=texture(a,v)+texture(b,v);}").unwrap();
     let program = link(&vs, &fs).unwrap();
     let mut src = image(6);
-    src.second = Some(std::sync::Arc::new(image(7)));
+    src.second = Some(image(7));
     let mut ops = group(&program, &src, &[], 2);
     for op in &mut ops {
         let RenderOp::Draw(r) = op else {

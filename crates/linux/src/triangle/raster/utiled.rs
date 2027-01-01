@@ -279,7 +279,8 @@ impl SampledImage {
     /// read it. That includes the GPU.
     pub fn is_free(views: &[&Self]) -> bool {
         let texels = views.first().map(|view| view.texels());
-        texels.is_some_and(|texels| texels.is_free(views.len()))
+        !views.iter().any(|view| view.is_shared())
+            && texels.is_some_and(|texels| texels.is_free(views.len()))
     }
 
     fn texels(&self) -> &Buffer {
@@ -312,7 +313,7 @@ impl SampledImage {
         let same = |view: &&Self| {
             view.second.is_none() && view.texels().generation() == texels.generation()
         };
-        if first.info.levels != 1 || !views.iter().all(same) || !texels.is_free(views.len()) {
+        if first.info.levels != 1 || !views.iter().all(same) || !Self::is_free(views) {
             return Ok(false);
         }
         let rows = level.chunks_exact(4 * width).skip(at[1] as usize);
@@ -385,13 +386,13 @@ impl Device {
             written = pack(size, levels, packing, out, &header);
         })?;
         written?;
-        SampledImage {
+        SampledImage::new(ImageView {
             buffer,
             info,
             second: None,
             source: None,
             attachment_load: false,
-        }
+        })
         .with_texture_charge(charge)
     }
 }

@@ -1,7 +1,7 @@
 //! Read the complete immutable view with a v7 fragment attribute, independent
 //! of sampler filtering, tiling, and mip state. The source and its header
 //! own separate page reservations until the last kernel reference retires.
-use super::{Device, MemoryKind, SampledImage, TextureInfo, TextureSource, invalid};
+use super::{Device, ImageView, MemoryKind, SampledImage, TextureInfo, TextureSource, invalid};
 use crate::{TexelFormat, TextureCharge, require_g31, triangle::texel::Binding};
 use g31_bifrost::texel::{DESCRIPTOR_BYTES, MAX_TEXELS, View};
 use std::{io, sync::Arc};
@@ -77,13 +77,13 @@ impl Device {
         })?;
         pixels.charge_texture(charge, None)?;
         buffer.charge_texture(&table_charge, Some(&pixels))?;
-        Ok(SampledImage {
+        Ok(SampledImage::new(ImageView {
             second: None,
             buffer,
             source: Some(pixels),
             info,
             attachment_load: false,
-        })
+        }))
     }
 }
 

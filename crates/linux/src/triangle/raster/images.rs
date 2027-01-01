@@ -262,6 +262,11 @@ impl TextureInfo {
         layered.entry(mip, &surface).map_err(io::Error::other)
     }
 
+    /// All of the table.
+    pub(super) fn surface_table(self, images: Images) -> io::Result<Vec<u8>> {
+        self.table(&self.plan(images)?)
+    }
+
     /// The table of surfaces.
     fn table(self, plan: &Plan) -> io::Result<Vec<u8>> {
         let layered = self.layered(plan.images);
@@ -373,13 +378,13 @@ impl Device {
         };
         let head = info.descriptor_with_features(self.info().texture_features)?;
         buffer.write(0, &head)?;
-        Ok(SampledImage {
+        Ok(SampledImage::new(ImageView {
             second: None,
             buffer,
             source: Some(source.clone()),
             info,
             attachment_load: false,
-        })
+        }))
     }
 
     /// Images that somebody else has put into `source`, without a copy. This only
@@ -445,18 +450,18 @@ impl Device {
         match own_table {
             Some(images) => {
                 let mut all = head[..HEAD_BYTES].to_vec();
-                all.extend(info.table(&info.plan(images)?)?);
+                all.extend(info.surface_table(images)?);
                 buffer.write(0, &all)?;
             }
             None => buffer.write(0, &head)?,
         }
-        Ok(SampledImage {
+        Ok(SampledImage::new(ImageView {
             second: None,
             buffer,
             source: Some(source),
             info,
             attachment_load,
-        })
+        }))
     }
 
     /// Bytes that `upload_images` allocates.
@@ -511,13 +516,13 @@ impl Device {
             written = plan.write(size, &source, out);
         })?;
         written?;
-        Ok(SampledImage {
+        Ok(SampledImage::new(ImageView {
             second: None,
             buffer,
             source: None,
             info,
             attachment_load: false,
-        })
+        }))
     }
 }
 
