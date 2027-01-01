@@ -419,7 +419,8 @@ impl<'a> Reader<'a> {
                 Value::floats(0, 1)
             }
             Call::Change(mut operation) => {
-                if self.language == Language::Es(310) && !self.extensions.image_atomic {
+                if self.language == Language::Es(310) && !self.extensions.has(Feature::ImageAtomics)
+                {
                     return Err(error(line, "GL_OES_shader_image_atomic is not enabled"));
                 }
                 let exchange = operation == Operation::Exchange;

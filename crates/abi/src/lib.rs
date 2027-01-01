@@ -1,5 +1,6 @@
 //! Header-only types shared by the five DSOs. No device state lives here.
 pub mod blit;
+pub mod commands;
 pub mod copy;
 pub mod interop;
 pub mod occlusion;

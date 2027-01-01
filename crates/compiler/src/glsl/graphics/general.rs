@@ -1006,7 +1006,7 @@ impl<'a> Reader<'a> {
 
         if fragment && matches!(self.language, Language::Es(_)) {
             self.outputs
-                .validate_es(self.extensions.blend_func_extended)?;
+                .validate_es(self.extensions.has(Feature::SecondColor))?;
         }
         self.globals = self.scope();
         self.find_changes();
@@ -1399,8 +1399,8 @@ impl<'a> Reader<'a> {
     fn coerce_value(&mut self, val: Value, ty: Ty, line: usize) -> Result<Value> {
         let plain = |t: Ty| t.struct_id.is_none() && !t.is_array();
         let mut val = val;
-        if plain(ty) && plain(val.ty()) && ty.class == Class::Float && val.class != Class::Float {
-            val = self.float_operand(val, line)?;
+        if plain(ty) && plain(val.ty()) && self.becomes(val.class, ty.class) {
+            val = self.convert(val, ty.class, line)?;
         }
         if val.ty() != ty {
             return Err(error(line, "type mismatch"));
@@ -1865,13 +1865,10 @@ impl<'a> Reader<'a> {
             self.cf.active = self.and_pred(prev_act, Some(not_c), line)?;
             let no = self.general_expr(0, depth + 1)?;
             self.cf.active = prev_act;
-            let (yes, no) = if yes.ty() == no.ty() {
-                (yes, no)
-            } else if yes.class == Class::Float {
-                (yes.clone(), self.coerce_value(no, yes.ty(), line)?)
-            } else {
-                (self.coerce_value(yes, no.ty(), line)?, no)
-            };
+            let (yes, no) = self.alike(yes, no, line)?;
+            if yes.ty() != no.ty() {
+                return Err(error(line, "type mismatch"));
+            }
             if let Some(taken) = self.const_bool(lhs.idx[0]) {
                 return Ok(if taken { yes } else { no });
             }
@@ -2164,7 +2161,7 @@ impl<'a> Reader<'a> {
                 v.class = Class::Sint;
                 v
             }
-            "gl_InstanceID" if self.stage == Stage::Vertex => {
+            "gl_InstanceID" | "gl_InstanceIDEXT" if self.stage == Stage::Vertex => {
                 let mut v = Value::single(
                     self.p
                         .push(Expr::Input(Type::U32, GENERAL_INSTANCE_ID), t.line)?,
@@ -2326,22 +2323,20 @@ impl<'a> Reader<'a> {
             }
         }
 
-        // Resolve overloaded helper by exact argument type signature first, then float coercion.
+        // The function with these types comes first, then one that the arguments can
+        // be turned into.
         let fits = |h: &HelperFunc<'a>, exact: bool| {
             h.name == name
                 && h.params.len() == args.len()
                 && h.params.iter().zip(&args).all(|(p, (v, _))| {
                     let ty = v.ty();
+                    let class = p.ty.class;
                     p.ty == ty
                         || !exact
                             && p.qual == ParamQual::In
-                            && ty.class.is_integer()
-                            && p.ty.class == Class::Float
-                            && p.ty
-                                == Ty {
-                                    class: Class::Float,
-                                    ..ty
-                                }
+                            && !ty.is_array()
+                            && self.becomes(ty.class, class)
+                            && p.ty == Ty { class, ..ty }
                 })
         };
         let helper = self
@@ -2574,6 +2569,7 @@ impl<'a> Reader<'a> {
         if a.len != 1 || b.len != 1 || a.columns != 1 || b.columns != 1 {
             return Err(error(line, "comparisons require scalar operands"));
         }
+        let (a, b) = self.alike(a, b, line)?;
         if a.class == Class::Bool || b.class == Class::Bool {
             if a.class != b.class || !matches!(op, "==" | "!=") {
                 return Err(error(line, "unsupported comparison of a boolean"));
@@ -2693,6 +2689,10 @@ impl<'a> Reader<'a> {
             .any(|v| v.struct_id.is_some() || v.is_array())
         {
             return Err(error(line, "unsupported operator for this type"));
+        }
+        // Each operand of a shift has its own sign.
+        if !matches!(op, "<<" | ">>") {
+            (lhs, rhs) = self.alike(lhs, rhs, line)?;
         }
         if lhs.class.is_integer() && rhs.class.is_integer() {
             return self.integer_binary(op, lhs, rhs, line);

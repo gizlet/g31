@@ -59,6 +59,7 @@ const TEXTURE_CUBE_MAP_NEGATIVE_Z: u32 = 0x851a;
 const TEXTURE_2D_ARRAY: u32 = 0x8c1a;
 const TEXTURE_3D: u32 = 0x806f;
 const MAX_3D: i32 = 2048;
+pub(super) const VOLUME: u32 = TEXTURE_3D;
 pub(super) const UNIT0: u32 = 0x84c0;
 pub(super) const UNITS: usize = 48;
 /// Those of desktop OpenGL, whose old functions have a bit for each.
@@ -1190,6 +1191,9 @@ pub(super) struct Texture {
     /// When a change of the texture had to wait for the GPU.
     waited: Option<std::time::Instant>,
     cached_sample: Option<(sampler::Sampling, [u8; 4], usize, usize, bool, Sample)>,
+}
+pub(super) fn is_volume(slot: &Slot) -> bool {
+    lock(slot).target == VOLUME
 }
 /// Whether an attachment call can name an image with this target.
 pub(super) fn is_flat_image(target: u32) -> bool {
@@ -4123,18 +4127,18 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glGenTextures" => generate as _,
         b"glDeleteTextures" => delete as _,
         b"glIsTexture" => is_texture as _,
-        b"glActiveTexture" | b"glActiveTextureARB" => active as _,
+        b"glActiveTexture" => active as _,
         b"glBindTexture" => bind as _,
         b"glBindImageTexture" => image::bind as _,
         b"glTexBuffer" => buffer::attach as _,
         b"glTexBufferRange" => buffer::range as _,
         b"glPixelStorei" => pixel_store as _,
         b"glGetTexImage" => readback::get_image as _,
-        b"glCompressedTexImage2D" | b"glCompressedTexImage2DARB" => blocks::image as _,
-        b"glCompressedTexSubImage2D" | b"glCompressedTexSubImage2DARB" => blocks::sub as _,
+        b"glCompressedTexImage2D" => blocks::image as _,
+        b"glCompressedTexSubImage2D" => blocks::sub as _,
         b"glCompressedTexImage3D" => layers::compressed as _,
         b"glCompressedTexSubImage3D" => layers::compressed_sub as _,
-        b"glGetCompressedTexImage" | b"glGetCompressedTexImageARB" => blocks::readback as _,
+        b"glGetCompressedTexImage" => blocks::readback as _,
         b"glTexImage2D" => image as _,
         b"glTexSubImage2D" => sub as _,
         b"glTexImage3D" => layers::image as _,
@@ -4143,7 +4147,7 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glTexStorage2DMultisample" => samples::storage as _,
         b"glTexImage2DMultisample" => samples::image as _,
         b"glTexStorage3D" => layers::storage as _,
-        b"glGenerateMipmap" | b"glGenerateMipmapEXT" => generate_mipmap as _,
+        b"glGenerateMipmap" => generate_mipmap as _,
         b"glEGLImageTargetTexture2DOES" => image_target as _,
         _ => sampler::lookup(name),
     }

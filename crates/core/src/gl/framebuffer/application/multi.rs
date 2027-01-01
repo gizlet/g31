@@ -229,26 +229,29 @@ fn multi_draw_rejects_invalid_tables_and_mappings_before_any_prefix_is_recorded(
 }
 
 #[test]
-fn multi_draw_is_not_enabled_for_gles() {
-    let arrays = gl!(c"glMultiDrawArrays", Arrays);
-    let indexed = gl!(c"glMultiDrawElements", Elements);
-    let base = gl!(c"glMultiDrawElementsBaseVertex", Base);
+fn gles_has_them_under_other_names() {
+    let arrays = gl!(c"glMultiDrawArraysEXT", Arrays);
+    let indexed = gl!(c"glMultiDrawElementsEXT", Elements);
+    let base = gl!(c"glMultiDrawElementsBaseVertexEXT", Base);
     let _scene = setup(true);
-    // SAFETY: zero draws need no client pointer. All three entry points
-    // are desktop-only, even when the optional base table is empty.
+    program(true, false, true);
+    let packets = || {
+        current(|c| {
+            let counts = c.inputs.pending.iter().map(|p| p.vertices.len());
+            Ok(counts.collect::<Vec<_>>())
+        })
+    };
+    gl!(c"glDisable", Cap)(DISCARD);
+    // SAFETY: each table has as many entries as the command says, and zero
+    // draws need none.
     unsafe {
         arrays(TRIANGLES, null(), null(), 0);
-        expect(INVALID_OPERATION);
         indexed(TRIANGLES, null(), SHORT, null(), 0);
-        expect(INVALID_OPERATION);
         base(TRIANGLES, null(), SHORT, null(), 0, null());
-        expect(INVALID_OPERATION);
-        for alias in [
-            c"glMultiDrawArraysEXT",
-            c"glMultiDrawElementsEXT",
-            c"glMultiDrawElementsBaseVertexEXT",
-        ] {
-            assert!(((*table()).get_proc)(alias.as_ptr()).is_null());
-        }
+        expect(0);
+        assert_eq!(packets(), [0; 0]);
+        arrays(TRIANGLES, [0, 2].as_ptr(), [3, 6].as_ptr(), 2);
     }
+    expect(0);
+    assert_eq!(packets(), [1, 2]);
 }

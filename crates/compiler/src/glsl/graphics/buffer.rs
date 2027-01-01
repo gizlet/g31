@@ -1,9 +1,7 @@
 //! Preserve integer texels until an explicit constructor or a permitted
 //! implicit conversion. Signedness is a property of the expression, so a
 //! cast need not use the original sampler's interpretation.
-use super::{
-    Class, Decl, Expr, Interpolation, Language, Reader, Result, TexelClass, Type, Value, error,
-};
+use super::{Class, Decl, Expr, Interpolation, Reader, Result, TexelClass, Type, Value, error};
 
 pub(super) fn sampler_type(name: &str) -> Option<TexelClass> {
     match name {
@@ -31,16 +29,14 @@ pub(super) fn integer_type(name: &str) -> Option<(Class, usize)> {
 
 impl Reader<'_> {
     /// Desktop GLSL 1.40/3.30 §§4.1.10, 5.8 permit implicit conversion
-    /// to float on assignment. ESSL needs a float or vector constructor.
+    /// to float on assignment. ESSL needs a float or vector constructor, or
+    /// an extension.
     pub(super) fn float_operand(&mut self, value: Value, line: usize) -> Result<Value> {
         if value.class == Class::Bool {
             return Err(error(line, "boolean in place of a number"));
         }
-        if value.class != Class::Float && matches!(self.language, Language::Es(_)) {
-            return Err(error(
-                line,
-                "integer texels require explicit float conversion in ES",
-            ));
+        if value.class != Class::Float && !self.becomes(value.class, Class::Float) {
+            return Err(error(line, "expected floating-point numbers"));
         }
         self.cast_float(value, line)
     }

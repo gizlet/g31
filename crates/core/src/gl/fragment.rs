@@ -117,12 +117,10 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
     match name {
         b"glBindFragDataLocation" => bind as _,
         b"glBindFragDataLocationEXT" => bind_ext as _,
-        b"glBindFragDataLocationIndexed" | b"glBindFragDataLocationIndexedEXT" => indexed as _,
-        b"glGetFragDataLocation" | b"glGetFragDataLocationEXT" => location::<false> as _,
-        b"glGetFragDataIndex" | b"glGetFragDataIndexEXT" => location::<true> as _,
-        b"glGetProgramResourceLocationIndex" | b"glGetProgramResourceLocationIndexEXT" => {
-            resource_location_index as _
-        }
+        b"glBindFragDataLocationIndexed" => indexed as _,
+        b"glGetFragDataLocation" => location::<false> as _,
+        b"glGetFragDataIndex" => location::<true> as _,
+        b"glGetProgramResourceLocationIndex" => resource_location_index as _,
         _ => std::ptr::null(),
     }
 }

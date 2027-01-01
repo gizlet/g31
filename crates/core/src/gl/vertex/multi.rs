@@ -1,4 +1,4 @@
-//! One desktop command can describe several independent primitive streams.
+//! One command can describe several independent primitive streams.
 //! Copy only the active parameter rows. No caller-owned table, client index
 //! pointer or mutable buffer name may escape the synchronous capture path.
 use super::*;
@@ -28,9 +28,7 @@ unsafe fn slot<T: Copy>(table: *const T, i: usize) -> Result<T> {
 
 unsafe fn submit(mode: u32, counts: *const i32, n: i32, source: Source) {
     command(|c| {
-        if c.client != Client::Desktop
-            || c.compatibility && matches!(source, Source::Elements { bases: Some(_), .. })
-        {
+        if c.compatibility && matches!(source, Source::Elements { bases: Some(_), .. }) {
             return Err(INVALID_OPERATION);
         }
         if n < 0 {

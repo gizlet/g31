@@ -2452,6 +2452,25 @@ extern "C" fn attach_layer(target: u32, attachment: u32, id: u32, level: i32, la
         Ok(Attachment::Texture(texture::layer(&tex, layer)?, level))
     });
 }
+/// A slice of a volume. The command is older than that for all textures with layers.
+extern "C" fn attach_slice(
+    target: u32,
+    attachment: u32,
+    kind: u32,
+    id: u32,
+    level: i32,
+    layer: i32,
+) {
+    attach_image(target, attachment, id, |tex| {
+        if kind != texture::VOLUME {
+            return Err(INVALID_ENUM);
+        }
+        if !texture::is_volume(&tex) {
+            return Err(INVALID_OPERATION);
+        }
+        Ok(Attachment::Texture(texture::layer(&tex, layer)?, level))
+    });
+}
 fn attach_image(
     target: u32,
     attachment: u32,
@@ -2592,10 +2611,10 @@ pub(super) fn lookup(n: &[u8]) -> *const c_void {
         b"glCopyTexImage2D" => blit::copy::image as _,
         b"glCopyTexSubImage2D" => blit::copy::sub as _,
         b"glCopyTexSubImage3D" => blit::copy::sub_of_layer as _,
-        b"glCopyImageSubData" | b"glCopyImageSubDataOES" => blit::images::copy as _,
+        b"glCopyImageSubData" => blit::images::copy as _,
         b"glReadBuffer" => routing::read as _,
         b"glDrawBuffer" => routing::draw as _,
-        b"glDrawBuffers" | b"glDrawBuffersARB" => routing::draw_many as _,
+        b"glDrawBuffers" => routing::draw_many as _,
         b"glGenFramebuffers" => generate::<true> as _,
         b"glGenRenderbuffers" => generate::<false> as _,
         b"glIsFramebuffer" => is_name::<true> as _,
@@ -2607,6 +2626,7 @@ pub(super) fn lookup(n: &[u8]) -> *const c_void {
         b"glBindRenderbuffer" => bind_renderbuffer as _,
         b"glFramebufferTexture2D" => attach_texture as _,
         b"glFramebufferTextureLayer" => attach_layer as _,
+        b"glFramebufferTexture3D" => attach_slice as _,
         b"glFramebufferParameteri" => defaults::set as _,
         b"glGetFramebufferParameteriv" => defaults::get as _,
         b"glFramebufferRenderbuffer" => attach_buffer as _,
@@ -2615,7 +2635,7 @@ pub(super) fn lookup(n: &[u8]) -> *const c_void {
         b"glGetMultisamplefv" => samples::location as _,
         b"glGetInternalformativ" => samples::formats as _,
         b"glSampleMaski" => samples::mask as _,
-        b"glSampleCoverage" | b"glSampleCoverageARB" => samples::coverage as _,
+        b"glSampleCoverage" => samples::coverage as _,
         b"glCheckFramebufferStatus" => check as _,
         b"glGetFramebufferAttachmentParameteriv" => query::attachment as _,
         b"glGetRenderbufferParameteriv" => query::renderbuffer as _,

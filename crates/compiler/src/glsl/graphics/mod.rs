@@ -6,6 +6,7 @@ mod buffer;
 mod directives;
 mod discard;
 mod emit;
+mod extensions;
 mod general;
 mod integer;
 mod keywords;
@@ -29,6 +30,8 @@ pub use emit::{
     depth_restore_uv, link, link_compute, link_evaluation, link_geometry, link_with_broadcast,
     link_with_clip_distances, link_with_feedback, link_with_indexed_targets, link_with_targets,
 };
+pub use extensions::extensions;
+use extensions::{Extensions, Feature};
 pub use general::{
     COUNTER_BUFFERS, COUNTER_BYTES, Counter, CounterBuffer, Image, ImageFormat, ImageShape,
     ImageWord, MAX_ATTRIBUTES, MAX_COUNTERS, MAX_GROUPS, MAX_IMAGES, MAX_LOCAL, MAX_SAMPLERS,
@@ -678,15 +681,21 @@ struct Reader<'a> {
     tried_loops: Vec<general::Tried>,
     /// Variables and arrays that all functions see.
     globals: general::Scope,
-    extensions: directives::Extensions,
+    extensions: Extensions,
 }
 
 impl<'a> Reader<'a> {
+    /// Whether `layout(blend_support_...) out;` is allowed.
+    fn has_blend_equations(&self) -> bool {
+        self.stage == Stage::Fragment
+            && (self.language == Language::Es(320) || self.extensions.has(Feature::BlendEquations))
+    }
+
     fn blend_declaration(&mut self) -> Result<()> {
-        if self.stage != Stage::Fragment || self.language != Language::Es(320) {
+        if !self.has_blend_equations() {
             return Err(error(
                 self.p.current().line,
-                "advanced blend declarations require an ES 3.20 fragment shader",
+                "advanced blending needs GLSL ES 3.20 or its extension",
             ));
         }
         while self.p.eat("layout") {
@@ -730,7 +739,7 @@ impl<'a> Reader<'a> {
                     if self.stage == Stage::Fragment
                         && (self.language == Language::Desktop(330)
                             || (matches!(self.language, Language::Es(300..))
-                                && self.extensions.blend_func_extended)) =>
+                                && self.extensions.has(Feature::SecondColor))) =>
                 {
                     &mut index
                 }
@@ -1559,7 +1568,7 @@ impl<'a> Reader<'a> {
         }
         if self.stage == Stage::Fragment && matches!(self.language, Language::Es(_)) {
             self.outputs
-                .validate_es(self.extensions.blend_func_extended)?;
+                .validate_es(self.extensions.has(Feature::SecondColor))?;
         }
         if self.profile == Profile::Compatibility && self.input.is_none() {
             // Conventional input aliases hardware position index zero.
@@ -1860,7 +1869,7 @@ fn preamble(
     stage: Stage,
     source: &str,
     allow_numeric: bool,
-) -> Result<(Parser<'_>, Language, directives::Extensions)> {
+) -> Result<(Parser<'_>, Language, Extensions)> {
     preamble_tokens(stage, lex(source)?, allow_numeric)
 }
 
@@ -1868,7 +1877,7 @@ fn preamble_tokens<'a>(
     stage: Stage,
     tokens: Vec<super::Token<'a>>,
     allow_numeric: bool,
-) -> Result<(Parser<'a>, Language, directives::Extensions)> {
+) -> Result<(Parser<'a>, Language, Extensions)> {
     let max_nodes = if allow_numeric {
         general::MAX_GENERAL_NODES
     } else {

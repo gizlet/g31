@@ -68,7 +68,8 @@ unsafe extern "C" fn get_proc(name: *const u8) -> Proc {
         return null();
     }
     // SAFETY: GLVND provides a borrowed NUL-terminated GLubyte string.
-    let bytes = unsafe { CStr::from_ptr(name.cast()) }.to_bytes();
+    let name = g31_abi::commands::plain(unsafe { CStr::from_ptr(name.cast()) });
+    let bytes = name.to_bytes();
     if bytes == b"glXGetClientString" {
         return client_string as Proc;
     }
@@ -85,10 +86,10 @@ unsafe extern "C" fn get_proc(name: *const u8) -> Proc {
         && !bytes.starts_with(b"glX")
         && let Some(api) = g31_abi::core(REQUIRED)
     {
-        // SAFETY: versioned core returns a resident GL table. Original name
+        // SAFETY: versioned core returns a resident GL table. The name
         // remains NUL terminated for the duration of the lookup.
         if let Some(gl) = unsafe { (api.gl)().as_ref() } {
-            let p = context::wrap_query(bytes, unsafe { (gl.get_proc)(name.cast()) });
+            let p = context::wrap_query(bytes, unsafe { (gl.get_proc)(name.as_ptr()) });
             // SAFETY: the negotiated resident API supplied this GL symbol.
             return unsafe {
                 g31_abi::occlusion::wrap(bytes, p, || Some(api), context::query_result)

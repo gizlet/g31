@@ -20,6 +20,10 @@ struct Qualifiers {
     /// Of an atomic counter in its buffer.
     offset: Option<u32>,
     image: images::ImageQualifiers,
+    /// A layout that belongs to the whole shader and not to a variable.
+    lone: bool,
+    /// How the shader changes the depth, which makes no difference here.
+    depth: bool,
 }
 
 /// One name of a declaration.
@@ -153,6 +157,13 @@ impl<'a> Reader<'a> {
             let t = self.p.take()?;
             match t.text {
                 "noncoherent" if fragment && es => {}
+                "depth_any" | "depth_greater" | "depth_less" | "depth_unchanged" if fragment => {
+                    q.depth = true;
+                }
+                name if name.starts_with("blend_support_") && self.has_blend_equations() => {
+                    self.outputs.advanced.add(name, t.line)?;
+                    q.lone = true;
+                }
                 "location" | "index" | "binding" | "offset" => {
                     self.p.expect("=")?;
                     let value = Some(self.p.decimal()?);
@@ -178,7 +189,7 @@ impl<'a> Reader<'a> {
         self.p.expect(")")?;
         let dual = fragment
             && (self.language == Language::Desktop(330)
-                || es && self.extensions.blend_func_extended);
+                || es && self.extensions.has(Feature::SecondColor));
         if let Some(index) = index {
             if index > 1 || q.location.is_none() || !dual {
                 let what = "fragment index requires a location and index 0 or 1";
@@ -203,7 +214,22 @@ impl<'a> Reader<'a> {
             }
             return Err(error(line, "expected a storage qualifier"));
         }
+        if q.lone {
+            // `layout(blend_support_multiply) out;`
+            if !q.output {
+                return Err(error(line, "expected an output"));
+            }
+            return self.p.expect(";");
+        }
         let next = self.p.tokens.get(self.p.at + 1).map_or("", |t| t.text);
+        if q.output && self.declares_again(next) {
+            self.p.take()?;
+            self.p.take()?;
+            return self.p.expect(";");
+        }
+        if q.depth {
+            return Err(error(line, "expected gl_FragDepth"));
+        }
         if next == "{" && !q.uniform {
             return self.interface_block(&q);
         }
@@ -268,6 +294,19 @@ impl<'a> Reader<'a> {
             if !self.p.eat(",") {
                 return self.p.expect(";");
             }
+        }
+    }
+
+    /// Whether the declaration is that of an output which is there without it.
+    fn declares_again(&self, name: &str) -> bool {
+        let ty = self.p.current().text;
+        match self.stage {
+            Stage::Vertex => matches!(
+                (ty, name),
+                ("vec4", "gl_Position") | ("float", "gl_PointSize")
+            ),
+            Stage::Fragment => (ty, name) == ("float", "gl_FragDepth"),
+            Stage::Compute => false,
         }
     }
 

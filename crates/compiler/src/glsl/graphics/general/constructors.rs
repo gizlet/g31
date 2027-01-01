@@ -15,8 +15,40 @@ impl<'a> Reader<'a> {
         Ok(args)
     }
 
+    /// Whether the language turns numbers of one class into another one where it needs
+    /// those, without a constructor.
+    pub(in crate::glsl::graphics) fn becomes(&self, from: Class, to: Class) -> bool {
+        let asked = self.extensions.has(Feature::Conversions);
+        match (from, to) {
+            (Class::Sint | Class::Uint, Class::Float) => {
+                asked || !matches!(self.language, Language::Es(_))
+            }
+            (Class::Sint, Class::Uint) => {
+                asked || matches!(self.language, Language::Desktop(400..))
+            }
+            _ => false,
+        }
+    }
+
+    /// Two operands with numbers of one class, as far as the language makes them so.
+    pub(super) fn alike(&mut self, a: Value, b: Value, line: usize) -> Result<(Value, Value)> {
+        let plain = |v: &Value| v.struct_id.is_none() && !v.is_array();
+        if !plain(&a) || !plain(&b) {
+            return Ok((a, b));
+        }
+        if self.becomes(a.class, b.class) {
+            let class = b.class;
+            return Ok((self.convert(a, class, line)?, b));
+        }
+        if self.becomes(b.class, a.class) {
+            let class = a.class;
+            return Ok((a, self.convert(b, class, line)?));
+        }
+        Ok((a, b))
+    }
+
     /// The numbers of a value as numbers of another class.
-    fn convert(&mut self, mut value: Value, class: Class, line: usize) -> Result<Value> {
+    pub(super) fn convert(&mut self, mut value: Value, class: Class, line: usize) -> Result<Value> {
         if value.struct_id.is_some() || value.is_array() || value.class.is_opaque() {
             return Err(error(line, "unsupported conversion"));
         }
@@ -180,17 +212,9 @@ impl<'a> Reader<'a> {
         if a.len == 1 && b.len == 1 && a.struct_id.is_none() && b.struct_id.is_none() {
             return self.general_compare(operator, a, b, line);
         }
-        let (mut a, mut b) = (a, b);
+        let (a, b) = self.alike(a, b, line)?;
         if a.ty() != b.ty() {
-            // Desktop GLSL converts integers here, too.
-            if a.struct_id.is_some() || b.struct_id.is_some() || a.is_array() || b.is_array() {
-                return Err(error(line, "comparison of different types"));
-            }
-            a = self.float_operand(a, line)?;
-            b = self.float_operand(b, line)?;
-            if a.ty() != b.ty() {
-                return Err(error(line, "comparison of different types"));
-            }
+            return Err(error(line, "comparison of different types"));
         }
         let mut classes = Vec::new();
         self.classes(a.ty(), &mut classes);

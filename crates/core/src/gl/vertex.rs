@@ -4992,12 +4992,12 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
     match name {
         b"glBlendBarrier" => blend_barrier as _,
         b"glFramebufferFetchBarrierEXT" => framebuffer_fetch_barrier as _,
-        b"glGenBuffers" | b"glGenBuffersARB" => generate as _,
-        b"glBindBuffer" | b"glBindBufferARB" => bind_buffer as _,
-        b"glDeleteBuffers" | b"glDeleteBuffersARB" => delete as _,
-        b"glIsBuffer" | b"glIsBufferARB" => is_buffer as _,
-        b"glBufferData" | b"glBufferDataARB" => data as _,
-        b"glBufferSubData" | b"glBufferSubDataARB" => subdata as _,
+        b"glGenBuffers" => generate as _,
+        b"glBindBuffer" => bind_buffer as _,
+        b"glDeleteBuffers" => delete as _,
+        b"glIsBuffer" => is_buffer as _,
+        b"glBufferData" => data as _,
+        b"glBufferSubData" => subdata as _,
         b"glVertexAttribPointer" => attribute as _,
         b"glEnableVertexAttribArray" => enabled as _,
         b"glDisableVertexAttribArray" => disabled as _,
@@ -5005,25 +5005,15 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glDrawArraysIndirect" => indirect::arrays as _,
         b"glDrawElementsIndirect" => indirect::elements as _,
         b"glDrawElements" => elements as _,
-        b"glDrawElementsBaseVertex"
-        | b"glDrawElementsBaseVertexEXT"
-        | b"glDrawElementsBaseVertexOES" => base_elements as _,
+        b"glDrawElementsBaseVertex" => base_elements as _,
         b"glDrawRangeElements" => range_elements as _,
-        b"glDrawRangeElementsBaseVertex"
-        | b"glDrawRangeElementsBaseVertexEXT"
-        | b"glDrawRangeElementsBaseVertexOES" => range_base_elements as _,
+        b"glDrawRangeElementsBaseVertex" => range_base_elements as _,
         b"glMultiDrawArrays" => multi::arrays as _,
         b"glMultiDrawElements" => multi::elements as _,
         b"glMultiDrawElementsBaseVertex" => multi::base_elements as _,
-        b"glDrawArraysInstanced" | b"glDrawArraysInstancedARB" | b"glDrawArraysInstancedEXT" => {
-            instanced_arrays as _
-        }
-        b"glDrawElementsInstanced"
-        | b"glDrawElementsInstancedARB"
-        | b"glDrawElementsInstancedEXT" => instanced_elements as _,
-        b"glDrawElementsInstancedBaseVertex"
-        | b"glDrawElementsInstancedBaseVertexEXT"
-        | b"glDrawElementsInstancedBaseVertexOES" => instanced_base_elements as _,
+        b"glDrawArraysInstanced" => instanced_arrays as _,
+        b"glDrawElementsInstanced" => instanced_elements as _,
+        b"glDrawElementsInstancedBaseVertex" => instanced_base_elements as _,
         _ => vao::lookup(name),
     }
 }

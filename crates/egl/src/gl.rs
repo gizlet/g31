@@ -165,7 +165,7 @@ fn before_query(timer: bool) -> bool {
 macro_rules! draw_wrappers {
     (@ready) => {before_draw()};
     (@ready $ready:expr) => {$ready};
-    ($($entry:ident($($arg:ident: $ty:ty),+) => $name:literal $(| $alias:literal)* $(, $ready:expr)?;)+) => {
+    ($($entry:ident($($arg:ident: $ty:ty),+) => $name:literal $(, $ready:expr)?;)+) => {
         $(mod $entry {
             use super::*;
             type Draw = unsafe extern "C" fn($($ty),+);
@@ -173,7 +173,7 @@ macro_rules! draw_wrappers {
 
             pub(super) fn install(target: Proc) -> Proc {
                 // SAFETY: wrap_draw matches a non-null, resident symbol
-                // with exactly this GL ABI (and any identical ARB alias).
+                // with exactly this GL ABI.
                 CALL.get_or_init(|| unsafe { std::mem::transmute::<Proc, Draw>(target) });
                 invoke as Proc
             }
@@ -187,7 +187,7 @@ macro_rules! draw_wrappers {
         })+
         fn wrap_draw(name: &[u8], target: Proc) -> Proc {
             match name {
-                $($name $(| $alias)* => $entry::install(target),)+
+                $($name => $entry::install(target),)+
                 _ => target,
             }
         }
@@ -207,11 +207,11 @@ draw_wrappers! {
     arrays_indirect(mode: u32, offset: Proc) => b"glDrawArraysIndirect";
     elements_indirect(mode: u32, ty: u32, offset: Proc) => b"glDrawElementsIndirect";
     base(mode: u32, count: i32, ty: u32, indices: Proc, vertex: i32)
-        => b"glDrawElementsBaseVertex" | b"glDrawElementsBaseVertexEXT" | b"glDrawElementsBaseVertexOES";
+        => b"glDrawElementsBaseVertex";
     ranged(mode: u32, start: u32, end: u32, count: i32, ty: u32, indices: Proc)
         => b"glDrawRangeElements";
     ranged_base(mode: u32, start: u32, end: u32, count: i32, ty: u32, indices: Proc, vertex: i32)
-        => b"glDrawRangeElementsBaseVertex" | b"glDrawRangeElementsBaseVertexEXT" | b"glDrawRangeElementsBaseVertexOES";
+        => b"glDrawRangeElementsBaseVertex";
     multi_arrays(mode: u32, first: *const i32, count: *const i32, draws: i32)
         => b"glMultiDrawArrays";
     multi_elements(mode: u32, count: *const i32, ty: u32, indices: *const Proc, draws: i32)
@@ -219,11 +219,11 @@ draw_wrappers! {
     multi_base(mode: u32, count: *const i32, ty: u32, indices: *const Proc, draws: i32, bases: *const i32)
         => b"glMultiDrawElementsBaseVertex";
     arrays_instanced(mode: u32, first: i32, count: i32, instances: i32)
-        => b"glDrawArraysInstanced" | b"glDrawArraysInstancedARB" | b"glDrawArraysInstancedEXT";
+        => b"glDrawArraysInstanced";
     elements_instanced(mode: u32, count: i32, ty: u32, indices: Proc, instances: i32)
-        => b"glDrawElementsInstanced" | b"glDrawElementsInstancedARB" | b"glDrawElementsInstancedEXT";
+        => b"glDrawElementsInstanced";
     elements_instanced_base(mode: u32, count: i32, ty: u32, indices: Proc, instances: i32, vertex: i32)
-        => b"glDrawElementsInstancedBaseVertex" | b"glDrawElementsInstancedBaseVertexEXT" | b"glDrawElementsInstancedBaseVertexOES";
+        => b"glDrawElementsInstancedBaseVertex";
 }
 
 // Queue a recorded graphics pass and resolve imported wait dependencies
@@ -276,6 +276,29 @@ extern "C" fn blit_framebuffer(
     };
     state::blit(request);
 }
+/// Without a surface there is no default framebuffer.
+extern "C" fn framebuffer_status(target: u32) -> u32 {
+    const READ: u32 = 0x8ca8;
+    const UNDEFINED: u32 = 0x8219;
+    let read = target == READ;
+    let Some(call) = current(read, None, |c, surface| {
+        let gl = c.gl()?;
+        let missing = surface.is_none()
+            && matches!(target, READ | 0x8ca9 | 0x8d40)
+            && !(state::frames(gl).bound)(read);
+        // SAFETY: the name is a static C string.
+        (!missing).then(|| unsafe { (gl.get_proc)(c"glCheckFramebufferStatus".as_ptr()) })
+    }) else {
+        let current = current(false, false, |c, _| c.gl().is_some());
+        return if current { UNDEFINED } else { 0 };
+    };
+    if call.is_null() {
+        return 0;
+    }
+    // SAFETY: the core gives the command with the signature of GL.
+    let call = unsafe { std::mem::transmute::<Proc, extern "C" fn(u32) -> u32>(call) };
+    call(target)
+}
 extern "C" fn bind_framebuffer(target: u32, name: u32) {
     if let Some(result) = current(false, None, |c, _| c.switch_fbo(target, name)) {
         submitted(result);
@@ -319,12 +342,14 @@ fn query_result(pending: bool, wait: bool) -> bool {
 }
 
 pub(super) fn proc(name: &CStr) -> Proc {
+    let name = g31_abi::commands::plain(name);
     if let Some(copy) = state::copy::lookup(name.to_bytes()) {
         return copy;
     }
     match name.to_bytes() {
-        b"glBlitFramebuffer" | b"glBlitFramebufferEXT" => return blit_framebuffer as Proc,
-        b"glBindFramebuffer" | b"glBindFramebufferEXT" => return bind_framebuffer as Proc,
+        b"glBlitFramebuffer" => return blit_framebuffer as Proc,
+        b"glBindFramebuffer" => return bind_framebuffer as Proc,
+        b"glCheckFramebufferStatus" => return framebuffer_status as Proc,
         b"glDispatchCompute" => return dispatch_compute as Proc,
         b"glDispatchComputeIndirect" => return dispatch_indirect as Proc,
         b"glClearColor" => return clear_color as Proc,
@@ -418,7 +443,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn all_draw_calls_and_arb_aliases_go_through_the_server_wait_check() {
+    fn all_draw_calls_and_their_second_names_go_through_the_server_wait_check() {
         let api = state::dispatch().unwrap();
         for name in [
             c"glDrawArrays",

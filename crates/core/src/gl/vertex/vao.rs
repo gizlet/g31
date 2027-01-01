@@ -1761,13 +1761,11 @@ unsafe extern "C" fn pointer(index: u32, key: u32, out: *mut *mut c_void) {
 
 pub(super) fn lookup(name: &[u8]) -> *const c_void {
     match name {
-        b"glGenVertexArrays" | b"glGenVertexArraysOES" => generate_vao as _,
-        b"glBindVertexArray" | b"glBindVertexArrayOES" => bind as _,
-        b"glDeleteVertexArrays" | b"glDeleteVertexArraysOES" => delete_vao as _,
-        b"glIsVertexArray" | b"glIsVertexArrayOES" => is_vao as _,
-        b"glVertexAttribDivisor" | b"glVertexAttribDivisorARB" | b"glVertexAttribDivisorEXT" => {
-            divisor as _
-        }
+        b"glGenVertexArrays" => generate_vao as _,
+        b"glBindVertexArray" => bind as _,
+        b"glDeleteVertexArrays" => delete_vao as _,
+        b"glIsVertexArray" => is_vao as _,
+        b"glVertexAttribDivisor" => divisor as _,
         b"glVertexAttribIPointer" => integer_pointer as _,
         b"glGetVertexAttribiv" => query::<i32> as _,
         b"glGetVertexAttribIiv" => query_signed as _,

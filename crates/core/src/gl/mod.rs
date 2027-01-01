@@ -53,6 +53,7 @@ pub(in crate::gl) type FastMap<V> = std::collections::HashMap<u32, V, U32BuildHa
 
 mod compute;
 mod dispatch;
+mod extensions;
 mod feedback_program;
 mod fragment;
 mod framebuffer;
