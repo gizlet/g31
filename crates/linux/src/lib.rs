@@ -142,6 +142,7 @@ pub struct Device(Arc<Render>, View);
 struct View {
     encoder: Option<BatchEncoder>,
     pool: Option<BatchPool>,
+    counters: Arc<triangle::occlusion::Places>,
     forward_pixels: bool,
     leased_samples: bool,
     clip_budget: bool,

@@ -563,6 +563,9 @@ struct Packet {
     raster: Arc<super::raster::Captured>,
     // Primitive restart does not reset the ID. Each new instance does.
     per_instance: usize,
+    // Bind once to this Begin/End generation. A reusable query name
+    // must never redirect packets recorded before a restart or deletion.
+    occlusion: Option<query::Occlusion>,
     general_mesh: Option<indexed::GeneralCapture>,
     rare: Option<Box<Rare>>,
 }
@@ -572,9 +575,6 @@ struct Rare {
     // Half-open bounds of an internal, opaque replacement. Ordinary draws
     // and all user-supplied shaders leave this unset.
     copy_rect: Option<[i32; 4]>,
-    // Bind once to this Begin/End generation. A reusable query name
-    // must never redirect packets recorded before a restart or deletion.
-    occlusion: Option<query::Occlusion>,
     generated: Option<Box<geometry::Generated>>,
     edges: polygon::Edges,
     uv: Option<Vec<[[f32; 2]; 3]>>,
@@ -589,7 +589,6 @@ struct Rare {
 impl Rare {
     const NONE: Self = Self {
         copy_rect: None,
-        occlusion: None,
         generated: None,
         edges: polygon::Edges::Uniform(7),
         uv: None,
@@ -601,14 +600,6 @@ impl Rare {
         extra: None,
         indexed: None,
     };
-    /// Of a mesh that is drawn now.
-    fn for_query(inputs: &Inputs) -> Option<Box<Self>> {
-        let occlusion = inputs.queries.occlusion()?;
-        Some(Box::new(Self {
-            occlusion: Some(occlusion),
-            ..Self::NONE
-        }))
-    }
 }
 impl std::ops::Deref for Packet {
     type Target = Rare;
@@ -634,6 +625,7 @@ impl Packet {
             state,
             raster,
             per_instance,
+            occlusion: None,
             general_mesh: None,
             rare: Some(Box::new(rare)),
         }
@@ -1214,7 +1206,6 @@ fn append(
         .routed(active);
     let count = vertices.len();
     let rare = Rare {
-        occlusion: c.inputs.queries.occlusion(),
         edges,
         vertices,
         uv,
@@ -1226,7 +1217,9 @@ fn append(
         ..Rare::NONE
     };
     let raster = c.inputs.share_raster(raster);
-    enqueue(c, Packet::with(state, raster, count, rare))
+    let mut packet = Packet::with(state, raster, count, rare);
+    packet.occlusion = c.inputs.queries.occlusion();
+    enqueue(c, packet)
 }
 
 fn enqueue(c: &mut Binding, packet: Packet) -> Result<()> {
@@ -4711,11 +4704,8 @@ fn try_submit_bound(
     let forward = (c.forward_pixels && !multi && dst.samples == 0 && !i.observed())
         .then(|| device.with_forward_pixel_kill());
     let device = forward.as_ref().unwrap_or(device);
-    let pooled = c
-        .batch_pool
-        .as_ref()
-        .filter(|_| !i.observed())
-        .map(|pool| device.with_batch_pool(pool));
+    let pool = c.batch_pool.as_ref();
+    let pooled = pool.map(|pool| device.with_batch_pool(pool));
     let packed_device = pooled.as_ref().unwrap_or(device);
     let list_ds = if restore_zs {
         ds.map(|d| g31_linux::DepthStencil {

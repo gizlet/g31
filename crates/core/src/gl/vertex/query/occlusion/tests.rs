@@ -413,3 +413,38 @@ fn durable_reports_are_converted_only_after_consecutive_retirement() {
         assert_eq!((signed, wide, exact), (i32::MAX, i64::MAX, u64::MAX));
     }
 }
+
+#[test]
+fn ended_queries_are_found_by_name_in_the_order_of_their_ends() {
+    let mut ended = Ended::default();
+    let mut model: Vec<u32> = Vec::new();
+    let mut random = 1u32;
+    for _ in 0..20_000 {
+        random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        // One of them is never read, and seldom begun anew.
+        let name = random >> 28;
+        if random >> 8 & 3 == 0 {
+            if model.first().is_some_and(|&first| first != 7) {
+                model.remove(0);
+                ended.pop();
+                while let Some(None) = ended.list.front() {
+                    ended.pop();
+                }
+            }
+        } else if name != 7 || random >> 16 & 63 == 0 {
+            model.retain(|&n| n != name);
+            model.push(name);
+            ended.forget(name);
+            ended.reserve().unwrap();
+            ended.push(name, Occlusion::default());
+        }
+        let names = ended.list.iter().flatten().map(|(name, _)| *name);
+        assert!(names.eq(model.iter().copied()));
+        for &name in &model {
+            let place = ended.place(name).unwrap();
+            assert_eq!(ended.list[place].as_ref().unwrap().0, name);
+        }
+        assert_eq!(ended.numbers.len(), model.len());
+        assert!(ended.list.len() <= 2 * model.len() + 65);
+    }
+}

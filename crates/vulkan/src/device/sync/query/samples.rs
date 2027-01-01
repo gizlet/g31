@@ -7,7 +7,7 @@
 //! knows by itself when the passes are done.
 use super::*;
 use crate::device::graphics::vk_fast::{Counter, Session};
-use std::sync::Condvar;
+use std::{collections::HashMap, sync::Condvar};
 
 /// Something that knows how many samples have passed.
 pub(crate) trait Samples: Send + Sync {
@@ -123,26 +123,27 @@ pub(crate) struct Active {
 /// The counters that one submission of a command buffer uses.
 pub(crate) struct Uses {
     session: Option<Arc<Session>>,
-    counters: Vec<(Arc<Begun>, Arc<Counter>)>,
+    /// By the address of the query, which lives as long as its entry here.
+    counters: HashMap<usize, (Arc<Begun>, Arc<Counter>)>,
 }
 
 impl Uses {
     pub(crate) fn new(session: Option<&Arc<Session>>) -> Self {
         Self {
             session: session.cloned(),
-            counters: Vec::new(),
+            counters: HashMap::new(),
         }
     }
 
     pub(crate) fn counter(&mut self, begun: &Arc<Begun>) -> Execution<Arc<Counter>> {
-        // Mostly the draw before belongs to the same query.
-        let mut known = self.counters.iter().rev();
-        if let Some((_, counter)) = known.find(|(b, _)| Arc::ptr_eq(b, begun)) {
+        let key = Arc::as_ptr(begun).addr();
+        if let Some((_, counter)) = self.counters.get(&key) {
             return Ok(counter.clone());
         }
         let session = self.session.as_ref().ok_or(Error::InvalidSync)?;
         let counter = Arc::new(session.counter()?);
-        self.counters.push((begun.clone(), counter.clone()));
+        let entry = (begun.clone(), counter.clone());
+        self.counters.insert(key, entry);
         Ok(counter)
     }
 

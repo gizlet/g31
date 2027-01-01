@@ -153,10 +153,19 @@ impl Inputs {
     }
 }
 fn issue(mode: u32, id: Option<u32>) {
-    command(|c| {
-        if occlusion::target(mode) {
+    if occlusion::target(mode) {
+        // The next draw is like the last one but for its counter.
+        return vertices(|c| {
             occlusion::check(c, mode)?;
-        }
+            if c.compatibility {
+                c.repeat.forget();
+                super::super::legacy::query(c, mode, id)
+            } else {
+                c.inputs.query(mode, id)
+            }
+        });
+    }
+    command(|c| {
         if mode == clock::TIME_ELAPSED {
             clock::elapsed(c, id)
         } else if c.compatibility {

@@ -3,12 +3,15 @@
 use super::*;
 use std::io::ErrorKind;
 use std::sync::{OnceLock, atomic::AtomicBool};
+use std::time::{Duration, Instant};
 
 const SAMPLES: u32 = 0x8914;
 const ANY: u32 = 0x8c2f;
 const CONSERVATIVE: u32 = 0x8d6a;
 const LOST: u32 = 0x0507;
 pub(super) const SLOT: usize = 3;
+/// For how long somebody may wait for a result.
+const LONGEST: Duration = Duration::from_secs(5);
 
 pub(super) fn target(mode: u32) -> bool {
     matches!(mode, SAMPLES | ANY | CONSERVATIVE)
@@ -89,7 +92,7 @@ impl Occlusion {
         let Some(report) = self.0.report.get() else {
             return Ok(Some(0));
         };
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         loop {
             self.check()?;
             match report.read() {
@@ -98,11 +101,15 @@ impl Occlusion {
                     if !wait {
                         return Ok(None);
                     }
-                    if start.elapsed() >= std::time::Duration::from_secs(5) {
+                    let left = LONGEST.saturating_sub(start.elapsed());
+                    if left.is_zero() {
                         self.mark_failed();
                         return Err(LOST);
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    if report.wait(left).is_err() {
+                        // It is changing at this moment.
+                        std::thread::yield_now();
+                    }
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Some(0)),
                 Err(_) => {
@@ -119,7 +126,64 @@ pub(super) struct Visibility {
     active: Option<Occlusion>,
     // Separate Boolean and precise streams. An empty query cannot
     // overtake an older, nonempty generation of the same kind.
-    queues: [VecDeque<(u32, Occlusion)>; 2],
+    queues: [Ended; 2],
+}
+
+/// Queries that have ended and whose results nobody has taken yet, in this order.
+#[derive(Default)]
+struct Ended {
+    /// None in the place of a query that has begun anew or is gone.
+    list: VecDeque<Option<(u32, Occlusion)>>,
+    /// How many have left the list at its front.
+    left: usize,
+    /// The number of each query, counted from the first one ever.
+    numbers: HashMap<u32, usize>,
+}
+
+impl Ended {
+    /// Have room for one more.
+    fn reserve(&mut self) -> Result<()> {
+        self.list.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
+        self.numbers.try_reserve(1).map_err(|_| OUT_OF_MEMORY)
+    }
+
+    fn push(&mut self, name: u32, generation: Occlusion) {
+        self.numbers.insert(name, self.left + self.list.len());
+        self.list.push_back(Some((name, generation)));
+    }
+
+    /// The place of a query in the list.
+    fn place(&self, name: u32) -> Option<usize> {
+        self.numbers.get(&name).map(|number| number - self.left)
+    }
+
+    fn forget(&mut self, name: u32) {
+        /// Empty places that are too few to matter.
+        const FEW: usize = 64;
+        let Some(place) = self.place(name) else {
+            return;
+        };
+        self.numbers.remove(&name);
+        self.list[place] = None;
+        while let Some(None) = self.list.front() {
+            self.pop();
+        }
+        if self.list.len() > 2 * self.numbers.len() + FEW {
+            self.list.retain(Option::is_some);
+            self.left = 0;
+            let names = self.list.iter().flatten().map(|(name, _)| *name);
+            self.numbers = names.enumerate().map(|(i, name)| (name, i)).collect();
+        }
+    }
+
+    fn pop(&mut self) {
+        if let Some(first) = self.list.pop_front() {
+            self.left += 1;
+            if let Some((name, _)) = first {
+                self.numbers.remove(&name);
+            }
+        }
+    }
 }
 fn class(mode: u32) -> usize {
     usize::from(mode == SAMPLES)
@@ -145,7 +209,7 @@ impl Queries {
         if let Some(Some(q)) = self.objects.get(&id)
             && q.index == SLOT
         {
-            self.visibility.queues[class(q.mode)].retain(|(name, _)| *name != id);
+            self.visibility.queues[class(q.mode)].forget(id);
         }
     }
     pub(super) fn visibility(&mut self, mode: u32, id: Option<u32>) -> Result<()> {
@@ -171,12 +235,10 @@ impl Queries {
             if name == 0 {
                 return Err(INVALID_OPERATION);
             }
-            self.visibility.queues[class(mode)]
-                .try_reserve(1)
-                .map_err(|_| OUT_OF_MEMORY)?;
+            self.visibility.queues[class(mode)].reserve()?;
             self.stop(SLOT, 0)?;
             let result = self.visibility.active.take().ok_or(LOST)?;
-            self.visibility.queues[class(mode)].push_back((name, result));
+            self.visibility.queues[class(mode)].push(name, result);
         }
         Ok(())
     }
@@ -190,11 +252,14 @@ impl Queries {
         mut read: impl FnMut(&Occlusion) -> Result<Option<u64>>,
     ) -> Result<bool> {
         let queue = &mut self.visibility.queues[class(mode)];
-        let Some(index) = queue.iter().position(|(name, _)| *name == id) else {
+        let Some(place) = queue.place(id) else {
             return Ok(true);
         };
-        for _ in 0..=index {
-            let (name, handle) = queue.front().ok_or(LOST)?;
+        for _ in 0..=place {
+            let Some((name, handle)) = queue.list.front().ok_or(LOST)? else {
+                queue.pop();
+                continue;
+            };
             let Some(n) = read(handle)? else {
                 return Ok(false);
             };
@@ -208,7 +273,7 @@ impl Queries {
             } else {
                 u64::from(n != 0)
             };
-            queue.pop_front();
+            queue.pop();
         }
         Ok(true)
     }
@@ -220,11 +285,11 @@ impl Queries {
             return false;
         }
         let queue = &self.visibility.queues[class(query.mode)];
-        let Some(index) = queue.iter().position(|(name, _)| *name == id) else {
+        let Some(place) = queue.place(id) else {
             return false;
         };
         let mut required = false;
-        for (_, g) in queue.iter().take(index + 1) {
+        for (_, g) in queue.list.iter().take(place + 1).flatten() {
             if g.check().is_err() {
                 return false;
             }
