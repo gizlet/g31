@@ -31,8 +31,9 @@ pub use emit::{
 };
 pub use general::{
     COUNTER_BUFFERS, COUNTER_BYTES, Counter, CounterBuffer, Image, ImageFormat, ImageShape,
-    ImageWord, MAX_ATTRIBUTES, MAX_COUNTERS, MAX_IMAGES, MAX_LOCAL, MAX_SAMPLERS, MAX_SHARED,
-    MAX_THREADS, MAX_VARYINGS, NO_ATTRIBUTE, TEXTURE_SIZE, VERTEX_ID, compile_general_shader,
+    ImageWord, MAX_ATTRIBUTES, MAX_COUNTERS, MAX_GROUPS, MAX_IMAGES, MAX_LOCAL, MAX_SAMPLERS,
+    MAX_SHARED, MAX_THREADS, MAX_VARYINGS, NO_ATTRIBUTE, TEXTURE_SIZE, VERTEX_ID,
+    compile_general_shader,
 };
 pub use separate::{link_alone, stage_and_name};
 pub use spirv::{link_spirv, link_spirv_with_draw_parameters};

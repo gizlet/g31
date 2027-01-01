@@ -17,6 +17,8 @@ fn address(buffer: usize) -> u32 {
 #[derive(Clone, Default)]
 pub(super) struct Scene {
     pub groups: [u32; 3],
+    /// Only these groups behind so many others.
+    pub first: [u32; 3],
     pub buffers: Vec<Vec<u32>>,
     /// The buffers of the blocks, if not each has the one with its number.
     pub blocks: Vec<usize>,
@@ -76,6 +78,7 @@ impl Scene {
         let [x, y, z] = self.groups;
         for group in 0..x * y * z {
             let group = [group % x, group / x % y, group / x / y];
+            let group = [0, 1, 2].map(|i| self.first[i] + group[i]);
             let team = Team::new(memory, shared_bytes, size.iter().product());
             let threads = Thread::all(&team, size, group);
             std::thread::scope(|scope| {
@@ -276,6 +279,89 @@ fn each_thread_finds_its_own_numbers() {
             144,
         ];
         assert_eq!(found, expected, "thread {i}");
+    }
+}
+
+#[test]
+fn the_largest_numbers_of_threads_are_divided_right() {
+    let source = "layout(local_size_x = 16, local_size_y = 8) in;
+        layout(std430, binding = 0) buffer Out { uint v[][8]; };
+        void main() {
+            uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+            uint me = (gl_WorkGroupID.x - 65530u) * 128u + gl_LocalInvocationIndex;
+            v[me] = uint[8](x % 640u, x / 640u, (y + 473u) % 480u, y / 7u,
+                (x + 611u) % 3u, x / 1000003u, x % 4095u, (x ^ y) % 1000u);
+        }";
+    let scene = Scene {
+        groups: [5, 1, 1],
+        first: [65530, 65534, 0],
+        buffers: vec![vec![7; 8 * 128 * 5]],
+        ..Default::default()
+    };
+    let out = &dispatched(source, &scene)[0];
+    for (i, found) in (0..).zip(out.chunks(8)) {
+        let (x, y) = (16 * (65530 + i / 128) + i % 16, 8 * 65534 + i / 16 % 8);
+        let expected = [
+            x % 640,
+            x / 640,
+            (y + 473) % 480,
+            y / 7,
+            (x + 611) % 3,
+            x / 1000003,
+            x % 4095,
+            (x ^ y) % 1000,
+        ];
+        assert_eq!(found, expected, "x {x}, y {y}");
+    }
+    // The bounds save the second step.
+    let shader = format!("{START}{source}");
+    let shader = compile_general_shader(Stage::Compute, &shader).unwrap();
+    let shader = opt::optimize(&shader).unwrap();
+    let back = |n: &&Expr| matches!(n, Expr::FloatToInt { .. });
+    assert_eq!(shader.nodes.iter().filter(back).count(), 8);
+}
+
+#[test]
+fn subscripts_that_always_fit_are_not_limited() {
+    for (index, count, limited) in [
+        ("gl_LocalInvocationIndex", 64, false),
+        ("gl_LocalInvocationIndex", 63, true),
+        (
+            "gl_LocalInvocationID.y * 8u + gl_LocalInvocationID.x",
+            64,
+            false,
+        ),
+        (
+            "(gl_LocalInvocationID.y ^ 1u) * 8u + (gl_LocalInvocationID.x ^ 1u)",
+            64,
+            false,
+        ),
+        (
+            "gl_LocalInvocationID.x << 3 | gl_LocalInvocationID.y",
+            64,
+            false,
+        ),
+        ("gl_LocalInvocationID.x << 4", 64, true),
+        ("gl_LocalInvocationID.x + gl_LocalInvocationID.z", 8, false),
+        ("gl_LocalInvocationID.x + 1u", 8, true),
+        ("gl_LocalInvocationID.x - 1u", 64, true),
+        ("gl_GlobalInvocationID.x % 64u", 64, false),
+        ("gl_GlobalInvocationID.x % 60u", 60, false),
+        ("gl_GlobalInvocationID.x", 8192, true),
+        ("gl_NumWorkGroups.x", 64, true),
+    ] {
+        let source = format!(
+            "{START}layout(local_size_x = 8, local_size_y = 8) in;
+            shared uint v[{count}];
+            void main() {{ v[{index}] = 1u; }}"
+        );
+        let shader = compile_general_shader(Stage::Compute, &source).unwrap();
+        let limit = |n: &Expr| matches!(n, Expr::ClampIndex { .. });
+        assert_eq!(
+            shader.nodes.iter().any(limit),
+            limited,
+            "{index} of {count}"
+        );
     }
 }
 

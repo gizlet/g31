@@ -2,6 +2,7 @@
 //! and the numbers of a thread.
 use super::*;
 use crate::glsl::graphics::blocks::{Part, Place};
+use crate::glsl::graphics::buffer;
 use acts::Deed;
 use g31_bifrost::{atomic::Operation, isa::Place as Memory};
 use places::Subscript;
@@ -16,6 +17,8 @@ pub const WORKGROUPS: &str = "gl_NumWorkGroups";
 /// Threads of a workgroup along each axis, and in all.
 pub const MAX_LOCAL: [u32; 3] = [128, 128, 64];
 pub const MAX_THREADS: u32 = 128;
+/// Workgroups of a dispatch along an axis. OpenGL and Vulkan refuse more.
+pub const MAX_GROUPS: u32 = 65535;
 /// Bytes that a workgroup can share.
 pub const MAX_SHARED: u32 = 32768;
 /// The registers r55 to r62, as the hardware fills them. The first has two
@@ -214,7 +217,35 @@ impl<'a> Reader<'a> {
         {
             return Err(error(line, "two sizes of a workgroup"));
         }
+        self.limit_threads(size);
         Ok(())
+    }
+
+    /// Say how large the numbers of a thread can be. Divisions and subscripts are
+    /// cheaper then.
+    fn limit_threads(&mut self, size: [u32; 3]) {
+        let [x, y, z] = size.map(|n| i64::from(n) - 1);
+        let most = i64::from(MAX_GROUPS);
+        let group = [most - 1; 3];
+        let global = size.map(|n| most * i64::from(n) - 1);
+        let words = [y << 16 | x, z].into_iter().chain(group).chain(global);
+        for (slot, most) in (GENERAL_THREAD_BASE..).zip(words) {
+            let place = buffer::input_hint(slot);
+            self.loop_tmp_bounds.retain(|hint| hint.0 != place);
+            self.loop_tmp_bounds.push((place, 0, most));
+        }
+    }
+
+    /// A subscript of something that has `count` elements. Zero takes the place of
+    /// those outside.
+    fn inside(&mut self, input: usize, count: u32, line: usize) -> Result<usize> {
+        let nodes = &self.p.nodes;
+        let (least, most) = buffer::int_bounds_with(nodes, input, 16, &self.loop_tmp_bounds);
+        if 0 <= least && most < i64::from(count) {
+            return Ok(input);
+        }
+        let limit = count;
+        self.p.push(Expr::ClampIndex { input, limit }, line)
     }
 
     /// `shared vec4 a[8], b;`
@@ -312,7 +343,8 @@ impl<'a> Reader<'a> {
         let mut number = [zero; 3];
         if size[0] > 1 {
             let both = self.thread_word(0, line)?;
-            let mask = self.word(0xffff, line)?;
+            // The fewer bits, the more is known about the number.
+            let mask = self.word(size[0].next_power_of_two() - 1, line)?;
             number[0] = self.p.push(Expr::Bitwise(Bitwise::And, both, mask), line)?;
         }
         if size[1] > 1 {
@@ -478,9 +510,8 @@ impl<'a> Reader<'a> {
             let last = (4 * words).saturating_sub(4 * rows);
             if let Some(node) = moving {
                 let start = self.word(offset, line)?;
-                let input = self.p.push(Expr::IAdd(node, start), line)?;
-                let limit = last + 1;
-                moving = Some(self.p.push(Expr::ClampIndex { input, limit }, line)?);
+                let at = self.p.push(Expr::IAdd(node, start), line)?;
+                moving = Some(self.inside(at, last + 1, line)?);
                 offset = 0;
             }
             offset = offset.min(last);
@@ -544,13 +575,7 @@ impl<'a> Reader<'a> {
         // What lies behind the memory of a workgroup belongs to another one.
         let node = if reference.memory == Memory::Workgroup {
             let input = self.as_unsigned(node, line)?;
-            self.p.push(
-                Expr::ClampIndex {
-                    input,
-                    limit: count,
-                },
-                line,
-            )?
+            self.inside(input, count, line)?
         } else {
             node
         };

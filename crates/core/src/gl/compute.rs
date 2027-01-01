@@ -10,7 +10,7 @@ mod tests;
 
 pub(super) const SHADER: u32 = 0x91b9;
 pub(super) const WORK_GROUP_SIZE: u32 = 0x8267;
-pub(super) const MAX_GROUPS: [u32; 3] = [65535; 3];
+pub(super) const MAX_GROUPS: [u32; 3] = [g31_compiler::graphics::MAX_GROUPS; 3];
 pub(super) use g31_compiler::graphics::{MAX_LOCAL, MAX_SHARED, MAX_THREADS};
 const IMAGE_2D: u32 = 0x904d;
 const UINT_IMAGE_2D: u32 = 0x9063;

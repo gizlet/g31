@@ -860,6 +860,30 @@ pub(super) fn float_bounds_with(
             let (low, high) = product(a, b);
             (low + cl, high + ch)
         }
+        Expr::FNma(divisor, quotient, u) => {
+            // The remainder that `udivmod32` takes in floats.
+            let literal = |i: usize| match nodes.get(i) {
+                Some(&Expr::Literal(Type::F32, bits)) => Some(f32::from_bits(bits)),
+                _ => None,
+            };
+            let remainder = || {
+                let n = literal(divisor).filter(|n| n.fract() == 0.0)?;
+                let Expr::Floor(exact) = *nodes.get(quotient)? else {
+                    return None;
+                };
+                let Expr::FMul(of, inverse) = *nodes.get(exact)? else {
+                    return None;
+                };
+                let (least, most) = bounds(u);
+                let whole = 0.0 <= least && most <= f64::from(1 << 24);
+                let known = whole && of == u && (3.0..f64::from(1 << 20)).contains(&n.into());
+                let used = literal(inverse)?;
+                let right = known && exact_const_rcp_f32(n as u32, most as u64) == Some(used);
+                let right = right && is_int_valued_float(nodes, u, 8);
+                right.then_some((0.0, f64::from(n) - 1.0))
+            };
+            remainder().unwrap_or(ANY)
+        }
         _ => ANY,
     }
 }
@@ -867,6 +891,12 @@ pub(super) fn float_bounds_with(
 /// Conservative signed `i32` interval `[lo, hi]` for `nodes[idx]`.
 pub(super) fn int_bounds(nodes: &[Expr], idx: usize, depth: u8) -> (i64, i64) {
     int_bounds_with(nodes, idx, depth, &[])
+}
+
+/// Where the hints of `int_bounds_with` have an input of the whole shader, which can
+/// have many nodes.
+pub(super) const fn input_hint(slot: u16) -> usize {
+    usize::MAX - slot as usize
 }
 
 pub(super) fn int_bounds_with(
@@ -893,8 +923,9 @@ pub(super) fn int_bounds_with(
         }
     };
     match expr {
-        Expr::Input(Type::I32 | Type::U32, _) => {
-            if let Some(&(_, lo, hi)) = hints.iter().find(|h| h.0 == idx) {
+        Expr::Input(Type::I32 | Type::U32, slot) => {
+            let known = |h: &&(usize, i64, i64)| h.0 == idx || h.0 == input_hint(slot);
+            if let Some(&(_, lo, hi)) = hints.iter().find(known) {
                 (lo, hi)
             } else {
                 (MIN, MAX)
@@ -920,6 +951,26 @@ pub(super) fn int_bounds_with(
             }
             if 0 <= al || 0 <= bl {
                 (0, hi)
+            } else {
+                (MIN, MAX)
+            }
+        }
+        Expr::Bitwise(Bitwise::Or | Bitwise::Xor, a, b) => {
+            let (al, ah) = int_bounds_with(nodes, a, d, hints);
+            let (bl, bh) = int_bounds_with(nodes, b, d, hints);
+            if 0 <= al && 0 <= bl {
+                // No bit above the highest one of both.
+                let bits = i64::BITS - (ah | bh).leading_zeros();
+                (0, (1 << bits) - 1)
+            } else {
+                (MIN, MAX)
+            }
+        }
+        Expr::Bitwise(Bitwise::Shl, a, b) => {
+            let (al, ah) = int_bounds_with(nodes, a, d, hints);
+            let (bl, bh) = int_bounds_with(nodes, b, d, hints);
+            if 0 <= al && bl == bh && (0..32).contains(&bl) {
+                fit(al << bl, ah << bl)
             } else {
                 (MIN, MAX)
             }
