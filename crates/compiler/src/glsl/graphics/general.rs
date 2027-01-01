@@ -58,6 +58,9 @@ pub(super) const GENERAL_FRAG_COORD_W: u16 = GENERAL_LOOKUP_END + 3;
 pub(super) const GENERAL_FACING: u16 = GENERAL_LOOKUP_END + 4;
 pub(super) const GENERAL_POINT_COORD: u16 = GENERAL_LOOKUP_END + 5;
 pub(super) const GENERAL_INSTANCE_ID: u16 = GENERAL_LOOKUP_END + 7;
+/// 1, or -1 where the rows of the target run down. Fragments only, which have
+/// no instances.
+pub(super) const GENERAL_ROW_SIGN: u16 = GENERAL_INSTANCE_ID;
 pub(super) const GENERAL_TILE_BASE: u16 = GENERAL_LOOKUP_END + 8;
 pub(super) const MAX_GENERAL_LOOPS: usize = 8;
 /// Values that all loops of a shader together carry from one iteration to the
