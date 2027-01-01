@@ -1,9 +1,10 @@
 //! Runs the instructions of a linked shader for one vertex or pixel. This
 //! covers register allocation, branches and loops. The same can be done with the
 //! clauses that the scheduler makes of them. Only the encoding comes after that.
-use super::interp::{TEXELS, numbers, scaled, split, table, texel};
+use super::interp::{TEXELS, numbers, texel};
 use super::team::{SHARED, Thread};
 use crate::glsl::graphics::{TexelClass, emit::Push, general::Deed};
+use crate::value::{scaled, split, turn};
 use g31_bifrost::atomic::Operation;
 use g31_bifrost::isa::schedule::general::{
     LOST_WITH_BLEND,
@@ -196,8 +197,8 @@ impl Machine<'_> {
             Alu::Fma(a, b, c) => v(a).mul_add(v(b), v(c)).to_bits(),
             Alu::Reciprocal(a) => v(a).recip().to_bits(),
             Alu::ReciprocalSqrt(a) => v(a).sqrt().recip().to_bits(),
-            Alu::SinTable(a) => table(i(a)).sin().to_bits(),
-            Alu::CosTable(a) => table(i(a)).cos().to_bits(),
+            Alu::SinTable(a) => turn(i(a)).sin().to_bits(),
+            Alu::CosTable(a) => turn(i(a)).cos().to_bits(),
             Alu::FExp { fixed, .. } => {
                 let fixed = i(fixed) as i32;
                 ((f64::from(fixed) / f64::from(1 << 24)).exp2() as f32).to_bits()

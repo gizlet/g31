@@ -1481,7 +1481,17 @@ struct DirectMesh {
     first_head: Option<Box<FirstHead>>,
     /// The vertices in all of the buffers, counted from the first one here.
     reach: OnceLock<Range<i64>>,
+    /// The buffers of inputs that no job writes to, one bit for each.
+    settled: u32,
 }
+
+/// So many vertices of a mesh the CPU reads back to find out where it is drawn.
+const FEW: usize = 16;
+/// From so many attributes.
+const FEW_ATTRIBUTES: usize = 4;
+
+/// The values of an attribute for a few vertices.
+type FewValues = [[f32; 4]; FEW];
 
 /// Some of the vertices in the buffers of a mesh.
 #[derive(Clone, Copy, Debug)]
@@ -2092,6 +2102,7 @@ impl GeneralMesh {
                 layout,
                 first_head,
                 reach: OnceLock::new(),
+                settled: 0,
             })),
         })
     }
@@ -2119,6 +2130,92 @@ impl GeneralMesh {
             }
         }
         Ok(self)
+    }
+
+    /// For a mesh with buffers of inputs that no job writes to, one bit for each of them.
+    pub fn with_settled(mut self, buffers: u32) -> Self {
+        if let MeshStorage::Direct(dm) = &mut self.storage {
+            dm.settled = buffers;
+        }
+        self
+    }
+
+    /// Whether the CPU can follow the vertices: there are only a few in the buffers.
+    pub fn is_small(&self) -> bool {
+        self.vertices <= FEW && self.instances == 1 && self.is_direct()
+    }
+
+    /// The corners `[x, y, x, y]` of the rectangle around all vertices of a small mesh, in
+    /// normalized coordinates and with rounding errors. The CPU reads the vertices back from
+    /// the buffers that are settled, or if `quiet` says so.
+    pub fn bounds(
+        &self,
+        program: &Program,
+        uniforms: &[f32],
+        quiet: impl Fn(&Buffer) -> bool,
+    ) -> Option<[f32; 4]> {
+        let positions = program.positions().filter(|_| self.is_small())?;
+        let mut known = [(0, [[0.; 4]; FEW]); FEW_ATTRIBUTES];
+        let mut count = 0;
+        for slot in positions.attributes() {
+            if known[..count].iter().all(|(of, _)| *of != slot) {
+                let whole = program.integer_inputs().contains(slot.into());
+                *known.get_mut(count)? = (slot, self.few_values(slot.into(), whole, &quiet)?);
+                count += 1;
+            }
+        }
+        positions.bounds(uniforms, self.vertices, |slot, vertex| {
+            let of = known[..count].iter().find(|(of, _)| *of == slot);
+            of.expect("every attribute is there").1[vertex]
+        })
+    }
+
+    /// One attribute of all vertices in the range of the indices, as the shader gets it:
+    /// `whole` numbers have their bits.
+    fn few_values(
+        &self,
+        slot: usize,
+        whole: bool,
+        quiet: impl Fn(&Buffer) -> bool,
+    ) -> Option<FewValues> {
+        let first = match &self.storage {
+            MeshStorage::Shifted(shifted) => i64::from(shifted.by),
+            _ => 0,
+        };
+        let dm = self.direct().filter(|_| slot < usize::from(self.attrs))?;
+        let (compact, inputs) = (dm.layout.compact?, dm.layout.direct?);
+        let source = usize::from(inputs.buffer_of[slot]);
+        let buffer = dm.bos[usize::from(dm.buf_bo_idx[source])].as_ref()?;
+        if inputs.divisors[source] != 0 || !(dm.settled >> source & 1 != 0 || quiet(buffer)) {
+            return None;
+        }
+        let format = compact.formats[slot];
+        let words = format.words().is_some();
+        if words && !whole && !Self::holds_floats(format) {
+            return None;
+        }
+        let start = dm.buf_offs[source] + u64::from(compact.offsets[slot]);
+        let stride = u64::from(inputs.buffers[source].1);
+        let mut values = [[0.; 4]; FEW];
+        for (number, value) in (first..).zip(&mut values[..self.vertices]) {
+            let at = start + u64::try_from(number).ok()? * stride;
+            let mut bytes = [0; 16];
+            let bytes = &mut bytes[..format.bytes()];
+            buffer.read(at, bytes).ok()?;
+            *value = decode_hw_attr_f32(format, bytes);
+            if whole {
+                let lanes = if words { format.bytes() / 4 } else { 0 };
+                for number in &mut value[lanes..] {
+                    *number = f32::from_bits(*number as i32 as u32);
+                }
+            }
+        }
+        Some(values)
+    }
+
+    fn holds_floats(format: AttrFormat) -> bool {
+        use AttrFormat::{R32F, Rg32F, Rgb32F, Rgba32F};
+        matches!(format, R32F | Rg32F | Rgb32F | Rgba32F)
     }
 
     /// A part of `of`, which has to be a direct mesh without instances. None if

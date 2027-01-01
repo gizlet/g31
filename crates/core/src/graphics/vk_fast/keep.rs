@@ -1,8 +1,9 @@
 //! Restrict single-sample color LOAD writeback to complete tiles. A full
 //! viewport is independent of the draw scissors. The preload must cover every
 //! selected tile, including partial edges and gaps between draws.
+use super::draws::PreparedDraw;
 use super::{ColorLoad, ListSubmitOpts, Primitive, Program, RasterState, XyPair, preload};
-use g31_linux::{RawAttrFmt, RawMesh};
+use g31_linux::{Buffer, RawAttrFmt, RawMesh};
 
 #[derive(Clone, Copy)]
 pub(super) enum Coverage {
@@ -68,6 +69,40 @@ fn vertex_bounds(bytes: &[u8], stride: usize, count: usize) -> Option<[f32; 4]> 
         }
     }
     Some(b)
+}
+
+/// The pixels that a draw can change, as far as the CPU finds out. `quiet` says of a
+/// buffer that no job writes to it.
+pub(super) fn reach(
+    size: [u32; 2],
+    draw: &PreparedDraw<'_>,
+    quiet: impl Fn(&Buffer) -> bool,
+) -> Option<[i32; 4]> {
+    let state = draw.state;
+    let mesh = draw
+        .mesh
+        .filter(|_| state.primitive == Primitive::Triangles);
+    let Some(bounds) = mesh.and_then(|m| m.bounds(draw.shader, draw.uniforms, quiet)) else {
+        return draw_bounds(size, state, draw.shader, draw.coverage);
+    };
+    let full = [0, 0, size[0] as i32, size[1] as i32];
+    let viewport = state.viewport.unwrap_or(full);
+    let mut rect = state.scissor.unwrap_or(full);
+    for axis in 0..2 {
+        let half = f64::from(viewport[axis + 2]) / 2.;
+        let pixel = |v: f32| f64::from(viewport[axis]) + half * (1. + f64::from(v));
+        // A pixel more for everything that is rounded. What is outside of the viewport
+        // is cut off.
+        let end = viewport[axis].saturating_add(viewport[axis + 2]);
+        let min = (pixel(bounds[axis]).floor() as i32 - 1).max(viewport[axis]);
+        let max = (pixel(bounds[axis + 2]).ceil() as i32 + 1).min(end);
+        let end = rect[axis].saturating_add(rect[axis + 2]);
+        let (min, max) = (min.max(rect[axis]), max.min(end));
+        // A draw without any pixel takes one.
+        rect[axis] = min.min(end - 1).max(rect[axis]);
+        rect[axis + 2] = (max - min).max(1);
+    }
+    Some(rect)
 }
 
 /// Apply the current framebuffer dimensions each time the cached mesh is

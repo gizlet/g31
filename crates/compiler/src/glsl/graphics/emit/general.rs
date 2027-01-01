@@ -9,6 +9,7 @@ mod cost;
 mod kernel;
 mod locations;
 mod offset;
+mod positions;
 mod skips;
 mod spill;
 mod tiles;
@@ -31,6 +32,7 @@ use cost::Cost;
 use g31_bifrost::isa::schedule::general as sched;
 pub use kernel::{DriverWord, Kernel, link_compute};
 use locations::Locations;
+pub use positions::Positions;
 use spill::Spilling;
 use std::borrow::Cow;
 pub use tiles::TilePosition;
@@ -6035,6 +6037,59 @@ fn detect_position_bounds(
     (linear, tiles)
 }
 
+/// The words of a draw that are behind the inputs of a vertex shader.
+fn find_positions(
+    vertex: &Shader<'_>,
+    vs_plan: &StageUniformPlan,
+    vs_ubo_linked_word: &[u16],
+    vs_attr_hw_slot: &[Option<u8>],
+) -> Option<Box<Positions>> {
+    use positions::Outside;
+    let outside = |id: usize| match vertex.nodes[id] {
+        Expr::Input(_, slot @ ATTRIBUTE_BASE..ATTRIBUTE_END) => {
+            let number = slot - ATTRIBUTE_BASE;
+            Some(Outside::Attribute {
+                slot: (*vs_attr_hw_slot.get(usize::from(number / 4))?)?,
+                lane: (number % 4) as u8,
+            })
+        }
+        Expr::Input(_, slot) => {
+            let uniforms = vertex
+                .general_uniforms
+                .iter()
+                .zip(&vs_plan.uniform_linked_word);
+            uniforms.into_iter().find_map(|(uniform, word)| {
+                let lane = slot.checked_sub(u16::from(uniform.push_slot?))?;
+                (usize::from(lane) < uniform.width).then(|| Outside::Uniform(word + lane))
+            })
+        }
+        Expr::UniformLoad {
+            base_word,
+            dynamic_index,
+            stride_words,
+            lane,
+            array_len,
+        } => {
+            let first = match base_word.checked_sub(GENERAL_UBO_TAG) {
+                Some(slice) => *vs_ubo_linked_word.get(usize::from(slice))?,
+                None => *vs_plan.uniform_linked_word.get(usize::from(base_word))?,
+            };
+            let first = first + u16::from(lane);
+            Some(match dynamic_index {
+                None => Outside::Uniform(first),
+                Some(index) => Outside::Element {
+                    first,
+                    stride: stride_words,
+                    count: array_len,
+                    index,
+                },
+            })
+        }
+        _ => None,
+    };
+    positions::find(vertex, &outside).map(Box::new)
+}
+
 fn detect_affine_pos2d(
     vertex: &Shader<'_>,
     vs_plan: &StageUniformPlan,
@@ -6992,6 +7047,7 @@ fn link_once(
     let affine_pos2d = detect_affine_pos2d(vertex, &vs_plan, &vs_attr_hw_slot);
     let (linear_pos3d, tile_position) =
         detect_position_bounds(vertex, &vs_plan, &vs_attr_hw_slot, affine_pos2d.is_some());
+    let positions = find_positions(vertex, &vs_plan, &vs_ubo_linked_word, &vs_attr_hw_slot);
     // 6. Emit VS and FS machine code.
     let want_idvs_meta = vertex.fast_opt
         && !packed_vs_varyings.is_empty()
@@ -7146,6 +7202,7 @@ fn link_once(
         affine_pos2d,
         linear_pos3d,
         tile_position,
+        positions,
         locations: [None; 3],
         color: None,
         inputs: Vec::new(),

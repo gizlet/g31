@@ -291,59 +291,8 @@ impl Machine<'_, '_> {
         if let Some(word) = self.known[id] {
             return word;
         }
-        let truth = |v: bool| f32::from(u8::from(v)).to_bits();
         let word = match self.shader.nodes[id] {
             Expr::Input(_, slot) => self.input(slot),
-            Expr::Literal(_, w) => w,
-            Expr::IAdd(a, b) | Expr::SAdd(a, b) => self.node(a).wrapping_add(self.node(b)),
-            Expr::ISub(a, b) | Expr::SSub(a, b) => self.node(a).wrapping_sub(self.node(b)),
-            Expr::IMul(a, b) | Expr::SMul(a, b) => self.node(a).wrapping_mul(self.node(b)),
-            Expr::ToSigned(a) | Expr::ToUnsigned(a) | Expr::Exact(a) => self.node(a),
-            Expr::Bitwise(op, a, b) => {
-                let (a, b) = (self.node(a), self.node(b));
-                match op {
-                    Bitwise::And => a & b,
-                    Bitwise::Or => a | b,
-                    Bitwise::Xor => a ^ b,
-                    Bitwise::Shl => a << (b & 31),
-                    Bitwise::Shr => a >> (b & 31),
-                    Bitwise::AShr => ((a as i32) >> (b & 31)) as u32,
-                }
-            }
-            Expr::IntegerToFloat { input, signed } => {
-                let v = self.node(input);
-                if signed { v as i32 as f32 } else { v as f32 }.to_bits()
-            }
-            Expr::FloatToInt { input, signed } => {
-                let v = f(self.node(input));
-                if signed { v as i32 as u32 } else { v as u32 }
-            }
-            Expr::FAdd(a, b) => (f(self.node(a)) + f(self.node(b))).to_bits(),
-            Expr::FSub(a, b) => (f(self.node(a)) - f(self.node(b))).to_bits(),
-            Expr::FMul(a, b) => (f(self.node(a)) * f(self.node(b))).to_bits(),
-            Expr::FMin(a, b) => f(self.node(a)).min(f(self.node(b))).to_bits(),
-            Expr::FMax(a, b) => f(self.node(a)).max(f(self.node(b))).to_bits(),
-            Expr::Fma(a, b, c) => f(self.node(a))
-                .mul_add(f(self.node(b)), f(self.node(c)))
-                .to_bits(),
-            Expr::FNma(a, b, c) => (-f(self.node(a)))
-                .mul_add(f(self.node(b)), f(self.node(c)))
-                .to_bits(),
-            Expr::FAbs(a) => f(self.node(a)).abs().to_bits(),
-            Expr::Bits(bits, a) => bits.of(self.node(a)),
-            Expr::Scale(a, exponent) => {
-                scaled(f(self.node(a)), self.node(exponent) as i32).to_bits()
-            }
-            Expr::Floor(a) => f(self.node(a)).floor().to_bits(),
-            Expr::RoundEven(a) => f(self.node(a)).round_ties_even().to_bits(),
-            Expr::Reciprocal(a) => f(self.node(a)).recip().to_bits(),
-            Expr::ReciprocalSqrt(a) => f(self.node(a)).sqrt().recip().to_bits(),
-            Expr::FloatToIntNearest(a) => f(self.node(a)).round_ties_even() as i32 as u32,
-            Expr::SinTable(a) => table(self.node(a)).sin().to_bits(),
-            Expr::CosTable(a) => table(self.node(a)).cos().to_bits(),
-            Expr::ClampIndex { input, limit } => {
-                Some(self.node(input)).filter(|v| *v < limit).unwrap_or(0)
-            }
             Expr::UniformLoad {
                 base_word,
                 dynamic_index,
@@ -371,67 +320,13 @@ impl Machine<'_, '_> {
                 let element = dynamic_index.map_or(0, |i| self.node(i) as usize);
                 self.named(&u.name, element * u.width + usize::from(lane))
             }
-            Expr::FCompare(cmp, a, b) => {
-                let (a, b) = (self.node(a), self.node(b));
-                truth(match cmp {
-                    FloatCmp::Eq => f(a) == f(b),
-                    FloatCmp::Gt => f(a) > f(b),
-                    FloatCmp::Ge => f(a) >= f(b),
-                    FloatCmp::IEq => a == b,
-                    FloatCmp::SGt => a as i32 > b as i32,
-                    FloatCmp::SGe => a as i32 >= b as i32,
-                    FloatCmp::UGt => a > b,
-                    FloatCmp::UGe => a >= b,
-                })
-            }
-            Expr::FSelect { cond, yes, no } => {
-                let taken = f(self.node(cond)) > 0.0;
-                self.node(if taken { yes } else { no })
-            }
-            Expr::FExp { fixed, .. } => {
-                let fixed = self.node(fixed) as i32;
-                (f64::from(fixed) / f64::from(1 << 24)).exp2() as f32
-            }
-            .to_bits(),
-            // Together these make log2(m) + e for a number m * 2^e, with m
-            // from 0.75 to 1.5.
-            Expr::FrexpeLog(a) => split(f(self.node(a))).1 as u32,
-            Expr::FAddLScale(a, x) => (f(self.node(a)) + split(f(self.node(x))).0).to_bits(),
-            Expr::FLogD(a) => {
-                let m = split(f(self.node(a))).0;
-                if m == 1.0 {
-                    std::f32::consts::LOG2_E
-                } else {
-                    m.log2() / (m - 1.0)
-                }
-            }
-            .to_bits(),
-            // All pixels of a quad are the same here.
-            Expr::LaneId => 0,
-            Expr::ClperOld(a, _) => self.node(a),
-            node => panic!("{node:?} is not modelled"),
+            node => node
+                .value(&mut |id| self.node(id))
+                .unwrap_or_else(|| panic!("{node:?} is not modelled")),
         };
         self.known[id] = Some(word);
         word
     }
-}
-
-pub(super) fn split(number: f32) -> (f32, i32) {
-    if number == 0.0 {
-        // Then the logarithm is inf * (0 - 1) + 0.
-        return (0.0, 0);
-    }
-    let e = (number / 0.75).log2().floor() as i32;
-    (number / (e as f32).exp2(), e)
-}
-
-pub(super) fn scaled(number: f32, exponent: i32) -> f32 {
-    (f64::from(number) * f64::from(exponent.clamp(-300, 300)).exp2()) as f32
-}
-
-/// The table holds a full turn in 64 steps.
-pub(super) fn table(index: u32) -> f32 {
-    (index & 63) as f32 * std::f32::consts::PI / 32.0
 }
 
 pub(super) fn run(shader: &Shader<'_>, env: &Env) -> Outcome {

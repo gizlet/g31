@@ -861,6 +861,16 @@ impl SessionState {
         }
     }
 
+    /// Whether no job in flight and none that waits writes to the memory of a buffer.
+    fn is_quiet(&self, bo: &Buffer) -> bool {
+        let res = bo.mapping().reservation;
+        !self.last_fence.contains_key(&res)
+            && self.kernels.iter().all(|(used, _)| *used != res)
+            && self.pending_transfers.iter().all(|(used, _)| *used != res)
+            && (self.pending_copies.iter()).all(|copy| copy.dst.mapping().reservation != res)
+            && (self.pending_mips.iter()).all(|mip| mip.dst.mapping().reservation != res)
+    }
+
     fn read_bo(&mut self, bo: &Buffer, off: u64, dst: &mut [u8]) -> io::Result<()> {
         self.settle_kernels(bo)?;
         match bo.read_owned(off, dst, &self.active_writes) {
@@ -2217,7 +2227,10 @@ fn direct_mesh(
     .and_then(|mesh| mesh.starting_at(first_index))
     {
         Ok(mesh) => {
-            let mesh = Arc::new(mesh);
+            let numbers = bindings[..n_bufs].iter().enumerate();
+            let numbers = numbers.filter(|(_, from)| **from == NUMBERS);
+            let numbers = numbers.fold(0, |bits, (buffer, _)| bits | 1 << buffer);
+            let mesh = Arc::new(mesh.with_settled(numbers));
             if cacheable {
                 st.direct_mesh_cache.insert(
                     cache_hash,
@@ -3875,7 +3888,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                     size,
                     prepared
                         .iter()
-                        .map(|p| keep::draw_bounds(size, p.state, p.shader, p.coverage)),
+                        .map(|p| keep::reach(size, p, |buffer| st.is_quiet(buffer))),
                 );
                 match try_fast_packed_draws(
                     pooled,
@@ -4094,9 +4107,9 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                                 && (chunk_ds.is_none() || chunk_restore);
                             let mut tile_bounds = None;
                             if keeps {
-                                let draws = chunk.iter().map(|p| {
-                                    keep::draw_bounds(size, p.state, p.shader, p.coverage)
-                                });
+                                let draws = chunk
+                                    .iter()
+                                    .map(|p| keep::reach(size, p, |buffer| st.is_quiet(buffer)));
                                 let clears = clear_ops[ic_cursor..local_ic].iter();
                                 let clears = clears.map(|(_, _, state)| state.scissor);
                                 tile_bounds = keep::options(size, draws.chain(clears)).tile_bounds;
