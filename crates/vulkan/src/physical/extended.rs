@@ -192,7 +192,7 @@ unsafe extern "system" fn format2(
                 let v = (*out).format_properties;
                 let flags = |f: vk::FormatFeatureFlags| {
                     let mut bits = vk::FormatFeatureFlags2::from_raw(u64::from(f.as_raw()));
-                    if matches!(fmt, vk::Format::D16_UNORM | vk::Format::D24_UNORM_S8_UINT)
+                    if crate::device::image::is_depth(fmt)
                         && f.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
                     {
                         bits |= vk::FormatFeatureFlags2::SAMPLED_IMAGE_DEPTH_COMPARISON;

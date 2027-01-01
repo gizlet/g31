@@ -1654,10 +1654,18 @@ between 0 and 1: the texture unit never answers for some places that rounding
 brings just below 0 at an edge, and the GPU then hangs until the kernel ends the
 pass.
 
-If a pass has drawn to one of the images, the next draw that samples the texture
-waits for that pass and reads the image back. This is not so for a texture that a
-shader has used [as an image](#images-of-a-dispatch), because all of it is in one
-piece of memory already.
+A pass leaves its picture in the memory of the image that it has drawn to. The
+first draw that samples the texture after that waits for the pass and reads the
+image back. If this happens again, all images of the texture move into
+[one piece of GPU memory](../crates/core/src/gl/texture/image/texels.rs), as rows
+of texels. From then on passes draw there, `glCopyTexSubImage3D` copies there, and
+lookups read it there. Nothing is copied or waited for on the CPU, and the
+descriptor of the texture stays the same. A texture that a shader has used
+[as an image](#images-of-a-dispatch) is in such a piece of memory from the start.
+Depths still come back over the CPU.
+
+`GL_TEXTURE_BASE_LEVEL` and `GL_TEXTURE_MAX_LEVEL` belong to the texture, but a
+framebuffer looks at a single image. So the images get the two limits as well.
 
 ### Textures of integers
 

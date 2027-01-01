@@ -226,8 +226,8 @@ pub struct Transfer {
     pub bytes: u64,
     /// Without a buffer, where they are during the call, or null.
     pub data: *const u8,
-    /// Without either of them, two words that repeat.
-    pub pattern: [u32; 2],
+    /// Without either of them, four words that repeat.
+    pub pattern: [u32; 4],
 }
 
 /// A run of a compute shader. The arrays are in the order of `KernelInfo`.

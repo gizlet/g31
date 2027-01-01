@@ -119,14 +119,16 @@ impl Form {
     fn text(self) -> String {
         let element = if self.wide { "uvec4" } else { "uint" };
         let [width, height] = self.local();
-        // No more than one piece ends where its block does.
-        let (inside, from, to) = match self.rows {
-            false => ("", "at.x", "at.x"),
-            true => (
-                "if (at.x < shape.x) ",
-                "at.y * shape.y + at.x",
-                "at.y * shape.z + at.x",
-            ),
+        // What is stored behind the end goes to the last element. A copy puts there what the
+        // last one has, but the words of a pattern are not all the same.
+        let inside = match (self.fills && !self.wide, self.rows) {
+            (true, _) => "if (at.x < shape.x && at.y < shape.y) ",
+            (false, true) => "if (at.x < shape.x) ",
+            (false, false) => "",
+        };
+        let (from, to) = match self.rows {
+            false => ("at.x", "at.x"),
+            true => ("at.y * shape.y + at.x", "at.y * shape.z + at.x"),
         };
         let (input, value) = match (self.fills, self.wide) {
             (false, _) => (
@@ -135,20 +137,18 @@ impl Form {
                 ),
                 format!("from[{from}]"),
             ),
-            (true, true) => (String::new(), "pattern.xyxy".into()),
-            (true, false) => (
-                String::new(),
-                "(at.x & 1u) == 0u ? pattern.x : pattern.y".into(),
-            ),
+            (true, true) => (String::new(), "pattern".into()),
+            (true, false) => (String::new(), "pattern[at.x & 3u]".into()),
         };
         format!(
             "#version 310 es
 precision highp float;
 precision highp int;
 layout(local_size_x = {width}, local_size_y = {height}) in;
-// Elements of a piece, and from one piece to the next on both sides.
+// Elements of a piece, and from one piece to the next on both sides. A fill has the number
+// of pieces in the middle.
 uniform highp uvec3 shape;
-uniform highp uvec2 pattern;
+uniform highp uvec4 pattern;
 {input}
 layout(std430, binding = 1) writeonly buffer To {{ {element} to[]; }};
 void main() {{
@@ -177,8 +177,8 @@ void main() {{
 enum From<'a> {
     Buffer(&'a Buffer),
     Data(&'a [u8]),
-    /// Two words, over and over again in each piece.
-    Pattern([u32; 2]),
+    /// Four words, over and over again in each piece.
+    Pattern([u32; 4]),
 }
 
 #[derive(Clone, Copy)]
@@ -258,7 +258,7 @@ impl<'a> Transfer<'a> {
         let mut chunk = [0; MOST];
         if let From::Pattern(words) = self.from {
             for (i, word) in chunk.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                *word = words[i % 2].to_le_bytes();
+                *word = words[i % 4].to_le_bytes();
             }
         }
         let Pieces {
@@ -342,11 +342,11 @@ impl Batch<'_> {
             return Err(unsupported!());
         }
         let (from, pattern) = match transfer.from {
-            From::Buffer(from) => (Some(from.clone()), [0; 2]),
+            From::Buffer(from) => (Some(from.clone()), [0; 4]),
             From::Data(data) => {
                 let (staged, at) = self.stage(session, data, rest)?;
                 pieces.at[0] = at;
-                (Some(staged), [0; 2])
+                (Some(staged), [0; 4])
             }
             From::Pattern(words) => (None, words),
         };
@@ -395,7 +395,7 @@ impl Batch<'_> {
         form: Form,
         sides: [Option<&Buffer>; 2],
         pieces: &Pieces,
-        pattern: [u32; 2],
+        pattern: [u32; 4],
     ) -> io::Result<()> {
         let word = |n: u64| u32::try_from(n).map_err(io::Error::other);
         let element = form.element();
@@ -412,7 +412,12 @@ impl Batch<'_> {
             empty => empty.insert(session.device.kernel_code(program)?).clone(),
         };
         let [from_step, to_step] = pieces.step.map(|step| word(step / element));
-        let shape = [word(elements)?, from_step?, to_step?];
+        let middle = if form.fills {
+            word(pieces.count)
+        } else {
+            from_step
+        };
+        let shape = [word(elements)?, middle?, to_step?];
         let mut uniforms = vec![0f32; program.uniform_words()];
         for uniform in program.uniforms() {
             let words = match uniform.name.as_str() {

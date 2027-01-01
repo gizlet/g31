@@ -30,23 +30,16 @@ fn color_format(format: F) -> Result {
 }
 
 fn color_format_vk(format: F) -> Result {
-    match format {
-        F::R8_UNORM
-        | F::R8G8_UNORM
-        | F::R5G6B5_UNORM_PACK16
-        | F::R8G8B8A8_UNORM
-        | F::R8G8B8A8_SRGB
-        | F::B8G8R8A8_UNORM
-        | F::A8B8G8R8_UNORM_PACK32
-        | F::R16G16_SFLOAT => Ok(()),
-        _ => Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED),
+    match image::drawn_vk(format) {
+        true => Ok(()),
+        false => Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED),
     }
 }
 
 fn depth_format_vk(logical: &Logical, format: F) -> Result {
     match format {
         F::D16_UNORM if logical.d16_support() => Ok(()),
-        F::D24_UNORM_S8_UINT => Ok(()),
+        _ if image::packs_depth(format) => Ok(()),
         _ => Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED),
     }
 }

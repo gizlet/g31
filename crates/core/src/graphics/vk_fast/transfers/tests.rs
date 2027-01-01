@@ -139,7 +139,8 @@ fn every_shader_is_one_that_the_gpu_can_run() {
             );
         }
         let has = |name: &str| program.uniforms().iter().any(|u| u.name == name);
-        assert_eq!(has("shape"), form.rows);
+        // Single words of a fill have to know where their piece ends.
+        assert_eq!(has("shape"), form.rows || form.fills && !form.wide);
         assert_eq!(has("pattern"), form.fills);
     }
 }

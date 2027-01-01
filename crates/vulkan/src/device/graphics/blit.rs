@@ -138,45 +138,20 @@ impl Op {
         if regions.is_empty() {
             return Err(INVALID);
         }
-        let src_ok = if logical.vk_fast {
-            image::sampled_vk(source.format)
-        } else {
-            image::sampled(source.format)
+        let use_vk = logical.vk_fast;
+        let fits = match use_vk {
+            true => image::sampled_vk(source.format) && image::drawn_vk(target.format),
+            false => {
+                image::sampled(source.format)
+                    && matches!(target.format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM)
+            }
         };
-        let dst_ok = if logical.vk_fast {
-            matches!(
-                target.format,
-                F::R8_UNORM
-                    | F::R8G8_UNORM
-                    | F::R5G6B5_UNORM_PACK16
-                    | F::R8G8B8A8_UNORM
-                    | F::R8G8B8A8_SRGB
-                    | F::B8G8R8A8_UNORM
-                    | F::A8B8G8R8_UNORM_PACK32
-                    | F::R16G16_SFLOAT
-            )
-        } else {
-            matches!(target.format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM)
-        };
-        if !src_ok
-            || !dst_ok
+        if !fits
             || source.samples != vk::SampleCountFlags::TYPE_1
             || target.samples != vk::SampleCountFlags::TYPE_1
         {
             return Err(UNSUPPORTED);
         }
-        let use_vk = logical.vk_fast
-            && matches!(
-                source.format,
-                F::R8_UNORM
-                    | F::R8G8_UNORM
-                    | F::R5G6B5_UNORM_PACK16
-                    | F::R8G8B8A8_UNORM
-                    | F::R8G8B8A8_SRGB
-                    | F::B8G8R8A8_UNORM
-                    | F::A8B8G8R8_UNORM_PACK32
-                    | F::R16G16_SFLOAT
-            );
         if !use_vk
             && Arc::ptr_eq(&source.backing.memory, &target.backing.memory)
             && levels_overlap(source, target, regions.iter().copied())?

@@ -10,8 +10,8 @@ use vk::BufferUsageFlags as Usage;
 
 enum Source<M> {
     Copy(M, u64),
-    /// Eight bytes, over and over again.
-    Pattern([u8; 8]),
+    /// The same bytes over and over again.
+    Pattern([u8; 16]),
     Update(Arc<Vec<u8>>),
 }
 
@@ -99,7 +99,7 @@ impl Invocation {
         }
         let mut ops = [
             Some(Self {
-                source: Source::Pattern([0; 8]),
+                source: Source::Pattern([0; 16]),
                 destination: dst.clone(),
                 offset: 0,
                 bytes: 24,
@@ -186,7 +186,7 @@ impl Invocation {
             to_offset: self.offset,
             bytes: self.bytes,
             data: ptr::null(),
-            pattern: [0; 2],
+            pattern: [0; 4],
         };
         match &self.source {
             Source::Copy(from, at) => (desc.from, desc.from_offset) = (from.bo, *at),
@@ -194,7 +194,7 @@ impl Invocation {
             Source::Update(_) => return Err(Error::InvalidRange),
             Source::Pattern(bytes) => {
                 let words = bytes.as_chunks::<4>().0;
-                desc.pattern = [0, 1].map(|i| u32::from_le_bytes(words[i]));
+                desc.pattern = [0, 1, 2, 3].map(|i| u32::from_le_bytes(words[i]));
             }
         }
         if desc.to.is_null() || (desc.from.is_null() && matches!(self.source, Source::Copy(..))) {
@@ -220,11 +220,11 @@ impl Invocation {
             Source::Copy(src, start) if !src.bo.is_null() => (src.bo, *start, 0, ptr::null()),
             Source::Copy(..) => return Err(Error::DeviceLost),
             Source::Pattern(texels) => {
-                let [a, b] = [&texels[..4], &texels[4..]];
-                if a != b {
+                let words = texels.as_chunks::<4>().0;
+                if words.iter().any(|word| *word != words[0]) {
                     return Err(Error::InvalidRange);
                 }
-                let word = a.iter().rev().fold(0, |all, &b| all << 8 | u32::from(b));
+                let word = u32::from_le_bytes(words[0]);
                 (ptr::null_mut(), 0, word, ptr::null())
             }
             Source::Update(data) => (ptr::null_mut(), 0, 0, data.as_ptr()),
@@ -351,8 +351,9 @@ pub(super) fn copy_spans(
     Ok(())
 }
 /// The pattern of a word.
-fn twice(word: u32) -> [u8; 8] {
-    (u64::from(word) << 32 | u64::from(word)).to_le_bytes()
+fn repeated(word: u32) -> [u8; 16] {
+    let bytes = word.to_le_bytes();
+    std::array::from_fn(|i| bytes[i % 4])
 }
 fn supported_binding(dst: &Backing) -> bool {
     dst.memory.render.as_ref().is_none_or(|r| supported(r.api))
@@ -362,7 +363,7 @@ pub(super) fn fill_span(
     dst: &Arc<Backing>,
     offset: u64,
     bytes: u64,
-    texels: [u8; 8],
+    texels: [u8; 16],
     dst_image: Option<&Arc<image::Binding>>,
 ) -> Result {
     if !supported_binding(dst) {
@@ -453,7 +454,7 @@ unsafe extern "system" fn fill(
             }
             stream
                 .transfer(Recorded {
-                    source: Source::Pattern(twice(word)),
+                    source: Source::Pattern(repeated(word)),
                     destination: Arc::downgrade(binding),
                     offset: binding.offset + offset,
                     bytes,

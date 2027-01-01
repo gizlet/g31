@@ -141,15 +141,21 @@ fn texel(format: F) -> Option<(u64, Use)> {
         F::R32G32B32A32_SFLOAT => (16, SMOOTH),
         F::R32G32B32A32_UINT | F::R32G32B32A32_SINT => (16, READ),
         F::D16_UNORM => (2, SMOOTH | DEPTH),
-        F::D24_UNORM_S8_UINT => (4, SMOOTH | DEPTH),
+        F::D24_UNORM_S8_UINT | F::X8_D24_UNORM_PACK32 => (4, SMOOTH | DEPTH),
         F::D32_SFLOAT => (4, SMOOTH),
         _ => return None,
     })
 }
 
 /// Whether the texels are depths, perhaps with a stencil.
-pub(in crate::device) fn is_depth(format: F) -> bool {
-    matches!(format, F::D16_UNORM | F::D32_SFLOAT | F::D24_UNORM_S8_UINT)
+pub(crate) fn is_depth(format: F) -> bool {
+    matches!(format, F::D16_UNORM | F::D32_SFLOAT) || packs_depth(format)
+}
+
+/// Whether each texel has a depth in the first three of its four bytes. The last one is
+/// the stencil or nothing.
+pub(in crate::device) fn packs_depth(format: F) -> bool {
+    matches!(format, F::D24_UNORM_S8_UINT | F::X8_D24_UNORM_PACK32)
 }
 
 /// The aspects that images of this format have.
@@ -160,6 +166,11 @@ pub(in crate::device) fn aspects(format: F) -> vk::ImageAspectFlags {
         _ if is_depth(format) => Aspect::DEPTH,
         _ => Aspect::COLOR,
     }
+}
+
+/// Whether passes and blits write to images of this format.
+pub(crate) fn drawn_vk(format: F) -> bool {
+    texel(format).is_some_and(|(_, uses)| uses & DRAW != 0)
 }
 
 pub(crate) fn sampled_vk(format: F) -> bool {
@@ -186,8 +197,7 @@ pub(crate) fn formats_vk(format: F, volume: bool, d16: bool) -> vk::FormatProper
     // Without the interface for volumes nobody can read depths either.
     let uses = match texel(format) {
         Some((_, uses)) if is_depth(format) => match format {
-            F::D24_UNORM_S8_UINT if !volume => Some(uses & DEPTH),
-            _ if !volume => None,
+            _ if !volume => packs_depth(format).then_some(uses & DEPTH),
             F::D16_UNORM if !d16 => Some(uses & !DEPTH),
             _ => Some(uses),
         },
@@ -206,10 +216,6 @@ pub(crate) fn formats_vk(format: F, volume: bool, d16: bool) -> vk::FormatProper
             if uses & bit != 0 {
                 features |= feature;
             }
-        }
-        // No blit reads depths yet.
-        if is_depth(format) {
-            features &= !Feature::BLIT_SRC;
         }
         result.optimal_tiling_features = features;
     }
@@ -322,7 +328,7 @@ pub(crate) fn properties_vk(
     }
     if flat && features.contains(Feature::DEPTH_STENCIL_ATTACHMENT) {
         supported |= Usage::DEPTH_STENCIL_ATTACHMENT;
-        if optimal && msaa && format == F::D24_UNORM_S8_UINT {
+        if optimal && msaa && packs_depth(format) {
             supported |= Usage::TRANSIENT_ATTACHMENT;
         }
     }
@@ -353,10 +359,10 @@ pub(crate) fn properties_vk(
     let height = (max_size / ALIGNMENT * u64::from(block.height)).min(dimension.into()) as u32;
     let mut samples = vk::SampleCountFlags::TYPE_1;
     let layered_color = color && matches!(format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM);
-    // D24S8 multisampling is attachment-only. No depth resolve, and no samples of
-    // depths for shaders or transfers.
+    // Depths with four samples are for passes only. There is no resolve, and no samples
+    // of depths for shaders or transfers.
     let layered_depth = msaa
-        && format == F::D24_UNORM_S8_UINT
+        && packs_depth(format)
         && usage.contains(Usage::DEPTH_STENCIL_ATTACHMENT)
         && (Usage::DEPTH_STENCIL_ATTACHMENT | Usage::TRANSIENT_ATTACHMENT).contains(usage);
     if optimal

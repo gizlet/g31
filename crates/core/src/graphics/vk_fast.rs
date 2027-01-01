@@ -4505,6 +4505,11 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
             st.blit_tmp_target(&session.device, [b.src_width, b.src_height])?
         };
         let tmp_handle: Handle = std::ptr::from_ref(&tmp_bo).cast_mut().cast();
+        // It has four bytes for each texel, which keep all that the target can take.
+        let between = match b.dst_format {
+            VK_FMT_R16G16_SFLOAT | VK_FMT_R8G8B8A8_SRGB => b.dst_format,
+            _ => VK_FMT_R8G8B8A8_UNORM,
+        };
         let to_tmp = abi::BlitDesc {
             src_bo: b.src_bo,
             src_offset: b.src_offset,
@@ -4517,7 +4522,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
             dst_width: b.src_width,
             dst_height: b.src_height,
             dst_stride: tmp_stride,
-            dst_format: VK_FMT_R8G8B8A8_UNORM,
+            dst_format: between,
             src_rect: [0, 0, b.src_width as i32, b.src_height as i32],
             dst_rect: [0, 0, b.src_width as i32, b.src_height as i32],
             filter: 0,
@@ -4529,7 +4534,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
             src_bo: tmp_handle,
             src_offset: 0,
             src_stride: tmp_stride,
-            src_format: VK_FMT_R8G8B8A8_UNORM,
+            src_format: between,
             ..*b
         };
         blit_inner(session, &from_tmp)?;
@@ -4565,16 +4570,6 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         max_lod: 0,
         bias: 0,
         swizzle: [0, 1, 2, 3],
-    };
-    let fourcc = match b.src_format {
-        VK_FMT_R8_UNORM => u32::from_le_bytes(*b"R8  "),
-        VK_FMT_R8G8_UNORM => u32::from_le_bytes(*b"GR88"),
-        VK_FMT_R5G6B5_UNORM_PACK16 => u32::from_le_bytes(*b"RG16"),
-        VK_FMT_R4G4B4A4_UNORM_PACK16 => u32::from_le_bytes(*b"RA44"),
-        VK_FMT_R8G8B8A8_SRGB => u32::from_le_bytes(*b"SB24"),
-        VK_FMT_B8G8R8A8_UNORM => u32::from_le_bytes(*b"AR24"),
-        VK_FMT_R16G16_SFLOAT => u32::from_le_bytes(*b"RF16"),
-        _ => u32::from_le_bytes(*b"AB24"),
     };
     let prog = copy_uv_shader()?;
     let sw = b.src_width as f32;
@@ -4677,41 +4672,33 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         let e = st.rt_view_cache.get_mut(&rt_key).unwrap();
         e.last_used = tick;
         e.view.clone()
-    } else if same_bo_disjoint {
-        let (fmt, srgb) = match b.src_format {
-            VK_FMT_R8_UNORM => (TextureFormat::R8Unorm, false),
-            VK_FMT_R8G8_UNORM => (TextureFormat::Rg8Unorm, false),
-            VK_FMT_R5G6B5_UNORM_PACK16 => (TextureFormat::Rgb565, false),
-            VK_FMT_R4G4B4A4_UNORM_PACK16 => (TextureFormat::Rgba4444, false),
-            VK_FMT_B8G8R8A8_UNORM => (TextureFormat::Bgra8, false),
-            VK_FMT_R16G16_SFLOAT => (TextureFormat::Rg16Float, false),
-            VK_FMT_R8G8B8A8_SRGB => (TextureFormat::Rgba8, true),
-            _ => (TextureFormat::Rgba8, false),
-        };
-        let level = g31_linux::LinearMip {
-            offset: src_off_u32,
-            row_pitch: b.src_stride,
-        };
-        let v = session.device.sample_mips(
-            src_bo,
-            [b.src_width, b.src_height],
-            &[level],
-            fmt,
-            srgb,
-            sampler,
-            SamplerParams::default(),
-        )?;
-        st.insert_rt_view(rt_key, v.clone());
-        v
     } else {
-        let v = session.device.sample_linear_with_sampler(
-            src_bo,
-            src_off_u32,
-            [b.src_width, b.src_height],
-            b.src_stride,
-            fourcc,
-            sampler,
-        )?;
+        let size = [b.src_width, b.src_height];
+        // Images of one allocation are rows of texels, and so are all in formats that
+        // no pass can draw to.
+        let plane = textures::words_of_plane(b.src_format).filter(|_| !same_bo_disjoint);
+        let v = match plane {
+            Some(plane) => session.device.sample_linear_with_sampler(
+                src_bo,
+                src_off_u32,
+                size,
+                b.src_stride,
+                plane,
+                sampler,
+            )?,
+            None => {
+                let format = textures::words_of_texels(b.src_format);
+                let (format, srgb) = format.ok_or_else(|| unsupported!())?;
+                let level = g31_linux::LinearMip {
+                    offset: src_off_u32,
+                    row_pitch: b.src_stride,
+                };
+                let params = SamplerParams::default();
+                session
+                    .device
+                    .sample_mips(src_bo, size, &[level], format, srgb, sampler, params)?
+            }
+        };
         st.insert_rt_view(rt_key, v.clone());
         v
     };
@@ -4913,9 +4900,12 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
     let owned_active = buf_owned_active || st.active_writes.iter().any(|w| w.owns(img_bo));
     let total = (row_bytes * h) as u64;
     let dst_off = c.image_offset + u64::from(c.y) * ip as u64 + u64::from(c.x) * c.bpp as u64;
+    // Depths and stencils come apart, and each of them leaves the other as it is.
+    let half = c.upload != 0 && c.format == VK_FMT_D24_UNORM_S8_UINT;
     // The CPU is quicker with little, unless it has to wait for the image. The
     // pitches do not matter for a single row.
     let by_gpu = linear_upload
+        && !half
         && (h == 1 || (bp == row_bytes && ip == row_bytes))
         && (total >= 4096
             || st
@@ -4979,17 +4969,31 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
     if c.upload == 0 {
         // Vertex fetches may read the buffer in place, which leaves no record.
         st.drain_all()?;
-    } else if linear_upload {
+    } else if linear_upload && !half {
         st.settle(img_bo)?;
     }
     if c.upload != 0 {
-        if img_bo.is_afbc() {
-            if c.bpp != 4 {
-                return Err(unsupported!());
-            }
+        if half || img_bo.is_afbc() {
+            // Bytes of a texel that stay as they are.
+            let keeps = match (half, c.bpp) {
+                (false, 4) => 0,
+                (true, 4) => 0b1000,
+                (true, 1) => 0b0111,
+                _ => return Err(unsupported!()),
+            };
             let (tmp_bo, tmp_stride) = session.device.allocate_color([c.width, c.height])?;
             let ts = tmp_stride as usize;
-            if bp == row_bytes && ts == row_bytes {
+            if c.bpp == 1 {
+                let mut words = vec![0; 4 * row_bytes];
+                for y in 0..h {
+                    let row =
+                        st.read_scratch(buf_bo, c.buffer_offset + (y * bp) as u64, row_bytes)?;
+                    for (word, &stencil) in words.as_chunks_mut::<4>().0.iter_mut().zip(row) {
+                        word[3] = stencil;
+                    }
+                    tmp_bo.write((y * ts) as u64, &words)?;
+                }
+            } else if bp == row_bytes && ts == row_bytes {
                 let source = st.read_scratch(buf_bo, c.buffer_offset, row_bytes * h)?;
                 tmp_bo.write(0, source)?;
             } else {
@@ -5022,7 +5026,7 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
                     (c.x + c.width) as i32,
                     (c.y + c.height) as i32,
                 ],
-                filter: 0,
+                filter: keeps << abi::BLIT_KEEPS,
                 extra_rects: std::ptr::null(),
                 extra_count: 0,
             };

@@ -978,19 +978,20 @@ impl ResolvedClear {
                     true => abi::LOAD_OP_CLEAR,
                     false => abi::LOAD_OP_LOAD,
                 };
-                let packed = self.image.format == vk::Format::D24_UNORM_S8_UINT;
+                let format = self.image.format;
+                let with_stencil = format == vk::Format::D24_UNORM_S8_UINT;
                 depth = Some(abi::DepthAttachment {
                     bo,
                     offset: self.offset,
                     stride: self.stride,
                     load_op: op(z.is_some()),
-                    stencil_load_op: match packed {
+                    stencil_load_op: match with_stencil {
                         true => op(stencil.is_some()),
                         false => abi::LOAD_OP_DONT_CARE,
                     },
                     clear_depth: z.unwrap_or(1.0),
                     clear_stencil: stencil.unwrap_or(0),
-                    format: match packed {
+                    format: match image::packs_depth(format) {
                         true => abi::DEPTH_D24S8,
                         false => abi::DEPTH_D16,
                     },

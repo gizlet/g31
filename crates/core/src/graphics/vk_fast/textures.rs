@@ -290,9 +290,31 @@ fn plane_format(fmt: u32) -> Option<u32> {
         VK_FMT_B8G8R8A8_UNORM => *b"AR24",
         VK_FMT_R16G16_SFLOAT => *b"RF16",
         VK_FMT_D16_UNORM => *b"Z16 ",
-        VK_FMT_D24_UNORM_S8_UINT => *b"Z24X",
+        VK_FMT_X8_D24_UNORM_PACK32 | VK_FMT_D24_UNORM_S8_UINT => *b"Z24X",
         _ => return None,
     }))
+}
+
+/// How a blit reads the words of a plane that can be compressed. Those of depths with a
+/// stencil are four bytes for it, so that a copy has both.
+pub(super) fn words_of_plane(fmt: u32) -> Option<u32> {
+    match fmt {
+        VK_FMT_X8_D24_UNORM_PACK32 | VK_FMT_D24_UNORM_S8_UINT => {
+            plane_format(VK_FMT_R8G8B8A8_UNORM)
+        }
+        VK_FMT_D16_UNORM => None,
+        _ => plane_format(fmt),
+    }
+}
+
+/// The same for rows of texels.
+pub(super) fn words_of_texels(fmt: u32) -> Option<(TextureFormat, bool)> {
+    match fmt {
+        VK_FMT_D24_UNORM_S8_UINT | VK_FMT_X8_D24_UNORM_PACK32 => {
+            Some((TextureFormat::Rgba8, false))
+        }
+        _ => texture_format(fmt),
+    }
 }
 
 /// How a buffer keeps texels of this format.
