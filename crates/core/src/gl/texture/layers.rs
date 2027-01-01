@@ -724,7 +724,8 @@ pub(super) unsafe extern "C" fn image(
         if border != 0 {
             return Err(INVALID_VALUE);
         }
-        let kind = Definition::new(c, internal as u32, format, ty, src)?;
+        let [internal, format, ty] = asked::level(c.client, internal as u32, format, ty);
+        let kind = Definition::new(c, internal, format, ty, src)?;
         if kind.rgtc.is_some() || target == TEXTURE_3D && kind.depth || lock(&slot).immutable {
             return Err(INVALID_OPERATION);
         }
@@ -816,6 +817,7 @@ pub(super) unsafe extern "C" fn sub(
         let size = extent(w, h)?;
         let (images, internal) = part(c, target, level, z, depth)?;
         let at = [x as u32, y as u32];
+        let [format, ty] = asked::texels(c.client, format, ty);
         if !known_texels(c.client, format, ty) {
             return Err(INVALID_ENUM);
         }

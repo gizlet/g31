@@ -40,7 +40,6 @@ The results say nothing about conformance and do not count as evidence for
 
 | Checks | What is missing |
 | --- | --- |
-| `owndepth-d16*` | Shaders read an alpha of zero from images with 16 bits of depth, instead of one |
 | `samples4-part` | A pass with four samples that resolves only a part of its image |
 | `limit-*` | Limits below what Vulkan 1.0 requires, because the features are missing |
 

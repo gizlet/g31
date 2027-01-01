@@ -149,7 +149,7 @@ pub(super) fn new_level(
 pub(super) fn misplaced(c: &Binding, ty: u32, src: *const c_void) -> bool {
     let size = match ty {
         BYTE | U8 => 1,
-        0x1402 | U16 | HALF_FLOAT => 2,
+        SHORT | U16 | HALF_FLOAT => 2,
         UNSIGNED_SHORT_4_4_4_4 | UNSIGNED_SHORT_5_5_5_1 | UNSIGNED_SHORT_5_6_5 => 2,
         FLOAT_32_UNSIGNED_INT_24_8_REV => 8,
         _ => 4,
@@ -176,8 +176,8 @@ fn has_channels_of(internal: u32, format: u32) -> bool {
         (internal, format),
         (RGBA | RGBA8 | RGBA4 | RGB5_A1 | SRGB8_ALPHA8, RGBA | BGRA)
             | (RGB | RGB8 | RGB565 | SRGB8, RGB)
-            | (RED | R8, RED)
-            | (RG | RG8 | RG16F, RG)
+            | (RED | R8 | SR8, RED)
+            | (RG | RG8 | SRG8 | RG16F, RG)
             | (RGBA16F, RGBA)
     )
 }
@@ -185,10 +185,13 @@ fn has_channels_of(internal: u32, format: u32) -> bool {
 /// Whether such texels can change a part of a level. Only desktop OpenGL converts
 /// between colors with different channels.
 fn can_change(client: Client, internal: u32, rows: &Rows) -> bool {
+    if rows.raw.is_some() {
+        return true;
+    }
     if legacy_color(internal) || legacy_color(rows.format) {
         return internal == rows.format;
     }
-    client == Client::Desktop || rows.raw.is_some() || has_channels_of(internal, rows.format)
+    client == Client::Desktop || has_channels_of(internal, rows.format)
 }
 
 impl Definition {
@@ -198,7 +201,12 @@ impl Definition {
             return Err(INVALID_ENUM);
         }
         let internal = kept_as(c.client, asked);
-        if internal != asked && format != BGRA {
+        if matches!(asked, BGRA | BGRA8) && internal != asked && format != BGRA {
+            return Err(INVALID_OPERATION);
+        }
+        // Without a size, or only as what the driver makes of it.
+        let ten = (format, ty) == (RGB, UNSIGNED_INT_2_10_10_10_REV);
+        if ten && internal != RGB {
             return Err(INVALID_OPERATION);
         }
         let rgtc = blocks::supported(c.client, internal).filter(|_| c.client == Client::Desktop);
@@ -206,12 +214,12 @@ impl Definition {
         if integers::are_in(format) != Integers::of(internal).is_some() || misplaced(c, ty, src) {
             return Err(INVALID_OPERATION);
         }
-        let legacy = legacy_color(internal) || legacy_color(format);
+        let is_half = half_float_bpp(internal).is_some();
+        let is_ext = is_extended_format(internal);
+        let legacy = !is_ext && (legacy_color(internal) || legacy_color(format));
         if legacy && (c.client != Client::Es || internal != format) {
             return Err(INVALID_OPERATION);
         }
-        let is_half = half_float_bpp(internal).is_some();
-        let is_ext = is_extended_format(internal);
         let is_depth = depths::takes(internal, format, ty);
         // Raw formats have their own table.
         if !is_ext && !is_depth && is_half != matches!(ty, HALF_FLOAT | FLOAT) {
@@ -303,13 +311,14 @@ pub(super) unsafe extern "C" fn image(
         if !(0..=14).contains(&level) || border != 0 || w > 16384 >> level || h > 16384 >> level {
             return Err(INVALID_VALUE);
         }
+        let [internal, format, ty] = asked::level(c.client, internal as u32, format, ty);
         let Definition {
             internal,
             rgtc,
             depth: is_depth,
             raw: is_ext,
             half: is_half,
-        } = Definition::new(c, internal as u32, format, ty, src)?;
+        } = Definition::new(c, internal, format, ty, src)?;
         let size = extent(w, h)?;
         if is_face(target) && w != h {
             return Err(INVALID_VALUE);
@@ -521,6 +530,7 @@ pub(super) unsafe extern "C" fn sub(
         }
         let size = extent(w, h)?;
         let at = [x as u32, y as u32];
+        let [format, ty] = asked::texels(c.client, format, ty);
         if !known_texels(c.client, format, ty) {
             return Err(INVALID_ENUM);
         }

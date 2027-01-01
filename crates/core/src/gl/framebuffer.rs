@@ -2168,7 +2168,7 @@ unsafe extern "C" fn read(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, 
         let request = g31_abi::pixel::Request {
             rect: [x, y, w, h],
             format,
-            ty,
+            ty: texture::asked::type_of(c.client, ty),
             data: pixels,
         };
         let frame = c.frames.frame(READ)?;

@@ -40,7 +40,7 @@ pub use g31_bifrost::image::{Grid as ImageStoreGrid, Kernel as ImageStoreKernel}
 pub use g31_bifrost::mip::MipFormat;
 pub use g31_bifrost::raster::{
     BlendMode, ColorState, Compare, DepthBias, DepthTest, MAX_LINE_WIDTH, MAX_POINT_SIZE,
-    Primitive, RasterState, RawColors, RawFormat, StencilOp, StencilTest, TargetFormat,
+    Primitive, Range, RasterState, RawColors, RawFormat, StencilOp, StencilTest, TargetFormat,
 };
 pub use g31_bifrost::scatter;
 pub use g31_bifrost::texel::{Class as TexelClass, Format as TexelFormat};

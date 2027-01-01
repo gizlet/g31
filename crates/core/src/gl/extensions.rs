@@ -2,6 +2,7 @@
 //! the core has today, so that nothing here but their names, and second names for some
 //! commands in `g31_abi::commands`, tells of them.
 use super::objects::{Binding, Client};
+use g31_linux::BlockFormat;
 use std::{
     ffi::{CStr, CString},
     sync::OnceLock,
@@ -33,6 +34,7 @@ const ES: &[&CStr] = &[
     c"GL_EXT_primitive_bounding_box",
     c"GL_EXT_read_format_bgra",
     c"GL_EXT_render_snorm",
+    c"GL_EXT_sRGB",
     c"GL_EXT_separate_shader_objects",
     c"GL_EXT_shader_framebuffer_fetch",
     c"GL_EXT_shader_framebuffer_fetch_non_coherent",
@@ -43,9 +45,17 @@ const ES: &[&CStr] = &[
     c"GL_EXT_shadow_samplers",
     c"GL_EXT_texture_border_clamp",
     c"GL_EXT_texture_compression_dxt1",
+    c"GL_EXT_texture_compression_rgtc",
     c"GL_EXT_texture_compression_s3tc",
+    c"GL_EXT_texture_compression_s3tc_srgb",
     c"GL_EXT_texture_filter_anisotropic",
     c"GL_EXT_texture_format_BGRA8888",
+    c"GL_EXT_texture_norm16",
+    c"GL_EXT_texture_rg",
+    c"GL_EXT_texture_sRGB_R8",
+    c"GL_EXT_texture_sRGB_RG8",
+    c"GL_EXT_texture_storage",
+    c"GL_EXT_texture_type_2_10_10_10_REV",
     c"GL_EXT_unpack_subimage",
     c"GL_KHR_blend_equation_advanced",
     c"GL_KHR_context_flush_control",
@@ -71,6 +81,7 @@ const ES: &[&CStr] = &[
     c"GL_OES_mapbuffer",
     c"GL_OES_packed_depth_stencil",
     c"GL_OES_primitive_bounding_box",
+    c"GL_OES_required_internalformat",
     c"GL_OES_rgb8_rgba8",
     c"GL_OES_shader_image_atomic",
     c"GL_OES_shader_io_blocks",
@@ -79,9 +90,13 @@ const ES: &[&CStr] = &[
     c"GL_OES_surfaceless_context",
     c"GL_OES_texture_3D",
     c"GL_OES_texture_border_clamp",
+    c"GL_OES_texture_float",
     c"GL_OES_texture_float_linear",
+    c"GL_OES_texture_half_float",
+    c"GL_OES_texture_half_float_linear",
     c"GL_OES_texture_npot",
     c"GL_OES_vertex_array_object",
+    c"GL_OES_vertex_half_float",
 ];
 
 const DESKTOP: &[&CStr] = &[
@@ -95,8 +110,18 @@ const DESKTOP: &[&CStr] = &[
     c"GL_OES_EGL_image",
 ];
 
-/// Textures that are only worth their name where the GPU reads them as they are.
-const ASTC: &CStr = c"GL_KHR_texture_compression_astc_ldr";
+/// Textures that the GPU reads as they are, or that are not worth having. Each name stands
+/// for all blocks of a kind, which are in the hardware together.
+const NATIVE: [(&CStr, BlockFormat); 2] = [
+    (
+        c"GL_KHR_texture_compression_astc_ldr",
+        BlockFormat::Astc {
+            width: 4,
+            height: 4,
+        },
+    ),
+    (c"GL_EXT_texture_compression_bptc", BlockFormat::Bc7),
+];
 
 /// The same names one by one and as the one string that older programs read.
 pub(super) struct List {
@@ -105,8 +130,10 @@ pub(super) struct List {
 }
 
 impl List {
-    fn new(names: &[&'static CStr], astc: bool) -> Self {
-        let names: Vec<_> = names.iter().copied().chain(astc.then_some(ASTC)).collect();
+    fn new(names: &[&'static CStr], blocks: [bool; 2]) -> Self {
+        let blocks = NATIVE.iter().zip(blocks).filter(|(_, there)| *there);
+        let blocks = blocks.map(|((name, _), _)| *name);
+        let names: Vec<_> = names.iter().copied().chain(blocks).collect();
         let bytes: Vec<_> = names.iter().map(|name| name.to_bytes()).collect();
         let joined = CString::new(bytes.join(&b' ')).expect("names have no zeros in them");
         Self { names, joined }
@@ -115,27 +142,24 @@ impl List {
 
 pub(super) fn of(c: &Binding) -> &'static List {
     let device = c.frames.device.as_ref();
-    list(c.client, device.is_some_and(|d| has_astc(d.info())))
-}
-
-fn list(client: Client, astc: bool) -> &'static List {
-    static LISTS: [OnceLock<List>; 3] = [const { OnceLock::new() }; 3];
-    match client {
-        Client::Es => LISTS[usize::from(astc)].get_or_init(|| List::new(ES, astc)),
-        Client::Desktop => LISTS[2].get_or_init(|| List::new(DESKTOP, false)),
-    }
-}
-
-/// All 14 sizes of blocks have the same feature bit, with sRGB or without.
-fn has_astc(info: &g31_linux::DeviceInfo) -> bool {
-    let blocks = g31_linux::BlockFormat::Astc {
-        width: 4,
-        height: 4,
+    let has = |blocks| {
+        device.is_some_and(|device| {
+            [false, true].into_iter().all(|srgb| {
+                let support = device.info().block_support(blocks, srgb);
+                support.sampled && support.filterable
+            })
+        })
     };
-    [false, true].into_iter().all(|srgb| {
-        let support = info.block_support(blocks, srgb);
-        support.sampled && support.filterable
-    })
+    list(c.client, NATIVE.map(|(_, blocks)| has(blocks)))
+}
+
+fn list(client: Client, blocks: [bool; 2]) -> &'static List {
+    static LISTS: [OnceLock<List>; 5] = [const { OnceLock::new() }; 5];
+    let [astc, bptc] = blocks.map(usize::from);
+    match client {
+        Client::Es => LISTS[astc + 2 * bptc].get_or_init(|| List::new(ES, blocks)),
+        Client::Desktop => LISTS[4].get_or_init(|| List::new(DESKTOP, [false; 2])),
+    }
 }
 
 #[cfg(test)]
@@ -144,15 +168,14 @@ mod tests {
 
     #[test]
     fn both_forms_of_the_list_have_the_same_names() {
-        for (client, astc) in [
-            (Client::Es, false),
-            (Client::Es, true),
-            (Client::Desktop, true),
-        ] {
-            let List { names, joined } = list(client, astc);
+        for i in 0..8 {
+            let [astc, bptc, es] = [0, 1, 2].map(|bit| i >> bit & 1 != 0);
+            let client = if es { Client::Es } else { Client::Desktop };
+            let List { names, joined } = list(client, [astc, bptc]);
             let words = joined.to_bytes().split(|&b| b == b' ');
             assert!(words.eq(names.iter().map(|name| name.to_bytes())));
-            assert_eq!(names.contains(&ASTC), astc && client == Client::Es);
+            let found = NATIVE.map(|(name, _)| names.contains(&name));
+            assert_eq!(found, [astc && es, bptc && es]);
         }
         for names in [ES, DESKTOP] {
             assert!(names.is_sorted_by(|a, b| a < b));

@@ -245,9 +245,9 @@ fn format_lists_and_capture_keep_partial_edges_and_previous_draw_bytes() {
     for es in [true, false] {
         let _s = if es { Session::open() } else { core() };
         named_texture();
-        let n = if es { 43 } else { 4 };
+        let n = if es { 51 } else { 4 };
         let get = entry!(c"glGetIntegerv", unsafe extern "C" fn(u32, *mut i32));
-        let mut values = [-1; 48];
+        let mut values = [-1; 56];
         // SAFETY: room for all supported tokens and sentinel words.
         unsafe {
             get(0x86a2, values.as_mut_ptr());
@@ -257,6 +257,8 @@ fn format_lists_and_capture_keep_partial_edges_and_previous_draw_bytes() {
         assert_eq!([values[1], values[n + 2]], [-1; 2]);
         let expected: Vec<_> = if es {
             (0x83f0..=0x83f3)
+                .chain(0x8c4c..=0x8c4f)
+                .chain(0x8dbb..=0x8dbe)
                 .chain(std::iter::once(0x8d64))
                 .chain(0x9270..=0x9279)
                 .chain(0x93b0..=0x93bd)

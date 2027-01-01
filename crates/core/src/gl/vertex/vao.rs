@@ -1387,8 +1387,9 @@ impl Format {
     }
 }
 
-pub(super) fn set(index: u32, format: Format, stride: i32, offset: usize) {
+pub(super) fn set(index: u32, mut format: Format, stride: i32, offset: usize) {
     vertices(|c| {
+        format.ty = super::super::texture::asked::type_of(c.client, format.ty);
         let index = location(index)?;
         if stride < 0 {
             return Err(INVALID_VALUE);

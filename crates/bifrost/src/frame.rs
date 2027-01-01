@@ -4,7 +4,7 @@
 
 use crate::{
     Error, JobType, MAX_COLORS, Samples, TileLayout, double, end,
-    raster::{RawFormat, TargetFormat},
+    raster::{Range, RawFormat, TargetFormat},
     single,
     texel::Class,
     word,
@@ -235,9 +235,13 @@ fn scaled(v: f32, most: u16) -> u32 {
     (v.clamp(0., 1.) * f32::from(most)).round_ties_even() as u32
 }
 
-/// A number from −1 to 1 as one from −127 to 127.
-fn signed(v: f32) -> u8 {
-    (v.clamp(-1., 1.) * 127.).round_ties_even() as i8 as u8
+/// A number from −1 to 1, or from 0 to 1, as a part of the largest integer with so many
+/// bits.
+fn part(v: f32, signed: bool, bits: u8) -> u32 {
+    let all = (1u32 << bits) - 1;
+    let (least, most) = if signed { (-1., all >> 1) } else { (0., all) };
+    let steps = (v.clamp(least, 1.) * most as f32).round_ties_even();
+    steps as i32 as u32 & all
 }
 
 /// The nearest half float, or an even one of two.
@@ -279,16 +283,19 @@ fn raw_texel(format: RawFormat, clear: ClearColor) -> u128 {
     let mut at = 0;
     let channels = format.widths().into_iter().zip(clear.0);
     for (bits, word) in channels.take(format.channels().into()) {
+        let number = f32::from_bits(word);
         let value = match (format.class(), bits) {
+            _ if format.range() != Range::All => {
+                part(number, format.range() == Range::Signed, bits)
+            }
             (Class::Uint, 32) | (Class::Sint, 32) | (Class::Float, 32) => word,
             (Class::Uint, _) => word.min((1 << bits) - 1),
             (Class::Sint, _) => {
                 let most = (1 << (bits - 1)) - 1;
                 (word as i32).clamp(-most - 1, most) as u32 & ((1 << bits) - 1)
             }
-            (Class::Float, 8) => signed(f32::from_bits(word)).into(),
-            (Class::Float, 16) => half(f32::from_bits(word)).into(),
-            (Class::Float, _) => unsigned(f32::from_bits(word), u32::from(bits) - 5),
+            (Class::Float, 16) => half(number).into(),
+            (Class::Float, _) => unsigned(number, u32::from(bits) - 5),
         };
         texel |= u128::from(value) << at;
         at += u32::from(bits);
@@ -1203,6 +1210,11 @@ mod tests {
         assert_eq!(of(RawFormat::R8Snorm, color), Color::Raw8(129));
         assert_eq!(of(RawFormat::Rg8Snorm, color), Color::Raw16(0x2081));
         assert_eq!(of(RawFormat::Rgba8Snorm, color), Color::Raw32(0x7281_2081));
+        assert_eq!(of(RawFormat::R16Snorm, color), Color::Raw16(0x8001));
+        assert_eq!(of(RawFormat::Rg16Snorm, color), Color::Raw32(0x2000_8001));
+        assert_eq!(of(RawFormat::Rg16Unorm, color), Color::Raw32(0x4000_0000));
+        let words = Color::Raw64([0x4000_0000, 0xe666_0000]);
+        assert_eq!(of(RawFormat::Rgba16Unorm, color), words);
         assert_eq!(of(RawFormat::R16Float, color), Color::Raw16(0xbc00));
         // The packed floats have no sign.
         assert_eq!(

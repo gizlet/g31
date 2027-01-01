@@ -3,7 +3,7 @@
 use super::{dispatch::current, objects::*, queries::Answer};
 use g31_linux::{
     Advanced, Arithmetic, BlendMode, Channel, ColorState, Compare, DepthTest, Equation, Factor,
-    LogicOp, RasterState, RawColors, StencilOp, StencilTest, TargetFormat, TexelClass,
+    LogicOp, Range, RasterState, RawColors, StencilOp, StencilTest, TargetFormat, TexelClass,
 };
 use std::{ffi::c_void, ptr::null};
 
@@ -50,11 +50,13 @@ pub(super) struct Targets {
     pub wide: u8,
     /// Numbers from −1 to 1.
     pub signed: u8,
+    /// Numbers from 0 to 1 that the blend unit does not know.
+    pub unsigned: u8,
 }
 impl Targets {
     /// Whether all are alike.
     fn uniform(self) -> bool {
-        let floats = [self.wide, self.signed];
+        let floats = [self.wide, self.signed, self.unsigned];
         let all = [self.opaque, self.raw, self.integers, self.narrow];
         let mut bits = all.iter().chain(&floats);
         bits.all(|bits| matches!(bits, 0 | &u8::MAX))
@@ -67,7 +69,8 @@ impl Targets {
             self.integers |= u8::from(raw.class != TexelClass::Float) << i;
             self.narrow |= u8::from(raw.channels < 3) << i;
             self.wide |= u8::from(format.has_wide_floats()) << i;
-            self.signed |= u8::from(raw.normalized) << i;
+            self.signed |= u8::from(raw.range == Range::Signed) << i;
+            self.unsigned |= u8::from(raw.range == Range::Unsigned) << i;
         }
     }
     /// The same for the slots of a draw.
@@ -79,6 +82,7 @@ impl Targets {
             narrow: route(self.narrow),
             wide: route(self.wide),
             signed: route(self.signed),
+            unsigned: route(self.unsigned),
         }
     }
     /// What a blend shader has to know about a target. A single channel is as
@@ -96,7 +100,11 @@ impl Targets {
             } else {
                 TexelClass::Float
             },
-            normalized: has(self.signed),
+            range: match (has(self.signed), has(self.unsigned)) {
+                (true, _) => Range::Signed,
+                (_, true) => Range::Unsigned,
+                _ => Range::All,
+            },
         })
     }
 }

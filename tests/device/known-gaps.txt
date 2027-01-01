@@ -2,12 +2,7 @@
 # or wrong is described in README.md. Remove a name once its check passes.
 
 # vkcheck
-owndepth-d16
-owndepth-d16-shared
 samples4-part
-limit-maxImageDimension1D
-limit-maxImageDimensionCube
-limit-maxImageArrayLayers
 limit-maxDescriptorSetStorageImages
 limit-maxVertexInputAttributes
 limit-maxVertexInputBindings
