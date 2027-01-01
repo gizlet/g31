@@ -43,7 +43,7 @@ impl Instance {
             user: ptr::null_mut(),
             free: None,
             physical: physical::discover().map(|mut p| {
-                p.wsi = extensions != 0;
+                p.wsi = wsi::presents(extensions);
                 p.application = unsafe { device::cache::application(app) };
                 p
             }),

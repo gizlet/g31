@@ -209,6 +209,12 @@ pub(super) unsafe fn get<'a>(handle: vk::PhysicalDevice) -> Option<&'a Physical>
 }
 
 pub(super) fn lookup(command: &[u8]) -> vk::PFN_vkVoidFunction {
+    // The queries of `VK_KHR_get_physical_device_properties2` are those of
+    // Vulkan 1.1.
+    let command = match command.strip_suffix(b"KHR") {
+        Some(name) if name.ends_with(b"2") => name,
+        _ => command,
+    };
     match command {
         b"vkGetPhysicalDeviceFeatures2" => entry!(features2, vk::PFN_vkGetPhysicalDeviceFeatures2),
         b"vkGetPhysicalDeviceFeatures" => entry!(features, vk::PFN_vkGetPhysicalDeviceFeatures),

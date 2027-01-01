@@ -232,8 +232,46 @@ fn invalid_inputs_and_unknown_extensions_fail_before_allocation() {
             enumerate_extensions(ptr::null(), &mut count, ptr::null_mut()),
             vk::Result::SUCCESS
         );
-        assert_eq!(count, 0);
+        assert_eq!(count, 1);
         assert_eq!(instance, vk::Instance::null());
+    }
+}
+
+#[test]
+fn queries_with_chains_need_no_surface() {
+    let names = [vk::KHR_GET_PHYSICAL_DEVICE_PROPERTIES2_NAME.as_ptr()];
+    let info = vk::InstanceCreateInfo::default().enabled_extension_names(&names);
+    let mut instance = vk::Instance::null();
+    // SAFETY: all pointers are valid, and the instance is destroyed once.
+    unsafe {
+        assert_eq!(
+            create_instance(&info, ptr::null(), &mut instance),
+            vk::Result::SUCCESS
+        );
+        let find = |name: &CStr| physical_proc_addr(instance, name.as_ptr());
+        for (name, other) in [
+            (
+                c"vkGetPhysicalDeviceFeatures2KHR",
+                c"vkGetPhysicalDeviceFeatures2",
+            ),
+            (
+                c"vkGetPhysicalDeviceProperties2KHR",
+                c"vkGetPhysicalDeviceProperties2",
+            ),
+            (
+                c"vkGetPhysicalDeviceMemoryProperties2KHR",
+                c"vkGetPhysicalDeviceMemoryProperties2",
+            ),
+        ] {
+            assert!(find(name).is_some());
+            assert_eq!(
+                find(name).map(|f| f as usize),
+                find(other).map(|f| f as usize)
+            );
+        }
+        assert!(find(c"vkGetPhysicalDeviceSurfaceCapabilities2KHR").is_none());
+        assert!(find(c"vkGetPhysicalDeviceFeaturesKHR").is_none());
+        destroy_instance(instance, ptr::null());
     }
 }
 
