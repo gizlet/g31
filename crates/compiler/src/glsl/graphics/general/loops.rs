@@ -110,7 +110,7 @@ struct Snapshot<'a> {
     at: usize,
     nodes: usize,
     parser_names: usize,
-    names: Vec<(&'a str, Value)>,
+    names: names::Names<'a>,
     locals: Vec<bool>,
     arrays: Vec<LocalArray<'a>>,
     discards: usize,
@@ -323,7 +323,7 @@ impl<'a> Snapshot<'a> {
         r.names.len() == self.names.len()
             && r.names
                 .iter()
-                .zip(&self.names)
+                .zip(self.names.iter())
                 .all(|(a, b)| same(&a.1, &b.1))
             && r.local_arrays.len() == self.arrays.len()
             && r.local_arrays.iter().zip(&self.arrays).all(|(a, b)| {
@@ -835,11 +835,7 @@ impl<'a> Reader<'a> {
     fn writes_only_from(&self, first: usize, tokens: std::ops::Range<usize>) -> bool {
         self.written_in(tokens).iter().all(|name| {
             !self.local_arrays.iter().any(|a| a.name == *name)
-                && self
-                    .names
-                    .iter()
-                    .rposition(|(n, _)| n == name)
-                    .is_some_and(|i| i >= first)
+                && self.names.find(name).is_some_and(|i| i >= first)
         })
     }
 
@@ -1035,9 +1031,7 @@ impl<'a> Reader<'a> {
         let written = self.written_in(tokens);
         let mut places = Vec::new();
         for (i, (name, value)) in self.names.iter().enumerate() {
-            if self.general_locals[i]
-                && written.contains(*name)
-                && !self.names[i + 1..].iter().any(|(n, _)| n == name)
+            if self.general_locals[i] && written.contains(*name) && self.names.find(name) == Some(i)
             {
                 places.extend((0..value.len).map(|lane| Place::Local(i, lane)));
             }

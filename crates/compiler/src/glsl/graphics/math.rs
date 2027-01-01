@@ -78,13 +78,8 @@ fn never_negative(nodes: &[Expr], id: usize, depth: u8) -> bool {
 impl Reader<'_> {
     pub(super) fn assign_local(&mut self, locals: &[bool; MAX_NAMES]) -> Result<bool> {
         let token = self.p.current();
-        let names = self.names.iter();
-        let Some(index) = names
-            .rev()
-            .position(|(name, _)| *name == token.text)
-            .map(|behind| self.names.len() - 1 - behind)
-            .filter(|&index| locals[index])
-        else {
+        let index = self.names.find(token.text);
+        let Some(index) = index.filter(|&index| locals[index]) else {
             return Ok(false);
         };
         let lhs = self.names[index].1.clone();
