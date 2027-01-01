@@ -82,7 +82,7 @@ impl Hasher for FastHasher {
 
 type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
-use crate::preload;
+use crate::{compress::Smaller, preload};
 
 /// Passes and copies that the GPU has not finished yet.
 const MAX_INFLIGHT: usize = 32;
@@ -610,6 +610,8 @@ struct SessionState {
     multi_tex_cache: Vec<CachedMultiTex>,
     multi_view_cache: Vec<CachedMultiView>,
     settling: textures::Settling,
+    /// Compressed copies that may come, and `None` where there will be none.
+    smaller: FastMap<TexImageKey, Option<Arc<Smaller>>>,
     rt_view_cache: FastMap<RtViewKey, CachedRtView>,
     direct_mesh_cache: Recent<CachedDirectMesh>,
     mesh_cache: Recent<CachedMesh>,
@@ -3302,6 +3304,7 @@ impl VkSession {
         let _ = st.drain_all();
         st.tex_cache.clear();
         st.tex_base_cache.clear();
+        st.smaller.clear();
         st.multi_tex_cache.clear();
         st.multi_view_cache.clear();
         st.rt_view_cache.clear();
@@ -5325,6 +5328,7 @@ pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
             multi_tex_cache: Vec::new(),
             multi_view_cache: Vec::with_capacity(64),
             settling: textures::Settling::default(),
+            smaller: FastMap::default(),
             rt_view_cache: FastMap::with_capacity_and_hasher(RT_VIEW_CACHE_CAP, Default::default()),
             direct_mesh_cache: Recent::new(DIRECT_MESH_CACHE_CAP),
             mesh_cache: Recent::new(MESH_CACHE_CAP),

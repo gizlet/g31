@@ -611,6 +611,65 @@ fn fits_tiles(tex: &abi::BoundTexture) -> bool {
         && (tex.mip_count == 1 || tex.mip_count == levels_for(size))
 }
 
+/// What is known about the compressed copy of an image.
+enum Found {
+    Copy(Box<(SampledImage, Arc<TextureCharge>)>),
+    /// There may be one later.
+    Later,
+    Never,
+}
+
+/// Look for the compressed copy of an image that seems to be complete, or ask for it.
+fn find_smaller(
+    device: &Device,
+    budget: &Arc<AtomicUsize>,
+    st: &mut SessionState,
+    (tex, key): (&abi::BoundTexture, &TexImageKey),
+    bo: &Buffer,
+) -> io::Result<Found> {
+    if let Some(known) = st.smaller.get(key) {
+        let Some(copy) = known else {
+            return Ok(Found::Never);
+        };
+        let found = match copy.get() {
+            None => return Ok(Found::Later),
+            Some(None) => Found::Never,
+            Some(Some(copy)) => Found::Copy(Box::new(copy.clone())),
+        };
+        // The cache of textures keeps it from now on.
+        st.smaller.remove(key);
+        if matches!(found, Found::Never) {
+            st.smaller.insert(*key, None);
+        }
+        return Ok(found);
+    }
+    let single = tex.view_type == abi::VIEW_TYPE_2D && tex.layer_count == 1 && tex.mip_count == 1;
+    let four = matches!(tile_source(tex.format), Some((4, _)));
+    let size = [tex.width, tex.height];
+    let copy = if single && four && !bo.is_afbc() {
+        let (placement, _) = placement(tex)?;
+        let (format, srgb) = texture_format(tex.format).ok_or_else(|| unsupported!())?;
+        let (sampler, params) = (Sampler::NEAREST, SamplerParams::default());
+        let levels = &placement.levels[..1];
+        let image = device.sample_mips(bo, size, levels, format, srgb, sampler, params)?;
+        Smaller::of(device, &image, size, budget, TEX_BUDGET_BYTES)
+    } else {
+        None
+    };
+    let found = match copy {
+        Some(_) => Found::Later,
+        None => Found::Never,
+    };
+    if st.smaller.len() >= Settling::MOST {
+        st.smaller.clear();
+    }
+    // Nobody asks for the older texels of the image again.
+    st.smaller
+        .retain(|old, _| old.uid != key.uid || old.generation == key.generation);
+    st.smaller.insert(*key, copy);
+    Ok(found)
+}
+
 /// A copy of the texels in tiles, or nothing if there is no room for it.
 fn in_tiles(
     device: &Device,
@@ -711,9 +770,19 @@ fn resolve_single_texture(
             return Ok((view, key, None));
         }
         let bytes = 4 * tex.width as usize * tex.height as usize * tex.layer_count as usize;
-        if st.settling.has_room(bytes)
-            && let Some((view, charge)) = in_tiles(device, budget, st, tex, bo, (sampler, params))?
-        {
+        let copy = match find_smaller(device, budget, st, (tex, &key.image), bo)? {
+            Found::Copy(copy) => {
+                let (image, charge) = *copy;
+                let view = device.resample(&image, sampler, params)?;
+                st.tex_base_cache.insert(key.image, image);
+                Some((view, charge))
+            }
+            Found::Never if st.settling.has_room(bytes) => {
+                in_tiles(device, budget, st, tex, bo, (sampler, params))?
+            }
+            _ => None,
+        };
+        if let Some((view, charge)) = copy {
             // Nobody asks for the older texels of the image again.
             let current = |k: &TexImageKey| k.uid != tex.image_uid || k.generation == tex.image_gen;
             st.tex_cache.retain(|k, _| current(&k.image));

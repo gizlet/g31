@@ -1647,6 +1647,25 @@ brighter one after the other. Where a level is an odd number of texels wide or
 high, or has half floats, the CPU averages what each texel covers.
 The checks `drawnmipmap-*` of `glcheck` compare all levels in all formats.
 
+### Textures that stay the same
+
+Where a large picture is shown smaller than it is and has no mipmaps, each pixel
+needs texels from another place, and the speed is that of the main memory. So a
+texture with 32 bits for each texel, a single level and at least 128 × 128 texels
+gets a [compressed copy](../crates/core/src/compress.rs) (AFBC) when passes have
+read it for 100 ms without a change. In Vulkan this is after
+[four passes](vulkan.md#images-on-the-boards).
+
+A thread of its own sees to that, since the kernel takes some milliseconds for new
+memory. The GPU writes the copy in [a pass](../crates/linux/src/triangle/raster/compress.rs).
+The headers of the blocks then tell how much of the texels is left. If it is more
+than 60%, the texture stays in tiles, which are faster for noise. Otherwise later
+passes read the copy, and the memory of the tiles is given back. The next change of
+the texture starts again with tiles.
+
+`glcheck settled-` and `vkcheck settled-` show textures of both kinds for a while on
+a board, and then change a part or all of them.
+
 ### Changing a part of a texture
 
 A draw keeps the texels that it was recorded with. A texture whose texels lie
