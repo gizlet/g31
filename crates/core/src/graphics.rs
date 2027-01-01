@@ -136,12 +136,7 @@ unsafe extern "C" fn clear_attachment(
         return null_mut();
     }
     let (device, buffer) = unsafe { (&*device.cast::<Device>(), &*dst.target.cast::<Buffer>()) };
-    let target = ColorAttachment {
-        buffer,
-        size,
-        stride: dst.row_pitch,
-        bgra: dst.bgra != 0,
-    };
+    let target = ColorAttachment::of_bytes(buffer, size, dst.row_pitch, dst.bgra != 0);
     crate::fence::issue(|| device.clear_attachment_at(target, dst.target_offset as u32, op, &[]))
 }
 
@@ -401,12 +396,9 @@ unsafe fn draw_pass(
         return null_mut();
     }
     let device = unsafe { &*device.cast::<Device>() };
-    let dst = ColorAttachment {
-        buffer: unsafe { &*draw.target.cast::<Buffer>() },
-        size: [draw.width, draw.height],
-        stride: draw.row_pitch,
-        bgra: draw.bgra != 0,
-    };
+    let target = unsafe { &*draw.target.cast::<Buffer>() };
+    let size = [draw.width, draw.height];
+    let dst = ColorAttachment::of_bytes(target, size, draw.row_pitch, draw.bgra != 0);
     let vertices = if pipeline.is_null() {
         None
     } else {
@@ -521,11 +513,9 @@ unsafe fn resolve(
         return null_mut();
     }
     let device = unsafe { &*device.cast::<Device>() };
-    let target = |t: &GraphicsTarget| ColorAttachment {
-        buffer: unsafe { &*t.target.cast::<Buffer>() },
-        size: [t.width, t.height],
-        stride: t.row_pitch,
-        bgra: t.bgra != 0,
+    let target = |t: &GraphicsTarget| {
+        let buffer = unsafe { &*t.target.cast::<Buffer>() };
+        ColorAttachment::of_bytes(buffer, [t.width, t.height], t.row_pitch, t.bgra != 0)
     };
     crate::fence::issue(|| match region {
         Some(r) => device.resolve_msaa4_region_owned(
