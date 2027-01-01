@@ -2509,7 +2509,7 @@ pub(super) fn lookup(n: &[u8]) -> *const c_void {
         b"glCopyTexImage2D" => blit::copy::image as _,
         b"glCopyTexSubImage2D" => blit::copy::sub as _,
         b"glCopyTexSubImage3D" => blit::copy::sub_of_layer as _,
-        b"glCopyImageSubData" | b"glCopyImageSubDataOES" => blit::copy_image as _,
+        b"glCopyImageSubData" | b"glCopyImageSubDataOES" => blit::images::copy as _,
         b"glReadBuffer" => routing::read as _,
         b"glDrawBuffer" => routing::draw as _,
         b"glDrawBuffers" | b"glDrawBuffersARB" => routing::draw_many as _,

@@ -305,23 +305,19 @@ impl Texture {
         })
     }
 
-    /// Up to `most` levels of all images, from the base level on. None if they
-    /// do not belong together.
-    fn gather(&self, target: u32, first: usize, most: usize) -> Result<Option<Stack>> {
+    /// The first image at the base level, what the images make together and how many
+    /// levels they have, up to `most`. None if they do not belong together.
+    fn shape(&self, target: u32, first: usize, most: usize) -> Option<(Arc<Level>, Layers, usize)> {
         let count = match target {
             TEXTURE_CUBE_MAP => 6,
             _ => self.depth(first),
         };
-        let Some(images) = self.images.as_ref().filter(|_| count != 0) else {
-            return Ok(None);
-        };
-        let Some(base) = lock(&images[0]).at(first).cloned() else {
-            return Ok(None);
-        };
+        let images = self.images.as_ref().filter(|_| count != 0)?;
+        let base = lock(&images[0]).at(first).cloned()?;
         let size = base.size;
         let layers = match target {
-            _ if size.contains(&0) => return Ok(None),
-            TEXTURE_CUBE_MAP if size[0] != size[1] => return Ok(None),
+            _ if size.contains(&0) => return None,
+            TEXTURE_CUBE_MAP if size[0] != size[1] => return None,
             TEXTURE_CUBE_MAP => Layers::Cube,
             TEXTURE_3D => Layers::Volume(count as u16),
             _ => Layers::Array(count as u16),
@@ -332,18 +328,53 @@ impl Texture {
             false => count,
         };
         let levels = most.min(most_levels(size, layers));
-        if target != TEXTURE_CUBE_MAP
-            && (0..levels).any(|level| self.depth(first + level) != images_of(level))
-        {
-            return Ok(None);
+        let fits = |level| self.depth(first + level) == images_of(level);
+        (target == TEXTURE_CUBE_MAP || (0..levels).all(fits)).then_some((base, layers, levels))
+    }
+
+    /// Whether it is complete for the filter among its own parameters. This does not
+    /// ask whether a filter can take such numbers.
+    pub(super) fn is_complete(&self) -> bool {
+        if self.immutable || self.samples.is_some() {
+            return true;
         }
+        let (first, last) = self.window();
+        let most = match self.params.sampling.min >= 0x2700 {
+            true if first > last => return false,
+            true => last - first + 1,
+            false => 1,
+        };
+        let fits = |image: Option<&Arc<Level>>, base: &Level, level: usize| {
+            image.is_some_and(|image| image.fits(base, level))
+        };
+        let Some(images) = &self.images else {
+            let base = self.at(first).filter(|base| !base.size.contains(&0));
+            return base.is_some_and(|base| {
+                let levels = most.min(levels_for(base.size));
+                (0..levels).all(|level| fits(self.at(first + level), base, level))
+            });
+        };
+        let shape = self.shape(self.target, first, most);
+        shape.is_some_and(|(base, layers, levels)| {
+            order(layers, levels)
+                .all(|(image, level)| fits(lock(&images[image]).at(first + level), &base, level))
+        })
+    }
+
+    /// Up to `most` levels of all images, from the base level on. None if they
+    /// do not belong together.
+    fn gather(&self, target: u32, first: usize, most: usize) -> Result<Option<Stack>> {
+        let Some((base, layers, levels)) = self.shape(target, first, most) else {
+            return Ok(None);
+        };
+        let Some(images) = &self.images else {
+            return Ok(None);
+        };
+        let size = base.size;
         let mut all = Vec::new();
         for (image, level) in order(layers, levels) {
             let found = lock(&images[image]).host_level(first + level)?;
-            let fits = |image: &Arc<Level>| {
-                image.size == mip_extent(size, level) && image.same_mip_format(&base)
-            };
-            let Some(found) = found.filter(fits) else {
+            let Some(found) = found.filter(|image| image.fits(&base, level)) else {
                 return Ok(None);
             };
             all.push(found);

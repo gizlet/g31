@@ -19,6 +19,7 @@ pub(super) mod copy;
 pub(super) fn compressed_formats(client: Client) -> impl Iterator<Item = u32> {
     blocks::formats(client)
 }
+pub(super) mod given;
 mod parameter;
 pub(super) mod readback;
 mod sampler;
@@ -303,6 +304,10 @@ impl Level {
             && is_depth_format(self.internal) == is_depth_format(other.internal)
             && self.srgb() == other.srgb()
             && self.block() == other.block()
+    }
+    /// Whether it can be this level of an image that starts with `base`.
+    fn fits(&self, base: &Self, level: usize) -> bool {
+        self.size == mip_extent(base.size, level) && self.same_mip_format(base)
     }
     /// Whether a framebuffer takes it as a color.
     fn renderable(&self) -> bool {
@@ -1667,55 +1672,6 @@ pub(super) fn blit_source(slot: &Slot, level: i32, device: &Device) -> Result<Pl
     let image = tex.at(level as usize).cloned().ok_or(INVALID_OPERATION)?;
     drop(tex);
     image_plane(&image, device, false)
-}
-
-pub(super) fn cpu_copy_subrect(
-    src_slot: &Slot,
-    src_level: i32,
-    src_xy: [u32; 2],
-    dst_slot: &Slot,
-    dst_level: i32,
-    dst_xy: [u32; 2],
-    extent: [u32; 2],
-) -> Result<bool> {
-    let src_img = {
-        let tex = lock(src_slot);
-        tex.at(src_level as usize).cloned().ok_or(INVALID_VALUE)?
-    };
-    let Source::Owned(src_px) = &src_img.source else {
-        return Ok(false);
-    };
-    let mut dst_tex = lock(dst_slot);
-    let dst_img = dst_tex
-        .at(dst_level as usize)
-        .cloned()
-        .ok_or(INVALID_VALUE)?;
-    let Source::Owned(dst_px) = &dst_img.source else {
-        return Ok(false);
-    };
-    if src_px.bytes.len() != (src_img.size[0] as usize) * (src_img.size[1] as usize) * 4
-        || dst_px.bytes.len() != (dst_img.size[0] as usize) * (dst_img.size[1] as usize) * 4
-    {
-        return Ok(false);
-    }
-    let mut next = Pixels::allocate(&dst_px.budget, dst_px.bytes.len())?;
-    next.bytes.copy_from_slice(&dst_px.bytes);
-    let sw = src_img.size[0] as usize;
-    let dw = dst_img.size[0] as usize;
-    let copy_w = extent[0] as usize;
-    for row in 0..extent[1] as usize {
-        let s_off = ((src_xy[1] as usize + row) * sw + src_xy[0] as usize) * 4;
-        let d_off = ((dst_xy[1] as usize + row) * dw + dst_xy[0] as usize) * 4;
-        next.bytes[d_off..d_off + copy_w * 4]
-            .copy_from_slice(&src_px.bytes[s_off..s_off + copy_w * 4]);
-    }
-    dst_tex.touch();
-    *dst_tex.at_mut(dst_level)? = Some(Arc::new(Level::new(
-        dst_img.size,
-        dst_img.internal,
-        Source::Owned(next),
-    )));
-    Ok(true)
 }
 
 /// A captured layer owns a reference to the materialized renderbuffer.
@@ -4281,6 +4237,7 @@ mod tests {
     mod application;
     mod arrays;
     mod cube;
+    mod image_copies;
     mod mip_budget;
     mod samplers;
     mod uploads;
