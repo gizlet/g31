@@ -59,6 +59,13 @@ impl Indexed {
             .ok_or(INVALID_OPERATION)?;
         Ok(span.start..end)
     }
+
+    /// What there is of `len` bytes.
+    fn part(&self, capacity: usize, len: usize) -> Range<usize> {
+        let span = self.span.clone().unwrap_or(0..capacity);
+        let end = span.start.saturating_add(len).min(span.end).min(capacity);
+        span.start..end.max(span.start)
+    }
 }
 
 // An orphaned command keeps its GL page charge until this dispatch

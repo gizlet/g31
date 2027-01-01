@@ -1240,8 +1240,10 @@ maximum block. Vertex and fragment stages each allow 12 blocks. Other
 stages currently have no block inputs of their own.
 
 Recording takes a [single snapshot](../crates/core/src/gl/vertex/storage/uniform/fetch.rs)
-of all used ranges in store identity order. All required ranges must
-cover the complete declared blocks, including final padding. Static
+of all used ranges in store identity order. Programs bind buffers that
+are shorter than their block, because the size of a block is rounded up,
+or none at all if the shader does not need the block in the end. What is
+not there is zero. Static
 member reads select only the required words. An array indexed at run
 time contributes the selector and the requested lanes of each candidate.
 Aliased words are fetched

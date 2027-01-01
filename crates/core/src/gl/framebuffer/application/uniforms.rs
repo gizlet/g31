@@ -300,18 +300,20 @@ fn two_blocks_can_overlap_one_store_and_diverge_on_the_next_draw() {
         assign(p, table, 7);
         draw(4, 0, 6);
         expect(0);
+        // The last component is not there any more.
         range(UBO, 7, a, 16, 12);
         draw(4, 0, 6);
-        expect(INVALID_OPERATION);
-        assert_eq!(current(|c| Ok(c.inputs.pending.len())), 2);
+        expect(0);
+        let cut = [1., 0., 1., 0.];
         bind(UBO, b);
         upload(UBO, &third);
         base(UBO, 7, b);
         draw(4, 0, 6);
         expect(0);
         current(|c| {
-            assert_eq!(c.inputs.pending.len(), 3);
-            for (record, tint) in c.inputs.pending.iter().zip([first, second, third]) {
+            let tints = [first, second, cut, third];
+            assert_eq!(c.inputs.pending.len(), tints.len());
+            for (record, tint) in c.inputs.pending.iter().zip(tints) {
                 let blocks = record.state.program.blocks();
                 assert_eq!(blocks.blocks.len(), 2);
                 assert_eq!(blocks.words.len(), 6);
@@ -576,9 +578,12 @@ fn program_rebinding_range_replacement_and_orphaning_pin_the_original_words() {
                 }
                 Ok(())
             });
+            // Without its buffer the block is zero.
             draw(4, 0, 6);
-            expect(INVALID_OPERATION);
-            assert_eq!(current(|c| Ok(c.inputs.pending.len())), 4);
+            expect(0);
+            let last = current(|c| Ok(c.inputs.pending.last().map(|p| p.state.values.to_vec())));
+            let values = last.unwrap();
+            assert!(values[4..].iter().all(|&v| v == 0.));
         });
     }
 }

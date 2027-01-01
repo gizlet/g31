@@ -6337,6 +6337,61 @@ static void uniforms(int kind) {
     check(&t, "from the uniforms");
 }
 
+// Programs bind buffers that are shorter than their block, or none, if the shader needs no more.
+static void short_block(int how) { // a buffer, a range, none; the same in a dispatch
+    static struct target t;
+    enum { BYTES = 36 }; // of 112
+    static const char BLOCK[] = "layout(std140) uniform Paint { vec4 first[2]; float scale; mat4 rest; };\nuniform int more, which;\nuniform vec4 own;\n"
+                                "vec4 paint() {\n  vec4 c = own;\n  if (more > 0) c += first[which] * scale;\n  if (more > 1) c += rest[which] + rest[3];\n  return c;\n}\n";
+    static const float own[4] = {.2f, .2f, 0, 1};
+    float words[128];
+    int dispatch = how / 3, range = how % 3 == 1, none = how % 3 == 2;
+    for (int i = 0; i < 128; i++) words[i] = 7;
+    memcpy(words + (range ? 64 : 0), (float[]){.1f, .2f, .3f, 0, .3f, .1f, .2f, 0, 2}, BYTES);
+    char source[900];
+    GLuint p, b, out;
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    if (dispatch) {
+        snprintf(source, sizeof source, "#version 310 es\nprecision highp float;\nlayout(local_size_x = 1) in;\nlayout(std430, binding = 0) buffer Out { vec4 o; };\n%svoid main() { o = paint(); }\n", BLOCK);
+        p = stage_program(GL_COMPUTE_SHADER, source);
+        glGenBuffers(1, &out);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, out);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, 16, 0, GL_DYNAMIC_COPY);
+    } else {
+        snprintf(source, sizeof source, "#version 300 es\nprecision highp float;\nout vec4 o;\n%svoid main() { o = paint(); }\n", BLOCK);
+        p = program(RECT_VS, source);
+    }
+    glGenBuffers(1, &b);
+    glBindBuffer(GL_UNIFORM_BUFFER, b);
+    glBufferData(GL_UNIFORM_BUFFER, range ? (GLsizeiptr)sizeof words : BYTES, words, GL_STATIC_DRAW);
+    if (range) glBindBufferRange(GL_UNIFORM_BUFFER, 3, b, 256, BYTES);
+    else glBindBufferBase(GL_UNIFORM_BUFFER, 3, none ? 0 : b);
+    glUseProgram(p);
+    glUniformBlockBinding(p, glGetUniformBlockIndex(p, "Paint"), 3);
+    glUniform4fv(glGetUniformLocation(p, "own"), 1, own);
+    glUniform1i(glGetUniformLocation(p, "more"), !none);
+    for (int i = 0; i < 2; i++) {
+        const float *first = words + (range ? 64 : 0) + 4 * i;
+        color want;
+        for (int k = 0; k < 4; k++) want[k] = own[k] + (none ? 0 : first[k] * 2);
+        glUniform1i(glGetUniformLocation(p, "which"), i);
+        if (!dispatch) {
+            draw_rect(p, 32 * i, 8, 32 * i + 32, 40, 0);
+            put(&t, 32 * i, 8, 32 * i + 32, 40, want);
+            continue;
+        }
+        glDispatchCompute(1, 1, 1);
+        glMemoryBarrier(GL_ALL_BARRIER_BITS);
+        const float *got = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, 16, GL_MAP_READ_BIT);
+        for (int k = 0; got && k < 4; k++)
+            if (fabsf(got[k] - want[k]) > 1e-4f) fail("number %d is %g instead of %g", 4 * i + k, got[k], want[k]);
+        glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+    }
+    no_error("a block that is not all there");
+    check(&t, "a block that is not all there");
+}
+
 // ------------------------------------------- integers between the stages
 
 // Each vertex is a pixel and has a word of its own. As a float, many of them
@@ -7898,6 +7953,7 @@ int main(int argc, char **argv) {
         add(visible, i, "samples-%s%s%s", i & 4 ? "window" : "fbo", i & 1 ? "-polled" : "", i & 2 ? "-large" : "");
     for (int i = 0; i < 4; i++) add(sparse, i, "sparse%s%s", i & 1 ? "-instances" : "", i & 2 ? "-changed" : "");
     for (int i = 0; i < KINDS; i++) add(uniforms, i, "uniforms-%s", kinds[i]);
+    for (int i = 0; i < 6; i++) add(short_block, i, "uniforms-short-%s%s", i % 3 == 2 ? "none" : i % 3 ? "range" : "buffer", i < 3 ? "" : "-dispatch");
     for (int i = 0; i < W_KINDS; i++) add(flat_words, i, "words-%s", word_kinds[i]);
     for (int i = 0; i < 3 * HALF_KINDS; i++) add(coarse, i, "coarse-%s%s", coarse_kinds[i / 3], (const char *[]){"", "-instances", "-indexed"}[i % 3]);
     for (int i = 0; i < 2 * BIT_FUNCTIONS; i++) add(bit_function, i, "bits-%s%s", bit_functions[i % BIT_FUNCTIONS].name, i < BIT_FUNCTIONS ? "" : "-vertex");
