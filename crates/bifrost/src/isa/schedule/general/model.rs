@@ -76,7 +76,12 @@ impl State {
     fn source(&self, src: ResolvedSrc, fau: [u32; 2], before: &Results, stage: u32) -> u32 {
         let passed = |k: usize| before[k].expect("a tuple in front with a result").1;
         match src {
-            ResolvedSrc::Reg(reg) => self.read(reg),
+            ResolvedSrc::Reg(reg) => {
+                // The hardware refuses such a tuple. The result is there as `passed`.
+                let written = before.iter().flatten().any(|&(to, _)| to == Some(reg));
+                assert!(!written, "r{reg} is written while a tuple reads it");
+                self.read(reg)
+            }
             ResolvedSrc::Sel(3) => stage,
             ResolvedSrc::Sel(4) => fau[0],
             ResolvedSrc::Sel(5) => fau[1],

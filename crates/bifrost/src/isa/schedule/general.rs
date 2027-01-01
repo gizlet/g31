@@ -3557,11 +3557,12 @@ fn hoist_private_loads(clauses: &mut [Clause]) {
     }
 }
 
-/// Standalone TL clause: `(reg, offset, store)`.
+/// Standalone TL clause: `(reg, offset, store)`. A host with a single tuple has an
+/// instruction beside the message.
 fn standalone_private(c: &Clause) -> Option<(u8, u16, bool)> {
     match c.msg {
         Some(MsgKind::ThreadLocal { reg, offset, store })
-            if c.tuples.len() == 1 && c.labels.is_empty() =>
+            if c.tuples.len() == 1 && c.tuples[0].fma.is_none() && c.labels.is_empty() =>
         {
             Some((reg, offset, store))
         }
@@ -3917,6 +3918,7 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
         MsgKind::LoadUniform { .. }
         | MsgKind::Memory { store: false, .. }
         | MsgKind::BranchZ { .. } => 1,
+        MsgKind::VaryingAddressOf { .. } => 3,
         _ => 0,
     };
     if n > 0 && !apply_prev_passthrough(&mut srcs[..n], prev_logical, Some(60)) {
@@ -6718,6 +6720,18 @@ mod tests {
     }
 
     #[test]
+    fn messages_take_a_number_from_the_instruction_in_front() {
+        use GraphicsOp::*;
+        let ops = [
+            Literal { dst: 4, bits: 17 },
+            VaryingAddressOf(4),
+            StoreVarying,
+        ];
+        let model = model::Model::new(&ops, false).unwrap().to_string();
+        assert!(!model.contains("r62, r4"), "{model}");
+    }
+
+    #[test]
     fn words_between_the_stages_are_not_converted() {
         use GraphicsOp::*;
         let load = |flat, lanes| InterpolateInto {
@@ -6855,6 +6869,28 @@ mod tests {
         }
         // Nothing is on its way when the shader ends.
         assert_eq!(header(10) >> 24 & 0xff, 1 << slot(10));
+    }
+
+    #[test]
+    fn a_store_that_moves_on_leaves_its_neighbor_behind() {
+        use GraphicsOp::*;
+        let private = |reg, offset, store| ThreadLocal { reg, offset, store };
+        // The store of r54 is beside the product first, and then behind the literal.
+        let ops = [
+            private(6, 12, true),
+            Arithmetic {
+                dst: 52,
+                op: Alu::FMul(2, 3),
+            },
+            private(54, 12, false),
+            private(54, 0, true),
+            Literal { dst: 53, bits: 0 },
+            private(53, 4, true),
+            private(52, 8, true),
+            End,
+        ];
+        let model = model::Model::new(&ops, false).unwrap().to_string();
+        assert!(model.contains("r52 = FMul(r2, r3)"), "{model}");
     }
 
     #[test]
