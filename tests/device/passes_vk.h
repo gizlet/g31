@@ -642,6 +642,75 @@ static void growing_steps(int apart) { // with a pass for each step
     }
 }
 
+// Passes for shadows: a large image with depths and nothing else. Each pass draws into a quarter
+// of it and keeps the others.
+static void shadow_parts(int arg) { // the formats, and then with a fragment shader
+    enum { SIDE = 192, PASSES = 12, RECTS = 3 };
+    const struct format *f = &depth_formats[arg % DEPTHS];
+    if (!(can(f) & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) skip("%s is not a depth format here", f->name);
+    struct image *z = image_in(0, f, SIDE, SIDE, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 1);
+    struct pass first = make_pass(0, 0, z, 0), next = make_pass(0, 0, z, 1);
+    struct pipe p = PIPE(RECT_VS, COLOR_FS);
+    VkPipeline draw[4];
+    vertex_input(&p);
+    if (arg < DEPTHS) p.fs = 0;
+    p.ds.depthTestEnable = p.ds.depthWriteEnable = 1, p.ds.depthCompareOp = VK_COMPARE_OP_LESS;
+    const VkRect2D quarters[4] = {{{0, 0}, {96, 96}}, {{96, 0}, {96, 96}}, {{0, 96}, {96, 96}}, {{96, 96}, {96, 96}}};
+    for (int i = 0; i < 4; i++) p.clip = quarters[i], draw[i] = build(&p, &first);
+    struct buffer vb = buffer(PASSES * RECTS * 6 * sizeof(struct vertex), VERTICES, 0), out = buffer(SIDE * SIDE * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0);
+    static float want[SIDE][SIDE];
+    begin();
+    for (int n = 0; n < PASSES; n++) {
+        const VkRect2D q = quarters[n * 3 % 4];
+        int left = q.offset.x, top = q.offset.y;
+        struct pass *now = n ? &next : &first;
+        VkClearValue v = {.depthStencil = {0.9f, 0}};
+        VkRenderPassBeginInfo b = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = now->rp, .framebuffer = now->fb, .renderArea = n ? q : (VkRect2D){{0, 0}, {SIDE, SIDE}},
+            .clearValueCount = 1, .pClearValues = &v};
+        z->at = now->z_at;
+        vkCmdBeginRenderPass(cmd, &b, split ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
+        if (split) go_in(part(), now, 1, 0);
+        if (!n)
+            for (int i = 0; i < SIDE * SIDE; i++) want[i / SIDE][i % SIDE] = 0.9f;
+        if (n % 4 == 3) { // clears have no pipeline
+            VkClearAttachment a = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .clearValue.depthStencil = {0.7f, 0}};
+            VkClearRect r = {{{left + 9, top + 7}, {70, 50}}, 0, 1};
+            vkCmdClearAttachments(cmd, 1, &a, 1, &r);
+            for (int y = top + 7; y < top + 57; y++)
+                for (int x = left + 9; x < left + 79; x++) want[y][x] = 0.7f;
+        }
+        use(draw[n * 3 % 4]);
+        bind(0, &vb, 0);
+        for (int i = 0; i < RECTS; i++) {
+            int at = n * RECTS + i, x0 = at * 7 % 40, y0 = at * 11 % 44;
+            float depth = 0.8f - (float)(at % 24) / 40;
+            quad_at((struct vertex *)vb.map + 6 * at, x0, y0, x0 + 24, y0 + 20, depth, GRAY);
+            vkCmdDraw(cmd, 6, 1, (uint32_t)(6 * at), 0);
+            for (int y = y0 * 3; y < (y0 + 20) * 3; y++)
+                for (int x = x0 * 3; x < (x0 + 24) * 3; x++)
+                    if (x >= left && x < left + 96 && y >= top && y < top + 96 && depth < want[y][x]) want[y][x] = depth;
+        }
+        leave();
+    }
+    move(z, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy c = {.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, .imageExtent = {SIDE, SIDE, 1}};
+    vkCmdCopyImageToBuffer(cmd, z->i, z->at, out.b, 1, &c);
+    sync_all();
+    run();
+    int wrong = 0, fx = 0, fy = 0;
+    float seen = 0;
+    for (int y = 0; y < SIDE; y++)
+        for (int x = 0; x < SIDE; x++) {
+            uint32_t word = 0;
+            float got;
+            memcpy(&word, (char *)out.map + (y * SIDE + x) * f->bytes, (size_t)f->bytes);
+            if (f->f == VK_FORMAT_D32_SFLOAT) memcpy(&got, &word, 4);
+            else got = f->bytes == 2 ? (float)word / 65535 : (float)(word & 0xffffff) / 16777215;
+            if (fabsf(got - want[y][x]) > 1e-4f && !wrong++) fx = x, fy = y, seen = got;
+        }
+    if (wrong) fail("%d depths are wrong, the first at %d,%d is %g instead of %g", wrong, fx, fy, seen, want[fy][fx]);
+}
+
 // Pipelines without a fragment shader, without pixels, and with a stencil test but no stencil.
 enum { BARE_DEPTH, BARE_COLOR, BARE_DISCARD, BARE_STENCIL, BARES };
 static const char *const bares[] = {"no-fragment-shader", "no-fragment-shader-color", "discard", "stencil-without"};
@@ -850,6 +919,7 @@ static void add_passes(void) {
     add(area_of_steps, 0, "pass-steps-area");
     add(area_of_steps, 1, "pass-steps-area-depth");
     add(growing_steps, 0, "pass-steps-growing");
+    for (int i = 0; i < 2 * DEPTHS; i++) add(shadow_parts, i, "pass-shadow-%s%s", depth_formats[i % DEPTHS].name, i < DEPTHS ? "" : "-shader");
     add(growing_steps, 1, "pass-growing");
     for (int i = 0; i < BARES; i++) add(bare_pipelines, i, "pipeline-%s", bares[i]);
     for (int i = 0; i < PLACED_WAYS; i++) add(placed, i, "sampler-%s", placed_ways[i]);

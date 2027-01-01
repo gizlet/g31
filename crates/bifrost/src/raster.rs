@@ -44,6 +44,36 @@ pub(crate) fn late_fragment(b: &mut [u8; GEOMETRY_BYTES], discard: bool) {
     );
 }
 
+/// Whether the state of a draw needs the color from its shader, for one of the first
+/// `targets` or to find out what it covers.
+pub fn needs_color(b: &[u8; GEOMETRY_BYTES], targets: usize) -> bool {
+    let read = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let coverage_from_alpha = read(FS + 36) >> 17 & 1 != 0;
+    coverage_from_alpha
+        || (0..targets).map(|i| BLENDS + 16 * i).any(|at| {
+            let by_shader = read(at + 8) & 3 == 0;
+            by_shader || read(at + 4) >> 28 != 0
+        })
+}
+
+/// Take the fragment shader out of a draw that only tests and stores depths and stencils.
+/// As long as there is one, the GPU starts threads for it, even if it does nothing.
+pub fn leave_out_shader(b: &mut [u8; GEOMETRY_BYTES], targets: usize) {
+    b[FS..FS + 16].fill(0);
+    // Early tests. The draw hides nothing that an earlier one is still coloring.
+    word(b, FS + 16, COVERAGE | (3 << 19));
+    let samples = u32::from_le_bytes(b[FS + 32..FS + 36].try_into().unwrap());
+    // The test of alpha has no meaning.
+    word(b, FS + 32, samples | (3 << 22));
+    b[FS + 48..FS + 64].fill(0);
+    // Without a shader, an equation that replaces the color lets the draw take the place of
+    // earlier ones, whatever its channels are. Their colors would be lost.
+    for blend in b[BLENDS..][..16 * targets].as_chunks_mut::<16>().0 {
+        blend.fill(0);
+        blend[8] = BLEND_OFF;
+    }
+}
+
 /// Bifrost v7 fragment RSD message preload, clause-0 scoreboard waits, and FP16 blend format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FragmentConfig {
@@ -990,6 +1020,8 @@ impl Default for ColorState {
 }
 
 const BLENDS: usize = FS + 64;
+/// The mode of a target that a draw leaves alone.
+const BLEND_OFF: u8 = 3;
 /// `RGB Component Order` of a format without alpha.
 const RGB1: u32 = 16;
 const OFF: [u32; 4] = [0, 0, 3, 0];

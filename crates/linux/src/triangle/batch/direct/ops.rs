@@ -135,7 +135,7 @@ fn loads(device: &Device, targets: &DrawTargets<'_>, frame: &Frame) -> io::Resul
             let offset = depth.offset + plane * step;
             let depth = DepthStencil { offset, ..depth };
             // Some of these programs have a color as well.
-            let all = device.depth_loads(&depth, frame.size)?.into_iter();
+            let all = device.depth_loads(&depth, frame.size, true)?.into_iter();
             loads.extend(all.map(|load| Load {
                 program: load.program,
                 image: load.image,

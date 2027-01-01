@@ -535,6 +535,21 @@ impl Device {
         Ok((self.allocate(bytes, MemoryKind::Data)?, stride))
     }
 
+    /// The color of passes that have no image for one, such as those for
+    /// shadows. The tiles need a place for it. Nobody stores it, and it takes
+    /// no memory.
+    pub fn allocate_unseen_color(&self, size: [u32; 2], samples: u32) -> io::Result<(Buffer, u32)> {
+        // The audited way describes a whole pass once more, and stores it.
+        if cfg!(any(test, debug_assertions)) || super::batch::strict_audit() {
+            return self.allocate_rows(size, 4, samples);
+        }
+        let (bytes, stride) = color_layout(size)?;
+        let bytes = bytes
+            .checked_mul(samples.max(1))
+            .ok_or(invalid("an image exceeds the GPU address space"))?;
+        Ok((self.allocate(bytes, MemoryKind::Unseen)?, stride))
+    }
+
     /// Allocate a private single-sample 32-bit plane backed by Bifrost v7 AFBC Tiled storage.
     pub fn allocate_color_afbc(&self, size: [u32; 2], ytr: bool) -> io::Result<(Buffer, u32)> {
         if !self.info().has_afbc() {

@@ -752,6 +752,21 @@ impl MrtPass<'_> {
     }
 }
 
+/// Keep an encoded frame from storing its colors. They have a place in the tiles then
+/// and nowhere else.
+pub fn leave_out_colors(frame: &mut [u8]) -> Result<(), Error> {
+    let tag = *frame.get(40).ok_or(Error::Truncated)?;
+    let first = 192 + 64 * usize::from(tag >> 1 & 1);
+    for i in 0..=usize::from(tag >> 2 & 7) {
+        let at = first + 64 * i;
+        let words = frame.get_mut(at + 4..at + 8).ok_or(Error::Truncated)?;
+        // Neither tiles with a draw nor those without one.
+        words[0] &= !1;
+        words[3] &= !0x80;
+    }
+    Ok(())
+}
+
 /// Take the tiler out of a frame that was encoded for one. Without draws, the pass
 /// only gives its images the values that they are cleared to.
 pub fn leave_out_tiler(frame: &mut [u8]) -> Result<(), Error> {
@@ -1519,6 +1534,48 @@ mod tests {
                 assert_eq!(read(256 + 64 * i + 28), 1 << 17 | order << 20);
             }
         }
+    }
+
+    #[test]
+    fn a_frame_can_leave_out_its_colors() {
+        let surface = |at: u64| Surface {
+            gpu: (64 + at) << 20,
+            bytes: 64 * 256,
+            layout: Layout::Linear { pitch: 256 },
+        };
+        let color = |at| Target {
+            surface: surface(at),
+            clear: Color::Rgba8([1, 2, 3, 4]),
+            resolve: false,
+        };
+        let pass = |colors: usize, depth: bool| {
+            let colors: Vec<_> = (0..colors as u64).map(|i| Some(color(i))).collect();
+            let mut job = vec![0; crate::MAX_CLEAR_BYTES];
+            let len = MrtPass {
+                extent: [64, 64],
+                samples: Samples::One,
+                colors: &colors,
+                depth: depth.then_some((surface(9), Depth::D24S8(1.0, 0))),
+            }
+            .encode_for_tiler(40 << 20, 44 << 20, &mut job)
+            .unwrap();
+            job.truncate(len);
+            job
+        };
+        for (colors, depth) in [(1, false), (1, true), (3, true)] {
+            let before = pass(colors, depth);
+            let mut after = before.clone();
+            leave_out_colors(&mut after).unwrap();
+            let first = 192 + 64 * usize::from(depth);
+            let mut expected = before.clone();
+            for at in (0..colors).map(|i| first + 64 * i + 4) {
+                let old = u32::from_le_bytes(before[at..at + 4].try_into().unwrap());
+                assert_eq!(old & 0x8000_0001, 0x8000_0001, "both kinds of tiles");
+                word(&mut expected, at, old & !0x8000_0001);
+            }
+            assert_eq!(after, expected);
+        }
+        assert_eq!(leave_out_colors(&mut [0; 199]), Err(Error::Truncated));
     }
 
     #[test]

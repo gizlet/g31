@@ -758,6 +758,8 @@ struct FboWork {
     keep_color: bool,
     depth_only_restore: bool,
     full_zs_restore: bool,
+    /// The image with the depths has no stencil.
+    only_depths: bool,
     discard_zs: bool,
     clear_rgba: ClearColor,
     clear_depth: f32,
@@ -1459,7 +1461,7 @@ fn prepare_fbo_work(
         .layout
         .prepare_clears(work.dst.size[1], &work.clears)
         .map_err(|e| attempt::refused(e))?;
-    let tile_clip = if work.keep_color
+    let tile_clip = if (work.keep_color || work.dst.buffer.is_unseen())
         && (ds.is_none() || work.depth_only_restore || work.full_zs_restore)
         && work.clears.is_empty()
     {
@@ -1515,6 +1517,7 @@ fn prepare_fbo_work(
                 color_scissor: None,
                 depth_only: preload_depth.as_ref(),
                 depth_full: work.full_zs_restore,
+                only_depths: work.only_depths,
             },
         )
         .map_err(|e| attempt::refused(e))?;
@@ -2068,7 +2071,7 @@ fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedRea
         .layout
         .prepare_clears(work.dst.size[1], &work.clears)
         .map_err(|e| attempt::refused(e))?;
-    let tile_clip = if work.keep_color
+    let tile_clip = if (work.keep_color || work.dst.buffer.is_unseen())
         && (ds.is_none() || work.depth_only_restore || work.full_zs_restore)
         && work.clears.is_empty()
     {
@@ -2176,6 +2179,7 @@ fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedRea
                 color_scissor: None,
                 depth_only: preload_depth.as_ref(),
                 depth_full: work.full_zs_restore,
+                only_depths: work.only_depths,
             },
         )
         .map_err(|e| attempt::refused(e))?
@@ -4315,39 +4319,19 @@ fn local_outputs_all(
     ))
 }
 
-/// The depth producer may detach only after a full clear of its sole
-/// attachment. No sampled inputs, stencil aspect, feedback or partial clears
-/// can depend on the initial contents of its private color plane.
-fn depth_only_draw(c: &Binding) -> bool {
-    let i = &c.inputs;
-    if !matches!(c.fbo_handoff, Mode::Pair | Mode::Batch) || i.discard_zs || i.clear.is_some() {
-        return false;
-    }
-    let [(0, state, 0x100, _)] = i.clears.as_slice() else {
-        return false;
-    };
-    let Some(size) = c.frames.local_depth_extent() else {
-        return false;
-    };
-    state.depth_write()
-        && state.covers_full_scissor(size)
-        && c.frames.full_zs_view()
-        && !i.pending.is_empty()
-        && i.pending.iter().all(|p| {
-            p.raster.writes_zs()
-                && !p.raster.uses_stencil()
-                && p.raster.written() == 0
-                && p.state.texture.is_none()
-                && !p.state.program.reads_tile()
-                && p.state.program.output_mask() == 1
-        })
+/// Whether the pass has a depth texture and no colors. Nobody stores its color, so
+/// that it does not matter what was there before.
+fn only_depths(c: &Binding) -> bool {
+    matches!(c.fbo_handoff, Mode::Pair | Mode::Batch)
+        && !c.inputs.discard_zs
+        && written_slots(c) == 0
+        && c.frames.local_depth_extent().is_some()
 }
 
 pub(in crate::gl) fn eligible(c: &Binding) -> bool {
     let i = &c.inputs;
     let release = !cfg!(any(test, debug_assertions));
     let slots = written_slots(c);
-    let shadow = release && slots == 0 && depth_only_draw(c);
     !lost(c)
         && i.flight.is_none()
         && !i.feedback_running()
@@ -4355,7 +4339,7 @@ pub(in crate::gl) fn eligible(c: &Binding) -> bool {
         && (i.clear.is_some() || release)
         && (release || !i.pending.is_empty() && i.clears.is_empty())
         && i.barriers.is_empty()
-        && (slots == 1 || (release && slots != 0) || shadow)
+        && (slots == 1 || (release && (slots != 0 || only_depths(c))))
         && {
             let mut last: Option<&Packet> = None;
             i.pending.iter().all(|p| {
@@ -4382,7 +4366,7 @@ fn packet_eligible(c: &Binding, p: &Packet, release: bool) -> bool {
         && p.occlusion.is_none()
         && p.generated.is_none()
         && !p.raster.expands()
-        && (p.state.program.output_mask() == 1 || (release && p.state.program.output_mask() != 0))
+        && (p.state.program.output_mask() == 1 || release)
 }
 
 /// A fully cleared four-sample pass with a reset or absent depth plane uses
@@ -4404,6 +4388,13 @@ fn msaa_detachable(c: &Binding, colors: &Colors, depth: Option<&Plane>) -> bool 
         && !c.force_tile_rows
         && c.packed_triangles
         && !indexed::strict_audit()
+}
+
+/// A pass whose color nobody stores has nothing to start with either.
+pub(super) fn forget_unseen(c: &mut Binding, colors: &Colors) {
+    if colors.iter().flatten().all(|p| p.buffer.is_unseen()) {
+        c.inputs.clear.get_or_insert_default();
+    }
 }
 
 /// A decline precedes command construction. After a kernel submission
@@ -4428,17 +4419,10 @@ pub(in crate::gl) fn submit_switch(
         return -1;
     }
     let release = !cfg!(any(test, debug_assertions));
-    let shadow = release && depth.is_some() && !c.inputs.clears.is_empty() && depth_only_draw(c);
+    let only_depths = release && depth.is_some() && only_depths(c);
     try_promote_leading_clear(c, colors, false, depth);
-    if shadow {
-        if !c.inputs.reset_zs || !c.inputs.clears.is_empty() {
-            return g31_abi::FRAME_DECLINED;
-        }
-        // Frame::resolve supplies a private plane. There is no application
-        // color image to preload, and all draws have disabled color writes.
-        c.inputs.clear = Some(ClearColor::default());
-    }
     try_promote_fullscreen_clear(c, colors);
+    forget_unseen(c, colors);
     let msaa = colors.iter().flatten().any(|p| p.samples != 0);
     if msaa && !msaa_detachable(c, colors, depth) {
         return g31_abi::FRAME_DECLINED;
@@ -4483,7 +4467,7 @@ pub(in crate::gl) fn submit_switch(
         };
     // A depth texture is immediately eligible for shader reads in the next
     // pass. Publish its producer through the normal dependency queue now.
-    if !shadow
+    if !only_depths
         && c.fbo_handoff == Mode::Batch
         && !several
         && c.inputs.server_waits.is_empty()
@@ -5397,6 +5381,7 @@ fn try_submit_offload(
         keep_color,
         depth_only_restore,
         full_zs_restore,
+        only_depths: full_zs_restore && c.frames.has_only_depths(),
         discard_zs,
         clear_rgba,
         clear_depth,

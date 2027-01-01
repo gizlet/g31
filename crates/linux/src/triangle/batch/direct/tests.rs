@@ -111,6 +111,32 @@ struct Seen {
     storage: [Vec<u32>; 2],
 }
 
+impl Seen {
+    fn lacks_shader(&self) -> bool {
+        self.fragment_state[..2] == [0; 2]
+    }
+    /// Whether a draw with this program only tests and stores depths and stencils.
+    fn only_tests(&self, program: &Program) -> bool {
+        let mut blends = self.fragment_state[16..].as_chunks::<4>().0.iter();
+        // No blend shader, and no channel for the equation.
+        blends.all(|blend| blend[2] & 3 != 0 && blend[1] >> 28 == 0)
+            && self.fragment_state[9] >> 17 & 1 == 0
+            && !(program.may_discard() || program.writes_depth() || program.restores_depth())
+    }
+    /// Take away what such a draw does not need.
+    fn leave_out_shader(&mut self) {
+        let state = &mut self.fragment_state[..16];
+        state[..4].fill(0);
+        state[4] = 1 << 16 | 3 << 19;
+        state[8] |= 3 << 22;
+        state[12..].fill(0);
+        for blend in self.fragment_state[16..].as_chunks_mut::<4>().0 {
+            *blend = [0, 0, 3, 0];
+        }
+        self.textures.clear();
+    }
+}
+
 /// The range of the output of each vertex shader, and all draws.
 type Pass = (Vec<[u64; 2]>, Vec<Seen>);
 
@@ -219,6 +245,7 @@ impl Reader<'_> {
         if self.program.idvs_entries().is_some() {
             code(&mut seen.vertex_state[14]);
         }
+        let has_shader = !seen.lacks_shader();
         code(&mut seen.fragment_state[0]);
         for blend in seen.fragment_state[16..].as_chunks_mut::<4>().0 {
             if blend[2] & 3 == 0 {
@@ -276,7 +303,7 @@ impl Reader<'_> {
         }
         let varyings = u64::from(m.word(fs + 12) >> 16);
         let sizes = u64::from(self.program.writes_point_size());
-        assert_eq!(varyings + 1 + sizes, outputs);
+        assert!(!has_shader || varyings + 1 + sizes == outputs);
         let [buffers, records] = [80, 88].map(|at| m.address(fragment + at));
         for slot in 0..varyings {
             assert_eq!(
@@ -1122,9 +1149,12 @@ fn compare(
             *format = program.stored_varying(i).format() >> 10;
         }
     }
-    for (i, (new, old)) in new.iter().zip(&old).enumerate() {
+    for (i, (new, old)) in new.iter().zip(&mut old).enumerate() {
+        if old.only_tests(shader(&draws[i]).0) {
+            old.leave_out_shader();
+        }
         if new != old {
-            let [new, old] = [new, old].map(|seen| format!("{seen:#?}"));
+            let [new, old] = [new, &*old].map(|seen| format!("{seen:#?}"));
             let lines = new.lines().zip(old.lines()).enumerate();
             let first: Vec<_> = lines.filter(|(_, (a, b))| a != b).take(8).collect();
             panic!("{label}: draw {i} is different: {first:?}\n{new}");

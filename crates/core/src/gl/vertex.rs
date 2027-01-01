@@ -4165,6 +4165,7 @@ fn try_submit_bound(
     use g31_linux::{ColorLoad, MrtColor};
     try_promote_leading_clear(c, colors, flip_y, depth);
     try_promote_fullscreen_clear(c, colors);
+    handoff::forget_unseen(c, colors);
     let dst = colors.iter().flatten().next().ok_or(INVALID_OPERATION)?;
     let count = colors
         .iter()
@@ -4604,7 +4605,7 @@ fn try_submit_bound(
             }
             if preload_ok {
                 prepared_clears = layout.prepare_clears(dst.size[1], &i.clears)?;
-                let tile_clip = if keep_color
+                let tile_clip = if (keep_color || dst.buffer.is_unseen())
                     && (ds.is_none() || depth_only_restore || full_zs_restore)
                     && i.clears.is_empty()
                 {
@@ -4625,6 +4626,7 @@ fn try_submit_bound(
                         color_scissor: None,
                         depth_only: preload_depth.as_ref(),
                         depth_full: full_zs_restore,
+                        only_depths: full_zs_restore && c.frames.has_only_depths(),
                     },
                 )?;
                 if let Some(draws) = draws {

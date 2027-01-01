@@ -68,6 +68,9 @@ pub enum MemoryKind {
     Code,
     /// VA reservation with 2 MiB on-demand backing and no CPU mapping.
     TilerHeap,
+    /// The colors of passes that have no image for them. Nobody stores them, so
+    /// that this is a range of addresses without any memory.
+    Unseen,
 }
 
 impl MemoryKind {
@@ -86,7 +89,7 @@ impl MemoryKind {
                     .ok_or_else(|| invalid("code BO must be smaller than a 16 MiB PC segment"))?;
                 return Ok((size, 0));
             }
-            Self::TilerHeap => (HEAP_PAGE, NOEXEC | HEAP),
+            Self::TilerHeap | Self::Unseen => (HEAP_PAGE, NOEXEC | HEAP),
         };
         let size = bytes
             .checked_next_multiple_of(align)
@@ -262,6 +265,8 @@ pub(super) struct Storage {
     // descriptor view) is fully populated; refuses further CPU writes and lets
     // submit skip `map.lock()`.
     sealed: AtomicBool,
+    // See `MemoryKind::Unseen`.
+    unseen: AtomicBool,
     // Storage layout of this private render target / depth plane (Linear, UTiled, or AFBC).
     storage_layout: AtomicU8,
     // Render-target pixel encoding format (`TargetFormat`, defaults to `Rgba8`).
@@ -304,6 +309,7 @@ impl Storage {
             client_ordered: AtomicBool::new(false),
             heap_warm: AtomicBool::new(a.flags & HEAP == 0),
             sealed: AtomicBool::new(false),
+            unseen: AtomicBool::new(false),
             storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
             target_format: AtomicU8::new(crate::TargetFormat::Rgba8.to_u8()),
         }
@@ -416,7 +422,7 @@ impl Device {
             }
             drm::CREATE_BO.call(&self.0.fd, &mut arg)?;
         }
-        self.register(
+        let buffer = self.register(
             &mut table,
             Allocation {
                 handle: arg.handle,
@@ -425,7 +431,10 @@ impl Device {
                 va: arg.offset,
                 dma_buf: None,
             },
-        )
+        )?;
+        let unseen = kind == MemoryKind::Unseen;
+        buffer.0.unseen.store(unseen, Ordering::Relaxed);
+        Ok(buffer)
     }
 
     /// Data memory that the caller fills before anybody reads it. Until then
@@ -840,8 +849,13 @@ impl Buffer {
     pub fn size(&self) -> u64 {
         self.0.size.into()
     }
+    /// Whether this is for the lists of a tiler.
     pub fn is_heap(&self) -> bool {
-        self.0.flags & HEAP != 0
+        self.0.flags & HEAP != 0 && !self.is_unseen()
+    }
+    /// Whether these are colors that no pass stores.
+    pub fn is_unseen(&self) -> bool {
+        self.0.unseen.load(Ordering::Relaxed)
     }
     pub(crate) fn is_heap_warm(&self) -> bool {
         self.0.heap_warm.load(Ordering::Acquire)

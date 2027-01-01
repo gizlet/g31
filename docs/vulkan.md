@@ -513,10 +513,10 @@ filtering performs percentage-closer filtering on the texture unit.
 
 `GRAPHICS_VK_DEPTH_ONLY` (bit 53) accepts a full-area single-sample D24S8
 subpass with zero color attachments. Use a depth-aspect view to sample the
-result after transitioning to `SHADER_READ_ONLY_OPTIMAL`. The core uses one
-private color plane with all color writes disabled for its single-target
-raster path. When the extent changes, the session retires the plane before
-replacing it. A packed depth-only D24S8 pass cannot mix LOAD and CLEAR
+result after transitioning to `SHADER_READ_ONLY_OPTIMAL`. The tiles get a
+private color without any memory, which nobody stores, see
+[passes with depths only](architecture.md#passes-with-depths-only). When the
+extent changes, the session retires it before replacing it. A packed depth-only D24S8 pass cannot mix LOAD and CLEAR
 across the two aspects.
 
 ### Single-sample D16 attachments

@@ -233,6 +233,11 @@ impl<'a> Shaders<'a> {
             put(&mut record, vs + 52, preload);
             put_address(&mut record, vs + 56, entry + varying as u64);
         }
+        use g31_bifrost::raster::{leave_out_shader, needs_color};
+        let more = program.may_discard() || program.writes_depth() || program.restores_depth();
+        if !more && !needs_color(&record, targets) {
+            leave_out_shader(&mut record, targets);
+        }
         let mut out = ([0; VERTEX_STATE], [0; FRAGMENT_STATE]);
         out.0.copy_from_slice(&record[vs..vs + VERTEX_STATE]);
         out.1.copy_from_slice(&record[fs..fs + FRAGMENT_STATE]);

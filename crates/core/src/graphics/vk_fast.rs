@@ -687,7 +687,7 @@ impl SessionState {
             // Passes in flight keep the old plane.
             self.depth_only_color = None;
         }
-        let (bo, stride) = device.allocate_color(size)?;
+        let (bo, stride) = device.allocate_unseen_color(size, 1)?;
         self.depth_only_color = Some((size, bo.clone(), stride));
         Ok((bo, stride))
     }
@@ -3981,10 +3981,13 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                             if chunk_keep && prior_view.is_none() {
                                 prior_view = target.load_view(&session.device, c_off_u32).ok();
                             }
+                            // The application may not care for the stencil that is there.
+                            let stencil = !first_chunk
+                                || depth.is_some_and(|d| d.stencil_load_op == abi::LOAD_OP_LOAD);
                             if chunk_restore
-                                && depth_loads.is_empty()
+                                && (depth_loads.is_empty() || !first_chunk)
                                 && let Some(d_att) = ds.as_ref()
-                                && let Ok(loads) = session.device.depth_loads(d_att, size)
+                                && let Ok(loads) = session.device.depth_loads(d_att, size, stencil)
                             {
                                 depth_loads = loads;
                             }
@@ -4084,10 +4087,23 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                                     d
                                 }
                             });
+                            // Nothing changes outside of the scissors if the pass keeps
+                            // all that its images have.
+                            let keeps = (chunk_keep || target.buffer.is_unseen())
+                                && (chunk_ds.is_none() || chunk_restore);
+                            let mut tile_bounds = None;
+                            if keeps {
+                                let draws = chunk.iter().map(|p| {
+                                    keep::draw_bounds(size, p.state, p.shader, p.coverage)
+                                });
+                                let clears = clear_ops[ic_cursor..local_ic].iter();
+                                let clears = clears.map(|(_, _, state)| state.scissor);
+                                tile_bounds = keep::options(size, draws.chain(clears)).tile_bounds;
+                            }
                             let opts = ListSubmitOpts {
                                 store_zs: true,
                                 allow_crc: !chunk_keep && !chunk_restore && clear_ops.is_empty(),
-                                tile_bounds: None,
+                                tile_bounds,
                             };
                             let prev_one;
                             let chunk_waits: &[&Fence] = match &prev_fence {

@@ -121,6 +121,8 @@ struct FastPlan<'a> {
     output_offset: u32,
     color_layout: crate::StorageLayout,
     target_format: crate::TargetFormat,
+    /// Nobody stores the color, see `MemoryKind::Unseen`.
+    unseen: bool,
     order: StoreOrder,
     clear: ClearColor,
     size: [u32; 2],
@@ -1455,6 +1457,7 @@ impl<'a> FastPlan<'a> {
             output_offset: offset,
             color_layout,
             target_format,
+            unseen: dst.buffer.is_unseen(),
             order: if dst.bgra {
                 StoreOrder::Bgra
             } else {
@@ -1466,7 +1469,10 @@ impl<'a> FastPlan<'a> {
             texture_features: device.info().texture_features,
             depth: depth.map(DepthInfo::from),
             store_zs: opts.store_zs,
-            allow_crc: opts.allow_crc && opts.tile_bounds.is_none() && pre_frame.is_none(),
+            allow_crc: opts.allow_crc
+                && opts.tile_bounds.is_none()
+                && pre_frame.is_none()
+                && !dst.buffer.is_unseen(),
             tile_bounds: opts.tile_bounds,
             forward_pixels: device.1.forward_pixels,
         }))
@@ -1528,6 +1534,9 @@ impl<'a> FastPlan<'a> {
         if let Some([tx0, ty0, tx1, ty1]) = self.tile_bounds {
             g31_bifrost::set_fragment_tile_bounds(part, self.size, [tx0, ty0], [tx1, ty1])
                 .map_err(io::Error::other)?;
+        }
+        if self.unseen {
+            g31_bifrost::leave_out_colors(part).map_err(io::Error::other)?;
         }
         if let Some(pf) = self.pre_frame {
             let pf_va = addresses

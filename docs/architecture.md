@@ -775,8 +775,9 @@ Release builds default to paired handoff. The [binding check](../crates/core/src
 accepts transitions between existing local single-sample texture targets
 and back to framebuffer zero. Read-only binds leave the draw target in
 place. A pass that keeps previous pixels may use a nearest preload of the
-old color and, where needed, a depth or stencil restore. A supported
-fully cleared depth texture uses a private masked color plane. Clears inside
+old color and, where needed, a depth or stencil restore. A framebuffer with
+nothing but a depth texture is [a pass with depths only](#passes-with-depths-only).
+Clears inside
 a pass are draws for the worker. A pass that only clears gets a draw of one
 pixel, because a list of draws cannot be empty. Observed passes and ineligible
 draws take the ordered path.
@@ -2190,6 +2191,26 @@ alpha-to-one and indexed ES blend factors. Host tests compile the same
 shader strings and inspect captured commands. The llvmpipe run checks
 the application's pixel expectations independently. Native writeback,
 sample restoration and stencil behavior still need board readback.
+
+## Passes with depths only
+
+A pass for a shadow map has no color image, in OpenGL and in Vulkan. The tiles
+need a place for a color nevertheless. Its buffer is
+[a range of addresses](../crates/linux/src/memory.rs) without any memory
+(`MemoryKind::Unseen`), and the [frame](../crates/bifrost/src/frame.rs) does not
+store it (`leave_out_colors`). So it does not matter what was there before, and
+the pass takes the same ways as one that clears its color.
+
+A draw that stores no color goes [without its fragment
+shader](../crates/bifrost/src/raster.rs) (`leave_out_shader`), unless the shader
+can discard fragments or writes their depth. The GPU starts threads for a shader
+even if it does nothing. That holds for such draws in all passes.
+
+If the pass keeps what it has, a draw brings the old depths into the tiles. For an
+image without a stencil that takes one lookup instead of two, and only the tiles
+inside of the viewports and scissors of the draws are loaded and stored. The
+checks `shadow-pass-*` of `glcheck` and `pass-shadow-*` of `vkcheck` look at all
+of this.
 
 ## Tile blending
 

@@ -333,9 +333,85 @@ static void depth_upload(int arg) {
     check(&out, "after the uploads");
 }
 
+// Passes that have a depth texture and nothing else. A picture shows a part of its texels after
+// each of them.
+enum { SP_CLEARED, SP_KEPT, SP_PARTS, SP_HOLES, SP_COLORS, SP_EMPTY, SP_WAYS };
+static const char *const sp_ways[] = {"cleared", "kept", "parts", "holes", "colors", "empty"};
+static void shadow_passes(int arg) {
+    enum { STEP = 3, SIDE = STEP * W };
+    int how = arg % SP_WAYS;
+    static float depth[SIDE][SIDE];
+    static struct target t, aside;
+    GLuint z, fbo;
+    GLenum none = GL_NONE;
+    if (!make(&t, RGBA8, 0) || !make(&aside, RGBA8, 0)) return;
+    clear(&aside, B, -1);
+    glGenTextures(1, &z);
+    glBindTexture(GL_TEXTURE_2D, z);
+    glTexStorage2D(GL_TEXTURE_2D, 1, arg < SP_WAYS ? GL_DEPTH_COMPONENT24 : GL_DEPTH_COMPONENT16, SIDE, SIDE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, z, 0);
+    glDrawBuffers(1, &none);
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE) fail("status 0x%x of the framebuffer", status);
+    GLuint p = program(RECT_VS, how == SP_HOLES ? "#version 300 es\nvoid main() { if (((int(gl_FragCoord.x) >> 2) + (int(gl_FragCoord.y) >> 2)) % 2 == 0) discard; }\n"
+                              : how == SP_COLORS ? "#version 300 es\nprecision highp float;\nuniform sampler2D s;\nout vec4 o;\nvoid main() { o = texture(s, gl_FragCoord.xy / 192.0); }\n"
+                                                 : "#version 300 es\nvoid main() {}\n");
+    GLuint look = program(RECT_VS, "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nout vec4 o;\n"
+                                   "void main() { o = vec4(texelFetch(t, ivec2(gl_FragCoord.xy) * 3 + 1, 0).r); }\n");
+    for (int n = 0; n < 24; n++) {
+        // The rectangles of each pass are in a quarter of the image, if it draws in parts.
+        int parts = how == SP_PARTS, side = parts ? SIDE / 2 : SIDE, left = parts ? n % 2 * side : 0, top = parts ? n / 2 % 2 * side : 0;
+        float back = .95f - (float)(n % 5) / 20;
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glViewport(left, top, side, side);
+        glScissor(left, top, side, side);
+        glEnable(GL_DEPTH_TEST), glDepthFunc(GL_LESS);
+        glClearDepthf(back);
+        if (parts) glEnable(GL_SCISSOR_TEST);
+        if (!n || how == SP_CLEARED || how == SP_COLORS || how == SP_EMPTY || (parts && n % 8 < 4)) {
+            // The first one is for all of them.
+            if (!n) glDisable(GL_SCISSOR_TEST);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            for (int y = n ? top : 0; y < (n ? top + side : SIDE); y++)
+                for (int x = n ? left : 0; x < (n ? left + side : SIDE); x++) depth[y][x] = back;
+            if (!n && parts) glEnable(GL_SCISSOR_TEST);
+        }
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, aside.tex);
+        for (int i = 0; i < 3 && how != SP_EMPTY; i++) {
+            int x0 = (n * 10 + i * 22) % 44, y0 = (n * 6 + i * 14) % 44, x1 = x0 + 20, y1 = y0 + 18;
+            float at = .8f - (float)((n * 3 + i) % 64) / 100;
+            draw_rect(p, x0, y0, x1, y1, at * 2 - 1);
+            for (int y = top + y0 * side / H; y < top + y1 * side / H; y++)
+                for (int x = left + x0 * side / W; x < left + x1 * side / W; x++)
+                    if (at < depth[y][x] && (how != SP_HOLES || ((x >> 2) + (y >> 2)) % 2)) depth[y][x] = at;
+        }
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_DEPTH_TEST);
+        no_error("a pass with a depth texture");
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        glViewport(0, 0, W, H);
+        glBindTexture(GL_TEXTURE_2D, z);
+        draw_rect(look, 0, 0, W, H, 0);
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+                for (int k = 0; k < 4; k++) t.want[y][x][k] = depth[y * STEP + 1][x * STEP + 1];
+        if (n % 3) continue; // several passes on their way at a time
+        char when[20];
+        snprintf(when, sizeof when, "after pass %d", n);
+        check(&t, when);
+    }
+    check(&t, "in the end");
+}
+
 static void add_depths(void) {
     for (int i = 0; i < 2 * ZF_KINDS; i++) add(float_depth, i, "float-depth-%s%s", zf_kinds[i % ZF_KINDS], i < ZF_KINDS ? "" : "-stencil");
     for (int i = 0; i < 2; i++) add(float_depth_blit, i, "float-depth-blit%s", i ? "-stencil" : "");
     for (int i = 0; i < 6; i++) add(float_depth_shadow, i, "float-depth-shadow-%s%s", i % 3 ? i % 3 == 1 ? "array" : "cube" : "2d", i < 3 ? "" : "-stencil");
+    for (int i = 0; i < 2 * SP_WAYS; i++) add(shadow_passes, i, "shadow-pass-%s%s", sp_ways[i % SP_WAYS], i < SP_WAYS ? "" : "-16");
     for (int i = 0; i < 2 * ZF_UPLOADS; i++) add(depth_upload, i, "depth-upload-%s%s", zf_uploads[i % ZF_UPLOADS].name, i < ZF_UPLOADS ? "" : "-buffer");
 }

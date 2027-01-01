@@ -208,20 +208,27 @@ impl Device {
         self.depth_pair(depth.buffer, depth.offset, size, depth.stride)
     }
 
-    /// Triangles that bring the depth of an image, and its stencil if it has one,
-    /// into the tiles.
+    /// Triangles that bring the depth of an image into the tiles, and its `stencil`
+    /// if it has one. That is a second lookup.
     pub fn depth_loads(
         &self,
         depth: &DepthStencil<'_>,
         size: [u32; 2],
+        stencil: bool,
     ) -> io::Result<Vec<DepthLoad>> {
         if depth.format != crate::DepthFormat::D24S8 {
             return pass::depths::plane(self, depth, size);
         }
+        let (program, state) = if stencil {
+            (depth_restore_program()?, RasterState::depth_restore())
+        } else {
+            let state = RasterState::depth_only_restore();
+            (depth_only_restore_program()?, state)
+        };
         Ok(vec![DepthLoad {
-            program: depth_restore_program()?,
+            program,
             image: self.depth_restore_view(depth, size)?,
-            state: RasterState::depth_restore(),
+            state,
         }])
     }
 
