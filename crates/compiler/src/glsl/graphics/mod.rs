@@ -13,6 +13,7 @@ mod keywords;
 mod lookups;
 mod loops;
 mod math;
+mod names;
 mod opt;
 mod separate;
 mod size;
@@ -652,7 +653,7 @@ struct Reader<'a> {
     /// The source is not from an application, but made of SPIR-V.
     translated: bool,
     default_precision: bool,
-    names: Vec<(&'a str, Value)>,
+    names: names::Names<'a>,
     uniforms: Vec<Decl<'a>>,
     blocks: blocks::Declarations,
     block_nodes: Vec<usize>,
@@ -992,17 +993,14 @@ impl<'a> Reader<'a> {
     }
 
     fn lookup(&self, name: &str) -> Option<Value> {
-        self.names
-            .iter()
-            .rev()
-            .find_map(|(s, v)| (name == *s).then(|| v.clone()))
+        self.names.find(name).map(|i| self.names[i].1.clone())
     }
 
     fn define(&mut self, d: Decl<'a>, value: Value) -> Result<()> {
         if self.names.len() >= self.general_locals.len().max(MAX_NAMES) {
             return Err(error(d.line, "too many declarations"));
         }
-        self.names.push((d.name, value));
+        self.names.push(d.name, value);
         Ok(())
     }
 
@@ -1061,7 +1059,7 @@ impl<'a> Reader<'a> {
 
     fn declares(&self, name: &str) -> bool {
         self.sizes.names.contains(&name)
-            || self.names.iter().any(|(s, _)| *s == name)
+            || self.names.find(name).is_some()
             || [
                 self.input,
                 self.output,
@@ -2052,7 +2050,7 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         language,
         translated: false,
         default_precision,
-        names: reserve(MAX_NAMES).map_err(|_| error(1, "out of memory"))?,
+        names: names::Names::default(),
         uniforms: reserve(56).map_err(|_| error(1, "out of memory"))?,
         blocks: blocks::Declarations::new(stage, language, 72),
         block_nodes: Vec::new(),

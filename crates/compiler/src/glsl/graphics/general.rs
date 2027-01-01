@@ -523,7 +523,7 @@ fn compile_once(
         language,
         translated,
         default_precision,
-        names: reserve(MAX_NAMES).map_err(|_| error(1, "out of memory"))?,
+        names: names::Names::default(),
         uniforms: Vec::new(),
         blocks,
         block_nodes: Vec::new(),
@@ -2140,7 +2140,8 @@ impl<'a> Reader<'a> {
         {
             return self.array_constructor(depth);
         }
-        if let Some(places::Root::Array(k)) = self.variable(t.text) {
+        let variable = self.variable(t.text);
+        if let Some(places::Root::Array(k)) = variable {
             self.p.take()?;
             if self.eat_length() {
                 return self.signed_number(self.local_arrays[k].elems.len(), t.line);
@@ -2158,19 +2159,22 @@ impl<'a> Reader<'a> {
                 }
             };
         }
-        if self.private(t.text).is_some()
-            && let Some(value) = self.memory_value(depth)?
-        {
-            return Ok(value);
-        }
-        if let Some(value) = self.uniform_array(depth)? {
-            return Ok(value);
-        }
-        if let Some(value) = self.block_member(depth)? {
-            return Ok(value);
-        }
-        if let Some(value) = self.memory_value(depth)? {
-            return Ok(value);
+        // Variables hide all that follows, also those in memory.
+        if variable.is_none() {
+            if self.private(t.text).is_some()
+                && let Some(value) = self.memory_value(depth)?
+            {
+                return Ok(value);
+            }
+            if let Some(value) = self.uniform_array(depth)? {
+                return Ok(value);
+            }
+            if let Some(value) = self.block_member(depth)? {
+                return Ok(value);
+            }
+            if let Some(value) = self.memory_value(depth)? {
+                return Ok(value);
+            }
         }
         let t = self.p.take()?;
         if let Some(value) = self.thread_number(t.text, t.line)? {
@@ -2439,7 +2443,7 @@ impl<'a> Reader<'a> {
         let saved_returns = self.returns;
         let globals = self.globals;
 
-        self.names.extend_from_slice(&saved_names[..globals.names]);
+        self.names.append(&saved_names[..globals.names]);
         self.local_arrays
             .extend_from_slice(&saved_arrays[..globals.arrays]);
         self.privates.truncate(globals.privates);

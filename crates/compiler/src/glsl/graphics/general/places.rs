@@ -114,7 +114,7 @@ impl<'a> Reader<'a> {
             return None;
         }
         let array = self.local_arrays.iter().rposition(|a| a.name == name);
-        let plain = self.names.iter().rposition(|(n, _)| *n == name);
+        let plain = self.names.find(name);
         match (plain, array) {
             (Some(i), Some(k)) if self.local_arrays[k].after <= i => Some(Root::Name(i)),
             (_, Some(k)) => Some(Root::Array(k)),

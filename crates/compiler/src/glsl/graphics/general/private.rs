@@ -26,7 +26,7 @@ impl<'a> Reader<'a> {
     pub(super) fn private(&self, name: &str) -> Option<&Place> {
         let found = self.privates.iter().rfind(|p| p.name == name)?;
         let (names, arrays) = found.after;
-        let newer = self.names[names..].iter().any(|(n, _)| *n == name)
+        let newer = self.names.find(name).is_some_and(|i| i >= names)
             || self.local_arrays[arrays..].iter().any(|a| a.name == name);
         (!newer).then_some(&found.place)
     }
