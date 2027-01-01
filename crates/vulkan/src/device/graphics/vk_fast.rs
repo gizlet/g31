@@ -187,6 +187,14 @@ impl Session {
         }
     }
 
+    fn mix(&self, desc: &abi::Mix) -> std::result::Result<(), Error> {
+        // SAFETY: the session and the memory of both images are live.
+        match unsafe { (self.steps.mix_vk_image)(self.raw, desc) } {
+            0 => Ok(()),
+            _ => Err(Error::DeviceLost),
+        }
+    }
+
     pub(crate) fn copy_image_buffer(
         &self,
         desc: &abi::ImageBufferCopy,
@@ -988,7 +996,8 @@ impl ResolvedClear {
             ClearTo::Color(..) => (Stage::ColorOutput, Mode::Write),
             ClearTo::Depth { .. } => (Stage::DepthStencil, Mode::ReadWrite),
         };
-        let bytes = u64::from(self.stride) * u64::from(self.size[1]);
+        let samples = self.image.samples.as_raw();
+        let bytes = u64::from(self.stride) * u64::from(self.size[1]) * u64::from(samples);
         Access {
             allocation: id,
             reservation: id,
@@ -1048,10 +1057,7 @@ impl ResolvedClear {
                     },
                     clear_depth: z.unwrap_or(1.0),
                     clear_stencil: stencil.unwrap_or(0),
-                    format: match image::packs_depth(format) {
-                        true => abi::DEPTH_D24S8,
-                        false => abi::DEPTH_D16,
-                    },
+                    format: image::depth_code(format).unwrap_or(abi::DEPTH_D24S8),
                     reserved: [0; 2],
                 });
             }
@@ -1073,10 +1079,14 @@ impl ResolvedClear {
             ClearTo::Color(_, words) => Some(words),
             ClearTo::Depth { .. } => None,
         };
+        // The masks of no draws say that the image has several samples.
+        let several = self.image.samples != vk::SampleCountFlags::TYPE_1;
+        let none: &[abi::Coverage4] = &[];
         self.with_pass(|pass| {
             session.submit(&abi::Steps {
                 pass,
                 colors: words.as_ref().map_or(ptr::null(), ptr::from_ref),
+                coverage: if several { none.as_ptr() } else { ptr::null() },
                 ..Default::default()
             })
         })?;
@@ -1085,7 +1095,17 @@ impl ResolvedClear {
     }
 }
 
+/// What a blit takes for a pixel instead of a place in one layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Mix {
+    /// A place in a volume, so many slices from its start.
+    Slices(f32),
+    /// All samples of a texel.
+    Samples,
+}
+
 pub(crate) struct RecordedBlit {
+    pub(crate) mix: Option<Mix>,
     pub(crate) src: Weak<image::Binding>,
     pub(crate) src_mip: u32,
     pub(crate) dst: Weak<image::Binding>,
@@ -1097,6 +1117,7 @@ pub(crate) struct RecordedBlit {
 }
 
 pub(crate) struct ResolvedBlit {
+    pub(crate) mix: Option<Mix>,
     pub(crate) src: Arc<image::Binding>,
     pub(crate) src_mip: u32,
     pub(crate) dst: Arc<image::Binding>,
@@ -1108,6 +1129,26 @@ pub(crate) struct ResolvedBlit {
 }
 
 impl RecordedBlit {
+    /// The mean of the samples in a part of an image goes to the same place of another one.
+    pub(in crate::device) fn resolve_samples(
+        src: &Arc<image::Binding>,
+        dst: &Arc<image::Binding>,
+        [x, y, w, h]: [u32; 4],
+    ) -> Self {
+        let rect = [x, y, x + w, y + h].map(|n| n as i32);
+        Self {
+            mix: Some(Mix::Samples),
+            src: Arc::downgrade(src),
+            src_mip: 0,
+            dst: Arc::downgrade(dst),
+            dst_mip: 0,
+            src_rect: rect,
+            dst_rect: rect,
+            extra_rects: Vec::new(),
+            filter: 0,
+        }
+    }
+
     pub(crate) fn resolve(&self) -> std::result::Result<ResolvedBlit, Error> {
         let src = self
             .src
@@ -1120,6 +1161,7 @@ impl RecordedBlit {
             .filter(|i| i.live())
             .ok_or(Error::StaleObject)?;
         Ok(ResolvedBlit {
+            mix: self.mix,
             src,
             src_mip: self.src_mip,
             dst,
@@ -1139,6 +1181,8 @@ impl ResolvedBlit {
             || !Arc::ptr_eq(&self.dst, &next.dst)
             || self.dst_mip != next.dst_mip
             || self.filter != next.filter
+            || self.mix.is_some()
+            || next.mix.is_some()
             || (Arc::ptr_eq(&self.src, &self.dst) && self.src_mip == self.dst_mip)
             || self.extra_rects.len() + 1 + next.extra_rects.len() > 256
         {
@@ -1177,6 +1221,11 @@ impl ResolvedBlit {
             .dst
             .level(self.dst_mip)
             .map_err(|_| Error::InvalidRange)?;
+        if let Some(mix) = self.mix {
+            session.mix(&self.mixed(mix, sl, dl))?;
+            self.dst.blit_submitted();
+            return Ok(());
+        }
         let desc = abi::BlitDesc {
             src_bo: self.src.backing.memory.bo,
             src_offset: self.src.backing.offset + sl.offset,
@@ -1203,6 +1252,64 @@ impl ResolvedBlit {
         session.blit(&desc)?;
         self.dst.blit_submitted();
         Ok(())
+    }
+
+    fn mixed(&self, mix: Mix, from: image::Level, to: image::Level) -> abi::Mix {
+        let (src, dst) = (self.src_rect, self.dst_rect);
+        let scale = [0, 1].map(|i| (src[i + 2] - src[i]) as f32 / (dst[i + 2] - dst[i]) as f32);
+        let start = [0, 1].map(|i| src[i] as f32 - dst[i] as f32 * scale[i]);
+        let samples = self.src.samples.as_raw();
+        let (how, slice, view_type, count) = match mix {
+            Mix::Slices(at) => (abi::MIX_SLICES, at, abi::VIEW_TYPE_3D, from.depth),
+            // The samples follow each other, as layers do.
+            Mix::Samples => (abi::MIX_SAMPLES, 0., abi::VIEW_TYPE_2D_ARRAY, samples),
+        };
+        let offset = self.src.backing.offset + from.offset;
+        let mut source = abi::BoundTexture {
+            bo: self.src.backing.memory.bo,
+            base_offset: offset,
+            image_uid: self.src.uid,
+            image_gen: self.src.writes(),
+            width: from.size[0],
+            height: from.size[1],
+            mip_count: 1,
+            layer_count: count,
+            format: self.src.format.as_raw() as u32,
+            view_type,
+            is_render_target: u32::from(self.src.sample_in_place()),
+            has_sampler: 1,
+            layer_stride: match mix {
+                Mix::Slices(_) => from.bytes,
+                Mix::Samples => from.bytes / u64::from(samples),
+            },
+            sampler: sampling::Settings::blit(vk::Filter::LINEAR).describe(true),
+            ..Default::default()
+        };
+        source.mip_offsets[0] = offset;
+        source.mip_pitches[0] = from.stride as u32;
+        abi::Mix {
+            source,
+            target: abi::ColorAttachment {
+                bo: self.dst.backing.memory.bo,
+                offset: self.dst.backing.offset + to.offset,
+                width: to.size[0],
+                height: to.size[1],
+                stride: to.stride as u32,
+                format: self.dst.format.as_raw() as u32,
+                load_op: abi::LOAD_OP_LOAD,
+                clear_rgba: [0; 4],
+                image_uid: self.dst.uid,
+            },
+            rect: [
+                dst[0].min(dst[2]),
+                dst[1].min(dst[3]),
+                dst[0].max(dst[2]),
+                dst[1].max(dst[3]),
+            ],
+            scale,
+            start: [start[0], start[1], slice],
+            how,
+        }
     }
 }
 

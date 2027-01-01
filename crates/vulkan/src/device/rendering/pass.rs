@@ -50,7 +50,8 @@ impl Attachment {
             _ => color_format(a.format)?,
         }
         if is_depth {
-            if a.format == F::D16_UNORM && a.samples != Samples::TYPE_1 {
+            let one = a.samples == Samples::TYPE_1;
+            if !one && !image::packs_depth(a.format) && logical.kernels.is_none() {
                 return Err(UNSUPPORTED);
             }
             if !image::aspects(a.format).contains(vk::ImageAspectFlags::STENCIL) {
@@ -473,7 +474,7 @@ fn prepare_scope(
         .iter()
         .map(|c| c.as_ref().map(image).transpose());
     let images = images.collect::<Result<Vec<_>>>()?;
-    let (mut resolves, mut single) = (Vec::new(), None);
+    let (mut resolves, mut blits, mut single) = (Vec::new(), Vec::new(), None);
     for (color, (from, to)) in images.iter().zip(pass.colors.iter().zip(&pass.resolves)) {
         let (Some(color), Some(from), Some(to)) = (color, from, to) else {
             continue;
@@ -482,12 +483,21 @@ fn prepare_scope(
             return Err(INVALID);
         }
         let image = image(to)?;
-        if image.afbc() && !whole {
-            // Partial resolves use a linear row copy after the GPU reduction.
-            return Err(UNSUPPORTED);
+        if !pass.vk_fast {
+            if image.afbc() && !whole {
+                // Partial resolves use a linear row copy after the GPU reduction.
+                return Err(UNSUPPORTED);
+            }
+            resolve_pair(color, &image)?;
+            resolves.push([target(from), target(to)]);
         }
-        resolve_pair(color, &image)?;
-        resolves.push([target(from), target(to)]);
+        for layer in (0..fb.layers).filter(|_| pass.vk_fast) {
+            let of = |a| target(a).at_layer(layer).resolve().map_err(error);
+            let (from, to) = (of(from)?, of(to)?);
+            blits.push(graphics::vk_fast::RecordedBlit::resolve_samples(
+                &from, &to, area,
+            ));
+        }
         single = Some(image);
     }
     let depth = pass.depth.as_ref().map(image).transpose()?;
@@ -517,6 +527,7 @@ fn prepare_scope(
         clear,
         dynamic: false,
         resolves,
+        blits,
         vk,
         remaining: Default::default(),
     })

@@ -631,6 +631,8 @@ pub struct GraphicsVkSteps {
     /// Take back `mark_image_afbc`. What the commands so far have put into the image stays
     /// there. Without a session nothing is in it yet.
     pub image_to_rows: unsafe extern "C" fn(session: Handle, image: *const vk::Rows) -> i32,
+    /// A blit that takes more than a place in a plane.
+    pub mix_vk_image: unsafe extern "C" fn(session: Handle, mix: *const vk::Mix) -> i32,
 }
 
 impl Api {

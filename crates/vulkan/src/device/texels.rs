@@ -165,22 +165,18 @@ impl Resolved {
         bound
     }
 
-    /// The same for loads and stores.
-    pub fn stored(&self) -> abi::BoundImage {
+    /// The same for loads and stores of texels with so many bytes.
+    pub fn stored(&self, each: u32) -> abi::BoundImage {
         let range = self.range();
         let bytes = range.end - range.start;
         abi::BoundImage {
             bo: self.memory.bo,
             offset: self.offset,
             bytes,
-            size: [self.texels, 1, 1],
+            size: [(bytes / u64::from(each.max(1))) as u32, 1, 1],
             row: bytes as u32,
             layer: bytes as u32,
         }
-    }
-
-    pub fn texel_bytes(&self) -> u32 {
-        bytes(self.format).unwrap_or(0)
     }
 }
 

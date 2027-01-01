@@ -43,16 +43,21 @@ pub(super) fn sampler(ty: &str, language: Language) -> Option<Class> {
         _ => (ty, TexelClass::Float),
     };
     let floats = texels == TexelClass::Float;
+    // What Vulkan has beyond OpenGL ES 3.1.
+    let newest = matches!(language, Language::Es(320..));
     let kind = match name {
         _ if !floats && !language.modern() => return None,
         "sampler2D" => SamplerKind::Tex2D,
         "sampler2DArray" => SamplerKind::Tex2DArray,
         "sampler3D" => SamplerKind::Tex3D,
         "samplerCube" => SamplerKind::Cube,
+        "samplerCubeArray" if newest => SamplerKind::CubeArray,
         "sampler2DMS" => SamplerKind::Tex2DMS,
+        "sampler2DMSArray" if newest => SamplerKind::Tex2DMSArray,
         "sampler2DShadow" if floats => SamplerKind::Tex2DShadow,
         "sampler2DArrayShadow" if floats => SamplerKind::Tex2DArrayShadow,
         "samplerCubeShadow" if floats => SamplerKind::CubeShadow,
+        "samplerCubeArrayShadow" if floats && newest => SamplerKind::CubeArrayShadow,
         "samplerBuffer" => SamplerKind::Buffer,
         _ => return None,
     };

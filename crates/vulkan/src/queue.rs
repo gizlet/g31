@@ -883,13 +883,13 @@ pub(crate) fn inspect_graphics(
 #[cfg(test)]
 pub(crate) fn inspect_msaa_resolve(
     buffer: &Arc<Buffer>,
-) -> Result<(vk_fast::ResolvedPass, crate::device::graphics::Invocation)> {
+) -> Result<(vk_fast::ResolvedPass, vk_fast::ResolvedBlit)> {
     let _lock = buffer.domain.lock().unwrap();
     let mut batch = Batch::default();
     batch.collect(buffer)?;
     let mut work = batch.work.into_iter();
     match (work.next(), work.next(), work.next()) {
-        (Some(Work::VkPass(pass)), Some(Work::Graphics(resolve)), None) => Ok((*pass, *resolve)),
+        (Some(Work::VkPass(pass)), Some(Work::VkBlit(resolve)), None) => Ok((*pass, resolve)),
         _ => Err(Error::InvalidSync),
     }
 }

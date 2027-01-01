@@ -153,7 +153,7 @@ impl Frame {
         {
             return Err(invalid("MRT primary attachment mismatch"));
         }
-        let zs = depth.map(|z| z.attachment(mode)).transpose()?;
+        let zs = depth.map(|z| z.attachment()).transpose()?;
         let tiler = a
             .geometry
             .checked_add(CONTEXT as u64)

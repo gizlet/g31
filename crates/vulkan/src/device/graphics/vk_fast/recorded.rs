@@ -465,6 +465,7 @@ impl Inside {
     fn clear(&mut self, clear: InlineClear) -> Result {
         let mut rest = clear;
         if self.depth == Some(vk::Format::D16_UNORM)
+            && self.samples == Some(vk::SampleCountFlags::TYPE_1)
             && let Some(depth) = rest.depth.take()
         {
             self.clear_depth(&[clear.rect], depth)?;

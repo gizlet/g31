@@ -277,7 +277,7 @@ impl Target<'_> {
         if self.mode == SampleMode::Single {
             self.dst.validate(self.device, offset)?;
             if let Some(z) = self.depth.filter(|z| z.format != crate::DepthFormat::D24S8) {
-                super::depths::validate(self.device, z, self.dst.size, self.mode)?;
+                super::depths::validate(self.device, z, self.dst.size)?;
                 if !z.disjoint_from_color(self.dst, offset)?
                     || ops.iter().any(|op| match op {
                         RenderOp::Draw(draw) => !super::depths::valid_draw(z.format, draw),

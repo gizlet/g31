@@ -190,7 +190,10 @@ impl<'a> Reader<'a> {
             };
             return self.fetch(unit, kind, position, level, form.texels, line);
         }
-        if matches!(kind, SamplerKind::Tex2DMS | SamplerKind::Buffer) {
+        if matches!(
+            kind,
+            SamplerKind::Tex2DMS | SamplerKind::Tex2DMSArray | SamplerKind::Buffer
+        ) {
             return Err(wrong);
         }
         let mut position = self.float_operand(position, line)?;
@@ -205,7 +208,9 @@ impl<'a> Reader<'a> {
             Task::Level { .. } => return Err(wrong),
             Task::Filter | Task::Fetch => {}
         }
-        let wanted = kind.coordinates() + usize::from(kind.compares());
+        // Four coordinates leave no room for the depth to compare with.
+        let apart = kind == SamplerKind::CubeArrayShadow;
+        let wanted = kind.coordinates() + usize::from(kind.compares() && !apart);
         let fits = match (form.project, kind) {
             (false, _) => position.len == wanted,
             (true, SamplerKind::Tex2D) => matches!(position.len, 3 | 4),
@@ -231,6 +236,11 @@ impl<'a> Reader<'a> {
                 Err(wrong)
             }
         };
+        let reference = match kind.compares() {
+            true if apart => Some(number(self, 1)?.idx[0]),
+            true => Some(position.idx[wanted - 1]),
+            false => None,
+        };
         let mut steps = None;
         let pixel = self.stage == Stage::Fragment;
         let mut lod = match form.level {
@@ -246,7 +256,8 @@ impl<'a> Reader<'a> {
             }
             Level::Gradient => {
                 let size = match kind {
-                    SamplerKind::Cube | SamplerKind::CubeShadow | SamplerKind::Tex3D => 3,
+                    _ if kind.is_cube() => 3,
+                    SamplerKind::Tex3D => 3,
                     _ => 2,
                 };
                 steps = Some([number(self, size)?, number(self, size)?]);
@@ -276,8 +287,8 @@ impl<'a> Reader<'a> {
 
         let mut uv = [position.idx[0], position.idx[1]];
         let third = position.idx[2];
-        let reference = kind.compares().then(|| position.idx[wanted - 1]);
-        let cube = matches!(kind, SamplerKind::Cube | SamplerKind::CubeShadow);
+        let layer = kind.layer().map(|i| position.idx[i]);
+        let cube = kind.is_cube();
         let level = steps.is_none();
         if let Some([x, y]) = steps {
             let mut plane = [[x.idx[0], x.idx[1]], [y.idx[0], y.idx[1]]];
@@ -311,6 +322,7 @@ impl<'a> Reader<'a> {
                 }
                 LookupKind::Any(lookups::Access {
                     reference,
+                    layer,
                     lod,
                     cube: true,
                     texels: form.texels,
@@ -321,11 +333,7 @@ impl<'a> Reader<'a> {
             _ => LookupKind::Any(lookups::Access {
                 z: (kind == SamplerKind::Tex3D).then_some(third),
                 reference,
-                layer: matches!(
-                    kind,
-                    SamplerKind::Tex2DArray | SamplerKind::Tex2DArrayShadow
-                )
-                .then_some(third),
+                layer,
                 lod,
                 offset,
                 texels: form.texels,
@@ -370,7 +378,7 @@ impl<'a> Reader<'a> {
             }
             false => None,
         };
-        let cube = matches!(kind, SamplerKind::Cube | SamplerKind::CubeShadow);
+        let cube = kind.is_cube();
         let offset = match form.offset {
             true if !cube => Some(self.offset(next().ok_or(wrong)?, kind, line)?),
             true => return Err(wrong),
@@ -394,7 +402,7 @@ impl<'a> Reader<'a> {
         };
         let access = lookups::Access {
             reference,
-            layer: (!cube && coordinates == 3).then_some(third),
+            layer: kind.layer().map(|i| position.idx[i]),
             lod: ArrayLod::Zero,
             offset,
             task: Task::Gather(component as u8),
@@ -421,7 +429,7 @@ impl<'a> Reader<'a> {
         position: Value,
         line: usize,
     ) -> Result<Value> {
-        let cube = matches!(kind, SamplerKind::Cube | SamplerKind::CubeShadow);
+        let cube = kind.is_cube();
         let volume = kind == SamplerKind::Tex3D;
         // The layer makes no difference, so it is not there.
         if position.len != if cube || volume { 3 } else { 2 } {
@@ -491,7 +499,7 @@ impl<'a> Reader<'a> {
         line: usize,
     ) -> Result<Value> {
         let axes = if kind == SamplerKind::Tex3D { 3 } else { 2 };
-        let samples = kind == SamplerKind::Tex2DMS;
+        let samples = matches!(kind, SamplerKind::Tex2DMS | SamplerKind::Tex2DMSArray);
         if offset.len != axes || !offset.class.is_integer() || samples {
             return Err(error(line, "wrong type of a texel offset"));
         }
@@ -513,7 +521,7 @@ impl<'a> Reader<'a> {
     ) -> Result<Value> {
         let axes = match kind {
             SamplerKind::Tex2D | SamplerKind::Tex2DMS => 2,
-            SamplerKind::Tex2DArray | SamplerKind::Tex3D => 3,
+            SamplerKind::Tex2DArray | SamplerKind::Tex2DMSArray | SamplerKind::Tex3D => 3,
             _ => return Err(error(line, "texelFetch of this kind of texture")),
         };
         if position.len != axes || !position.class.is_integer() {
@@ -529,6 +537,14 @@ impl<'a> Reader<'a> {
             SamplerKind::Tex2DMS => {
                 let zero = self.p.push(Expr::Literal(Type::U32, 0), line)?;
                 (zero, Some(level.idx[0]))
+            }
+            SamplerKind::Tex2DMSArray => {
+                let zero = self.p.push(Expr::Literal(Type::U32, 0), line)?;
+                let two = self.p.push(Expr::Literal(Type::U32, 2), line)?;
+                let first = Expr::Bitwise(Bitwise::Shl, third, two).fold(&self.p.nodes);
+                let first = self.p.push(first, line)?;
+                let layer = Expr::IAdd(first, level.idx[0]).fold(&self.p.nodes);
+                (zero, Some(self.p.push(layer, line)?))
             }
             SamplerKind::Tex2DArray => (level.idx[0], Some(third)),
             _ => (level.idx[0], None),
@@ -579,7 +595,10 @@ impl<'a> Reader<'a> {
         let Class::Sampler(kind, _) = sampler.class else {
             return Err(error(line, "expected a sampler"));
         };
-        let without_levels = matches!(kind, SamplerKind::Tex2DMS | SamplerKind::Buffer);
+        let without_levels = matches!(
+            kind,
+            SamplerKind::Tex2DMS | SamplerKind::Tex2DMSArray | SamplerKind::Buffer
+        );
         if without_levels && sampler.len == 1 {
             self.p.expect(")")?;
             let mut size = self.size_of(sampler.idx[0], line)?;
@@ -594,7 +613,7 @@ impl<'a> Reader<'a> {
         }
         let mut size = self.size_of(sampler.idx[0], line)?;
         let (axes, shrinks) = match kind {
-            SamplerKind::Tex2DArray | SamplerKind::Tex2DArrayShadow => (3, 2),
+            _ if kind.layer().is_some() => (3, 2),
             SamplerKind::Tex3D => (3, 3),
             _ => (2, 2),
         };

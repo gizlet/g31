@@ -40,6 +40,7 @@ fn color_format_vk(format: F) -> Result {
 fn depth_format_vk(logical: &Logical, format: F) -> Result {
     match format {
         F::D16_UNORM if logical.d16_support() => Ok(()),
+        F::D32_SFLOAT if logical.kernels.is_some() => Ok(()),
         _ if image::packs_depth(format) => Ok(()),
         _ => Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED),
     }
@@ -261,7 +262,7 @@ unsafe extern "system" fn create_view(
         use vk::ImageViewType as V;
         let several = matches!(
             info.view_type,
-            V::TYPE_1D | V::TYPE_1D_ARRAY | V::TYPE_2D_ARRAY | V::CUBE | V::TYPE_3D
+            V::TYPE_1D | V::TYPE_1D_ARRAY | V::TYPE_2D_ARRAY | V::CUBE | V::CUBE_ARRAY | V::TYPE_3D
         );
         if !info.flags.is_empty() || !(info.view_type == V::TYPE_2D || vk_fast && several) {
             return Err(UNSUPPORTED);
@@ -298,8 +299,12 @@ unsafe extern "system" fn create_view(
         let layer_ok = if vk_fast {
             layer_count > 0
                 && layer_count <= layer_rem
-                && (!matches!(info.view_type, V::TYPE_1D | V::TYPE_2D) || layer_count == 1)
-                && (info.view_type != V::CUBE || (target.cube_compatible && layer_count == 6))
+                && match info.view_type {
+                    V::TYPE_1D | V::TYPE_2D => layer_count == 1,
+                    V::CUBE => target.cube_compatible && layer_count == 6,
+                    V::CUBE_ARRAY => target.cube_compatible && layer_count.is_multiple_of(6),
+                    _ => true,
+                }
         } else {
             r.base_array_layer == 0 && layer_count == 1
         };
@@ -481,6 +486,8 @@ pub(super) struct Scope {
     pub dynamic: bool,
     /// Colors with several samples, and where these go at the end.
     resolves: Vec<[Target; 2]>,
+    /// The same for the path for general draws.
+    blits: Vec<graphics::vk_fast::RecordedBlit>,
     pub(super) vk: Option<graphics::vk_fast::ScopeData>,
     // Fully captured at begin, so vkCmdNextSubpass borrows no caller arrays.
     pub(super) remaining: std::collections::VecDeque<Scope>,
@@ -571,6 +578,9 @@ impl Scope {
             let resolve = graphics::Recorded::resolve_color(from, to, area);
             stream.graphics(resolve).map_err(error)?;
         }
+        for resolve in self.blits {
+            stream.vk_blit(resolve).map_err(error)?;
+        }
         Ok(())
     }
 }
@@ -644,6 +654,7 @@ unsafe fn dynamic_scope(
         clear,
         dynamic: true,
         resolves,
+        blits: Vec::new(),
         vk: None,
         remaining: Default::default(),
     })

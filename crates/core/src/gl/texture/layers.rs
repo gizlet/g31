@@ -79,6 +79,7 @@ impl Stack {
         match self.layers {
             Layers::Array(n) | Layers::Volume(n) => n.into(),
             Layers::Cube => 6,
+            Layers::Cubes(n) => 6 * u32::from(n),
         }
     }
 
@@ -535,6 +536,10 @@ impl Units {
             | SamplerKind::Tex2DShadow
             | SamplerKind::Tex2DMS
             | SamplerKind::Buffer => return None,
+            // No such textures are in OpenGL yet.
+            SamplerKind::CubeArray | SamplerKind::CubeArrayShadow | SamplerKind::Tex2DMSArray => {
+                return None;
+            }
             SamplerKind::Cube | SamplerKind::CubeShadow => (self.cube_unit(unit), TEXTURE_CUBE_MAP),
             SamplerKind::Tex2DArray | SamplerKind::Tex2DArrayShadow => {
                 (self.array_unit(unit), TEXTURE_2D_ARRAY)
@@ -633,10 +638,12 @@ impl Units {
                 return Ok(Sample::from_inner(inner));
             }
             SamplerKind::Cube | SamplerKind::CubeShadow => Layers::Cube,
+            SamplerKind::CubeArray | SamplerKind::CubeArrayShadow => Layers::Cubes(1),
             SamplerKind::Tex3D => Layers::Volume(1),
-            SamplerKind::Tex2DArray | SamplerKind::Tex2DArrayShadow | SamplerKind::Tex2DMS => {
-                Layers::Array(1)
-            }
+            SamplerKind::Tex2DArray
+            | SamplerKind::Tex2DArrayShadow
+            | SamplerKind::Tex2DMS
+            | SamplerKind::Tex2DMSArray => Layers::Array(1),
         };
         let stack = Arc::new(Stack {
             layers,

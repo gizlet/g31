@@ -79,9 +79,7 @@ impl DrawTargets<'_> {
             ColorLoad::Clear(_) => true,
             ColorLoad::Keep => planes(c.target.buffer),
             ColorLoad::From(_) | ColorLoad::FromAt(..) => false,
-        }) && self.depth.is_none_or(|z| {
-            (one || z.format != crate::DepthFormat::D16) && (!self.restore || planes(z.buffer))
-        })
+        }) && self.depth.is_none_or(|z| !self.restore || planes(z.buffer))
     }
 }
 

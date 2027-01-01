@@ -162,17 +162,16 @@ fn source_and_destination_mips_can_share_one_binding() {
 }
 
 #[test]
-fn compressed_copies_require_matching_block_dimensions_and_bytes() {
+fn compressed_copies_count_blocks_with_as_many_bytes() {
     let mut c = Client::features(true, true);
     let src = c.image(sampled(F::BC5_SNORM_BLOCK, 9, 8, 1), 64);
     let dst = c.image(sampled(F::ASTC_4X4_UNORM_BLOCK, 13, 12, 1), 128);
-    let different = c.image(sampled(F::ASTC_8X6_UNORM_BLOCK, 32, 12, 1), 192);
+    let different = c.image(sampled(F::BC4_SNORM_BLOCK, 32, 12, 1), 192);
     let entry = vk::ImageCopy::default()
         .src_subresource(layers())
         .dst_subresource(layers())
         .dst_offset(offset(4, 4))
         .extent(extent(9, 8));
-    // VUID 09247 applies even when the formats occupy 16 bytes per block.
     let aligned = entry.dst_offset(offset(0, 0)).extent(extent(8, 8));
     c.reject(|api, cmd| unsafe {
         api.cmd_copy_image(cmd, src, READ, different, WRITE, &[aligned]);
@@ -184,7 +183,7 @@ fn compressed_copies_require_matching_block_dimensions_and_bytes() {
             READ,
             dst,
             WRITE,
-            &[entry.dst_offset(offset(0, 4))],
+            &[entry.dst_offset(offset(8, 4))],
         );
     });
     c.begin();
@@ -203,6 +202,53 @@ fn compressed_copies_require_matching_block_dimensions_and_bytes() {
         .collect();
     // 3x2 blocks at destination block (1,1).
     assert_eq!(observed, [(64, 208, 48), (128, 272, 48)]);
+}
+
+#[test]
+fn a_block_becomes_a_texel_of_the_same_size_and_back() {
+    let mut c = Client::general();
+    let blocks = c.image(sampled(F::BC3_UNORM_BLOCK, 23, 9, 1), 64);
+    let texels = c.image(sampled(F::R32G32B32A32_UINT, 6, 3, 1), 128);
+    let small = c.image(sampled(F::R16G16B16A16_UINT, 6, 3, 1), 192);
+    let region = |from, to, width, height| {
+        vk::ImageCopy::default()
+            .src_subresource(layers())
+            .src_offset(from)
+            .dst_subresource(layers())
+            .dst_offset(to)
+            .extent(extent(width, height))
+    };
+    let copy = |from, to, region| {
+        c.begin();
+        unsafe {
+            c.api
+                .cmd_copy_image(c.cmd, from, READ, to, WRITE, &[region])
+        };
+        c.finish();
+        c.run();
+        let events = c.trace().events;
+        let list = events.iter().map(|e| (e.start, e.offset, e.bytes));
+        list.collect::<Vec<_>>()
+    };
+    // The extent has texels of the source: here 2x2 blocks up to the corner.
+    let down = region(offset(16, 4), offset(1, 0), 7, 5);
+    let first = copy(blocks, texels, down);
+    assert_eq!(
+        first,
+        [(64 + 128 + 64, 128 + 16, 32), (64 + 256 + 64, 256 + 16, 32)]
+    );
+    let up = region(offset(4, 1), offset(16, 4), 2, 2);
+    let both = copy(texels, blocks, up);
+    assert_eq!(both[2..], [(256 + 64, 256, 32), (384 + 64, 384, 32)]);
+    // Two columns of blocks are left behind the offset.
+    let wide = region(offset(3, 0), offset(16, 4), 3, 1);
+    c.reject(|api, cmd| unsafe {
+        api.cmd_copy_image(cmd, texels, READ, blocks, WRITE, &[wide]);
+    });
+    let other = region(offset(0, 0), offset(0, 0), 4, 4);
+    c.reject(|api, cmd| unsafe {
+        api.cmd_copy_image(cmd, blocks, READ, small, WRITE, &[other]);
+    });
 }
 
 #[test]
@@ -231,10 +277,8 @@ fn block_copies_validate_every_offset_footprint_and_non_edge_before_submission()
             good.image_subresource(layers().mip_level(u32::MAX)),
             good.image_offset(offset(4, 4)),
             good.image_offset(offset(5, 3)),
-            good.image_extent(extent(17, 5)),
-            good.image_extent(extent(18, 3)),
-            good.image_extent(extent(19, 5)),
-            good.image_extent(extent(18, 6)),
+            good.image_extent(extent(21, 5)),
+            good.image_extent(extent(18, 9)),
             good.image_extent(extent(u32::MAX, 5)),
             // One-row copies also enforce the block pitch limit (09108).
             good.image_extent(extent(5, 4))

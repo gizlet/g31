@@ -1664,6 +1664,7 @@ mod draws;
 mod keep;
 mod kernel;
 mod mark;
+mod mix;
 mod steps;
 mod targets;
 mod textures;
@@ -1676,6 +1677,7 @@ pub(super) use kernel::{
     compile_vk_kernel, destroy_vk_kernel, dispatch_vk, read_vk_buffer, vk_kernel_info,
 };
 pub(super) use mark::{destroy_vk_mark, mark_vk_session, poll_vk_mark};
+pub(super) use mix::mix_vk_image;
 pub(super) use steps::{
     set_vk_clear_words, submit_vk_counted_pass, submit_vk_depth_clears, submit_vk_pass,
     submit_vk_pass_msaa4, submit_vk_steps, submit_vk_tile_resolve4,
@@ -3033,37 +3035,40 @@ fn try_promote_clear(first: &PreparedDraw<'_>, size: [u32; 2], color_count: usiz
     two_tris_cover_unit_square(out)
 }
 
-fn depth_format(d: &abi::DepthAttachment, msaa: bool) -> io::Result<DepthFormat> {
+fn depth_format(d: &abi::DepthAttachment) -> io::Result<DepthFormat> {
     if d.reserved == [0; 2]
         && d.offset.is_multiple_of(64)
         && d.load_op <= abi::LOAD_OP_DONT_CARE
         && d.stencil_load_op <= abi::LOAD_OP_DONT_CARE
         && (0.0..=1.0).contains(&d.clear_depth)
     {
+        let alone = d.stencil_load_op == abi::LOAD_OP_DONT_CARE && d.clear_stencil == 0;
         match d.format {
             abi::DEPTH_D24S8 => return Ok(DepthFormat::D24S8),
-            abi::DEPTH_D16
-                if !msaa && d.stencil_load_op == abi::LOAD_OP_DONT_CARE && d.clear_stencil == 0 =>
-            {
-                return Ok(DepthFormat::D16);
-            }
+            abi::DEPTH_D16 if alone => return Ok(DepthFormat::D16),
+            abi::DEPTH_D32F if alone => return Ok(DepthFormat::D32F),
             _ => (),
         }
     }
     Err(refused!())
 }
 
-// Validate the exact suballocation before acquiring any image leases. Depth
-// sampling and writeback must agree even for odd widths and the last row.
-fn d16_span(d: &abi::DepthAttachment, size: [u32; 2], layout: StorageLayout, bytes: u64) -> bool {
+// Validate the exact suballocation of a depth without a stencil before acquiring any image
+// leases. Depth sampling and writeback must agree even for odd widths and the last row.
+fn fits_depth(
+    d: &abi::DepthAttachment,
+    format: DepthFormat,
+    size: [u32; 2],
+    planes: u32,
+    layout: StorageLayout,
+    bytes: u64,
+) -> bool {
+    let all = u64::from(d.stride) * u64::from(size[1]) * u64::from(planes);
     layout == StorageLayout::Linear
         && size.into_iter().all(|n| (1..=16384).contains(&n))
         && d.stride.is_multiple_of(64)
-        && d.stride >= 2 * size[0]
-        && d.stride
-            .checked_mul(size[1])
-            .and_then(|plane| d.offset.checked_add(u64::from(plane)))
-            .is_some_and(|end| end <= bytes)
+        && d.stride >= format.bytes() * size[0]
+        && d.offset.checked_add(all).is_some_and(|end| end <= bytes)
 }
 
 fn valid_msaa4(
@@ -3078,7 +3083,7 @@ fn valid_msaa4(
             || c.width >= size[0] && c.height >= size[1] && c.load_op <= abi::LOAD_OP_DONT_CARE
     };
     colors.iter().all(fits)
-        && depth.is_none_or(|d| depth_format(d, true).is_ok())
+        && depth.is_none_or(|d| depth_format(d).is_ok())
         && coverage
             .iter()
             .all(|s| s.mask <= 15 && s.alpha_to_coverage <= 1)
@@ -3210,10 +3215,10 @@ fn check_depth_clears(
     clears: &[abi::DepthClear],
     size: [u32; 2],
     draws: u32,
-    d16: bool,
+    alone: bool,
 ) -> io::Result<()> {
     if !clears.is_empty()
-        && (!d16
+        && (!alone
             || clears.len() > abi::MAX_DEPTH_CLEARS
             || size.into_iter().any(|n| !(1..=16384).contains(&n))
             || !clears.is_sorted_by_key(|c| c.before_draw)
@@ -3345,10 +3350,9 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
     let depth_only = slots.iter().all(|c| c.bo.is_null());
     // SAFETY: the caller borrows every non-null attachment for this call.
     let depth = unsafe { pass.depth.as_ref() };
-    let format = depth
-        .map(|d| depth_format(d, coverage.is_some()))
-        .transpose()?;
-    let d16 = format == Some(DepthFormat::D16);
+    let format = depth.map(depth_format).transpose()?;
+    // The depth has no stencil beside it, and no path but the ones for whole passes.
+    let alone = format.is_some_and(|format| format != DepthFormat::D24S8);
     if let Some(d) = depth
         && (d.bo.is_null() || !d.bo.cast::<Buffer>().is_aligned())
     {
@@ -3360,9 +3364,9 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
     if counted && resolve.is_some() {
         return Err(refused!());
     }
-    check_depth_clears(clears, size, all.steps.len() as u32, d16)?;
+    check_depth_clears(clears, size, all.steps.len() as u32, alone)?;
     let stencils = |state: &abi::DrawDesc| state.stencil_test != 0;
-    if d16 && all.states.iter().any(stencils) {
+    if alone && all.states.iter().any(stencils) {
         return Err(refused!());
     }
 
@@ -3502,10 +3506,10 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
             colors.any(|c| c.mapping().reservation == own)
                 || sampled_rt_res.iter().any(|(res, _)| *res == own)
         };
-        if (msaa && bo.storage_layout() != StorageLayout::Linear)
-            || (d16
-                && (!d16_span(d, size, bo.storage_layout(), bo.size())
-                    || !whole_passes && shared()))
+        let (layout, planes) = (bo.storage_layout(), if msaa { 4 } else { 1 });
+        let fits = |format| fits_depth(d, format, size, planes, layout, bo.size());
+        if msaa && layout != StorageLayout::Linear
+            || alone && (!format.is_some_and(fits) || !whole_passes && shared())
         {
             return Err(refused!());
         }
@@ -3529,7 +3533,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
     if let (Some(d), Some(dbo)) = (depth, depth_bo) {
         let d_bits = d.clear_depth.clamp(0.0, 1.0).to_bits();
         let s_val = d.clear_stencil;
-        if msaa || d16 {
+        if msaa || alone {
             // Only single-sample D24S8 entries participate in the uniform-clear cache.
             restore_depth =
                 d.load_op == abi::LOAD_OP_LOAD || d.stencil_load_op == abi::LOAD_OP_LOAD;
@@ -3910,7 +3914,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
             // shaders with 5..=8 vertex attributes without falling back to CPU expansion.
             if submitted.is_none()
                 && !msaa
-                && (!d16 || whole_passes)
+                && (!alone || whole_passes)
                 && !(prepared.is_empty() && inline_clears.is_empty())
                 && prepared.iter().all(|p| p.mesh.is_some())
                 && let Ok(c_off_u32) = u32::try_from(c.offset)
@@ -4104,8 +4108,8 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                                     match piece.draws(&target, &list_draws) {
                                         Some(result) => result,
                                         // Again, in pieces for the other encoder,
-                                        // which has no lists with 16 bits of depth.
-                                        None if !d16 => {
+                                        // which has no lists for the other depths.
+                                        None if !alone => {
                                             in_one_piece = false;
                                             continue;
                                         }
@@ -4369,7 +4373,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
             }
             st.record_rw_fence(fence, &read_res, &write_res);
             if let (Some(d), Some(dbo)) = (depth, depth_bo)
-                && !(msaa || d16 || any_zs_written || depth_offset != 0 || depth_only)
+                && !(msaa || alone || any_zs_written || depth_offset != 0 || depth_only)
                 && !elide_depth
                 && d.load_op == abi::LOAD_OP_CLEAR
                 && d.stencil_load_op == abi::LOAD_OP_CLEAR
@@ -5257,6 +5261,9 @@ fn sampler_binding(s: &SpirvSampler) -> abi::SamplerBinding {
         SamplerKind::CubeShadow => 7,
         SamplerKind::Buffer => abi::KIND_TEXEL_BUFFER,
         SamplerKind::Tex2DMS => abi::KIND_SAMPLES,
+        SamplerKind::Tex2DMSArray => abi::KIND_SAMPLES_ARRAY,
+        SamplerKind::CubeArray => abi::KIND_CUBE_ARRAY,
+        SamplerKind::CubeArrayShadow => abi::KIND_CUBE_ARRAY_SHADOW,
     };
     abi::SamplerBinding {
         img_set: s.img_set,
@@ -5801,7 +5808,7 @@ mod msaa_tests {
     }
 
     #[test]
-    fn negotiated_d16_descriptor_constrains_storage_and_has_no_stencil_or_msaa() {
+    fn a_depth_without_a_stencil_has_its_storage_and_no_stencil_operations() {
         let d = abi::DepthAttachment {
             bo: null_mut(),
             offset: 128,
@@ -5820,15 +5827,17 @@ mod msaa_tests {
             abi::LOAD_OP_LOAD,
         ] {
             let z = abi::DepthAttachment { load_op: op, ..d };
-            assert_eq!(depth_format(&z, false).unwrap(), DepthFormat::D16);
-            assert!(depth_format(&z, true).is_err());
+            assert_eq!(depth_format(&z).unwrap(), DepthFormat::D16);
         }
-        let d24 = abi::DepthAttachment { format: 0, ..d };
-        for msaa in [false, true] {
-            assert_eq!(depth_format(&d24, msaa).unwrap(), DepthFormat::D24S8);
+        for (format, name) in [
+            (abi::DEPTH_D24S8, DepthFormat::D24S8),
+            (abi::DEPTH_D32F, DepthFormat::D32F),
+        ] {
+            let z = abi::DepthAttachment { format, ..d };
+            assert_eq!(depth_format(&z).unwrap(), name);
         }
         for bad in [
-            abi::DepthAttachment { format: 2, ..d },
+            abi::DepthAttachment { format: 3, ..d },
             abi::DepthAttachment {
                 reserved: [1, 0],
                 ..d
@@ -5860,16 +5869,29 @@ mod msaa_tests {
                 ..d
             },
         ] {
-            assert!(depth_format(&bad, false).is_err());
+            assert!(depth_format(&bad).is_err());
         }
         let size = [17, 3];
         let exact = 128 + 3 * 64;
         let linear = StorageLayout::Linear;
+        let d16_span = |d: &abi::DepthAttachment, size, layout, bytes| {
+            fits_depth(d, DepthFormat::D16, size, 1, layout, bytes)
+        };
         assert!(d16_span(&d, size, linear, exact));
         assert!(!d16_span(&d, size, linear, exact - 1));
         for other in [[33, 3], [17, 4], [0, 3], [17, 0], [u32::MAX, 1]] {
             assert!(!d16_span(&d, other, linear, exact));
         }
+        // Floats take twice the room, and four samples four times as much.
+        for (format, size, planes, bytes) in [
+            (DepthFormat::D32F, [16, 3], 1, exact),
+            (DepthFormat::D16, size, 4, 128 + 4 * 3 * 64),
+        ] {
+            assert!(fits_depth(&d, format, size, planes, linear, bytes));
+            assert!(!fits_depth(&d, format, size, planes, linear, bytes - 1));
+            assert!(!fits_depth(&d, format, [33, 3], planes, linear, bytes));
+        }
+        assert!(!fits_depth(&d, DepthFormat::D32F, size, 1, linear, exact));
         for layout in [
             StorageLayout::AfbcDepth,
             StorageLayout::AfbcColor,
@@ -5888,7 +5910,7 @@ mod msaa_tests {
                 ..d
             },
         ] {
-            assert!(!d16_span(&bad, size, linear, u64::MAX));
+            assert!(!d16_span(&bad, size, linear, 1 << 32));
         }
     }
 

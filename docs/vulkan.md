@@ -1060,7 +1060,12 @@ side by side in memory. Without a level of detail, such a lookup is
 
 A blit is a draw that samples the source in the same way, so it reads every format
 that a shader can read with a filter. Its target is one that a pass could have.
-Slices of a volume are blitted one by one, but not scaled.
+If a blit scales a volume in depth, each slice of the target is a
+[draw that reads the volume](../crates/core/src/graphics/vk_fast/mix.rs) at the
+place in between.
+
+Copies between a compressed image and a plain one take a block as a texel of the
+same size, in both directions.
 
 Depths with 24 bits take the first three bytes of a word. `D24_UNORM_S8_UINT` has
 the stencil in the last one, `X8_D24_UNORM_PACK32` has nothing there. Copies of the
@@ -1095,7 +1100,23 @@ B and A in order. For four samples the resolve is attachment zero. The
 loader verifies buffer identities, offsets and clears. Lavapipe checks
 pixels and guards, including that B survives the final draw into A.
 
-## Four-sample color and D24S8
+## Images with four samples
+
+All formats for colors and depths can have four samples, with layers as well. The
+samples lie in four planes behind each other. A pass loads, clears and stores them
+like others, and shaders read single ones.
+
+If a pass draws to an image with four samples that nobody needs later, and resolves
+it into another one with eight bits for each channel, the tiles write the mean
+themselves. In all other cases a
+[draw behind the pass](../crates/core/src/graphics/vk_fast/mix.rs) reads the four
+samples of each pixel and writes their mean, or the first one of integers. This is
+also what `vkCmdResolveImage` does. It is in line with the other commands, and
+nobody waits for the GPU.
+
+The rest of this section is about the older paths for a single color.
+
+### Four-sample color and D24S8
 
 The general Vulkan draw path negotiates `GRAPHICS_VK_MSAA` (bit 49)
 with the core. With this callback, a full-area render pass can use one

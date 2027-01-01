@@ -267,10 +267,7 @@ impl Plan<'_> {
             clear: color_for_target(self.order, draw.clear, self.target_formats[0]),
             resolve: SampleMode::Single.resolve(),
         };
-        let depth = self
-            .depth
-            .map(|z| z.attachment(SampleMode::Single))
-            .transpose()?;
+        let depth = self.depth.map(|z| z.attachment()).transpose()?;
         let n = ClearPass {
             extent: draw.size,
             samples: SampleMode::Single.samples(),

@@ -66,49 +66,78 @@ fn levels_overlap(
     Ok(false)
 }
 
-/// One region for each layer. The slices of a volume count as such, as long as
-/// they are not scaled.
+/// A region with one layer in each image. The slices of a volume count as such.
+struct Part {
+    region: vk::ImageBlit,
+    /// The place in a volume if it is not in the middle of a slice, in slices.
+    between: Option<f32>,
+}
+
+/// The slices that a blit begins and ends with. A plain image is the only one.
+fn slices(
+    image: &image::Binding,
+    sub: vk::ImageSubresourceLayers,
+    ends: [vk::Offset3D; 2],
+) -> Result<[i32; 2]> {
+    let depth = match image.volume_depth {
+        Some(_) => image.level(sub.mip_level)?.depth as i32,
+        None => 1,
+    };
+    let [first, end] = ends.map(|p| p.z);
+    let inside = |z| (0..=depth).contains(&z);
+    let valid = first != end && inside(first) && inside(end);
+    valid.then_some([first, end]).ok_or(INVALID)
+}
+
 fn each_layer(
     source: &image::Binding,
     target: &image::Binding,
     regions: impl Iterator<Item = vk::ImageBlit>,
-) -> Result<Vec<vk::ImageBlit>> {
-    let slices = |image: &image::Binding, sub: vk::ImageSubresourceLayers, z: [i32; 2]| {
-        if image.volume_depth.is_none() {
-            let flat = z == [0, 1];
-            return flat
-                .then_some((sub.base_array_layer, sub.layer_count))
-                .ok_or(INVALID);
-        }
-        let first = u32::try_from(z[0]).map_err(|_| INVALID)?;
-        let count = z[1].checked_sub(z[0]).and_then(|n| u32::try_from(n).ok());
-        Ok((first, count.ok_or(UNSUPPORTED)?))
-    };
+    linear: bool,
+) -> Result<Vec<Part>> {
     let mut all = Vec::new();
     for r in regions {
-        let z = |ends: [vk::Offset3D; 2]| ends.map(|p| p.z);
-        let (from, count) = slices(source, r.src_subresource, z(r.src_offsets))?;
-        let (to, same) = slices(target, r.dst_subresource, z(r.dst_offsets))?;
-        if count != same {
-            return Err(UNSUPPORTED);
-        }
-        if count == 0 || count as usize > queue::MAX_OPS - all.len() {
+        let (from, to) = (r.src_subresource, r.dst_subresource);
+        let [s0, s1] = slices(source, from, r.src_offsets)?;
+        let [d0, d1] = slices(target, to, r.dst_offsets)?;
+        let volume = source.volume_depth.is_some() || target.volume_depth.is_some();
+        let count = match volume {
+            true => d0.abs_diff(d1),
+            false => from.layer_count,
+        };
+        if count == 0
+            || !volume && count != to.layer_count
+            || count as usize > queue::MAX_OPS - all.len()
+        {
             return Err(INVALID);
         }
         all.try_reserve(count as usize).map_err(|_| OOM)?;
+        let step = (s1 - s0) as f32 / (d1 - d0) as f32;
         for i in 0..count {
-            let one = |sub: vk::ImageSubresourceLayers, first: u32| {
-                let layer = first.saturating_add(i);
-                sub.base_array_layer(layer).layer_count(1)
+            let slice = d0.min(d1) + i as i32;
+            // As for the pixels: from the middle of a slice to a place in the source.
+            let at = ((slice - d0) as f32 + 0.5) * step + s0 as f32;
+            let layer = |image: &image::Binding, sub: vk::ImageSubresourceLayers, slice: u32| {
+                let own = match image.volume_depth {
+                    Some(_) => slice,
+                    None if volume => sub.base_array_layer,
+                    None => sub.base_array_layer.saturating_add(i),
+                };
+                sub.base_array_layer(own).layer_count(1)
             };
             let flat = |[a, b]: [vk::Offset3D; 2]| {
                 [vk::Offset3D { z: 0, ..a }, vk::Offset3D { z: 1, ..b }]
             };
-            all.push(vk::ImageBlit {
-                src_subresource: one(r.src_subresource, from),
-                src_offsets: flat(r.src_offsets),
-                dst_subresource: one(r.dst_subresource, to),
-                dst_offsets: flat(r.dst_offsets),
+            let last = s0.max(s1) - 1;
+            all.push(Part {
+                region: vk::ImageBlit {
+                    src_subresource: layer(source, from, (at as i32).min(last) as u32),
+                    src_offsets: flat(r.src_offsets),
+                    dst_subresource: layer(target, to, slice as u32),
+                    dst_offsets: flat(r.dst_offsets),
+                },
+                between: (linear && source.volume_depth.is_some() && at.fract() != 0.5)
+                    .then_some(at),
             });
         }
     }
@@ -134,7 +163,8 @@ impl Op {
         }
         let source = unsafe { self.src.get()?.binding(d, U::TRANSFER_SRC)? };
         let target = unsafe { self.dst.get()?.binding(d, U::TRANSFER_DST)? };
-        let regions = each_layer(source, target, regions)?;
+        let linear = self.filter == vk::Filter::LINEAR;
+        let regions = each_layer(source, target, regions, linear)?;
         if regions.is_empty() {
             return Err(INVALID);
         }
@@ -154,22 +184,26 @@ impl Op {
         }
         if !use_vk
             && Arc::ptr_eq(&source.backing.memory, &target.backing.memory)
-            && levels_overlap(source, target, regions.iter().copied())?
+            && levels_overlap(source, target, regions.iter().map(|part| part.region))?
         {
             return Err(UNSUPPORTED);
         }
-        for region in regions {
+        for Part { region, between } in regions {
             let src = corners(source, region.src_subresource, region.src_offsets, false)?;
             let dst = corners(target, region.dst_subresource, region.dst_offsets, true)?;
             let place = |image: &Arc<image::Binding>, sub: vk::ImageSubresourceLayers| {
                 image.plane(sub.mip_level, sub.base_array_layer)
             };
-            let (source, source_mip) = &place(source, region.src_subresource)?;
+            let (source, source_mip) = &match between {
+                Some(_) => (source.clone(), region.src_subresource.mip_level),
+                None => place(source, region.src_subresource)?,
+            };
             let (target, target_mip) = place(target, region.dst_subresource)?;
             let target = &target;
             if use_vk {
                 stream
                     .vk_blit(vk_fast::RecordedBlit {
+                        mix: between.map(vk_fast::Mix::Slices),
                         src: Arc::downgrade(source),
                         src_mip: *source_mip,
                         dst: Arc::downgrade(target),
@@ -177,7 +211,7 @@ impl Op {
                         src_rect: src,
                         dst_rect: dst,
                         extra_rects: Vec::new(),
-                        filter: u32::from(self.filter == vk::Filter::LINEAR),
+                        filter: u32::from(linear),
                     })
                     .map_err(error)?;
             } else {

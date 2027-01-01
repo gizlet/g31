@@ -85,10 +85,8 @@ pub(in crate::triangle) fn validate(
     device: &Device,
     depth: DepthStencil<'_>,
     size: [u32; 2],
-    mode: SampleMode,
 ) -> io::Result<()> {
     if depth.format == DepthFormat::D24S8
-        || depth.format == DepthFormat::D16 && mode != SampleMode::Single
         || depth.buffer.file_id() != device.id()
         || !depth.buffer.transfer_data()
         || !(0.0..=1.0).contains(&depth.clear_depth)
@@ -171,7 +169,7 @@ pub(in crate::triangle) fn restore(
     size: [u32; 2],
     waits: &[&Fence],
 ) -> io::Result<(Vec<DepthLoad>, Fence)> {
-    validate(device, depth, size, SampleMode::Single)?;
+    validate(device, depth, size)?;
     let bytes = plane_bytes(size, depth.stride, depth.format.bytes())?;
     let (copy, ready) =
         device.snapshot_writeback(depth.buffer, depth.offset, bytes, waits, None)?;

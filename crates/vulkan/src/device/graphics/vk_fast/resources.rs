@@ -77,36 +77,36 @@ impl<'a> Sets<'a> {
         view.map_err(|_| Error::StaleObject)
     }
 
-    /// The texels for an image of a compute shader, which needs so many bytes for each.
+    /// The texels for an image of a compute shader, which needs so many bytes for each. If
+    /// the image has others, a row has as many of them as fit: their values do not matter,
+    /// but what is behind the image must stay as it is.
     pub(in crate::device) fn stored(&self, of: &abi::KernelImage) -> Resolve<Stored> {
         let stale = |_| Error::StaleObject;
         let set = self.set(of.set)?;
         if of.buffer != 0 {
             let texels = set.texels(of.binding, self.device).map_err(stale)?;
-            if texels.texel_bytes() != of.bytes {
-                return Err(Error::InvalidRange);
-            }
             return Ok(Stored {
-                bound: texels.stored(),
+                bound: texels.stored(of.bytes),
                 memory: texels.memory,
                 image: None,
             });
         }
         let view = set.stored_view(of.binding).map_err(stale)?;
         let image = view.stored(self.device).map_err(stale)?;
-        let fits = image::Block::of_vk(image.format).is_ok_and(|b| b.bytes == of.bytes.into());
-        let level = image.level(view.first).ok().filter(|_| fits);
-        let level = level.ok_or(Error::InvalidRange)?;
+        let invalid = |_| Error::InvalidRange;
+        let level = image.level(view.first).map_err(invalid)?;
+        let block = image::Block::of_vk(image.format).map_err(invalid)?;
         let (layers, apart) = match image.volume_depth {
             Some(_) => (level.depth, level.bytes),
             None => (view.layer_count, image.layer_stride),
         };
         let narrow = |bytes: u64| u32::try_from(bytes).map_err(|_| Error::InvalidRange);
+        let width = narrow(block.row_bytes(level.size[0]) / u64::from(of.bytes.max(1)))?;
         let bound = abi::BoundImage {
             bo: image.backing.memory.bo,
             offset: image.backing.offset + image.offset_of(level, view.base_layer),
             bytes: u64::from(layers - 1) * apart + level.bytes,
-            size: [level.size[0], level.size[1], layers],
+            size: [width, level.size[1], layers],
             row: narrow(level.stride)?,
             layer: narrow(apart)?,
         };
@@ -162,7 +162,10 @@ impl<'a> Sets<'a> {
             4 => (vk::ImageViewType::TYPE_2D, true),
             6 => (vk::ImageViewType::TYPE_2D_ARRAY, true),
             7 => (vk::ImageViewType::CUBE, true),
+            abi::KIND_CUBE_ARRAY => (vk::ImageViewType::CUBE_ARRAY, false),
+            abi::KIND_CUBE_ARRAY_SHADOW => (vk::ImageViewType::CUBE_ARRAY, true),
             abi::KIND_SAMPLES | abi::KIND_INPUT_SAMPLES => (vk::ImageViewType::TYPE_2D, false),
+            abi::KIND_SAMPLES_ARRAY => (vk::ImageViewType::TYPE_2D_ARRAY, false),
             _ => return Err(Error::InvalidRange),
         };
         let samples = image.samples != vk::SampleCountFlags::TYPE_1;
@@ -171,7 +174,11 @@ impl<'a> Sets<'a> {
         let flat = [vk::ImageViewType::TYPE_2D, vk::ImageViewType::TYPE_2D_ARRAY];
         let single = expected == vk::ImageViewType::TYPE_2D;
         if shape != expected && !(flat.contains(&shape) && flat.contains(&expected))
-            || samples != matches!(s.kind, abi::KIND_SAMPLES | abi::KIND_INPUT_SAMPLES)
+            || samples
+                != matches!(
+                    s.kind,
+                    abi::KIND_SAMPLES | abi::KIND_INPUT_SAMPLES | abi::KIND_SAMPLES_ARRAY
+                )
             || (compares && (!view.is_depth || view.is_stencil()))
             || compares != sampler.is_some_and(|s| s.compare.is_some())
         {
@@ -255,7 +262,7 @@ impl Texture {
         let layers = if single { 1 } else { view.layer_count };
         let (base_layer, skip) = match layers {
             1 => (0, u64::from(view.base_layer) * image.layer_stride),
-            _ => (view.base_layer, 0),
+            _ => (view.base_layer * image.samples.as_raw(), 0),
         };
         let start = image.backing.offset + skip;
         if cnt > 0 {
@@ -272,27 +279,7 @@ impl Texture {
         // The samples follow each other, as layers do.
         let samples = image.samples.as_raw();
         let (has_sampler, sampler) = match sampler {
-            Some(s) => (
-                1u32,
-                abi::SamplerDesc {
-                    min_filter: s.min.as_raw() as u32,
-                    mag_filter: s.mag.as_raw() as u32,
-                    mipmap_mode: s.mip.as_raw() as u32 | s.more,
-                    address_u: u32::from(s.wrap[0]),
-                    address_v: s.wrap[1],
-                    address_w: if image.volume_depth.is_some() {
-                        s.wrap[2]
-                    } else {
-                        0
-                    },
-                    compare_enable: u8::from(s.compare.is_some()),
-                    compare_op: s.compare.unwrap_or(0),
-                    border_color: s.border.as_raw() as u32,
-                    min_lod: f32::from_bits(s.min_lod),
-                    max_lod: f32::from_bits(s.max_lod),
-                    mip_lod_bias: f32::from_bits(s.bias),
-                },
-            ),
+            Some(s) => (1u32, s.describe(image.volume_depth.is_some())),
             None => (0u32, abi::SamplerDesc::default()),
         };
         // The stencil is the last byte of a pixel.

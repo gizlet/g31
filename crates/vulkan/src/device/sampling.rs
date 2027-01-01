@@ -38,6 +38,23 @@ impl Settings {
             more: 0,
         }
     }
+    /// For the core. Only volumes have a third coordinate.
+    pub fn describe(&self, volume: bool) -> g31_abi::vk::SamplerDesc {
+        g31_abi::vk::SamplerDesc {
+            min_filter: self.min.as_raw() as u32,
+            mag_filter: self.mag.as_raw() as u32,
+            mipmap_mode: self.mip.as_raw() as u32 | self.more,
+            address_u: u32::from(self.wrap[0]),
+            address_v: self.wrap[1],
+            address_w: if volume { self.wrap[2] } else { 0 },
+            compare_enable: u8::from(self.compare.is_some()),
+            compare_op: self.compare.unwrap_or(0),
+            border_color: self.border.as_raw() as u32,
+            min_lod: f32::from_bits(self.min_lod),
+            max_lod: f32::from_bits(self.max_lod),
+            mip_lod_bias: f32::from_bits(self.bias),
+        }
+    }
     /// `volume` if the core has textures with a depth, `modern` if it has all modes.
     fn from_info(s: &vk::SamplerCreateInfo<'_>, volume: bool, modern: bool) -> Result<Self> {
         use g31_abi::vk::{SAMPLER_ANISOTROPY, SAMPLER_IN_TEXELS};

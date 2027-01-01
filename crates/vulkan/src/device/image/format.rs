@@ -79,6 +79,14 @@ impl Block {
     pub(in crate::device) fn row_bytes(self, pixels: u32) -> u64 {
         u64::from(pixels.div_ceil(self.width)) * self.bytes
     }
+
+    /// How many blocks in both directions have these texels.
+    pub(in crate::device) fn cover(self, extent: vk::Extent3D) -> [u32; 2] {
+        [
+            extent.width.div_ceil(self.width),
+            extent.height.div_ceil(self.height),
+        ]
+    }
 }
 
 pub(crate) fn sampled(format: F) -> bool {
@@ -155,7 +163,7 @@ fn plain_texel(format: F) -> Option<(u64, Use)> {
         F::R32G32B32A32_UINT | F::R32G32B32A32_SINT => (16, WHOLE),
         F::D16_UNORM => (2, SMOOTH | DEPTH),
         F::D24_UNORM_S8_UINT | F::X8_D24_UNORM_PACK32 => (4, SMOOTH | DEPTH),
-        F::D32_SFLOAT => (4, SMOOTH),
+        F::D32_SFLOAT => (4, SMOOTH | DEPTH),
         _ => return None,
     })
 }
@@ -196,6 +204,16 @@ pub(crate) fn is_depth(format: F) -> bool {
 /// the stencil or nothing.
 pub(in crate::device) fn packs_depth(format: F) -> bool {
     matches!(format, F::D24_UNORM_S8_UINT | F::X8_D24_UNORM_PACK32)
+}
+
+/// What the core calls a format of depths that passes have.
+pub(in crate::device) fn depth_code(format: F) -> Option<u8> {
+    use g31_abi::vk::{DEPTH_D16, DEPTH_D24S8, DEPTH_D32F};
+    match format {
+        F::D16_UNORM => Some(DEPTH_D16),
+        F::D32_SFLOAT => Some(DEPTH_D32F),
+        _ => packs_depth(format).then_some(DEPTH_D24S8),
+    }
 }
 
 /// The aspects that images of this format have.
@@ -255,6 +273,7 @@ pub(crate) fn formats_vk(format: F, caps: ImageCaps) -> vk::FormatProperties {
         Some((_, uses)) if is_depth(format) => match format {
             _ if !volume => packs_depth(format).then_some(uses & DEPTH),
             F::D16_UNORM if !d16 => Some(uses & !DEPTH),
+            F::D32_SFLOAT if !kernels => Some(uses & !DEPTH),
             _ => Some(uses),
         },
         Some((_, uses)) => Some(uses),
@@ -430,15 +449,19 @@ pub(crate) fn properties_vk(
     let width = (max_size / block.bytes * u64::from(block.width)).min(dimension.into()) as u32;
     let height = (max_size / ALIGNMENT * u64::from(block.height)).min(dimension.into()) as u32;
     let mut samples = vk::SampleCountFlags::TYPE_1;
-    let layered_color = flat && color && matches!(format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM);
-    // Depths with four samples are for passes only. There is no resolve, and no samples
-    // of depths for shaders or transfers.
-    let layered_depth = msaa
-        && packs_depth(format)
-        && usage.contains(Usage::DEPTH_STENCIL_ATTACHMENT)
-        && (Usage::DEPTH_STENCIL_ATTACHMENT | Usage::TRANSIENT_ATTACHMENT).contains(usage);
+    // Older cores resolve eight bits for each channel, and have depths for passes only.
+    let layered = match kernels {
+        true => color || depth,
+        false if color => matches!(format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM),
+        false => {
+            msaa && packs_depth(format)
+                && usage.contains(Usage::DEPTH_STENCIL_ATTACHMENT)
+                && (Usage::DEPTH_STENCIL_ATTACHMENT | Usage::TRANSIENT_ATTACHMENT).contains(usage)
+        }
+    };
     if optimal
-        && (layered_color || layered_depth)
+        && flat
+        && layered
         && !usage.contains(Usage::STORAGE)
         && vk::ImageCreateFlags::MUTABLE_FORMAT.contains(flags)
         && max_size >= 4 * ALIGNMENT
