@@ -268,7 +268,7 @@ impl Active {
                 // Both operations have already passed normal queue admission.
                 // Do not search past a barrier or consume a declined resolve.
                 let next = match rest.as_slice().first() {
-                    Some(Work::Graphics(resolve)) => Some(&**resolve),
+                    Some(Work::VkBlit(blit)) => Some(blit),
                     _ => None,
                 };
                 if pass.execute(s, submit_id, next)? {

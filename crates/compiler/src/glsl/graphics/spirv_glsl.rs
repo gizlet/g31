@@ -1202,6 +1202,11 @@ impl SpvModule {
                 ms: true,
             }) => Ok(SamplerKind::Tex2DMS),
             Some(Ty::Image {
+                dim: 1,
+                arrayed: true,
+                ms: true,
+            }) => Ok(SamplerKind::Tex2DMSArray),
+            Some(Ty::Image {
                 dim: 2,
                 arrayed: false,
                 ms: false,
@@ -1211,6 +1216,11 @@ impl SpvModule {
                 arrayed: false,
                 ms: false,
             }) => Ok(SamplerKind::Cube),
+            Some(Ty::Image {
+                dim: 3,
+                arrayed: true,
+                ms: false,
+            }) => Ok(SamplerKind::CubeArray),
             Some(Ty::Image {
                 dim: 5,
                 arrayed: false,
@@ -1447,7 +1457,10 @@ fn sampler_type(kind: SamplerKind, texels: TexelClass) -> String {
         SamplerKind::Tex2DShadow => "sampler2DShadow",
         SamplerKind::Tex2DArrayShadow => "sampler2DArrayShadow",
         SamplerKind::CubeShadow => "samplerCubeShadow",
+        SamplerKind::CubeArray => "samplerCubeArray",
+        SamplerKind::CubeArrayShadow => "samplerCubeArrayShadow",
         SamplerKind::Tex2DMS => "sampler2DMS",
+        SamplerKind::Tex2DMSArray => "sampler2DMSArray",
         SamplerKind::Buffer => "samplerBuffer",
     };
     format!("{sign}{name}")
@@ -2646,7 +2659,7 @@ impl<'a> Emitter<'a> {
                             "{pfx}vec3({}, {}, {})",
                             dim_comp('x', true),
                             dim_comp('y', true),
-                            dim_comp('z', kind != SamplerKind::Tex2DArray)
+                            dim_comp('z', kind.layer().is_none())
                         ),
                         _ => return Err(error(1, "unsupported OpImageQuerySize result length")),
                     };
@@ -2663,7 +2676,8 @@ impl<'a> Emitter<'a> {
                     // The layer is not there, and the vector can be larger.
                     let need = match kind {
                         _ if line => 1,
-                        SamplerKind::Cube | SamplerKind::Tex3D => 3,
+                        _ if kind.is_cube() => 3,
+                        SamplerKind::Tex3D => 3,
                         _ => 2,
                     };
                     let (position, ty) = self.val_expr(w[3], &ctx.env)?;
@@ -2707,7 +2721,7 @@ impl<'a> Emitter<'a> {
                     let (Val::Image { kind, .. } | Val::Sampled { kind, .. }) = image else {
                         return Err(error(1, "expected image in OpImageQuerySamples"));
                     };
-                    if kind != SamplerKind::Tex2DMS {
+                    if !matches!(kind, SamplerKind::Tex2DMS | SamplerKind::Tex2DMSArray) {
                         return Err(error(1, "an image without several samples"));
                     }
                     let ty = self.m.glsl_type(w[0], &mut self.structs)?;
@@ -2790,7 +2804,7 @@ impl<'a> Emitter<'a> {
                         _ => coord,
                     };
                     // A level or a sample, and texels that never change.
-                    let samples = kind == SamplerKind::Tex2DMS;
+                    let samples = matches!(kind, SamplerKind::Tex2DMS | SamplerKind::Tex2DMSArray);
                     let mut operands = ImageOperands::new(&w[4..]);
                     let (lod, offset) = (operands.one(LOD)?, operands.one(CONST_OFFSET)?);
                     let sample = operands.one(SAMPLE)?;
@@ -3062,13 +3076,14 @@ impl<'a> Emitter<'a> {
         // The type of an image may leave open whether it has depths. It is the
         // instruction that compares.
         let kind = match (compares, kind) {
-            (false, SamplerKind::Buffer | SamplerKind::Tex2DMS) => {
+            (false, SamplerKind::Buffer | SamplerKind::Tex2DMS | SamplerKind::Tex2DMSArray) => {
                 return Err(error(1, "an image that cannot be sampled"));
             }
             (false, kind) => kind,
             (true, SamplerKind::Tex2D) => SamplerKind::Tex2DShadow,
             (true, SamplerKind::Tex2DArray) => SamplerKind::Tex2DArrayShadow,
             (true, SamplerKind::Cube) => SamplerKind::CubeShadow,
+            (true, SamplerKind::CubeArray) => SamplerKind::CubeArrayShadow,
             (true, _) => return Err(error(1, "a depth comparison with this image")),
         };
         let source = SampleSource::Sampler(smp_set, smp_binding);
@@ -3095,12 +3110,8 @@ impl<'a> Emitter<'a> {
         let coordinates = kind.coordinates() as u32;
         let have = self.m.vec_len(position_ty);
         let need = coordinates - u32::from(line);
-        let arrays = matches!(
-            kind,
-            SamplerKind::Tex2DArray | SamplerKind::Tex2DArrayShadow
-        );
-        let cubes = matches!(kind, SamplerKind::Cube | SamplerKind::CubeShadow);
-        if have < need + u32::from(projects) || projects && (arrays || cubes) {
+        let arrays = kind.layer().is_some();
+        if have < need + u32::from(projects) || projects && (arrays || kind.is_cube()) {
             return Err(error(1, "wrong number of texture coordinates"));
         }
         let mut place = match have == need {
@@ -3169,10 +3180,14 @@ impl<'a> Emitter<'a> {
             args.push(place);
             args.extend(reference);
         } else {
-            args.push(match reference {
-                Some(reference) => format!("vec{}({place}, {reference})", coordinates + 1),
-                None => place,
-            });
+            match reference {
+                // No vector has room for five numbers.
+                Some(reference) if coordinates == 4 => args.extend([place, reference]),
+                Some(reference) => {
+                    args.push(format!("vec{}({place}, {reference})", coordinates + 1));
+                }
+                None => args.push(place),
+            }
         }
         // A level that is not there stands for the first one.
         if !steps.is_empty() {

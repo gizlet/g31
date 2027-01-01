@@ -746,12 +746,19 @@ pub(super) fn put_sizes(
         let slot = samplers
             .iter()
             .position(|s| image(s) == (size.img_set, size.img_binding));
-        let Some(t) = slot.and_then(|slot| textures.get(slot)) else {
+        let found = slot.and_then(|slot| Some((samplers[slot].kind, textures.get(slot)?)));
+        let Some((kind, t)) = found else {
             continue;
+        };
+        // All samples and sides are layers of their own for the texture unit.
+        let in_one = match kind {
+            SamplerKind::CubeArray | SamplerKind::CubeArrayShadow => 6,
+            SamplerKind::Tex2DMSArray => 4,
+            _ => 1,
         };
         let dims = match size.levels {
             true => [t.mip_count; 3],
-            false => [t.width, t.height, t.layer_count.max(1)],
+            false => [t.width, t.height, (t.layer_count / in_one).max(1)],
         };
         let to = uniforms.iter_mut().skip(size.dst_word as usize);
         for (to, dim) in to.zip(dims).take(size.components.into()) {

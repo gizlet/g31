@@ -14,6 +14,8 @@ pub enum Layers {
     Array(u16),
     /// The six sides of a cube, in the order of OpenGL and Vulkan.
     Cube,
+    /// So many cubes, one after the other.
+    Cubes(u16),
     /// So many slices of a volume on its first level. Each other level has half
     /// as many as the one before.
     Volume(u16),
@@ -25,6 +27,7 @@ impl Layers {
         match self {
             Self::Array(n) => n.into(),
             Self::Cube => 6,
+            Self::Cubes(n) => 6 * usize::from(n),
             Self::Volume(_) => 1,
         }
     }
@@ -65,9 +68,11 @@ impl Layered {
         params: SamplerParams,
         features: [u64; 4],
     ) -> Result<[u8; HEAD_BYTES], Error> {
+        let square = self.size[0] == self.size[1];
         let (dimension, array, depth, valid) = match self.layers {
             Layers::Array(n) => (2, n, 1, (1..=MAX_LAYERS).contains(&n)),
-            Layers::Cube => (0, 1, 1, self.size[0] == self.size[1]),
+            Layers::Cube => (0, 1, 1, square),
+            Layers::Cubes(n) => (0, n, 1, square && (1..=MAX_LAYERS / 6).contains(&n)),
             Layers::Volume(n) => (3, 1, n, (1..=MAX_SLICES).contains(&n)),
         };
         if !valid {

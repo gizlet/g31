@@ -55,6 +55,13 @@ struct Plane {
     pitch: u64,
 }
 
+fn block(image: &Binding) -> Result<Block> {
+    match image.vk_fast {
+        true => Block::of_vk(image.format),
+        false => Block::of(image.format),
+    }
+}
+
 impl Plane {
     fn sample(self, image: &Binding, index: u32) -> Self {
         // Image creation checked the padded span of every sample. Use
@@ -64,41 +71,36 @@ impl Plane {
             ..self
         }
     }
+    /// So many blocks from a place in a layer.
     fn image(
         i: &Binding,
         layers: vk::ImageSubresourceLayers,
         offset: vk::Offset3D,
-        extent: vk::Extent3D,
+        [width, height]: [u32; 2],
     ) -> Result<Self> {
         let level = i.level(layers.mip_level)?;
         if !known_aspects(i, layers.aspect_mask)
             || layers.base_array_layer >= i.layers_at(level)
             || layers.layer_count != 1
             || offset.z != 0
-            || extent.depth != 1
-            || extent.width == 0
-            || extent.height == 0
+            || width == 0
+            || height == 0
         {
             return Err(INVALID);
         }
-        let block = if i.vk_fast {
-            Block::of_vk(i.format)?
-        } else {
-            Block::of(i.format)?
-        };
-        let axis = |start: i32, length: u32, limit: u32, unit: u32| -> Result<u64> {
+        let block = block(i)?;
+        // The last block of a row or column can have texels behind the edge.
+        let axis = |start: i32, count: u32, limit: u32, unit: u32| -> Result<u64> {
             let start = u32::try_from(start).map_err(|_| INVALID)?;
-            let end = start.checked_add(length).ok_or(INVALID)?;
-            if !start.is_multiple_of(unit)
-                || end > limit
-                || end != limit && !length.is_multiple_of(unit)
-            {
+            let first = start / unit;
+            let end = first.checked_add(count).ok_or(INVALID)?;
+            if !start.is_multiple_of(unit) || end > limit.div_ceil(unit) {
                 return Err(INVALID);
             }
-            Ok(u64::from(start / unit))
+            Ok(u64::from(first))
         };
-        let x = axis(offset.x, extent.width, level.size[0], block.width)?;
-        let y = axis(offset.y, extent.height, level.size[1], block.height)?;
+        let x = axis(offset.x, width, level.size[0], block.width)?;
+        let y = axis(offset.y, height, level.size[1], block.height)?;
         let start = i.backing.offset + i.offset_of(level, layers.base_array_layer);
         Ok(Self {
             start: start + y * level.stride + x * block.bytes,
@@ -150,9 +152,10 @@ impl Plane {
             pitch,
         })
     }
-    fn rows(self, dst: Self, e: vk::Extent3D, block: Block, list: &mut Spans) -> Result {
-        let width = block.row_bytes(e.width);
-        let height = e.height.div_ceil(block.height) as usize;
+    /// Copies so many blocks.
+    fn rows(self, dst: Self, [w, h]: [u32; 2], bytes: u64, list: &mut Spans) -> Result {
+        let width = u64::from(w) * bytes;
+        let height = h as usize;
         let (count, len) = if self.pitch == width && dst.pitch == width {
             (1, width * height as u64)
         } else {
@@ -201,11 +204,7 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                     B::TRANSFER_DST
                 },
             )?;
-            let block = if i.vk_fast {
-                Block::of_vk(i.format)?
-            } else {
-                Block::of(i.format)?
-            };
+            let block = block(i)?;
             if i.vk_fast && block.width == 1 && block.height == 1 {
                 let mut ops = Vec::with_capacity(regions.len());
                 for r in regions {
@@ -303,10 +302,14 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
             let mut list = Vec::new();
             for r in regions {
                 let r = r?;
-                let image = Plane::image(i, r.image_subresource, r.image_offset, r.image_extent)?;
+                if r.image_extent.depth != 1 {
+                    return Err(INVALID);
+                }
+                let count = block.cover(r.image_extent);
+                let image = Plane::image(i, r.image_subresource, r.image_offset, count)?;
                 let buf = Plane::buffer(binding.offset, buffer.size, &r, block)?;
                 let (src, dst) = if UPLOAD { (buf, image) } else { (image, buf) };
-                src.rows(dst, r.image_extent, block, &mut list)?;
+                src.rows(dst, count, block.bytes, &mut list)?;
             }
             let (src, dst) = if UPLOAD {
                 (binding, &i.backing)
@@ -443,27 +446,19 @@ unsafe fn image_copy<const RESOLVE: bool>(
             let a = a.get()?.binding(d, U::TRANSFER_SRC)?;
             let b = b.get()?.binding(d, U::TRANSFER_DST)?;
             let regions = each_layer([a, b], regions)?;
-            if !RESOLVE && a.samples != b.samples {
+            let samples = match RESOLVE {
+                true => [Samples::TYPE_4, Samples::TYPE_1],
+                false => [a.samples; 2],
+            };
+            if [a.samples, b.samples] != samples || RESOLVE && a.format != b.format {
                 return Err(INVALID);
             }
-            let from = if a.vk_fast {
-                Block::of_vk(a.format)?
-            } else {
-                Block::of(a.format)?
-            };
-            let to = if b.vk_fast {
-                Block::of_vk(b.format)?
-            } else {
-                Block::of(b.format)?
-            };
-            // VUID 01548 requires size compatibility. VUID 09247 also
-            // requires matching compressed block extents. All uncompressed
-            // formats in this driver are 4-byte texels, compressed blocks
-            // are 8 or 16 bytes, so no mixed pair is size-compatible.
-            if from != to {
+            // Extents count texels of the source. Each of its blocks becomes one of the
+            // other image, which can be a single texel there.
+            let (block, other) = (block(a)?, block(b)?);
+            if block.bytes != other.bytes {
                 return Err(INVALID);
             }
-            let block = from;
             let colors = |image: &Binding| {
                 matches!(
                     image.format,
@@ -476,17 +471,23 @@ unsafe fn image_copy<const RESOLVE: bool>(
             if (packed(a) || packed(b)) && a.format != b.format {
                 return Err(INVALID);
             }
+            let one = a.samples == Samples::TYPE_1;
             let use_afbc_blit = !RESOLVE
                 && (a.afbc() || b.afbc() || (a.vk_fast && b.vk_fast && a.format == b.format))
-                && a.samples == Samples::TYPE_1
-                && (colors(a) && colors(b) || packed(a));
-            if !RESOLVE && use_afbc_blit && regions.len() == 1 {
+                && (one && colors(a) && colors(b) || packed(a));
+            if !RESOLVE && !use_afbc_blit {
+                // The copy takes bytes as they are, which compressed planes do not allow.
+                for image in [a, b] {
+                    image.keep_in_rows(&d.get()?.queue.backend)?;
+                }
+            }
+            if !RESOLVE && use_afbc_blit && one && regions.len() == 1 {
                 let r = regions[0];
-                let _src = Plane::image(a, r.src_subresource, r.src_offset, r.extent)?;
+                let extent = r.extent;
+                let _src = Plane::image(a, r.src_subresource, r.src_offset, block.cover(extent))?;
                 let (src, src_mip) = planes(a, r.src_subresource)?;
                 let (dst, dst_mip) = planes(b, r.dst_subresource)?;
-                let extent = r.extent;
-                let _dst = Plane::image(b, r.dst_subresource, r.dst_offset, extent)?;
+                let _dst = Plane::image(b, r.dst_subresource, r.dst_offset, block.cover(extent))?;
                 let srect = [
                     r.src_offset.x,
                     r.src_offset.y,
@@ -501,6 +502,7 @@ unsafe fn image_copy<const RESOLVE: bool>(
                 ];
                 return stream
                     .vk_blit(graphics::vk_fast::RecordedBlit {
+                        mix: None,
                         src: Arc::downgrade(&src),
                         src_mip,
                         dst: Arc::downgrade(&dst),
@@ -519,17 +521,26 @@ unsafe fn image_copy<const RESOLVE: bool>(
             places.try_reserve_exact(regions.len()).map_err(|_| OOM)?;
             for region in regions {
                 let r = region;
-                let src = Plane::image(a, r.src_subresource, r.src_offset, r.extent)?;
-                let extent = r.extent;
-                let dst = Plane::image(b, r.dst_subresource, r.dst_offset, extent)?;
+                let count = block.cover(r.extent);
+                let src = Plane::image(a, r.src_subresource, r.src_offset, count)?;
+                let dst = Plane::image(b, r.dst_subresource, r.dst_offset, count)?;
                 let from = planes(a, r.src_subresource)?;
                 let to = planes(b, r.dst_subresource)?;
-                let region = GraphicsRegion {
-                    src: [r.src_offset.x as u32, r.src_offset.y as u32],
-                    dst: [r.dst_offset.x as u32, r.dst_offset.y as u32],
-                    extent: [extent.width, extent.height],
+                let place = |offset: vk::Offset3D, block: Block| {
+                    [
+                        offset.x as u32 / block.width,
+                        offset.y as u32 / block.height,
+                    ]
                 };
-                if RESOLVE && !graphics::resolve_fits_mip(a, &to.0, Some(region), to.1) {
+                let region = GraphicsRegion {
+                    src: place(r.src_offset, block),
+                    dst: place(r.dst_offset, other),
+                    extent: count,
+                };
+                if RESOLVE
+                    && !a.vk_fast
+                    && !graphics::resolve_fits_mip(a, &to.0, Some(region), to.1)
+                {
                     return Err(INVALID);
                 }
                 let sub = r.dst_subresource;
@@ -543,17 +554,33 @@ unsafe fn image_copy<const RESOLVE: bool>(
                 places.push((from, to, kept(a, r.src_subresource.aspect_mask)));
                 if !RESOLVE && !use_afbc_blit {
                     for sample in 0..a.samples.as_raw() {
-                        src.sample(a, sample).rows(
-                            dst.sample(b, sample),
-                            r.extent,
-                            block,
-                            &mut list,
-                        )?;
+                        let (src, dst) = (src.sample(a, sample), dst.sample(b, sample));
+                        src.rows(dst, count, block.bytes, &mut list)?;
                     }
                 }
             }
             disjoint(&rects)?;
-            if RESOLVE {
+            if RESOLVE && a.vk_fast {
+                for ((_, r), ((src, src_mip), (dst, dst_mip), _)) in rects.into_iter().zip(places) {
+                    let rect = |[x, y]: [u32; 2]| {
+                        let end = [x + r.extent[0], y + r.extent[1]];
+                        [x, y, end[0], end[1]].map(|n| n as i32)
+                    };
+                    let resolve = graphics::vk_fast::RecordedBlit {
+                        mix: Some(graphics::vk_fast::Mix::Samples),
+                        src: Arc::downgrade(&src),
+                        src_mip,
+                        dst: Arc::downgrade(&dst),
+                        dst_mip,
+                        src_rect: rect(r.src),
+                        dst_rect: rect(r.dst),
+                        extra_rects: Vec::new(),
+                        filter: 0,
+                    };
+                    stream.vk_blit(resolve).map_err(error)?;
+                }
+                Ok(())
+            } else if RESOLVE {
                 for ((_, r), (_, (dst, mip), _)) in rects.into_iter().zip(places) {
                     stream
                         .graphics(graphics::Recorded::explicit_resolve_mip(a, &dst, r, mip))
@@ -562,8 +589,21 @@ unsafe fn image_copy<const RESOLVE: bool>(
                 Ok(())
             } else if use_afbc_blit {
                 let mut batch: Option<graphics::vk_fast::RecordedBlit> = None;
-                let all = rects.into_iter().zip(places);
-                for ((_, r), ((src, src_mip), (dst, dst_mip), filter)) in all {
+                // Each sample is an image of its own here.
+                let mut all = Vec::new();
+                for ((_, r), ((src, src_mip), (dst, dst_mip), filter)) in
+                    rects.into_iter().zip(places)
+                {
+                    if one {
+                        all.push((r, (src, src_mip), (dst, dst_mip), filter));
+                        continue;
+                    }
+                    for index in 0..a.samples.as_raw() {
+                        let (src, dst) = (src.sample(index)?, dst.sample(index)?);
+                        all.push((r, (src, 0), (dst, 0), filter));
+                    }
+                }
+                for (r, (src, src_mip), (dst, dst_mip), filter) in all {
                     let srect = [
                         r.src[0] as i32,
                         r.src[1] as i32,
@@ -594,6 +634,7 @@ unsafe fn image_copy<const RESOLVE: bool>(
                         stream.vk_blit(prev).map_err(error)?;
                     }
                     batch = Some(graphics::vk_fast::RecordedBlit {
+                        mix: None,
                         src: Arc::downgrade(&src),
                         src_mip,
                         dst: Arc::downgrade(&dst),

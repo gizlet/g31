@@ -887,7 +887,7 @@ fn fetch(image: [u32; 3], at: &[u32], operands: &[u32]) -> Result<(SpirvProgram,
 
 #[test]
 fn a_shader_can_read_single_samples_and_rows() {
-    use SamplerKind::{Tex2D, Tex2DArray, Tex2DMS};
+    use SamplerKind::{Tex2D, Tex2DArray, Tex2DMS, Tex2DMSArray};
     for (image, at, operands, kind, expected) in [
         (
             [1, 0, 0],
@@ -902,6 +902,13 @@ fn a_shader_can_read_single_samples_and_rows() {
             &[0x40, 32],
             Tex2DMS,
             "ivec2(5, 7), 3)",
+        ),
+        (
+            [1, 1, 1],
+            &[30, 31, 32],
+            &[0x40, 32],
+            Tex2DMSArray,
+            "ivec3(5, 7, 3), 3)",
         ),
         ([0, 0, 0], &[30], &[2, 32], Tex2D, "ivec2(5, 0), 3)"),
         (
@@ -930,11 +937,10 @@ fn a_shader_can_read_single_samples_and_rows() {
         assert_eq!(program.texture_sizes.len(), usize::from(asks));
     }
     for (image, at, operands) in [
-        // The sample is missing, or there is a level, an offset or a layer.
+        // The sample is missing, or there is a level or an offset.
         ([1, 0, 1], &[30, 31][..], &[][..]),
         ([1, 0, 1], &[30, 31], &[2, 32]),
         ([1, 0, 1], &[30, 31], &[0x48, 31, 32]),
-        ([1, 1, 1], &[30, 31, 32], &[0x40, 32]),
         ([1, 0, 0], &[30, 31], &[0x40, 32]),
     ] {
         assert!(

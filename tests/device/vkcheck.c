@@ -85,7 +85,7 @@ static void open_device(uint32_t version, const void *more) {
     VkDeviceQueueCreateInfo q = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &one};
     VkPhysicalDeviceFeatures want = {.robustBufferAccess = has.robustBufferAccess, .drawIndirectFirstInstance = has.drawIndirectFirstInstance,
                                      .multiDrawIndirect = has.multiDrawIndirect, .independentBlend = has.independentBlend, .textureCompressionETC2 = has.textureCompressionETC2,
-                                     .occlusionQueryPrecise = has.occlusionQueryPrecise, .samplerAnisotropy = has.samplerAnisotropy};
+                                     .occlusionQueryPrecise = has.occlusionQueryPrecise, .samplerAnisotropy = has.samplerAnisotropy, .imageCubeArray = has.imageCubeArray};
     VkDeviceCreateInfo d = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = more, .queueCreateInfoCount = 1, .pQueueCreateInfos = &q, .pEnabledFeatures = &want,
                             .enabledExtensionCount = extension_count, .ppEnabledExtensionNames = extensions};
     must(vkCreateDevice(gpu, &d, 0, &dev), "vkCreateDevice");
@@ -3605,6 +3605,7 @@ static void lanes(int small) {
 #include "arrays_vk.h"
 #include "passes_vk.h"
 #include "views_vk.h"
+#include "mixes_vk.h"
 
 // The limits that Vulkan 1.0 asks of every device. Optional features that the
 // device does not have need no limit.
@@ -3725,6 +3726,7 @@ int main(int argc, char **argv) {
     add_arrays();
     add_passes();
     add_views();
+    add_mixes();
     add(many_indirect, 65, "indirect-65");
     add(many_indirect, 1500, "indirect-1500");
     add(many_indirect, 12000, "indirect-12000");

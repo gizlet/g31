@@ -410,6 +410,7 @@ fn layers_of(tex: &abi::BoundTexture) -> io::Result<Option<Layers>> {
         (_, 0) => return Err(refused!()),
         (abi::VIEW_TYPE_3D, _) => Some(Layers::Volume(count)),
         (abi::VIEW_TYPE_CUBE, 6) => Some(Layers::Cube),
+        (abi::VIEW_TYPE_CUBE_ARRAY, _) if count.is_multiple_of(6) => Some(Layers::Cubes(count / 6)),
         (abi::VIEW_TYPE_2D_ARRAY, 1) | (abi::VIEW_TYPE_2D, 1) => None,
         (abi::VIEW_TYPE_2D_ARRAY, _) => Some(Layers::Array(count)),
         _ => return Err(refused!()),

@@ -150,6 +150,13 @@ impl Client {
         Self::features(enabled, false)
     }
     fn features(enabled: bool, synchronization2: bool) -> Self {
+        Self::of(enabled, synchronization2, false)
+    }
+    /// With images of every format.
+    fn general() -> Self {
+        Self::of(true, true, true)
+    }
+    fn of(enabled: bool, synchronization2: bool, vk_fast: bool) -> Self {
         let log = Log::default();
         let api = callbacks(enabled);
         let render = Arc::new(queue::Render {
@@ -161,6 +168,7 @@ impl Client {
         unsafe {
             let mut logical = Logical::new(backend, &*(api.compute)(), false, false);
             logical.max_buffer_size = LIMIT;
+            logical.vk_fast = vk_fast;
             logical.synchronization2 = synchronization2;
             logical.queue.synchronization2 = synchronization2;
             let d = vk::Device::new_handle(

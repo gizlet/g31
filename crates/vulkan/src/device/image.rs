@@ -32,7 +32,7 @@ const BAD_FORMAT: vk::Result = vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
 
 mod format;
 pub(in crate::device) mod pack;
-pub(super) use format::{Block, aspects, is_compatible, packs_depth};
+pub(super) use format::{Block, aspects, depth_code, is_compatible, packs_depth};
 pub(crate) use format::{
     ImageCaps, drawn_vk, formats, formats_vk, is_depth, properties, properties_vk, sampled,
     sampled_vk, stored,
@@ -125,6 +125,8 @@ enum Other {
     Part(u32),
     /// All of it in another format.
     Format(F),
+    /// One of several samples.
+    Sample(u32),
 }
 
 impl Binding {
@@ -233,6 +235,37 @@ impl Binding {
                 generation: AtomicU64::new(0),
                 blit_destination: AtomicBool::new(false),
                 afbc: AtomicBool::new(false),
+                ..**self
+            }))
+        })
+    }
+
+    /// One of the samples of an image with a single layer, as an image of its own.
+    pub(crate) fn sample(self: &Arc<Self>, index: u32) -> Result<Arc<Self>> {
+        let all = self.samples.as_raw();
+        if index >= all || self.parts() != 1 {
+            return Err(INVALID);
+        }
+        if all == 1 {
+            return Ok(self.clone());
+        }
+        let plane = self.chain[0].bytes / u64::from(all);
+        self.other(Other::Sample(index), || {
+            Ok(Arc::new(Self {
+                live: AtomicBool::new(true),
+                samples: vk::SampleCountFlags::TYPE_1,
+                backing: self.backing.at(u64::from(index) * plane),
+                chain: vec![Level {
+                    bytes: plane,
+                    ..self.chain[0]
+                }],
+                whole: Some(self.root()),
+                others: Mutex::default(),
+                uid: NEXT_IMAGE_UID.fetch_add(1, Ordering::Relaxed),
+                generation: AtomicU64::new(0),
+                blit_destination: AtomicBool::new(false),
+                afbc: AtomicBool::new(false),
+                total_bytes: plane,
                 ..**self
             }))
         })
@@ -559,7 +592,6 @@ impl Image {
             || info.mip_levels > 1 && info.samples != vk::SampleCountFlags::TYPE_1
             || info.array_layers == 0
             || info.array_layers > max_layers
-            || info.array_layers > 1 && info.samples != vk::SampleCountFlags::TYPE_1
             || !matches!(
                 info.samples,
                 vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4

@@ -210,7 +210,10 @@ fn sampler_type(p: &Program, i: usize) -> u32 {
         SamplerKind::Tex2DArray => [0x8dc1, 0x8dcf, 0x8dd7],
         SamplerKind::Tex2DArrayShadow => [0x8dc4; 3],
         SamplerKind::CubeShadow => [0x8dc5; 3],
+        SamplerKind::CubeArray => [0x900c, 0x900e, 0x900f],
+        SamplerKind::CubeArrayShadow => [0x900d; 3],
         SamplerKind::Tex2DMS => [0x9108, 0x9109, 0x910a],
+        SamplerKind::Tex2DMSArray => [0x910b, 0x910c, 0x910d],
         SamplerKind::Buffer => [0x8dc2, 0x8dd0, 0x8dd8],
     };
     types[p.sampler_texels(i) as usize]

@@ -329,9 +329,13 @@ pub enum SamplerKind {
     Tex2DShadow,
     Tex2DArrayShadow,
     CubeShadow,
+    CubeArray,
+    CubeArrayShadow,
     /// Several samples for each texel. The driver has them as the layers of an
     /// array.
     Tex2DMS,
+    /// The same for each layer: first all samples of the first one.
+    Tex2DMSArray,
     /// A row of texels in a buffer.
     Buffer,
 }
@@ -340,14 +344,30 @@ impl SamplerKind {
     pub fn compares(self) -> bool {
         matches!(
             self,
-            Self::Tex2DShadow | Self::Tex2DArrayShadow | Self::CubeShadow
+            Self::Tex2DShadow | Self::Tex2DArrayShadow | Self::CubeShadow | Self::CubeArrayShadow
         )
+    }
+    /// Whether directions lead to the texels.
+    pub fn is_cube(self) -> bool {
+        matches!(
+            self,
+            Self::Cube | Self::CubeShadow | Self::CubeArray | Self::CubeArrayShadow
+        )
+    }
+    /// Which of the coordinates is the number of the layer.
+    fn layer(self) -> Option<usize> {
+        match self {
+            Self::Tex2DArray | Self::Tex2DArrayShadow | Self::Tex2DMSArray => Some(2),
+            Self::CubeArray | Self::CubeArrayShadow => Some(3),
+            _ => None,
+        }
     }
     /// Numbers that say where a lookup is, without that depth.
     fn coordinates(self) -> usize {
         match self {
             Self::Buffer => 1,
             Self::Tex2D | Self::Tex2DShadow | Self::Tex2DMS => 2,
+            Self::CubeArray | Self::CubeArrayShadow => 4,
             _ => 3,
         }
     }

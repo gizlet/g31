@@ -471,14 +471,15 @@ impl ResolvedPass {
 
     pub(in crate::device) fn tile_destination<'a>(
         &self,
-        next: &'a Invocation,
+        next: &'a ResolvedBlit,
     ) -> Option<&'a image::Binding> {
         let uid = self.tile_resolve?;
         if self.colors.len() != 1 {
             return None;
         }
         let (src, ..) = self.colors.first()?.as_ref()?;
-        let dst = &next.target;
+        let dst = &*next.dst;
+        let whole = [0, 0, src.size[0] as i32, src.size[1] as i32];
         let aliases = |memory: &Arc<memory::Allocation>| Arc::ptr_eq(memory, &dst.backing.memory);
         // The core has to know that there is something to resolve.
         let plain = |entry: &ResolvedEntry| match entry {
@@ -489,9 +490,10 @@ impl ResolvedPass {
             || !self.drawn.splits.is_empty()
             || self.is_indirect()
             || !self.states.iter().all(plain)
-            || next.region.is_some()
+            || next.mix != Some(Mix::Samples)
+            || [next.src_rect, next.dst_rect] != [whole; 2]
             || dst.uid != uid
-            || !Arc::ptr_eq(next.resolve_src.as_ref()?, src)
+            || !Arc::ptr_eq(&next.src, src)
             || !resolve_fits(src, dst, None)
             || aliases(&src.backing.memory)
             || self
@@ -510,7 +512,7 @@ impl ResolvedPass {
         &self,
         session: &Session,
         submit_id: u64,
-        next: Option<&Invocation>,
+        next: Option<&ResolvedBlit>,
     ) -> Resolve<bool> {
         let dst = next.and_then(|r| self.tile_destination(r));
         let all = self.steps(|memory, at, out| session.read(memory, at, out))?;
@@ -632,23 +634,12 @@ impl ResolvedPass {
         }
         let depth = match &self.depth {
             Some((image, load, stencil_load, clear, stencil)) => {
-                // Partial passes request LOAD on every bound aspect. D16 has
-                // no stencil aspect, including when a later subpass resumes it.
-                let (format, stencil_load_op, clear_stencil) = match image.format {
-                    vk::Format::D16_UNORM
-                        if image.samples == vk::SampleCountFlags::TYPE_1 && !image.afbc() =>
-                    {
-                        (abi::DEPTH_D16, abi::LOAD_OP_DONT_CARE, 0)
-                    }
-                    vk::Format::D24_UNORM_S8_UINT => (
-                        abi::DEPTH_D24S8,
-                        self::load(resumed, *stencil_load),
-                        *stencil,
-                    ),
-                    vk::Format::X8_D24_UNORM_PACK32 => {
-                        (abi::DEPTH_D24S8, abi::LOAD_OP_DONT_CARE, 0)
-                    }
-                    _ => return Err(Error::InvalidRange),
+                let format = image::depth_code(image.format).ok_or(Error::InvalidRange)?;
+                // Partial passes request LOAD on every bound aspect. Most formats have
+                // no stencil, including when a later subpass resumes the pass.
+                let (stencil_load_op, clear_stencil) = match image.format {
+                    vk::Format::D24_UNORM_S8_UINT => (self::load(resumed, *stencil_load), *stencil),
+                    _ => (abi::LOAD_OP_DONT_CARE, 0),
                 };
                 Some(abi::DepthAttachment {
                     bo: image.backing.memory.bo,

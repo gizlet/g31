@@ -266,6 +266,7 @@ fn base_features(physical: Option<&Physical>) -> vk::PhysicalDeviceFeatures {
         .dual_src_blend(physical.is_some_and(Physical::dual_src_blend))
         .occlusion_query_precise(physical.is_some_and(Physical::counts_samples))
         .sampler_anisotropy(sampled && physical.is_some_and(Physical::vk_fast))
+        .image_cube_array(physical.is_some_and(Physical::kernels))
         .multi_draw_indirect(indirect)
         .draw_indirect_first_instance(indirect)
         .shader_int16(other_integers)
@@ -501,6 +502,11 @@ fn general_limits(l: &mut vk::PhysicalDeviceLimits) {
     l.max_fragment_combined_output_resources = l.max_fragment_output_attachments
         + l.max_per_stage_descriptor_storage_buffers
         + l.max_per_stage_descriptor_storage_images;
+    let samples = vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4;
+    l.framebuffer_no_attachments_sample_counts = samples;
+    l.sampled_image_integer_sample_counts = samples;
+    l.sampled_image_depth_sample_counts = samples;
+    l.sampled_image_stencil_sample_counts = samples;
     l.min_uniform_buffer_offset_alignment = abi::KERNEL_ALIGNMENT;
     l.min_storage_buffer_offset_alignment = abi::KERNEL_ALIGNMENT;
 }

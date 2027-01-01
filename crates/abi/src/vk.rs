@@ -18,6 +18,10 @@ pub const KIND_TEXEL_BUFFER: u32 = 8;
 pub const KIND_SAMPLES: u32 = 9;
 /// An input attachment like that.
 pub const KIND_INPUT_SAMPLES: u32 = 10;
+/// The same as `KIND_SAMPLES` for each layer.
+pub const KIND_SAMPLES_ARRAY: u32 = 11;
+pub const KIND_CUBE_ARRAY: u32 = 12;
+pub const KIND_CUBE_ARRAY_SHADOW: u32 = 13;
 pub const MAX_MIPS: usize = 15;
 
 /// The set of the push constants in `UboBinding` and `BoundUbo`, with the
@@ -52,11 +56,14 @@ pub const LOAD_OP_DONT_CARE: u32 = 2;
 pub const DEPTH_D24S8: u8 = 0;
 /// Requires GRAPHICS_VK_D16, one sample and no stencil operations.
 pub const DEPTH_D16: u8 = 1;
+/// A float for each pixel. A core without `GRAPHICS_VK_STEPS` refuses it.
+pub const DEPTH_D32F: u8 = 2;
 
 pub const VIEW_TYPE_2D: u32 = 1;
 pub const VIEW_TYPE_3D: u32 = 2;
 pub const VIEW_TYPE_CUBE: u32 = 3;
 pub const VIEW_TYPE_2D_ARRAY: u32 = 5;
+pub const VIEW_TYPE_CUBE_ARRAY: u32 = 6;
 /// No number of Vulkan. One level, whose width is the number of the texels.
 /// Its height and its layers are 1.
 pub const VIEW_TYPE_BUFFER: u32 = 7;
@@ -258,6 +265,28 @@ pub struct Transfer {
     pub data: *const u8,
     /// Without either of them, four words that repeat.
     pub pattern: [u32; 4],
+}
+
+/// [`Mix`] filters between the texels of a volume, and between its slices.
+pub const MIX_SLICES: u32 = 0;
+/// [`Mix`] takes the mean of four layers, which are the samples of an image. Whole numbers
+/// come from the first one.
+pub const MIX_SAMPLES: u32 = 1;
+
+/// A copy into a plane whose pixels mix texels of a source that is none.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Mix {
+    pub source: BoundTexture,
+    /// Without its way to load: what is not in `rect` stays.
+    pub target: ColorAttachment,
+    /// `[x0, y0, x1, y1]` in the target, the smaller numbers first.
+    pub rect: [i32; 4],
+    /// A pixel finds its texel at its place times `scale` plus `start`.
+    pub scale: [f32; 2],
+    /// The last one is the place between the slices.
+    pub start: [f32; 3],
+    pub how: u32,
 }
 
 /// An image with four bytes for each texel, and how far its rows are apart without

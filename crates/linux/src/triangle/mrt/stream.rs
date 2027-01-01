@@ -365,7 +365,7 @@ impl<'a> Pass<'a> {
                 return Err(invalid("invalid MRT depth clear"));
             }
             if z.format != crate::DepthFormat::D24S8 {
-                depths::validate(device, z, size, mode)?;
+                depths::validate(device, z, size)?;
                 if ops.iter().any(|op| match op {
                     MrtOp::Draw { draw, .. } | MrtOp::Expanded { draw, .. } => {
                         !depths::valid_draw(z.format, draw)

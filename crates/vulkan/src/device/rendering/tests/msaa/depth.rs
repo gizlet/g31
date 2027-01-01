@@ -327,7 +327,8 @@ fn both_pass_apis_capture_depth_blend_and_coverage_then_resolve_the_full_image()
                 let (pass, resolve) = queue::inspect_msaa_resolve(&stream(&app)).unwrap();
                 // This fixture suballocates the source and resolve in one BO.
                 assert!(pass.tile_destination(&resolve).is_none());
-                check_order(&[resolve], false);
+                assert_eq!(resolve.src.range(), AFTER..1984);
+                assert_eq!(resolve.dst.range(), 64..AFTER);
                 pass.with_pass_desc(17, |desc, samples| {
                     assert_eq!(desc.submit_id, 17);
                     assert_eq!(desc.color_count, 1);
@@ -458,18 +459,13 @@ fn only_discarded_full_transient_draws_can_consume_their_matching_resolve() {
                 let (pass, resolve) = queue::inspect_msaa_resolve(&stream(&app)).unwrap();
                 assert_eq!(pass.tile_destination(&resolve).is_some(), tile && draw);
                 if tile && draw {
-                    let scope =
-                        pass::scope(api.handle(), &info, vk::SubpassContents::INLINE).unwrap();
                     // Even with the same image identities, a regional resolve
                     // must preserve the surrounding pixels.
-                    let partial = graphics::Recorded::resolve_color(
-                        scope.capture().unwrap(),
-                        scope.resolves[0][1].clone(),
-                        Some([0, 0, 8, 2]),
-                    )
-                    .resolve()
-                    .unwrap()
-                    .unwrap();
+                    let partial = graphics::vk_fast::ResolvedBlit {
+                        src_rect: [0, 0, 8, 2],
+                        dst_rect: [0, 0, 8, 2],
+                        ..resolve
+                    };
                     assert!(pass.tile_destination(&partial).is_none());
                 }
             }

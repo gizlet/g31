@@ -338,13 +338,11 @@ pub(super) fn encode_color_frame_bytes_format(
 }
 
 impl DepthInfo {
-    pub fn attachment(self, mode: SampleMode) -> io::Result<(Surface, Depth)> {
+    pub fn attachment(self) -> io::Result<(Surface, Depth)> {
         let depth = match self.format {
             DepthFormat::D24S8 => Depth::D24S8(self.depth, self.stencil),
             DepthFormat::D16
-                if mode == SampleMode::Single
-                    && self.layout == crate::StorageLayout::Linear
-                    && self.stencil == 0 =>
+                if self.layout == crate::StorageLayout::Linear && self.stencil == 0 =>
             {
                 Depth::D16(self.depth)
             }
@@ -440,7 +438,7 @@ impl DepthInfo {
             extent: draw.size,
             samples: mode.samples(),
             colors: &[color],
-            depth: Some(self.attachment(mode)?),
+            depth: Some(self.attachment()?),
         };
         let (n, expected) = if store_zs {
             (

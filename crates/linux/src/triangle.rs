@@ -448,7 +448,6 @@ fn batch_graph(
         let [internal, _] = z.format.codes();
         if z.format != crate::DepthFormat::D24S8
             && (z.layout != crate::StorageLayout::Linear
-                || z.format == crate::DepthFormat::D16 && mode != SampleMode::Single
                 || !store_zs
                 || z.stencil != 0 && !z.format.has_stencil()
                 || word(112) != ((1 << 21) | (1 << 18) | (internal << 16) | u32::from(z.stencil))

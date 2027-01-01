@@ -172,6 +172,15 @@ impl Blit<'_> {
         }
         let program = copy_integers(class == TexelClass::Sint)?;
         let parts: Vec<_> = rects.iter().map(|rect| part(rect, source)).collect();
+        self.cover(program, &parts)
+    }
+
+    /// Draw over the whole target several times. The states say where that counts.
+    pub fn cover<const N: usize>(
+        &self,
+        program: &Program,
+        parts: &[([f32; N], RasterState)],
+    ) -> io::Result<Fence> {
         const COVER: [[f32; 2]; 3] = [[-1., -1.], [3., -1.], [-1., 3.]];
         let draws = parts
             .iter()
