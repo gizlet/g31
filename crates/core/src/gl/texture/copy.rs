@@ -116,13 +116,18 @@ pub(in crate::gl) struct Plan {
     area: Option<Rect>,
 }
 
+/// The texture with the image that a copy writes to.
+pub(in crate::gl) fn destination(c: &Binding, req: &Request) -> Result<Slot> {
+    match req.layer() {
+        Some(layer) => layers::written(c, req.target, req.level, layer.into()),
+        None => c.textures.image_target(req.target).cloned(),
+    }
+}
+
 impl Plan {
     pub fn new(c: &Binding, req: Request, read: Read) -> Result<Self> {
         req.validate()?;
-        let slot = match req.layer() {
-            Some(layer) => layers::written(c, req.target, req.level, layer.into())?,
-            None => c.textures.image_target(req.target)?.clone(),
-        };
+        let slot = destination(c, &req)?;
         let (immutable, previous) = {
             let tex = lock(&slot);
             (tex.immutable, tex.at(req.level as usize).cloned())

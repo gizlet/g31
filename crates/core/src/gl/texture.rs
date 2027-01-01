@@ -3144,6 +3144,9 @@ pub(super) fn parameter(c: &Binding, target: u32, p: u32, v: Value) -> Result<()
         if tex.params.set(c.client, p, v)? {
             bump_slot_mutation(Arc::as_ptr(slot) as usize);
         }
+        if matches!(p, BASE_LEVEL | MAX_LEVEL) {
+            tex.hand_on_limits();
+        }
     }
     if matches!(p, BASE_LEVEL | MAX_LEVEL) {
         super::framebuffer::invalidate_completeness();

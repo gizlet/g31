@@ -85,6 +85,41 @@ fn an_array_can_have_many_layers_with_levels() {
 }
 
 #[test]
+fn framebuffers_can_have_every_level_that_lookups_use() {
+    let _session = Session::open();
+    for target in [TEXTURE_2D_ARRAY, TEXTURE_CUBE_MAP] {
+        texture(target);
+        for level in 0..3 {
+            let side = 16 >> level;
+            if target == TEXTURE_2D_ARRAY {
+                define(target, level, [side, side, 2], 0);
+                continue;
+            }
+            for face in TEXTURE_CUBE_MAP_POSITIVE_X..TEXTURE_CUBE_MAP_POSITIVE_X + 6 {
+                let none = std::ptr::null();
+                // SAFETY: a level without data.
+                unsafe { image(face, level, RGBA8 as i32, side, side, 0, RGBA, U8, none) };
+            }
+        }
+        expect(0);
+        let complete = || {
+            current(|c| {
+                let images = lock(c.textures.active(target)?).images.clone().unwrap();
+                let last = images.last().unwrap();
+                Ok(Some([0, 1, 2, 3].map(|n| es_attachment_complete(last, n))))
+            })
+            .unwrap()
+        };
+        // There are two more levels down to a single texel.
+        assert_eq!(complete(), [true, false, false, false]);
+        param(target, MAX_LEVEL, 2);
+        assert_eq!(complete(), [true, true, true, false]);
+        param(target, BASE_LEVEL, 1);
+        assert_eq!(complete(), [false, true, true, false]);
+    }
+}
+
+#[test]
 fn a_part_of_a_level_changes_only_its_layers() {
     let _session = Session::open();
     texture(TEXTURE_2D_ARRAY);
