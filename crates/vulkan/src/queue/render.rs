@@ -157,7 +157,7 @@ pub(super) struct Clear {
 use crate::device::{general, graphics::vk_fast, transfer};
 
 pub(super) enum Work {
-    Graphics(crate::device::graphics::Invocation),
+    Graphics(Box<crate::device::graphics::Invocation>),
     VkPass(Box<vk_fast::ResolvedPass>),
     VkBlit(vk_fast::ResolvedBlit),
     VkCopy(vk_fast::ResolvedCopy),
@@ -259,7 +259,7 @@ impl Active {
                 // Both operations have already passed normal queue admission.
                 // Do not search past a barrier or consume a declined resolve.
                 let next = match rest.as_slice().first() {
-                    Some(Work::Graphics(resolve)) => Some(resolve),
+                    Some(Work::Graphics(resolve)) => Some(&**resolve),
                     _ => None,
                 };
                 if pass.execute(s, submit_id, next)? {

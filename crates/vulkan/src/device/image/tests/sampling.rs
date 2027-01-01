@@ -98,6 +98,7 @@ fn format_features_and_memory_requirements_cover_every_declared_block_shape() {
                     level,
                     Level {
                         size,
+                        depth: 1,
                         offset: cursor,
                         stride: pitch,
                         bytes: length

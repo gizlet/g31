@@ -103,6 +103,12 @@ impl<'a> Sets<'a> {
                 Some(settings)
             }
         };
+        // An image with one dimension is a plain one with a single row.
+        let shape = match view.view_type {
+            vk::ImageViewType::TYPE_1D => vk::ImageViewType::TYPE_2D,
+            vk::ImageViewType::TYPE_1D_ARRAY => vk::ImageViewType::TYPE_2D_ARRAY,
+            shape => shape,
+        };
         let (expected, compares) = match s.kind {
             0 | abi::KIND_INPUT_ATTACHMENT => (vk::ImageViewType::TYPE_2D, false),
             1 => (vk::ImageViewType::TYPE_2D_ARRAY, false),
@@ -111,9 +117,12 @@ impl<'a> Sets<'a> {
             4 => (vk::ImageViewType::TYPE_2D, true),
             6 => (vk::ImageViewType::TYPE_2D_ARRAY, true),
             7 => (vk::ImageViewType::CUBE, true),
+            abi::KIND_SAMPLES => (vk::ImageViewType::TYPE_2D, false),
             _ => return Err(Error::InvalidRange),
         };
-        if view.view_type != expected
+        let samples = image.samples != vk::SampleCountFlags::TYPE_1;
+        if shape != expected
+            || samples != (s.kind == abi::KIND_SAMPLES)
             || (compares && !view.is_depth)
             || compares != sampler.is_some_and(|s| s.compare.is_some())
         {
@@ -186,6 +195,8 @@ impl Texture {
             mip_offsets[i] = start + lvl.offset;
             mip_pitches[i] = lvl.stride as u32;
         }
+        // The samples follow each other, as layers do.
+        let samples = image.samples.as_raw();
         let (has_sampler, sampler) = match sampler {
             Some(s) => (
                 1u32,
@@ -219,13 +230,25 @@ impl Texture {
             height: base_size[1],
             mip_count: cnt as u32,
             base_layer,
-            layer_count: image.volume_depth.unwrap_or(view.layer_count),
+            layer_count: match image.volume_depth {
+                Some(_) => base_lvl.depth,
+                None => view.layer_count * samples,
+            },
             format: image.format.as_raw() as u32,
-            view_type: view.view_type.as_raw() as u32,
+            view_type: match view.view_type {
+                vk::ImageViewType::TYPE_1D => abi::VIEW_TYPE_2D,
+                vk::ImageViewType::TYPE_1D_ARRAY => abi::VIEW_TYPE_2D_ARRAY,
+                _ if samples != 1 => abi::VIEW_TYPE_2D_ARRAY,
+                other => other.as_raw() as u32,
+            },
             is_render_target: u32::from(image.sample_in_place()),
             swizzle: view.swizzle,
             has_sampler,
-            layer_stride: image.layer_stride,
+            layer_stride: match image.volume_depth {
+                Some(_) => base_lvl.bytes,
+                None if samples != 1 => base_lvl.bytes / u64::from(samples),
+                None => image.layer_stride,
+            },
             mip_offsets,
             mip_pitches,
             sampler,

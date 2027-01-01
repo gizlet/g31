@@ -39,6 +39,15 @@ pub(in crate::triangle) struct Images {
     pub texels: Texels,
 }
 
+/// Where somebody else has put the images of a texture, all in rows: the levels
+/// of the first one, and how far it is to the next one. The slices of a volume
+/// follow each other without gaps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placement {
+    pub levels: [LinearMip; MAX_MIPS],
+    pub image: u32,
+}
+
 impl Images {
     /// Whether what is stored has room for the border of the sampler.
     pub(super) fn serves(self, sampler: Sampler) -> bool {
@@ -97,6 +106,51 @@ impl Plan {
         })
     }
 
+    /// The same for images that somebody else has put there. `bytes` goes up to
+    /// the end of the last one.
+    fn placed(
+        images: Images,
+        size: [u32; 2],
+        count: usize,
+        placement: &Placement,
+    ) -> io::Result<Self> {
+        if !(1..=MAX_MIPS).contains(&count) {
+            return Err(invalid("invalid mip count of a layered texture"));
+        }
+        let format = images.texels.format();
+        let mut levels = [Default::default(); MAX_MIPS];
+        let mut bytes = 0u32;
+        for (mip, place) in levels[..count].iter_mut().enumerate() {
+            let rows = upload::layout(size, mip, format)?;
+            let external = placement.levels[mip];
+            let slice = external.range(size, mip, format)?;
+            let level = upload::Level {
+                pitch: external.row_pitch,
+                bytes: (slice.end - slice.start) as u32,
+                ..rows
+            };
+            let others = images.layers.surfaces() as u32 - 1;
+            let end = others
+                .checked_mul(placement.image)
+                .and_then(|at| at.checked_add(external.offset))
+                .zip(level.bytes.checked_mul(images.layers.slices(mip)))
+                .and_then(|(start, bytes)| start.checked_add(bytes));
+            bytes = bytes.max(end.ok_or_else(|| invalid("images beyond their memory"))?);
+            *place = (external.offset, level);
+        }
+        if !placement.image.is_multiple_of(64) {
+            return Err(invalid("invalid distance of images"));
+        }
+        Ok(Self {
+            images,
+            count,
+            levels,
+            first: 0,
+            image: placement.image,
+            bytes,
+        })
+    }
+
     /// Where a surface starts, and what it consists of.
     fn place(&self, image: usize, mip: usize) -> (u32, &upload::Level) {
         let (at, level) = &self.levels[mip];
@@ -123,8 +177,19 @@ impl Plan {
 impl TextureInfo {
     pub(super) fn images(self) -> Option<Images> {
         match self.source {
-            TextureSource::Images(_, images) | TextureSource::Rows(_, images) => Some(images),
+            TextureSource::Images(_, images)
+            | TextureSource::Rows(_, images)
+            | TextureSource::Placed(_, images, _) => Some(images),
             _ => None,
+        }
+    }
+    fn plan(self, images: Images) -> io::Result<Plan> {
+        let count = self.levels.into();
+        match self.source {
+            TextureSource::Placed(_, _, placement) => {
+                Plan::placed(images, self.size, count, &placement)
+            }
+            _ => Plan::new(images, self.size, count),
         }
     }
     fn layered(self, images: Images) -> Layered {
@@ -137,9 +202,31 @@ impl TextureInfo {
             tiled: matches!(images.texels, Texels::Tiles(_)),
         }
     }
-    /// Where the texels are, and the table in front of them.
+    /// Where the texels are.
     fn storage(self) -> Mapping {
         self.separate_storage().unwrap_or(self.mapping)
+    }
+    /// The address of the table of surfaces: in front of the texels, or behind
+    /// the descriptors if nobody has left room for it there.
+    fn table_address(self) -> u64 {
+        let home = match self.source {
+            TextureSource::Placed(..) => self.mapping,
+            _ => self.storage(),
+        };
+        home.gpu_va + HEAD_BYTES as u64
+    }
+    /// The surface `i` of images that somebody else has put into memory.
+    pub(super) fn placed_surface(self, i: usize) -> Option<LinearMip> {
+        let TextureSource::Placed(_, images, _) = self.source else {
+            return None;
+        };
+        let plan = self.plan(images).ok()?;
+        let count = usize::from(self.levels);
+        let (offset, level) = (i < self.surfaces()).then(|| plan.place(i / count, i % count))?;
+        Some(LinearMip {
+            offset,
+            row_pitch: level.pitch,
+        })
     }
 
     /// The descriptors of the texture and its sampler.
@@ -148,7 +235,7 @@ impl TextureInfo {
         images: Images,
         features: [u64; 4],
     ) -> io::Result<[u8; TEXTURE_BYTES]> {
-        let plan = Plan::new(images, self.size, self.levels.into())?;
+        let plan = self.plan(images)?;
         if self.storage().size < u64::from(plan.bytes) {
             return Err(invalid("incomplete storage of a layered texture"));
         }
@@ -159,10 +246,9 @@ impl TextureInfo {
             Texels::Tiles(packing) => packing.view(self.params),
             Texels::Rows(_) => self.params,
         };
-        let table = self.storage().gpu_va + HEAD_BYTES as u64;
         let head = self
             .layered(images)
-            .encode(table, self.sampler, params, features)
+            .encode(self.table_address(), self.sampler, params, features)
             .map_err(io::Error::other)?;
         let mut out = [0; TEXTURE_BYTES];
         out[..HEAD_BYTES].copy_from_slice(&head);
@@ -171,13 +257,12 @@ impl TextureInfo {
 
     /// Entry `i` of the table, for checks of a whole draw.
     pub(super) fn images_entry(self, images: Images, i: usize) -> io::Result<[u8; SURFACE_BYTES]> {
-        let plan = Plan::new(images, self.size, self.levels.into())?;
-        let (mip, surface) = plan.surface(self.storage().gpu_va, i);
+        let (mip, surface) = self.plan(images)?.surface(self.storage().gpu_va, i);
         let layered = self.layered(images);
         layered.entry(mip, &surface).map_err(io::Error::other)
     }
 
-    /// The table in front of the texels.
+    /// The table of surfaces.
     fn table(self, plan: &Plan) -> io::Result<Vec<u8>> {
         let layered = self.layered(plan.images);
         let gpu = self.storage().gpu_va;
@@ -294,6 +379,83 @@ impl Device {
             source: Some(source.clone()),
             info,
             attachment_load: false,
+        })
+    }
+
+    /// Images that somebody else has put into `source`, without a copy. This only
+    /// makes descriptors and the table of their surfaces.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_placed(
+        &self,
+        source: &Buffer,
+        size: [u32; 2],
+        layers: Layers,
+        levels: usize,
+        placement: &Placement,
+        (format, srgb): (Format, bool),
+        sampler: Sampler,
+        params: SamplerParams,
+    ) -> io::Result<SampledImage> {
+        if source.file_id() != self.id() || !source.transfer_data() {
+            return Err(invalid("images in memory of somebody else"));
+        }
+        upload::available(self.info(), format, srgb, sampler)?;
+        params
+            .validate()
+            .map_err(|_| invalid("invalid sampler parameters"))?;
+        let texels = Texels::Rows(format);
+        let source_of =
+            TextureSource::Placed(source.mapping(), Images { layers, texels }, *placement);
+        let info = TextureInfo {
+            mapping: source.mapping(),
+            size,
+            levels: u8::try_from(levels).map_err(io::Error::other)?,
+            clamped: true,
+            srgb,
+            sampler,
+            params,
+            source: source_of,
+        };
+        self.view_of(info, source.clone(), false)
+    }
+
+    /// Descriptors for texels in `source`, with the table of surfaces if it is
+    /// not there.
+    pub(super) fn view_of(
+        &self,
+        info: TextureInfo,
+        source: Buffer,
+        attachment_load: bool,
+    ) -> io::Result<SampledImage> {
+        let own_table = match info.source {
+            TextureSource::Placed(_, images, _) => Some(images),
+            _ => None,
+        };
+        let bytes = match own_table {
+            Some(_) => HEAD_BYTES + SURFACE_BYTES * info.surfaces(),
+            None => TEXTURE_BYTES,
+        };
+        let buffer = self.allocate_unzeroed(bytes.max(TEXTURE_BYTES) as u32)?;
+        let info = TextureInfo {
+            mapping: buffer.mapping(),
+            ..info
+        };
+        info.check_owner(self.id(), buffer.mapping(), Some(source.mapping()))?;
+        let head = info.descriptor_with_features(self.info().texture_features)?;
+        match own_table {
+            Some(images) => {
+                let mut all = head[..HEAD_BYTES].to_vec();
+                all.extend(info.table(&info.plan(images)?)?);
+                buffer.write(0, &all)?;
+            }
+            None => buffer.write(0, &head)?,
+        }
+        Ok(SampledImage {
+            second: None,
+            buffer,
+            source: Some(source),
+            info,
+            attachment_load,
         })
     }
 

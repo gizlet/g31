@@ -135,9 +135,14 @@ pub enum Format {
     Rg8Snorm,
     Rgba8Snorm,
     Rgb565,
+    /// Alpha in the lowest four bits, then blue, green and red.
     Rgba4444,
+    /// Alpha in the lowest four bits, then red, green and blue.
+    Bgra4444,
     /// Red in the lowest five bits, alpha in the highest one.
     Rgb5A1,
+    /// Blue in the lowest five bits, alpha in the highest one.
+    Bgr5A1,
     Rgba8,
     Bgra8,
     Rgbx8,
@@ -186,7 +191,9 @@ impl Format {
             | Self::Rg8Snorm
             | Self::Rgb565
             | Self::Rgba4444
+            | Self::Bgra4444
             | Self::Rgb5A1
+            | Self::Bgr5A1
             | Self::R16Unorm
             | Self::R16Snorm
             | Self::R16Float
@@ -270,7 +277,9 @@ impl Format {
             Self::Rgba8Snorm => (123, 0),
             Self::Rgb565 => (64, 20),
             Self::Rgba4444 => (186, 12),
+            Self::Bgra4444 => (186, 8),
             Self::Rgb5A1 => (65, 0),
+            Self::Bgr5A1 => (65, 4),
             Self::Rgba8 => (187, 0),
             Self::Bgra8 => (187, 4),
             Self::Rgbx8 => (187, 16),
@@ -291,7 +300,7 @@ impl Format {
             Self::Rg32Float => (175, 16),
             Self::Rgb32Float => (183, 16),
             Self::Rgba32Float => (191, 0),
-            Self::Z16 => (75, 0),
+            Self::Z16 => (75, 16),
             Self::Z24X8 => (77, 16),
             Self::Z32 => (76, 16),
             Self::Z32X32 => (87, 16),

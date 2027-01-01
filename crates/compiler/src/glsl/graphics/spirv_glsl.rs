@@ -1068,18 +1068,42 @@ impl SpvModule {
             }
     }
 
+    /// Set and binding of the images with one dimension. Their textures have a
+    /// single row.
+    fn lines(&self) -> HashSet<(u32, u32)> {
+        let image = |ty| match self.types.get(&ty) {
+            Some(Ty::SampledImage(image)) => self.types.get(image),
+            image => image,
+        };
+        let lines = self
+            .globals
+            .iter()
+            .filter(|g| matches!(image(g.pointee), Some(Ty::Image { dim: 0, .. })));
+        lines
+            .map(|g| {
+                let d = self.dec(g.id).cloned().unwrap_or_default();
+                (d.set.unwrap_or(0), d.binding.unwrap_or(0))
+            })
+            .collect()
+    }
+
     fn image_kind(&self, ty_id: u32) -> Result<SamplerKind> {
         match self.types.get(&ty_id) {
             Some(Ty::Image {
-                dim: 1,
+                dim: 0 | 1,
                 arrayed: false,
                 ms: false,
             }) => Ok(SamplerKind::Tex2D),
             Some(Ty::Image {
-                dim: 1,
+                dim: 0 | 1,
                 arrayed: true,
                 ms: false,
             }) => Ok(SamplerKind::Tex2DArray),
+            Some(Ty::Image {
+                dim: 1,
+                arrayed: false,
+                ms: true,
+            }) => Ok(SamplerKind::Tex2DMS),
             Some(Ty::Image {
                 dim: 2,
                 arrayed: false,
@@ -1224,6 +1248,7 @@ const LOD: u32 = 0x2;
 const GRAD: u32 = 0x4;
 const CONST_OFFSET: u32 = 0x8;
 const OFFSET: u32 = 0x10;
+const SAMPLE: u32 = 0x40;
 /// How an integer of the image extends to that of the result. All have 32 bits.
 const EXTENDS: u32 = 0x3000;
 
@@ -1291,6 +1316,8 @@ struct Emitter<'a> {
     tex_sizes: BTreeMap<(u32, u32), SamplerKind>,
     /// The same for the number of their levels.
     tex_levels: BTreeMap<(u32, u32), SamplerKind>,
+    /// Set and binding of the images with one dimension.
+    lines: HashSet<(u32, u32)>,
     next_call_id: u32,
     next_tmp: u32,
     next_id: u32,
@@ -1413,6 +1440,7 @@ impl<'a> Emitter<'a> {
             samplers: Vec::new(),
             tex_sizes: BTreeMap::new(),
             tex_levels: BTreeMap::new(),
+            lines: m.lines(),
             next_call_id: 0,
             next_tmp: 0,
             next_id: m.next_id,
@@ -2514,8 +2542,14 @@ impl<'a> Emitter<'a> {
                     };
                     let n = self.m.vec_len(ty_id);
                     let pfx = if signed { "i" } else { "u" };
+                    let line = self.lines.contains(&(set, binding));
                     let expr = match n {
                         1 => dim_comp('x', true),
+                        2 if line => format!(
+                            "{pfx}vec2({}, {})",
+                            dim_comp('x', true),
+                            dim_comp('z', false)
+                        ),
                         2 => format!(
                             "{pfx}vec2({}, {})",
                             dim_comp('x', true),
@@ -2538,17 +2572,23 @@ impl<'a> Emitter<'a> {
                 105 if w.len() == 4 => {
                     // OpImageQueryLod
                     let (ty_id, res) = (w[0], w[1]);
-                    let (sampler, kind) = self.sampler_of(w[2], false, ty_id, &ctx.env)?;
+                    let (sampler, kind, line) = self.sampler_of(w[2], false, ty_id, &ctx.env)?;
                     // The layer is not there, and the vector can be larger.
                     let need = match kind {
+                        _ if line => 1,
                         SamplerKind::Cube | SamplerKind::Tex3D => 3,
                         _ => 2,
                     };
                     let (position, ty) = self.val_expr(w[3], &ctx.env)?;
-                    if self.m.vec_len(ty) < need {
+                    let have = self.m.vec_len(ty);
+                    if have < need {
                         return Err(error(1, "wrong number of texture coordinates"));
                     }
-                    let place = format!("({position}).{}", &"xyz"[..need as usize]);
+                    let place = match (line, have) {
+                        (true, 1) => format!("vec2({position}, 0.5)"),
+                        (true, _) => format!("vec2(({position}).x, 0.5)"),
+                        _ => format!("({position}).{}", &"xyz"[..need as usize]),
+                    };
                     let t = self.fresh_tmp("tx");
                     let _ = writeln!(
                         self.body,
@@ -2573,6 +2613,18 @@ impl<'a> Emitter<'a> {
                     let ty = self.m.glsl_type(ty_id, &mut self.structs)?;
                     let expr = format!("{ty}(_tl{set}_{binding})");
                     ctx.env.insert(res, Val::Expr(expr, ty_id));
+                }
+                107 if w.len() == 3 => {
+                    // OpImageQuerySamples. Every image with several has four.
+                    let image = self.resolve_val(w[2], &ctx.env)?;
+                    let (Val::Image { kind, .. } | Val::Sampled { kind, .. }) = image else {
+                        return Err(error(1, "expected image in OpImageQuerySamples"));
+                    };
+                    if kind != SamplerKind::Tex2DMS {
+                        return Err(error(1, "an image without several samples"));
+                    }
+                    let ty = self.m.glsl_type(w[0], &mut self.structs)?;
+                    ctx.env.insert(w[1], Val::Expr(format!("{ty}(4)"), w[0]));
                 }
                 98 if w.len() == 4 || (w.len() == 5 && w[4] == 0) => {
                     // OpImageRead on a single-sample SubpassData image uses the
@@ -2603,10 +2655,11 @@ impl<'a> Emitter<'a> {
                     // OpImageFetch
                     let (ty_id, res, img_id, coord_id) = (w[0], w[1], w[2], w[3]);
                     let texels = self.m.texels(ty_id);
-                    let (sname, kind) = match self.resolve_val(img_id, &ctx.env)? {
+                    let (sname, kind, place) = match self.resolve_val(img_id, &ctx.env)? {
                         Val::Image { set, binding, kind } => {
                             let source = SampleSource::Fetch;
-                            (self.get_sampler(set, binding, source, kind, texels), kind)
+                            let name = self.get_sampler(set, binding, source, kind, texels);
+                            (name, kind, (set, binding))
                         }
                         Val::Sampled {
                             img_set,
@@ -2617,15 +2670,29 @@ impl<'a> Emitter<'a> {
                         } => {
                             let source = SampleSource::Sampler(smp_set, smp_binding);
                             let name = self.get_sampler(img_set, img_binding, source, kind, texels);
-                            (name, kind)
+                            (name, kind, (img_set, img_binding))
                         }
                         _ => return Err(error(1, "expected image in OpImageFetch")),
                     };
+                    let line = self.lines.contains(&place);
                     let (coord, _) = self.val_expr(coord_id, &ctx.env)?;
-                    // A level, and texels that never change.
+                    let coord = match kind {
+                        SamplerKind::Tex2DArray if line => {
+                            format!("ivec3(({coord}).x, 0, ({coord}).y)")
+                        }
+                        _ if line => format!("ivec2({coord}, 0)"),
+                        _ => coord,
+                    };
+                    // A level or a sample, and texels that never change.
+                    let samples = kind == SamplerKind::Tex2DMS;
                     let mut operands = ImageOperands::new(&w[4..]);
                     let (lod, offset) = (operands.one(LOD)?, operands.one(CONST_OFFSET)?);
+                    let sample = operands.one(SAMPLE)?;
                     operands.end("OpImageFetch")?;
+                    if samples != sample.is_some() || samples && (lod.or(offset)).is_some() {
+                        return Err(error(1, "operands that do not fit the image"));
+                    }
+                    let lod = lod.or(sample);
                     let lod = match lod {
                         Some(id) => self.val_expr(id, &ctx.env)?.0,
                         None => "0".into(),
@@ -2638,6 +2705,10 @@ impl<'a> Emitter<'a> {
                         }
                         Some(id) => {
                             let (offset, _) = self.val_expr(id, &ctx.env)?;
+                            let offset = match line {
+                                true => format!("ivec2({offset}, 0)"),
+                                false => offset,
+                            };
                             format!("texelFetchOffset({sname}, {coord}, {lod}, {offset})")
                         }
                         None => format!("texelFetch({sname}, {coord}, {lod})"),
@@ -2878,14 +2949,14 @@ impl<'a> Emitter<'a> {
     }
 
     /// The name and the kind of the sampler for an OpSampledImage, whose texels
-    /// have the type `ty`.
+    /// have the type `ty`, and whether the image has one dimension.
     fn sampler_of(
         &mut self,
         image: u32,
         compares: bool,
         ty: u32,
         env: &HashMap<u32, Val>,
-    ) -> Result<(String, SamplerKind)> {
+    ) -> Result<(String, SamplerKind, bool)> {
         let Val::Sampled {
             img_set,
             img_binding,
@@ -2911,7 +2982,8 @@ impl<'a> Emitter<'a> {
         let source = SampleSource::Sampler(smp_set, smp_binding);
         let texels = self.m.texels(ty);
         let sampler = self.get_sampler(img_set, img_binding, source, kind, texels);
-        Ok((sampler, kind))
+        let line = self.lines.contains(&(img_set, img_binding));
+        Ok((sampler, kind, line))
     }
 
     /// OpImageSample{,Proj}{,Dref}{Implicit,Explicit}Lod (87..=94), OpImageGather
@@ -2923,12 +2995,14 @@ impl<'a> Emitter<'a> {
         let gathers = matches!(op, 96 | 97);
         let projects = matches!(op, 91..=94);
         let compares = matches!(op, 89 | 90 | 93 | 94 | 97);
-        let (sampler, kind) = self.sampler_of(image, compares, ty_id, &ctx.env)?;
+        let (sampler, kind, line) = self.sampler_of(image, compares, ty_id, &ctx.env)?;
 
         // The vector can be larger than needed. What is behind the last
         // coordinate divides them all.
         let (position, position_ty) = self.val_expr(position, &ctx.env)?;
-        let (have, need) = (self.m.vec_len(position_ty), kind.coordinates() as u32);
+        let coordinates = kind.coordinates() as u32;
+        let have = self.m.vec_len(position_ty);
+        let need = coordinates - u32::from(line);
         let arrays = matches!(
             kind,
             SamplerKind::Tex2DArray | SamplerKind::Tex2DArrayShadow
@@ -2947,6 +3021,12 @@ impl<'a> Emitter<'a> {
             false => value,
         };
         place = divide(place);
+        if line {
+            place = match arrays {
+                true => format!("vec3({place}, 0.5).xzy"),
+                false => format!("vec2({place}, 0.5)"),
+            };
+        }
         let mut reference = None;
         if compares {
             let (&id, rest) = operands
@@ -2971,7 +3051,7 @@ impl<'a> Emitter<'a> {
         };
         let bias = values(self, operands.many(BIAS)?)?;
         let level = values(self, operands.many(LOD)?)?;
-        let steps = values(self, operands.many(GRAD)?)?;
+        let mut steps = values(self, operands.many(GRAD)?)?;
         let moved = operands.many(CONST_OFFSET)?;
         // Only a gather can have texels that are not constant, but the ones
         // that are look the same.
@@ -2979,8 +3059,16 @@ impl<'a> Emitter<'a> {
             (None, true) => operands.many(OFFSET)?,
             _ => moved,
         };
-        let moved = values(self, moved)?;
+        let mut moved = values(self, moved)?;
         operands.end("a lookup")?;
+        if line {
+            for step in &mut steps {
+                *step = format!("vec2({step}, 0.0)");
+            }
+            for offset in &mut moved {
+                *offset = format!("ivec2({offset}, 0)");
+            }
+        }
 
         let mut name = String::from("texture");
         let mut args = vec![sampler];
@@ -2990,7 +3078,7 @@ impl<'a> Emitter<'a> {
             args.extend(reference);
         } else {
             args.push(match reference {
-                Some(reference) => format!("vec{}({place}, {reference})", need + 1),
+                Some(reference) => format!("vec{}({place}, {reference})", coordinates + 1),
                 None => place,
             });
         }

@@ -687,7 +687,8 @@ fn native_z16_does_not_reinterpret_the_rows_as_z24x8() {
     let b = tex
         .encode_with_params(DESC, Sampler::NEAREST, params)
         .unwrap();
-    assert_eq!(word(&b, 0), 0x22 | (75 << 22));
+    // The other channels are 0, 0 and 1.
+    assert_eq!(word(&b, 0), 0x22 | (16 << 10) | (75 << 22));
     assert_eq!(word(&b, 36), ONE_LEVEL | 6 << 13);
     assert_eq!((word(&b, 72), word(&b, 76)), (64, 2048));
     assert_eq!(

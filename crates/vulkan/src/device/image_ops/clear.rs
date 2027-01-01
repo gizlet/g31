@@ -179,10 +179,8 @@ fn fill_level(
 ) -> Result {
     let level = dst.level(mip)?;
     let bytes = bpp * u64::from(level.size[0]);
-    let rows = u64::from(level.size[1])
-        * u64::from(dst.samples.as_raw())
-        * u64::from(dst.volume_depth.unwrap_or(1));
-    let offset = dst.backing.offset + level.offset + u64::from(layer) * dst.layer_stride;
+    let rows = u64::from(level.size[1]) * u64::from(dst.samples.as_raw()) * u64::from(level.depth);
+    let offset = dst.backing.offset + dst.offset_of(level, layer);
     if bytes == level.stride && (bytes * rows).is_multiple_of(4) {
         transfer::fill_span(
             stream,

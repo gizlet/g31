@@ -85,8 +85,8 @@ pub use triangle::pass::{
 };
 pub use triangle::polygon::Expanded;
 pub use triangle::raster::{
-    BlockSupport, DepthFormat, DepthStencil, ImagePlaces, LinearMip, Packing, RasterDraw,
-    SampledImage, Texels, afbc_texture_bytes, raw_fourcc, raw_of_fourcc, texture_bytes,
+    BlockSupport, DepthFormat, DepthStencil, ImagePlaces, LinearMip, Packing, Placement,
+    RasterDraw, SampledImage, Texels, afbc_texture_bytes, raw_fourcc, raw_of_fourcc, texture_bytes,
     utiled_texture_bytes, validate_mips,
 };
 pub use triangle::vertices::VertexBatch;

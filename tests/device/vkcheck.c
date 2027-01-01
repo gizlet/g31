@@ -188,7 +188,7 @@ static const struct format formats[] = {
     {"rgba4", VK_FORMAT_R4G4B4A4_UNORM_PACK16, 4, 9, 0, 2},
     {"rgb10a2", VK_FORMAT_A2B10G10R10_UNORM_PACK32, 4, 1, 0, 4},
 };
-enum { FORMATS = sizeof formats / sizeof *formats, RGBA8 = 0, SRGB = 3, R8 = 5, RG16F = 7 };
+enum { FORMATS = sizeof formats / sizeof *formats, RGBA8 = 0, BGRA8 = 1, SRGB = 3, R8 = 5, RG16F = 7 };
 static const struct format depth_formats[] = {
     {"d16", VK_FORMAT_D16_UNORM, 1, 1, 0, 2}, {"d24s8", VK_FORMAT_D24_UNORM_S8_UINT, 1, 1, 0, 4}, {"d32f", VK_FORMAT_D32_SFLOAT, 1, 1, 0, 4},
 };
@@ -394,6 +394,7 @@ struct pipe {
     VkViewport view; // the whole target if empty
     float bias, slope;
     int dynamic; // the depth bias, and what else needs no feature
+    VkSampleMask mask; // the samples to write, or 0 for all
 };
 #define PIPE(VS, FS) {.vs = VS, .vs_size = sizeof VS, .fs = FS, .fs_size = sizeof FS, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, .blend = {.colorWriteMask = 15}}
 
@@ -431,7 +432,8 @@ static VkPipeline build(struct pipe *p, struct pass *pass) {
         .depthBiasEnable = p->dynamic || p->bias || p->slope, .depthBiasConstantFactor = p->bias, .depthBiasSlopeFactor = p->slope};
     static const VkDynamicState states[] = {VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_LINE_WIDTH, VK_DYNAMIC_STATE_DEPTH_BOUNDS};
     VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 3, .pDynamicStates = states};
-    VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = pass->colors ? pass->c[0]->samples : 1};
+    VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = pass->colors ? pass->c[0]->samples : 1,
+        .pSampleMask = p->mask ? &p->mask : 0};
     VkPipelineColorBlendAttachmentState blends[2] = {p->blend, p->blend};
     VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = pass->colors, .pAttachments = blends};
     p->ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
@@ -2830,6 +2832,54 @@ static void draw_part(struct parts *p, struct part_tools *t, int level, int laye
     } else if (!from) memcpy(p->look[level][layer][1], p->look[level][layer][0], sizeof(color));
     leave();
 }
+// A shader that reads the samples of a pixel one by one. Each has a color of its own.
+enum { ONE_PASS, ONE_AGAIN, ONE_BGRA, ONE_KEPT, ONE_WAYS };
+static const char *const one_ways[] = {"rgba8", "rgba8-again", "bgra8", "rgba8-kept"};
+static void single_samples(int how) {
+    const struct format *f = &formats[how == ONE_BGRA ? BGRA8 : RGBA8];
+    struct image *t = target(&formats[RGBA8]), *m = image(f, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 4);
+    struct pass draws = make_pass(m, 0, 0, 0), more = make_pass(m, 0, 0, 1), reads = make_pass(t, 0, 0, 0);
+    struct pipe p = PIPE(RECT_VS, COLOR_FS), q = PIPE(PLACE_VS, SAMPLES_FS);
+    vertex_input(&p);
+    VkPipeline write[4], read;
+    for (int s = 0; s < 4; s++) p.mask = 1u << s, write[s] = build(&p, &draws);
+    VkDescriptorSetLayout l = set_layout(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
+    struct part_tools tools = {.l = l};
+    part_place(&q, l);
+    read = build(&q, &reads);
+    VkDescriptorSet set = part_set(&tools, m->v, part_sampler(VK_FILTER_NEAREST));
+    struct buffer vb = buffer(sizeof corners, VERTICES, corners);
+    color want[4][2];
+    for (int round = 0; round < (how == ONE_PASS ? 1 : 3); round++) {
+        begin();
+        int first = how == ONE_KEPT && round ? round : 0; // the others keep what they have
+        enter(first ? &more : &draws);
+        for (int s = first; s < 4; s++) {
+            part_color(8 * round + 2 * s, want[s][0]), part_color(8 * round + 2 * s + 1, want[s][1]);
+            use(write[s]);
+            rect(0, 0, W, H, want[s][0], 0.5f);
+            rect(8, 4, W - 8, H - 4, want[s][1], 0.5f);
+        }
+        leave();
+        move(m, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        enter(&reads);
+        whole_target(read, q.layout, set, &vb);
+        leave();
+        move(m, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        run();
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                int inside = x >= 8 && x < W - 8 && y >= 4 && y < H - 4;
+                for (int c = 0; c < 4; c++) {
+                    float sum = 0;
+                    for (int s = 0; s < 4; s++) sum += want[s][inside][c] * (float)(s + 1);
+                    t->want[y][x][c] = y < 32 ? want[x / 16][inside][c] : sum / 10;
+                }
+            }
+        compare(t, "the samples");
+    }
+}
+
 // All parts in two pictures, as a shader sees them.
 static void show_parts(struct parts *p, struct part_tools *t, struct image *out, int round) {
     static struct pass pass;
@@ -3625,6 +3675,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < INDIRECTS; i++) add(indirect, i, "indirect-%s", indirects[i]);
     for (int i = 0; i < 8; i++) add(depth_bias, i, "depthbias-%s%s-%s", i & 2 ? "slope" : "constant", i & 1 ? "-dynamic" : "", i / 4 ? "d24s8" : "d16");
     for (int i = 0; i < S_WAYS; i++) add(multisampled, i, "samples4-%s", sampled_ways[i]);
+    for (int i = 0; i < ONE_WAYS; i++) add(single_samples, i, "samples4-one-by-one-%s", one_ways[i]);
     for (int i = 0; i < QUERIES; i++) add(counted, i, "query-%s", queries[i]);
     for (int i = 0; i < L_WAYS; i++) add(counted_long, i, "query-%s", long_ways[i]);
     for (int i = 0; i < 2 * FORMATS; i++) add(cleared, i, "clear-%s%s", formats[i % FORMATS].name, i < FORMATS ? "" : "-target");

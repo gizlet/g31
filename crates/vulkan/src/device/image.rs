@@ -4,7 +4,8 @@
 //! Optimal color and depth attachments are opaque to the application. Each 4x
 //! image reserves four full, independently padded G31 sample planes.
 //! Single-sample optimal images are stored in mip order with a 64-byte
-//! pitch per block row, including at least one block in the final levels.
+//! pitch per block row, including at least one block in the final levels. A
+//! volume has all slices of a level together, an array all levels of a layer.
 use super::{
     memory::{Allocation, Backing},
     *,
@@ -18,7 +19,9 @@ use vk::{Format as F, ImageLayout as Layout, ImageUsageFlags as Usage};
 
 const ALIGNMENT: u64 = 64;
 pub(crate) const MAX_DIMENSION: u32 = 16384;
-const MAX_LAYERS: u32 = 15;
+/// The same for each side of a volume.
+pub(crate) const MAX_DEPTH: u32 = 2048;
+pub(crate) const MAX_LAYERS: u32 = 256;
 const FORMATS: [F; 4] = [
     F::R8G8B8A8_UNORM,
     F::B8G8R8A8_UNORM,
@@ -28,7 +31,7 @@ const FORMATS: [F; 4] = [
 const BAD_FORMAT: vk::Result = vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
 
 mod format;
-pub(super) use format::Block;
+pub(super) use format::{Block, aspects, is_depth};
 pub(crate) use format::{
     ImageCaps, formats, formats_vk, properties, properties_vk, sampled, sampled_vk,
 };
@@ -36,14 +39,23 @@ pub(crate) use format::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Level {
     pub(crate) size: [u32; 2],
+    /// The slices of a volume. They follow each other.
+    pub(crate) depth: u32,
     /// Byte offset relative to VkImage. The memory binding is independent.
     pub(crate) offset: u64,
     pub(crate) stride: u64,
+    /// One slice, with all samples.
     pub(crate) bytes: u64,
 }
 
 impl Level {
-    fn new(size: [u32; 2], offset: u64, block: Block, samples: vk::SampleCountFlags) -> Self {
+    fn new(
+        size: [u32; 2],
+        depth: u32,
+        offset: u64,
+        block: Block,
+        samples: vk::SampleCountFlags,
+    ) -> Self {
         // Creation bounds the dimensions to MAX_DIMENSION, samples to 1/4
         // and the number of levels to 15. All products fit in 64 bits.
         let stride = block.row_bytes(size[0]).next_multiple_of(ALIGNMENT);
@@ -51,15 +63,21 @@ impl Level {
         let bytes = stride * u64::from(rows) * u64::from(samples.as_raw());
         Self {
             size,
+            depth,
             offset,
             stride,
             bytes,
         }
     }
+    /// The end of the last slice.
+    fn end(self) -> u64 {
+        self.offset + self.bytes * u64::from(self.depth)
+    }
     fn next(self, block: Block) -> Self {
         Self::new(
             self.size.map(|n| (n / 2).max(1)),
-            self.offset + self.bytes,
+            (self.depth / 2).max(1),
+            self.end(),
             block,
             vk::SampleCountFlags::TYPE_1,
         )
@@ -73,8 +91,7 @@ pub(crate) struct Binding {
     pub(crate) samples: vk::SampleCountFlags,
     pub(crate) usage: Usage,
     pub(crate) backing: Arc<Backing>,
-    base_bytes: u64,
-    tail: Vec<Level>,
+    chain: Vec<Level>,
     /// The image that this is a part of.
     whole: Option<Weak<Binding>>,
     singles: Mutex<Vec<(u32, Arc<Binding>)>>,
@@ -90,6 +107,8 @@ pub(crate) struct Binding {
     pub(crate) array_layers: u32,
     /// Some(1) remains a 3D image and cannot acquire a 2D view.
     pub(crate) volume_depth: Option<u32>,
+    /// It has one dimension.
+    pub(crate) line: bool,
     pub(crate) layer_stride: u64,
     pub(crate) cube_compatible: bool,
     pub(crate) vk_fast: bool,
@@ -136,36 +155,48 @@ impl Binding {
         Ok((self.single(level, layer)?, 0))
     }
 
-    /// The first byte of a part in the image.
-    pub(crate) fn offset_of(&self, part: u32) -> Result<std::ops::Range<u64>> {
-        let (level, layer) = (part % self.levels(), part / self.levels());
-        let place = self.level(level)?;
-        let start = place.offset + u64::from(layer) * self.layer_stride;
-        Ok(start..start + place.bytes)
+    /// How many layers or slices a level has.
+    pub(crate) fn layers_at(&self, level: Level) -> u32 {
+        match self.volume_depth {
+            Some(_) => level.depth,
+            None => self.array_layers,
+        }
     }
 
-    /// One level of one layer, as an image of its own.
+    /// The first byte of a layer or slice of a level, in the image.
+    pub(crate) fn offset_of(&self, level: Level, layer: u32) -> u64 {
+        let apart = match self.volume_depth {
+            Some(_) => level.bytes,
+            None => self.layer_stride,
+        };
+        level.offset + u64::from(layer) * apart
+    }
+
+    /// One level of one layer or slice, as an image of its own.
     pub(crate) fn single(self: &Arc<Self>, level: u32, layer: u32) -> Result<Arc<Self>> {
         let place = self.level(level)?;
-        if layer >= self.array_layers || self.volume_depth.is_some() {
+        if layer >= self.layers_at(place) {
             return Err(INVALID);
         }
         if self.parts() == 1 {
             return Ok(self.clone());
         }
-        let part = self.part(level, layer);
+        let part = layer * self.levels() + level;
         let mut singles = self.singles.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, single)) = singles.iter().find(|(old, _)| *old == part) {
             return Ok(single.clone());
         }
-        let offset = place.offset + u64::from(layer) * self.layer_stride;
+        let offset = self.offset_of(place, layer);
         let single = Arc::new(Self {
             live: AtomicBool::new(true),
             samples: self.samples,
             usage: self.usage,
             backing: self.backing.at(offset),
-            base_bytes: place.bytes,
-            tail: Vec::new(),
+            chain: vec![Level {
+                depth: 1,
+                offset: 0,
+                ..place
+            }],
             whole: Some(Arc::downgrade(self)),
             singles: Mutex::default(),
             size: place.size,
@@ -178,6 +209,7 @@ impl Binding {
             mapped: self.mapped,
             array_layers: 1,
             volume_depth: None,
+            line: self.line,
             layer_stride: 0,
             cube_compatible: false,
             vk_fast: self.vk_fast,
@@ -207,24 +239,13 @@ impl Binding {
         live && (self.whole.is_none() || self.whole().is_some_and(|whole| whole.live()))
     }
     pub(crate) fn levels(&self) -> u32 {
-        1 + self.tail.len() as u32
+        self.chain.len() as u32
     }
     pub(crate) fn parts(&self) -> u32 {
-        self.levels() * self.array_layers
-    }
-    pub(crate) fn part(&self, level: u32, layer: u32) -> u32 {
-        layer * self.levels() + level
+        self.levels() * self.volume_depth.unwrap_or(self.array_layers)
     }
     pub(crate) fn level(&self, mip: u32) -> Result<Level> {
-        match mip {
-            0 => Ok(Level {
-                size: self.size,
-                offset: 0,
-                stride: self.stride,
-                bytes: self.base_bytes,
-            }),
-            n => self.tail.get(n as usize - 1).copied().ok_or(INVALID),
-        }
+        self.chain.get(mip as usize).copied().ok_or(INVALID)
     }
     pub(crate) fn range(&self) -> std::ops::Range<u64> {
         let start = self.backing.offset;
@@ -245,6 +266,7 @@ pub(super) struct Image {
     mip_levels: u32,
     array_layers: u32,
     volume_depth: Option<u32>,
+    line: bool,
     layer_stride: u64,
     cube_compatible: bool,
     vk_fast: bool,
@@ -283,6 +305,7 @@ impl Image {
             mip_levels: 1,
             array_layers: 1,
             volume_depth: None,
+            line: false,
             layer_stride: 0,
             cube_compatible: false,
             vk_fast: false,
@@ -302,6 +325,7 @@ impl Image {
             mapped: false,
             array_layers: 1,
             volume_depth: None,
+            line: false,
             layer_stride: 0,
             cube_compatible: false,
             vk_fast: false,
@@ -310,8 +334,13 @@ impl Image {
             size: frame.size,
             stride: image.stride,
             backing: Backing::bind(device, &allocation, 0, image.requirements())?,
-            base_bytes: image.bytes,
-            tail: Vec::new(),
+            chain: vec![Level {
+                size: frame.size,
+                depth: 1,
+                offset: 0,
+                stride: image.stride,
+                bytes: image.bytes,
+            }],
             whole: None,
             singles: Mutex::default(),
         });
@@ -356,14 +385,16 @@ impl Image {
         } else {
             Block::of(self.format)?
         };
-        let base = Level::new(self.size, 0, block, self.samples);
-        let mut level = base;
-        let mut tail = Vec::new();
-        tail.try_reserve_exact(self.mip_levels as usize - 1)
+        let depth = self.volume_depth.unwrap_or(1);
+        let mut level = Level::new(self.size, depth, 0, block, self.samples);
+        let mut chain = Vec::new();
+        chain
+            .try_reserve_exact(self.mip_levels as usize)
             .map_err(|_| OOM)?;
+        chain.push(level);
         for _ in 1..self.mip_levels {
             level = level.next(block);
-            tail.push(level);
+            chain.push(level);
         }
         let backing = Backing::bind(device, memory, offset, self.requirements())?;
         // Only enable BO-wide AFBC when this image exclusively owns the BO
@@ -388,8 +419,7 @@ impl Image {
             samples: self.samples,
             usage: self.usage,
             backing,
-            base_bytes: base.bytes,
-            tail,
+            chain,
             whole: None,
             singles: Mutex::default(),
             size: self.size,
@@ -402,6 +432,7 @@ impl Image {
             mapped: self.tiling == vk::ImageTiling::LINEAR,
             array_layers: self.array_layers,
             volume_depth: self.volume_depth,
+            line: self.line,
             layer_stride: self.layer_stride,
             cube_compatible: self.cube_compatible,
             vk_fast: self.vk_fast,
@@ -552,7 +583,7 @@ impl Image {
         {
             return Err(BAD_FORMAT);
         }
-        if info.mip_levels > width.max(height).ilog2() + 1 {
+        if info.mip_levels > width.max(height).max(depth).ilog2() + 1 {
             return Err(BAD_FORMAT);
         }
         let block = if vk_fast {
@@ -560,17 +591,14 @@ impl Image {
         } else {
             Block::of(info.format)?
         };
-        let base = Level::new([width, height], 0, block, info.samples);
-        let last = (1..info.mip_levels).fold(base, |level, _| level.next(block));
-        let single_layer = last.offset + last.bytes;
         let volume_depth = (info.image_type == vk::ImageType::TYPE_3D).then_some(depth);
-        let layer_stride = if info.array_layers > 1 || volume_depth.is_some() {
-            single_layer
-        } else {
-            0
-        };
-        let mut bytes = single_layer
-            .checked_mul(u64::from(volume_depth.unwrap_or(info.array_layers)))
+        let base = Level::new([width, height], depth, 0, block, info.samples);
+        let last = (1..info.mip_levels).fold(base, |level, _| level.next(block));
+        // The levels of a layer, or those of a volume with all their slices.
+        let one = last.end();
+        let layer_stride = if info.array_layers > 1 { one } else { 0 };
+        let mut bytes = one
+            .checked_mul(info.array_layers.into())
             .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
         // Lookups read texels in groups of four rows, which can go beyond the
         // last row of blocks with five, six or ten rows of texels.
@@ -618,6 +646,7 @@ impl Image {
             mip_levels: info.mip_levels,
             array_layers: info.array_layers,
             volume_depth,
+            line: info.image_type == vk::ImageType::TYPE_1D,
             layer_stride,
             cube_compatible,
             vk_fast,
