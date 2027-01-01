@@ -125,14 +125,7 @@ impl Pending {
             |w| w.wait(TIMEOUT.saturating_sub(self.start.elapsed())),
             |w, range, out| {
                 indirect::pieces(&range, &w.target, w.projection.as_ref(), |at, to, n| {
-                    w.buffer.read(at as u64, &mut out[to..to + n]).map_err(|e| {
-                        if e.kind() == std::io::ErrorKind::OutOfMemory {
-                            OUT_OF_MEMORY
-                        } else {
-                            w.failed.store(true, Ordering::Release);
-                            CONTEXT_LOST
-                        }
-                    })
+                    w.read_memory(at as u64, &mut out[to..to + n])
                 })
             },
         );

@@ -77,7 +77,7 @@ impl Projection {
         let mut scratch = [0; CHUNK * STRIDE];
         for (i, part) in dst.chunks_mut(CHUNK * self.stride).enumerate() {
             let raw = &mut scratch[..part.len() / self.stride * STRIDE];
-            buffer.read((i * CHUNK * STRIDE) as u64, raw)?;
+            buffer.read_ended((i * CHUNK * STRIDE) as u64, raw)?;
             self.copy(raw, part);
         }
         Ok(())

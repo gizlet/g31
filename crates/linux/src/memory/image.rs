@@ -414,6 +414,13 @@ impl Buffer {
         }
     }
 
+    /// Read what a job has left, for a caller that has waited for it. Jobs before that one
+    /// have ended as well, but the thread that gives back what they held takes them in any
+    /// order, and may not have got to them yet.
+    pub fn read_ended(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        wait_for_others(|| self.read(offset, dst))
+    }
+
     /// Let a GPU job write this image next to jobs of other contexts that read
     /// it. Only for a context that has no pass of its own on the image.
     pub fn image_write_shared(&self) -> io::Result<ImageWrite> {
@@ -734,6 +741,25 @@ mod tests {
         assert!(!buffer.write_idle(0, &[]).unwrap());
         drop(job);
         assert!(buffer.write_idle(0, &[]).unwrap());
+    }
+
+    #[test]
+    fn what_a_job_has_left_can_be_read_before_an_earlier_one_is_cleared_away() {
+        let buffer = Buffer::retirement_fixture_at(&fixture(), 1);
+        let earlier = buffer.begin_image_write(None).unwrap();
+        let refused = buffer.read(0, &mut []).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| buffer.read_ended(0, &mut []));
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!read.is_finished());
+            earlier.complete();
+            read.join().unwrap().unwrap();
+        });
+        // What a failed job has left is lost, and nobody waits for that.
+        drop(buffer.begin_image_write(None).unwrap());
+        let lost = buffer.read_ended(0, &mut []).unwrap_err();
+        assert_ne!(lost.kind(), io::ErrorKind::WouldBlock);
     }
 
     #[test]
