@@ -204,3 +204,58 @@ fn lookups_find_memory_behind_the_last_row_of_some_blocks() {
     assert_eq!(bytes(8, 2), 3 * (5 * 192 + 3 * 128));
     assert_eq!(bytes(5, 2), 3 * (8 * 192 + 4 * 128) + 128);
 }
+
+#[test]
+fn placed_images_have_their_table_behind_the_descriptors() {
+    const VIEW: Mapping = Mapping {
+        handle: 8,
+        gpu_va: 0x0500_0000,
+        size: 4096,
+        reservation: 8,
+        ..GPU
+    };
+    let at = |offset, row_pitch| LinearMip { offset, row_pitch };
+    let mut placement = Placement {
+        levels: [LinearMip::default(); MAX_MIPS],
+        image: 0x1000,
+    };
+    placement.levels[..2].copy_from_slice(&[at(0x240, 128), at(0x100, 64)]);
+    let placed = |layers, placement| TextureInfo {
+        source: TextureSource::Placed(
+            GPU,
+            Images {
+                layers,
+                texels: Texels::Rows(Format::Rgba8),
+            },
+            placement,
+        ),
+        mapping: VIEW,
+        ..info([20, 6], layers, 2, Texels::Rows(Format::Rgba8))
+    };
+    let array = placed(Layers::Array(3), placement);
+    let plan = array.plan(array.images().unwrap()).unwrap();
+    let head = array.descriptor().unwrap();
+    assert_eq!(u64::from(word(&head, 16)), VIEW.gpu_va + 64);
+    assert!(!array.shares_table() && array.shared());
+    let table = array.table(&plan).unwrap();
+    for (i, entry) in table.as_chunks::<16>().0.iter().enumerate() {
+        let (offset, pitch, rows) = [(0x240, 128, 6), (0x100, 64, 3)][i % 2];
+        let start = 0x1000 * (i / 2) as u32 + offset;
+        assert_eq!(u64::from(word(entry, 0)), GPU.gpu_va + u64::from(start));
+        assert_eq!([word(entry, 8), word(entry, 12)], [pitch, pitch * rows]);
+        assert_eq!(array.external(i), Some(at(start, pitch)));
+    }
+    assert_eq!(plan.bytes, 0x2000 + 0x240 + 128 * 6);
+    // The slices of a volume are one surface.
+    let volume = placed(Layers::Volume(5), placement);
+    assert_eq!(volume.surfaces(), 2);
+    let plan = volume.plan(volume.images().unwrap()).unwrap();
+    assert_eq!(plan.bytes, 0x240 + 5 * 128 * 6);
+    // Too narrow rows, or images beyond the end of the memory.
+    let mut wrong = placement;
+    wrong.levels[0].row_pitch = 64;
+    assert!(placed(Layers::Array(3), wrong).descriptor().is_err());
+    wrong = placement;
+    wrong.image = 1 << 19;
+    assert!(placed(Layers::Array(3), wrong).descriptor().is_err());
+}

@@ -107,11 +107,13 @@ pub fn validate_mips(
 }
 
 impl TextureInfo {
+    /// Where a surface is that is not behind the one before.
     pub(in crate::triangle) fn external(self, mip: usize) -> Option<LinearMip> {
         match self.source {
             TextureSource::Mips(_, _, levels) if mip < usize::from(self.levels) => {
                 levels.get(mip).copied()
             }
+            TextureSource::Placed(..) => self.placed_surface(mip),
             _ => None,
         }
     }

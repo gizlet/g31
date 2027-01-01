@@ -17,7 +17,7 @@ mod samples;
 mod texels;
 mod upload;
 mod utiled;
-pub use images::{ImagePlaces, Texels};
+pub use images::{ImagePlaces, Placement, Texels};
 pub use mips::{LinearMip, validate_mips};
 pub use upload::{BlockSupport, texture_bytes};
 pub use utiled::{Packing, afbc_texture_bytes, utiled_texture_bytes};
@@ -500,6 +500,9 @@ pub(super) enum TextureSource {
     Images(Option<Mapping>, images::Images),
     /// The same in memory that passes and compute shaders write.
     Rows(Mapping, images::Images),
+    /// The same anywhere in such memory, so that the table is behind the
+    /// descriptors.
+    Placed(Mapping, images::Images, images::Placement),
     /// Private mip chain. A separate descriptor holds the original mapping.
     UTiled(Option<Mapping>, Packing),
     /// Private AFBC Tiled (YTR) RGBA8 mip chain starting at `UTILED_PIXELS`.
@@ -617,7 +620,8 @@ impl TextureInfo {
     /// Whether the table of surfaces is in front of the texels, and not behind
     /// the descriptors.
     pub fn shares_table(self) -> bool {
-        self.images().is_some() && self.separate_storage().is_some()
+        let placed = matches!(self.source, TextureSource::Placed(..));
+        self.images().is_some() && self.separate_storage().is_some() && !placed
     }
     /// Address and strides of surface `i`. `table` is where `descriptor` has
     /// them, unless the texture has several images.
@@ -657,9 +661,9 @@ impl TextureInfo {
             TextureSource::Inline(format)
             | TextureSource::Levels(_, format)
             | TextureSource::Mips(_, format, _) => format,
-            TextureSource::Images(_, images) | TextureSource::Rows(_, images) => {
-                images.texels.format()
-            }
+            TextureSource::Images(_, images)
+            | TextureSource::Rows(_, images)
+            | TextureSource::Placed(_, images, _) => images.texels.format(),
             TextureSource::UTiled(_, packing) => packing.format,
             TextureSource::Afbc(_) => Format::Rgba8,
             TextureSource::Plane(p) | TextureSource::Samples(p) => p.format,
@@ -677,6 +681,7 @@ impl TextureInfo {
             TextureSource::Levels(m, _)
             | TextureSource::Mips(m, _, _)
             | TextureSource::Rows(m, _)
+            | TextureSource::Placed(m, ..)
             | TextureSource::Texels(m, ..) => Some(m),
             TextureSource::Images(m, _) | TextureSource::UTiled(m, _) | TextureSource::Afbc(m) => m,
             TextureSource::Inline(_) => None,
@@ -1200,21 +1205,9 @@ impl Device {
                 old.format()?,
             )?;
         }
-        let buffer = self.allocate_unzeroed(TEXTURE_BYTES as u32)?;
-        let info = old.rebound(buffer.mapping(), sampler, params);
         let source = image.source.as_ref().unwrap_or(&image.buffer).clone();
-        info.check_owner(self.id(), buffer.mapping(), Some(source.mapping()))?;
-        buffer.write(
-            0,
-            &info.descriptor_with_features(self.info().texture_features)?,
-        )?;
-        Ok(SampledImage {
-            second: None,
-            buffer,
-            source: Some(source),
-            info,
-            attachment_load: image.attachment_load,
-        })
+        let info = old.rebound(old.mapping, sampler, params);
+        self.view_of(info, source, image.attachment_load)
     }
 
     /// Retain a linear color plane in this render file without mapping or
