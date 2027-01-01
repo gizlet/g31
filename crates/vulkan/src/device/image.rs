@@ -603,8 +603,6 @@ impl Image {
             && (!FORMATS.contains(&info.format)
                 || info.usage.contains(Usage::SAMPLED)
                 || info.mip_levels > 1)
-            || !d.etc2 && (147..=156).contains(&info.format.as_raw())
-            || !d.astc && (157..=184).contains(&info.format.as_raw())
         {
             return Err(BAD_FORMAT);
         }
@@ -900,9 +898,9 @@ mod tests {
     mod sampling;
 
     fn device(max_bytes: u64) -> ash::Device {
-        features(max_bytes, true, true, true)
+        features(max_bytes, true)
     }
-    fn features(max_bytes: u64, sampled: bool, etc2: bool, astc: bool) -> ash::Device {
+    fn features(max_bytes: u64, sampled: bool) -> ash::Device {
         // SAFETY: no hardware callbacks are made. The fixture exposes the
         // ordinary public functions through the driver's device PFN table.
         unsafe {
@@ -913,8 +911,6 @@ mod tests {
             .unwrap();
             let mut logical = Logical::new(queue::host_fixture(), &*(api.compute)(), false, false);
             logical.sampled = sampled;
-            logical.etc2 = etc2;
-            logical.astc = astc;
             logical.max_buffer_size = max_bytes;
             let d = vk::Device::new_handle(
                 logical,

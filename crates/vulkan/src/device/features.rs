@@ -46,8 +46,6 @@ pub(super) struct Enabled {
     pub(super) timeline: bool,
     pub(super) update: bool,
     pub(super) sampled_update: bool,
-    pub(super) etc2: bool,
-    pub(super) astc: bool,
     pub(super) dual_src_blend: bool,
     pub(super) anisotropy: bool,
     pub(super) precise_queries: bool,
@@ -229,8 +227,6 @@ pub(super) unsafe fn requested(info: &vk::DeviceCreateInfo<'_>) -> Result<Enable
         enabled.draw_indirect_first_instance = has!(draw_indirect_first_instance);
         enabled.int16 = has!(shader_int16);
         enabled.int64 = has!(shader_int64);
-        enabled.etc2 = has!(texture_compression_etc2);
-        enabled.astc = has!(texture_compression_astc_ldr);
         enabled.dual_src_blend = has!(dual_src_blend);
         enabled.anisotropy = has!(sampler_anisotropy);
         enabled.precise_queries = has!(occlusion_query_precise);

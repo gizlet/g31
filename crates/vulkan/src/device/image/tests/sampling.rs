@@ -123,7 +123,7 @@ fn format_features_and_memory_requirements_cover_every_declared_block_shape() {
 }
 
 #[test]
-fn compressed_formats_are_single_sample_optimal_only_and_honor_enabled_features() {
+fn compressed_formats_are_single_sample_optimal_only_and_need_no_enabled_feature() {
     let etc = sampled_info(F::ETC2_R8G8B8A1_SRGB_BLOCK);
     let astc = sampled_info(F::ASTC_5X4_UNORM_BLOCK);
     let bc = sampled_info(F::BC4_SNORM_BLOCK);
@@ -131,15 +131,11 @@ fn compressed_formats_are_single_sample_optimal_only_and_honor_enabled_features(
     let transfer = Usage::TRANSFER_DST;
     // SAFETY: successful probe images are immediately destroyed.
     unsafe {
-        for (support, etc2, astc_ldr) in [
-            (false, false, false),
-            (true, true, false),
-            (true, false, true),
-        ] {
-            let api = features(65536, support, etc2, astc_ldr);
+        for support in [false, true] {
+            let api = features(65536, support);
             for (desc, ok) in [
-                (etc, etc2),
-                (astc, astc_ldr),
+                (etc, support),
+                (astc, support),
                 (bc, support),
                 (rgb, support),
                 (rgb.usage(transfer), support),

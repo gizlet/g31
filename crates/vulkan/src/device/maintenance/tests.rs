@@ -15,8 +15,6 @@ fn fixture(limit: u64, maintenance: bool, sampling: bool) -> ash::Device {
         let mut logical = Logical::new(queue::host_fixture(), &*(api.compute)(), false, false);
         logical.maintenance4 = maintenance;
         logical.sampled = sampling;
-        logical.etc2 = sampling;
-        logical.astc = sampling;
         logical.max_buffer_size = limit;
         let d = vk::Device::new_handle(
             logical,

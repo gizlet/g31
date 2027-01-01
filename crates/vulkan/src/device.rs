@@ -237,8 +237,6 @@ struct Logical {
     /// General compute shaders, if the core has them.
     pub(super) kernels: Option<&'static g31_abi::GraphicsVkKernels>,
     pub(super) input_attachments: bool,
-    etc2: bool,
-    astc: bool,
     dual_src_blend: bool,
     timeline: bool,
     synchronization2: bool,
@@ -393,8 +391,6 @@ impl Logical {
             vk_fast_cache: cache::VkFastCache::default(),
             revision: 0,
             sampled_update: false,
-            etc2: sampled,
-            astc: sampled,
             dual_src_blend: false,
             compute,
             max_buffer_size: u64::from(u32::MAX),
@@ -512,11 +508,7 @@ pub(super) unsafe extern "system" fn open(
         if enabled.zero_workgroup && !physical.workgroup() {
             return Err(UNSUPPORTED);
         }
-        if (enabled.dynamic_rendering
-            || enabled.imageless
-            || enabled.etc2
-            || enabled.astc
-            || enabled.sampled_update)
+        if (enabled.dynamic_rendering || enabled.imageless || enabled.sampled_update)
             && graphics::table(&physical.render).is_none()
         {
             return Err(UNSUPPORTED);
@@ -582,8 +574,6 @@ pub(super) unsafe extern "system" fn open(
             }
         }
         logical.sampled_update = enabled.sampled_update;
-        logical.etc2 = enabled.etc2;
-        logical.astc = enabled.astc;
         logical.dual_src_blend = enabled.dual_src_blend;
         logical.synchronization2 = enabled.synchronization2;
         logical.dynamic_rendering = enabled.dynamic_rendering;
