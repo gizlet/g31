@@ -1,240 +1,217 @@
-//! Fill the memory of a pass.
+//! Write a draw.
 use super::*;
-use g31_bifrost::draw::{self, Draw, INDEXED_JOB_BYTES, Invocation, JOB_PAIR_BYTES};
+use draw::{Draw, INDEXED_JOB_BYTES, Invocation, JOB_PAIR_BYTES, NEXT, VERTEX_JOB_BYTES};
+use memory::Later;
 use vertices::Placed;
 
 const CONTEXT_BYTES: usize = triangle::VS_PUSH - triangle::CONTEXT;
-/// The context of the tiler, and the storage of threads without any.
-pub(super) const START: usize = CONTEXT_BYTES + 64;
+pub(super) const STORAGE_BYTES: usize = 64;
 /// Bytes of four numbers.
 pub(super) const VECTOR: usize = 16;
 
+/// Room for what is in front of the draws.
+pub(super) const FIXED: usize = CONTEXT_BYTES + STORAGE_BYTES + frame::MAX_BYTES;
 /// Room for the table of outputs and the jobs of a draw.
 pub(super) const DRAW_BYTES: usize = 64 + JOB_PAIR_BYTES + 64;
 /// Room for its window, and what can be in front of that and of the constants
 /// of both stages.
 pub(super) const STATE_BYTES: usize = size_of::<Window>() + 3 * 32;
 
-/// Memory of the pass, filled from the front.
-pub(super) struct Memory<'m> {
-    bytes: &'m mut [u8],
-    gpu: u64,
-    at: usize,
+/// What the draws of a pass have in common, in front of all of them. Its
+/// contents are known at the end.
+pub(super) struct Start {
+    /// The context of the tiler.
+    pub tiler: Later,
+    /// Where threads have memory of their own.
+    pub storage: Later,
+    pub frame: Later,
 }
 
-impl<'m> Memory<'m> {
-    pub fn new(bytes: &'m mut [u8], gpu: u64) -> Self {
-        Self { bytes, gpu, at: 0 }
-    }
-    /// Like `put`, with the offset as well.
-    pub fn place(&mut self, data: &[u8], align: usize) -> (usize, u64) {
-        let gpu = self.put(data, align);
-        (self.at - data.len(), gpu)
-    }
-    /// Change an address that is already there.
-    pub fn link(&mut self, at: usize, address: u64) {
-        put_address(self.bytes, at, address);
-    }
-    /// What is there from this place on.
-    pub fn behind(&mut self, at: usize) -> &mut [u8] {
-        &mut self.bytes[at..]
-    }
-    /// The place and the address of the next bytes.
-    pub fn take(&mut self, bytes: usize, align: usize) -> (usize, u64) {
-        let at = self.at.next_multiple_of(align);
-        self.at = at + bytes;
-        (at, self.gpu + at as u64)
-    }
-    pub fn put(&mut self, data: &[u8], align: usize) -> u64 {
-        let (at, gpu) = self.take(data.len(), align);
-        self.bytes[at..at + data.len()].copy_from_slice(data);
-        gpu
-    }
-    /// The next lines of the cache, to be filled in place.
-    fn lines<const N: usize>(&mut self) -> (&mut [u8; N], usize, u64) {
-        let (at, gpu) = self.take(N, 64);
-        let out = self.bytes[at..].first_chunk_mut();
-        (
-            out.expect("the pass has room for all of its draws"),
-            at,
-            gpu,
-        )
-    }
-    pub fn words(&mut self, data: &[u32], align: usize) -> u64 {
-        // SAFETY: any words are bytes, and both targets are little-endian.
-        self.put(
-            unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), size_of_val(data)) },
-            align,
-        )
+impl Start {
+    pub fn take(memory: &mut Memory<'_>, frame: usize) -> Self {
+        Self {
+            tiler: memory.leave(CONTEXT_BYTES, 64),
+            storage: memory.leave(STORAGE_BYTES, 64),
+            frame: memory.leave(frame, 64),
+        }
     }
 }
 
-fn put(out: &mut [u8], at: usize, value: u32) {
-    out[at..at + 4].copy_from_slice(&value.to_le_bytes());
-}
-fn put_address(out: &mut [u8], at: usize, value: u64) {
-    out[at..at + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-/// Addresses that a draw takes over from the pass.
-struct Places {
-    shaders: shaders::Placed,
-    textures: [u64; 2],
-    stream: Placed,
-    outputs: u64,
-    storage: u64,
-    tiler: u64,
-}
-
-/// What a draw leaves for others that are like it.
-struct State<'a> {
-    of: &'a RasterState,
-    place: Option<&'a DrawPlace>,
+/// What a draw leaves for others that have something in common with it.
+pub(super) struct Last<'a> {
+    call: Call<'a>,
+    facts: Facts<'a>,
+    /// Shade vertices when the tiler asks for them.
+    indexed: bool,
+    /// Inputs of the vertex shader.
+    attributes: u8,
+    shaders: u16,
+    textures: textures::Found,
     window: Window,
     viewport: u64,
     /// The constants of the vertex shader and of the fragment shader.
     push: [u64; 2],
     /// Constants in memory, and where they are.
-    uniforms: Option<(&'a [f32], u64)>,
+    loaded: Option<(&'a [f32], u64)>,
+    stream: Placed<'a>,
 }
 
-impl DirectPass<'_> {
-    /// Fill the memory of the pass. Returns the address of its first job.
-    /// `meshes` has the addresses of vertices that are in other buffers, and
-    /// `pieces` those of the memory for outputs.
-    pub(super) fn encode(
-        &self,
-        bytes: &mut [u8],
-        addresses: Addresses,
-        meshes: &[u64],
-        pieces: &[u64],
-        scratch: Option<[u8; 32]>,
-    ) -> io::Result<u64> {
-        let gpu = addresses.geometry;
-        let tiler = g31_bifrost::Tiler {
-            extent: self.frame.size,
-            samples: self.frame.mode.samples(),
-            features: self.features,
-            heap_gpu: addresses.heap,
-            heap_bytes: self.heap_bytes,
-        }
-        .encode(gpu)
-        .map_err(io::Error::other)?;
-        bytes[..CONTEXT_BYTES].copy_from_slice(&tiler);
-        let mut storage = [0u8; 64];
-        match scratch {
-            Some(words) => storage[..32].copy_from_slice(&words),
-            None => put(&mut storage, 4, 31),
-        }
-        bytes[CONTEXT_BYTES..START].copy_from_slice(&storage);
-        let storage = gpu + CONTEXT_BYTES as u64;
-        let mut memory = Memory {
-            bytes,
-            gpu,
-            at: START,
-        };
-        let mut shaders = Vec::with_capacity(self.shaders.len());
-        for s in &self.shaders {
-            shaders.push(s.place(self, &mut memory, addresses.code)?);
-        }
-        // There is one image with depth and stencil at most.
-        let restores = self.programs.iter().find(|p| p.restores_depth());
-        let mut tables = Vec::with_capacity(self.textures.len());
-        for image in &self.textures {
-            tables.push(textures::place(image, restores.copied(), &mut memory)?);
-        }
+/// Whether two draws have the same constants. Only a few take less time to
+/// compare than to write.
+fn same_constants(a: &[f32], b: &[f32]) -> bool {
+    const FEW: usize = 32;
+    a.len() == b.len()
+        && (std::ptr::eq(a, b)
+            || a.len() <= FEW && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits()))
+}
 
-        let mut streams = Vec::with_capacity(self.streams.len());
-        for (stream, &mesh) in self.streams.iter().zip(meshes) {
-            let inline = stream.vertices.inline();
-            let place = if inline {
-                gpu + stream.inputs as u64
-            } else {
-                mesh
-            };
-            streams.push(stream.place(place, &mut memory)?);
-        }
+/// Bytes that all vertices of a draw store: positions, varyings and sizes.
+fn outputs(shape: &Shape, strides: [u16; 3]) -> [usize; 3] {
+    let vertices = shape.stored as usize;
+    strides.map(|stride| (vertices * usize::from(stride)).next_multiple_of(64))
+}
 
-        let mut chain = draw::Chain::default();
-        // Where the job before has the address of the next one.
-        let mut link: Option<usize> = None;
-        let mut first = 0;
-        let mut state: Option<State<'_>> = None;
-        for item in &self.items {
-            let now = match state.take() {
-                Some(state) if item.repeats => state,
-                before => self.state_of(item, before, &mut memory)?,
-            };
-            let place = Places {
-                shaders: shaders[usize::from(item.shaders)],
-                textures: item.textures.map_or([0; 2], |t| tables[usize::from(t)]),
-                stream: streams[item.stream as usize],
-                outputs: pieces.get(item.outputs.0 as usize).unwrap_or(&gpu)
-                    + item.outputs.1 as u64,
-                storage,
-                tiler: gpu,
-            };
-            let (job, last) = self.encode_draw(item, &now, &place, &mut memory, &mut chain);
-            match link {
-                Some(at) => put_address(memory.bytes, at + draw::NEXT, job),
-                None => first = job,
-            }
-            link = Some(last);
-            state = Some(now);
-        }
-        // Everything behind belongs to vertices.
-        let inputs = self.streams.first().map_or(self.bytes, |s| s.inputs);
-        if memory.at > inputs {
-            return Err(invalid("the descriptors of a pass take too much room"));
-        }
-        for stream in &self.streams {
-            let end = stream.inputs + stream.input_bytes();
-            if end != stream.inputs {
-                let out = &mut memory.bytes[stream.inputs..end];
-                stream.vertices.write(out)?;
-            }
-        }
-        Ok(first)
-    }
+/// The window and the constants of a draw.
+struct State<'a> {
+    window: Window,
+    viewport: u64,
+    push: [u64; 2],
+    loaded: Option<(&'a [f32], u64)>,
+}
 
-    /// Write the window and the constants of a draw, as far as `before` does not
-    /// have them.
-    fn state_of<'a>(
-        &self,
-        item: &Item<'a>,
-        before: Option<State<'a>>,
-        memory: &mut Memory<'_>,
-    ) -> io::Result<State<'a>> {
-        let Item {
+impl<'a, S: Supply> Encoder<'a, S> {
+    /// Write a draw. False if it needs another path, and the pass with it.
+    pub fn draw(&mut self, call: &Call<'a>) -> io::Result<bool> {
+        let Call {
             program,
             state,
-            place,
-            uniforms,
+            image,
             ..
-        } = *item;
+        } = *call;
+        let before = self.last.as_ref().map(|last| &last.facts);
+        let facts = match before.filter(|facts| std::ptr::eq(facts.program, program)) {
+            Some(facts) => *facts,
+            None => match self.facts(program) {
+                Some(facts) => facts,
+                None => return Ok(false),
+            },
+        };
+        let Some(primitives) = call.vertices.primitives(&facts, state) else {
+            return Ok(false);
+        };
+        self.primitives += primitives;
+        self.draws += 1;
+        if call.uniforms.len() != facts.words
+            || self.draws > MAX_DRAWS
+            || self.primitives > packed::MAX_MESH_PASS_TRIANGLES
+        {
+            return Ok(false);
+        }
+        if call.place.is_some_and(|place| !place.is_valid()) {
+            return Err(invalid("invalid viewport or scissor"));
+        }
+
+        let (shape, stream) = self.stream(call, &facts)?;
+        let indexed = in_halves(program, state, &shape);
+        let known = self.last.as_ref().filter(|last| {
+            address(last.call.image) == address(image) && std::ptr::eq(last.call.program, program)
+        });
+        let textures = match known {
+            Some(last) => last.textures,
+            None => match self.textures(program, image)? {
+                Some(found) => found,
+                None => return Ok(false),
+            },
+        };
+        let like = self.last.as_ref().filter(|last| {
+            std::ptr::eq(last.call.program, program)
+                && std::ptr::eq(last.call.state, state)
+                && last.textures.counts == textures.counts
+                && (last.indexed, last.attributes) == (indexed, shape.inputs)
+                && same_route(&last.call.route, &call.route)
+        });
+        let (shaders, repeats) = match like {
+            Some(last) => {
+                let repeats = last.call.place == call.place
+                    && same_constants(last.call.uniforms, call.uniforms);
+                (last.shaders, repeats)
+            }
+            None => match self.shaders(call, indexed, shape.inputs, textures.counts)? {
+                Some(shaders) => (shaders, false),
+                None => return Ok(false),
+            },
+        };
+
+        self.reserve(DRAW_BYTES + facts.room)?;
+        if !repeats {
+            let State {
+                window,
+                viewport,
+                push,
+                loaded,
+            } = self.state(call, &facts)?;
+            let last = match &mut self.last {
+                Some(last) => last,
+                last => last.insert(Last {
+                    call: *call,
+                    facts,
+                    indexed,
+                    attributes: shape.inputs,
+                    shaders,
+                    textures,
+                    window,
+                    viewport,
+                    push,
+                    loaded,
+                    stream,
+                }),
+            };
+            (last.window, last.viewport, last.push, last.loaded) = (window, viewport, push, loaded);
+        }
+        let Some(last) = &mut self.last else {
+            return Err(invalid("a draw without its state"));
+        };
+        (last.call, last.facts, last.indexed) = (*call, facts, indexed);
+        (last.attributes, last.shaders) = (shape.inputs, shaders);
+        (last.textures, last.stream) = (textures, stream);
+        self.write_jobs(&shape)?;
+        Ok(true)
+    }
+
+    /// Write the window and the constants of a draw, as far as the one before does not have
+    /// them.
+    fn state(&mut self, call: &Call<'a>, facts: &Facts<'a>) -> io::Result<State<'a>> {
+        let &Call {
+            program,
+            uniforms,
+            state,
+            place,
+            ..
+        } = call;
+        let memory = &mut self.memory;
         let size = self.frame.size;
-        let (window, viewport) = match &before {
-            Some(before) if std::ptr::eq(before.of, state) && before.place == place => {
-                (before.window, before.viewport)
+        let before = self.last.as_ref();
+        let (window, viewport) = match before {
+            Some(last) if std::ptr::eq(last.call.state, state) && last.call.place == place => {
+                (last.window, last.viewport)
             }
             _ => {
                 let window = match place {
-                    Some(place) => place.with(state).window(size),
+                    Some(at) => state.window_at(size, at.viewport, at.scissor, at.depth_range),
                     None => state.window(size),
                 };
-                let viewport = match &before {
-                    Some(before) if before.window.descriptor == window.descriptor => {
-                        before.viewport
-                    }
-                    _ => memory.words(&window.descriptor, 32),
+                let known = before.filter(|last| last.window.descriptor == window.descriptor);
+                let viewport = match known {
+                    Some(last) => last.viewport,
+                    None => memory.words(&window.descriptor, 32),
                 };
                 (window, viewport)
             }
         };
-        let mut in_memory = before.and_then(|before| before.uniforms);
+        let mut loaded = before.and_then(|last| last.loaded);
         let mut buffer = 0;
-        if program.uses_uniform_buffer() {
-            buffer = match in_memory {
+        if facts.loads {
+            buffer = match loaded {
                 Some((old, at)) if std::ptr::eq(old, uniforms) => at,
                 _ => {
                     // SAFETY: floats are words of the same size.
@@ -244,7 +221,7 @@ impl DirectPass<'_> {
                     memory.words(words, 16)
                 }
             };
-            in_memory = Some((uniforms, buffer));
+            loaded = Some((uniforms, buffer));
         }
         let mut constants = [0u32; 64];
         let n = program
@@ -274,51 +251,44 @@ impl DirectPass<'_> {
             memory.words(&constants[..n], 32)
         };
         Ok(State {
-            of: state,
-            place,
             window,
             viewport,
             push: [vertex, fragment],
-            uniforms: in_memory,
+            loaded,
         })
     }
 
-    /// The jobs of one draw. Returns the address of the first and the offset
-    /// of the last one.
-    fn encode_draw(
-        &self,
-        item: &Item<'_>,
-        now: &State<'_>,
-        place: &Places,
-        memory: &mut Memory<'_>,
-        chain: &mut draw::Chain,
-    ) -> (u64, usize) {
-        let Item {
-            program,
-            state,
-            shape,
-            ..
-        } = item;
-        let shaders = &self.shaders[usize::from(item.shaders)];
+    /// The jobs of the draw that `last` describes.
+    fn write_jobs(&mut self, shape: &Shape) -> io::Result<()> {
+        let strides = match &self.last {
+            Some(last) => self.shaders[usize::from(last.shaders)].0.strides,
+            None => [0; 3],
+        };
         // Descriptors name the second and the third buffer by their numbers, so
         // that one without any use is an empty buffer.
-        let bytes = outputs(shape, shaders);
+        let bytes = outputs(shape, strides);
+        let mut at = self.outputs(bytes.iter().sum())?;
+        let Some(last) = &self.last else {
+            return Err(invalid("a draw without its state"));
+        };
+        let (shaders, placed) = &self.shaders[usize::from(last.shaders)];
+        let Call { program, state, .. } = last.call;
         let mut starts = [0u64; 3];
         let mut buffers = [0u64; 8];
-        let mut at = place.outputs;
         for i in 0..3 {
             if bytes[i] != 0 {
                 starts[i] = at;
                 buffers[2 * i] = at | 1;
-                buffers[2 * i + 1] = u64::from(shaders.strides[i]) | (bytes[i] as u64) << 32;
+                buffers[2 * i + 1] = u64::from(strides[i]) | (bytes[i] as u64) << 32;
                 at += bytes[i] as u64;
             }
         }
         let [position, _, sizes] = starts;
-        let (out, _, varying_buffers) = memory.lines();
+        let memory = &mut self.memory;
+        let (out, varying_buffers) = memory.lines();
         draw::line(out, buffers);
 
-        let [textures, samplers] = place.textures;
+        let [textures, samplers] = last.textures.tables;
         let for_vertices = |table: u64| {
             if program.samples_in_vertices() {
                 table
@@ -333,10 +303,11 @@ impl DirectPass<'_> {
         } else {
             g31_bifrost::occlusion::MASK
         };
-        let [vertex_push, fragment_push] = now.push;
+        let [vertex_push, fragment_push] = last.push;
         let Shape {
             vertices, indices, ..
         } = *shape;
+        let storage = self.start.storage.gpu;
         let draw = Draw {
             invocation: Invocation::new(vertices, shape.instances),
             vertices,
@@ -345,59 +316,60 @@ impl DirectPass<'_> {
                 | u32::from(state.programmable_point_size) << 12
                 | u32::from(line || state.first_provoking) << 15,
             count: if indices != 0 { indices } else { vertices },
-            indices: shape.index_address(place.stream.gpu),
+            indices: shape.index_address(last.stream.gpu),
             index_bias: shape.index_bias,
             size: if state.programmable_point_size {
                 sizes
             } else {
                 state.primitive_size.to_bits().into()
             },
-            tiler: place.tiler,
+            tiler: self.start.tiler.gpu,
             vertex: draw::Stage {
                 flags: shape.instance_flags,
-                first: (shape.first - place.stream.low) as u32,
+                first: (shape.first - last.stream.low) as u32,
                 push: vertex_push,
-                renderer: place.shaders.vertex,
-                attribute_buffers: place.stream.buffers,
-                attributes: place.stream.inputs,
+                renderer: placed.vertex.gpu,
+                attribute_buffers: last.stream.buffers,
+                attributes: last.stream.inputs,
                 textures: for_vertices(textures),
                 samplers: for_vertices(samplers),
                 varying_buffers,
-                varyings: place.shaders.varyings,
-                storage: place.storage,
+                varyings: placed.varyings.gpu,
+                storage,
                 ..Default::default()
             },
             fragment: draw::Stage {
                 // Which end of a line has the flat values.
                 flags: shape.instance_flags
-                    | now.window.flags
+                    | last.window.flags
                     | counts
                     | u32::from(line && state.first_provoking) << 8,
                 position,
                 textures,
                 samplers,
                 push: fragment_push,
-                renderer: place.shaders.fragment,
+                renderer: placed.fragment.gpu,
                 varying_buffers: if vectors { varying_buffers } else { 0 },
-                varyings: if vectors {
-                    place.shaders.varyings + 8
-                } else {
-                    0
-                },
-                viewport: now.viewport,
+                varyings: if vectors { placed.varyings.gpu + 8 } else { 0 },
+                viewport: last.viewport,
                 occlusion: state.counter,
-                storage: place.storage,
+                storage,
                 ..Default::default()
             },
         };
-        if item.indexed {
-            let (out, at, gpu) = memory.lines::<INDEXED_JOB_BYTES>();
-            draw.indexed(out, chain);
-            (gpu, at)
+        // SAFETY: the supply has the memory until the pass is submitted, and
+        // this is the only place that writes it.
+        let (job, next) = if last.indexed {
+            let job = memory.leave(INDEXED_JOB_BYTES, 64);
+            draw.indexed(unsafe { job.first() }, &mut self.chain);
+            (job, NEXT)
         } else {
-            let (out, at, gpu) = memory.lines::<JOB_PAIR_BYTES>();
-            draw.pair(out, chain, gpu);
-            (gpu, at + draw::VERTEX_JOB_BYTES)
-        }
+            let job = memory.leave(JOB_PAIR_BYTES, 64);
+            draw.pair(unsafe { job.first() }, &mut self.chain, job.gpu);
+            (job, VERTEX_JOB_BYTES + NEXT)
+        };
+        // SAFETY: as above.
+        unsafe { self.jobs.add(job, next) };
+        Ok(())
     }
 }

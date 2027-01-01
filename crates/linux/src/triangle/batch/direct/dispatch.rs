@@ -2,9 +2,9 @@
 //! constants and textures where those of a draw find them. The addresses of
 //! its buffers are among the constants.
 use super::*;
-use encode::Memory;
 use g31_bifrost::draw::{self, DISPATCH_JOB_BYTES, Grid, KernelState};
 use g31_bifrost::{Scratch, Workgroups};
+use memory::Jobs;
 
 /// Jobs in one submission.
 const MAX_DISPATCHES: usize = 4096;
@@ -42,7 +42,7 @@ impl Plan {
         let unfit = || invalid("a dispatch that does not fit its program");
         let kernel = of.program.kernel().ok_or_else(unfit)?;
         if of.uniforms.len() != of.program.uniform_words()
-            || !fits_textures(of.program, of.image)
+            || !textures::fit(of.program, of.image)
             || of.groups.contains(&0)
         {
             return Err(unfit());
@@ -143,7 +143,7 @@ impl Device {
         let gpu = memory.gpu_va();
         let mut data = vec![0u8; used];
         let mut to = Memory::new(&mut data, gpu);
-        let (mut first, mut before) = (0, None);
+        let mut jobs = Jobs::default();
         for (i, (d, plan)) in dispatches.iter().zip(&plans).enumerate() {
             // Addresses of memory that a shader does not have are zero.
             let at = |bytes: u32, at: usize| match bytes {
@@ -194,10 +194,11 @@ impl Device {
             };
             let mut job = [0u8; DISPATCH_JOB_BYTES];
             draw::dispatch_job(&mut job, i as u32 + 1, 0, plan.grid, &stage);
-            let (at, address) = to.place(&job, 64);
-            match before.replace(at) {
-                Some(before) => to.link(before + draw::NEXT, address),
-                None => first = address,
+            let place = to.leave(DISPATCH_JOB_BYTES, 64);
+            // SAFETY: all of this is in `data`.
+            unsafe {
+                place.write(&job);
+                jobs.add(place, draw::NEXT);
             }
         }
         memory.write(0, &data)?;
@@ -216,7 +217,8 @@ impl Device {
             images: &images,
             beside_others: true,
         };
-        let finish = self.submit_compute_batch_fast(first, &kept, &[], readers, owned, waits)?;
+        let finish =
+            self.submit_compute_batch_fast(jobs.first, &kept, &[], readers, owned, waits)?;
         if let Some(pool) = pool {
             pool.retire_data_buffer(memory, &finish);
         }

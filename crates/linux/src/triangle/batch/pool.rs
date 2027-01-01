@@ -450,22 +450,13 @@ impl FastCache {
         let (mut geom_cand, mut frag_cand, mut code_pick, mut heap_cand) = {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             let g = &mut *guard;
-            let geom = Self::pop_bo(
-                &mut g.data,
-                &mut g.data_bytes,
-                d,
-                geom_needed,
-                geom_max,
-                geom_target,
-            );
-            let frag = Self::pop_bo(
-                &mut g.data,
-                &mut g.data_bytes,
-                d,
-                frag_needed,
-                frag_max,
-                frag_target,
-            );
+            // Some passes have all of this already.
+            let mut data = |needed, max, target| match needed {
+                0 => None,
+                _ => Self::pop_bo(&mut g.data, &mut g.data_bytes, d, needed, max, target),
+            };
+            let geom = data(geom_needed, geom_max, geom_target);
+            let frag = data(frag_needed, frag_max, frag_target);
             let code =
                 Self::take_code_locked(g, d, code_len, source, program_id, program_ids, code_hash);
             let heap = if shared_heaps.is_none() && heap_needed != 0 {
@@ -612,10 +603,11 @@ impl FastCache {
         }
     }
 
-    fn take_data(cache: &Mutex<Self>, d: &Device, needed: u32) -> Option<Buffer> {
+    /// Memory of `needed` bytes at least, rather of `wanted`.
+    fn take_data(cache: &Mutex<Self>, d: &Device, needed: u32, wanted: u32) -> Option<Buffer> {
         let max_bytes = needed.saturating_mul(4).max(65536);
         let page = d.info().page_size;
-        let exact = needed.max(page).next_multiple_of(page);
+        let exact = wanted.max(page).next_multiple_of(page);
         let mut item = {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             let g = &mut *guard;
@@ -844,8 +836,7 @@ impl FastCache {
     fn insert(
         cache: &Mutex<Self>,
         shared_heaps: Option<&Mutex<SharedHeaps>>,
-        geometry: Buffer,
-        fragment: Buffer,
+        data: impl IntoIterator<Item = Buffer>,
         code: Buffer,
         heap: impl Into<Option<Buffer>>,
         source: Vec<u8>,
@@ -859,24 +850,17 @@ impl FastCache {
         {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             let g = &mut *guard;
-            Self::push_data(
-                &mut g.data,
-                &mut g.data_bytes,
-                geometry,
-                finish.clone(),
-                FAST_DATA_SLOTS,
-                FAST_DATA_BUDGET,
-                &mut dropped,
-            );
-            Self::push_data(
-                &mut g.data,
-                &mut g.data_bytes,
-                fragment,
-                finish.clone(),
-                FAST_DATA_SLOTS,
-                FAST_DATA_BUDGET,
-                &mut dropped,
-            );
+            for bo in data {
+                Self::push_data(
+                    &mut g.data,
+                    &mut g.data_bytes,
+                    bo,
+                    finish.clone(),
+                    FAST_DATA_SLOTS,
+                    FAST_DATA_BUDGET,
+                    &mut dropped,
+                );
+            }
             if shared_heaps.is_some() {
                 shared_heap_to_push = heap.into();
             } else if let Some(heap) = heap.into() {
@@ -1016,7 +1000,7 @@ impl BatchPool {
 
     pub(crate) fn take_data_buffer(&self, device: &Device, bytes: u32) -> Option<Buffer> {
         let cache = self.fast.as_deref()?;
-        FastCache::take_data(cache, device, bytes)
+        FastCache::take_data(cache, device, bytes, bytes)
     }
 
     pub(crate) fn retire_data_buffer(&self, bo: Buffer, finish: &Fence) {
@@ -1049,7 +1033,7 @@ impl BatchPool {
         let Some(cache) = self.fast.as_deref() else {
             return (None, None);
         };
-        let job = FastCache::take_data(cache, device, job_bytes);
+        let job = FastCache::take_data(cache, device, job_bytes, job_bytes);
         let code_hash = hash_bytes(code_src);
         let code_pick = {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1397,11 +1381,14 @@ impl Device {
             program.id()
         };
         let fast = self.1.pool.as_ref().and_then(|p| p.fast.as_ref());
-        let mut geometry = match fast.and_then(|f| FastCache::take_data(f, self, geom_u32)) {
-            Some(bo) => bo,
-            None => self.allocate(geom_u32, MemoryKind::Data)?,
-        };
-        let fragment = match fast.and_then(|f| FastCache::take_data(f, self, frag_bytes as u32)) {
+        let mut geometry =
+            match fast.and_then(|f| FastCache::take_data(f, self, geom_u32, geom_u32)) {
+                Some(bo) => bo,
+                None => self.allocate(geom_u32, MemoryKind::Data)?,
+            };
+        let fragment = match fast
+            .and_then(|f| FastCache::take_data(f, self, frag_bytes as u32, frag_bytes as u32))
+        {
             Some(bo) => bo,
             None => self.allocate(frag_bytes as u32, MemoryKind::Data)?,
         };
@@ -1692,8 +1679,7 @@ impl Device {
             FastCache::insert(
                 fast,
                 self.1.pool.as_ref().and_then(|p| p.shared_heaps.as_deref()),
-                geometry,
-                fragment,
+                [geometry, fragment],
                 code,
                 heap,
                 Vec::new(),
@@ -1910,11 +1896,14 @@ impl Device {
         };
 
         let fast = self.1.pool.as_ref().and_then(|p| p.fast.as_ref());
-        let mut geometry = match fast.and_then(|f| FastCache::take_data(f, self, geom_u32)) {
-            Some(bo) => bo,
-            None => self.allocate(geom_u32, MemoryKind::Data)?,
-        };
-        let fragment = match fast.and_then(|f| FastCache::take_data(f, self, frag_bytes as u32)) {
+        let mut geometry =
+            match fast.and_then(|f| FastCache::take_data(f, self, geom_u32, geom_u32)) {
+                Some(bo) => bo,
+                None => self.allocate(geom_u32, MemoryKind::Data)?,
+            };
+        let fragment = match fast
+            .and_then(|f| FastCache::take_data(f, self, frag_bytes as u32, frag_bytes as u32))
+        {
             Some(bo) => bo,
             None => self.allocate(frag_bytes as u32, MemoryKind::Data)?,
         };
@@ -2393,8 +2382,7 @@ impl Device {
             FastCache::insert(
                 fast,
                 self.1.pool.as_ref().and_then(|p| p.shared_heaps.as_deref()),
-                geometry,
-                fragment,
+                [geometry, fragment],
                 code,
                 heap,
                 Vec::new(),
@@ -2881,8 +2869,7 @@ impl Cache<'_> {
                 FastCache::insert(
                     fast,
                     pool.shared_heaps.as_deref(),
-                    geometry.clone(),
-                    fragment.clone(),
+                    [geometry, fragment].map(Buffer::clone),
                     code,
                     heap,
                     self.source,
@@ -3054,6 +3041,136 @@ pub(super) fn acquire_fast<'a>(
         true,
         allocate,
     )
+}
+
+/// Memory for the descriptors of a pass, `bytes` of it at least.
+pub(super) fn block(device: &Device, bytes: u32) -> io::Result<Buffer> {
+    let pool = device.1.pool.as_ref();
+    let wanted = match bytes {
+        0..4096 => bytes,
+        _ => size_class(bytes),
+    };
+    let fast = pool.and_then(|pool| pool.fast.as_deref());
+    if let Some(found) = fast.and_then(|fast| FastCache::take_data(fast, device, bytes, wanted)) {
+        return Ok(found);
+    }
+    allocate_with(device, pool, wanted, MemoryKind::Data)
+}
+
+/// The storage of earlier passes may be all that is in the way.
+fn allocate_with(
+    device: &Device,
+    pool: Option<&BatchPool>,
+    bytes: u32,
+    kind: MemoryKind,
+) -> io::Result<Buffer> {
+    match device.allocate(bytes, kind) {
+        Err(e)
+            if crate::out_of_memory(&e)
+                && !device.is_lost()
+                && pool.is_some_and(BatchPool::purge) =>
+        {
+            device.allocate(bytes, kind)
+        }
+        other => other,
+    }
+}
+
+/// The code and the heap of a pass that has the rest of its memory already.
+pub(super) struct Rest<'a> {
+    pub(super) code: Buffer,
+    pub(super) heap: Buffer,
+    /// Whether the code is there.
+    pub(super) code_hit: bool,
+    pool: Option<&'a BatchPool>,
+    hash: u64,
+}
+
+/// `ids` stand for the code, of which there are so many bytes.
+pub(super) fn acquire_rest<'a>(
+    device: &'a Device,
+    heap_bytes: u32,
+    code_bytes: usize,
+    ids: &[u64],
+) -> io::Result<Rest<'a>> {
+    let pool = device.1.pool.as_ref();
+    if device.is_lost() {
+        pool.map(BatchPool::purge);
+        return Err(io::Error::from_raw_os_error(libc::ENODEV));
+    }
+    let (single, ids) = by_id(ids);
+    let hash = ids.map_or(0, hash_ids);
+    let (mut code, mut heap) = (None, None);
+    if let Some((pool, fast)) = pool.and_then(|pool| Some((pool, pool.fast.as_deref()?))) {
+        let pick = FastCache::take_scratch(
+            fast,
+            pool.shared_heaps.as_deref(),
+            device,
+            0,
+            0,
+            0,
+            heap_bytes,
+            code_bytes,
+            &[],
+            single,
+            ids,
+            hash,
+        );
+        (code, heap) = (pick.code, pick.heap);
+    }
+    let (code, code_hit) = match code {
+        Some(found) => found,
+        None => {
+            let new = allocate_with(device, pool, code_bytes as u32, MemoryKind::Code)?;
+            (new, false)
+        }
+    };
+    let heap = match heap {
+        Some(heap) => heap,
+        None => allocate_with(device, pool, heap_bytes, MemoryKind::TilerHeap)?,
+    };
+    Ok(Rest {
+        code,
+        heap,
+        code_hit,
+        pool,
+        hash,
+    })
+}
+
+/// Passes with a single program find its code by this alone.
+fn by_id(ids: &[u64]) -> (Option<u64>, Option<&[u64]>) {
+    match ids {
+        &[id] => (Some(id), None),
+        ids => (None, Some(ids)),
+    }
+}
+
+impl Rest<'_> {
+    /// Give all memory to the passes that follow, once the GPU is done with it.
+    pub(super) fn publish(self, ids: &[u64], blocks: Vec<Buffer>, finish: &Fence) {
+        let pool = self.pool.and_then(|pool| Some((pool, pool.fast.as_ref()?)));
+        let Some((pool, fast)) = pool else {
+            return;
+        };
+        if !matches!(finish.status(), Status::Active | Status::Success) {
+            return;
+        }
+        let (single, ids) = by_id(ids);
+        let ids = ids.filter(|_| !self.code_hit);
+        FastCache::insert(
+            fast,
+            pool.shared_heaps.as_deref(),
+            blocks,
+            self.code,
+            self.heap,
+            Vec::new(),
+            single,
+            ids.map_or_else(Vec::new, <[u64]>::to_vec),
+            self.hash,
+            finish,
+        );
+    }
 }
 
 pub(super) fn acquire<'a>(

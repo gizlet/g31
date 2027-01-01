@@ -2017,8 +2017,8 @@ pub(super) fn submit_list(
     {
         return Ok(fence);
     }
-    if device.accepts_draws(draws) {
-        return device.submit_draws(target, draws, waits);
+    if let Some(fence) = device.try_submit_draws(target, draws, waits)? {
+        return Ok(fence);
     }
     let batch = layout
         .lists_of(color.size, color.stride, target.clear, draws)

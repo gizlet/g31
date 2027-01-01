@@ -2,8 +2,8 @@
 //! an application has asked for in its buffers. They find vertices, constants
 //! and textures where those of a pass find them.
 use super::*;
-use encode::Memory;
 use g31_bifrost::draw::{self, Invocation, VERTEX_JOB_BYTES};
+use memory::Jobs;
 
 /// Jobs for one draw, each for an instance.
 const MAX_JOBS: usize = 4096;
@@ -72,7 +72,7 @@ impl Device {
             || layout.indices != 0
             || uniforms.len() != program.uniform_words()
             || targets.len() != form.strides().len()
-            || stage.samples && !(image.is_some() && fits_textures(program, image))
+            || stage.samples && !(image.is_some() && textures::fit(program, image))
             || !room.all(|(b, &stride)| {
                 b.file_id() == self.id() && bytes * u64::from(stride) <= b.size()
             })
@@ -158,7 +158,7 @@ impl Device {
                 let (buffer, offset) = mesh.gpu_slice(self)?;
                 buffer.gpu_va() + offset
             };
-            let (mut first, mut link) = (0, None);
+            let mut all = Jobs::default();
             for i in 0..jobs {
                 let layout = if gaps {
                     layout.instance(i).ok_or_else(unfit)?
@@ -213,13 +213,14 @@ impl Device {
                 let mut job = [0u8; VERTEX_JOB_BYTES];
                 let count = layout.vertices as u32;
                 draw::vertex_job(&mut job, i as u32 + 1, 0, invocation, count, &vertex);
-                let (at, address) = to.place(&job, 64);
-                match link.replace(at) {
-                    Some(before) => to.link(before + draw::NEXT, address),
-                    None => first = address,
+                let place = to.leave(VERTEX_JOB_BYTES, 64);
+                // SAFETY: all of this is in `data`.
+                unsafe {
+                    place.write(&job);
+                    all.add(place, draw::NEXT);
                 }
             }
-            first
+            all.first
         };
         if inline != 0 {
             mesh.write_payload_into(&mut data[used - inline..])?;

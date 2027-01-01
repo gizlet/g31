@@ -229,9 +229,20 @@ impl RasterState {
 
     /// What the viewport and the scissor of a draw mean for its descriptors.
     pub fn window(&self, size: [u32; 2]) -> Window {
+        self.window_at(size, self.viewport, self.scissor, self.depth_range)
+    }
+
+    /// The same for a draw with other ones.
+    pub fn window_at(
+        &self,
+        size: [u32; 2],
+        viewport: Option<[i32; 4]>,
+        scissor: Option<[i32; 4]>,
+        [near, far]: [f32; 2],
+    ) -> Window {
         let full = [0, 0, size[0] as i32, size[1] as i32];
-        let vp = self.viewport.unwrap_or(full);
-        let sc = self.scissor.unwrap_or(full);
+        let vp = viewport.unwrap_or(full);
+        let sc = scissor.unwrap_or(full);
         let mut corners = [0u32; 2];
         let mut transform = [0u32; 6];
         let mut empty = false;
@@ -262,7 +273,6 @@ impl RasterState {
         // Face culling does not discard points or lines. For an empty
         // viewport/scissor, put every vertex past the far clip plane.
         // This suppresses stencil and depth writes as well as color.
-        let [near, far] = self.depth_range;
         let depth = if empty && !polygon {
             transform[4] = 0;
             transform[5] = 2f32.to_bits();
