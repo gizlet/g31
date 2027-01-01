@@ -9,23 +9,33 @@ use std::sync::{
 };
 use vk::{QueryResultFlags as Flags, QueryType};
 
-struct Core {
+pub(super) struct Core {
     api: Api,
     busy: AtomicBool,
     counters: AtomicUsize,
     /// For each pass the number of the counter of each draw.
-    passes: Mutex<Vec<Vec<Option<usize>>>>,
+    pub(super) passes: Mutex<Vec<Vec<Option<usize>>>>,
+    /// What each call has to transfer: where from, where to and how much.
+    pub(super) transfers: Mutex<Vec<Vec<(From, u64, u64)>>>,
     /// The clear colors that passes start with.
     colors: Mutex<Vec<[u32; 4]>>,
     /// Who wants to know when the GPU is done.
     wakers: Mutex<Vec<(g31_abi::MarkWake, usize)>>,
 }
 
+/// The source of a transfer.
+#[derive(Debug, PartialEq)]
+pub(super) enum From {
+    Buffer(u64),
+    Data(Vec<u8>),
+    Pattern([u32; 2]),
+}
+
 impl Core {
-    fn work(&self) {
+    pub(super) fn work(&self) {
         self.busy.store(true, SeqCst);
     }
-    fn finish(&self) {
+    pub(super) fn finish(&self) {
         let mut wakers = self.wakers.lock().unwrap();
         self.busy.store(false, SeqCst);
         for (wake, argument) in wakers.drain(..) {
@@ -102,6 +112,24 @@ unsafe extern "C" fn submit(session: Token, pass: *const abi::Steps) -> i32 {
     core.passes.lock().unwrap().push(pass);
     0
 }
+unsafe extern "C" fn carry_out(session: Token, list: *const abi::Transfer, count: u32) -> i32 {
+    // SAFETY: the driver lends so many descriptions, and what they name.
+    let all = unsafe { items(list, count) }.unwrap().iter().map(|t| {
+        let from = match (t.from.is_null(), t.data.is_null()) {
+            (false, true) => From::Buffer(t.from_offset),
+            (true, false) => {
+                // SAFETY: as above.
+                From::Data(unsafe { std::slice::from_raw_parts(t.data, t.bytes as usize) }.to_vec())
+            }
+            (true, true) => From::Pattern(t.pattern),
+            (false, false) => panic!("two sources"),
+        };
+        (from, t.to_offset, t.bytes)
+    });
+    let all = all.collect();
+    core(session).transfers.lock().unwrap().push(all);
+    0
+}
 unsafe extern "C" fn create(session: Token) -> Token {
     let core = core(session);
     Box::into_raw(Box::new(Counter {
@@ -149,6 +177,7 @@ extern "C" fn table() -> *const g31_abi::Graphics {
             ptr::read((real.unwrap().graphics)().cast::<GraphicsVkSteps>())
         };
         all.submit_vk_steps = submit;
+        all.transfer_vk = carry_out;
         let table = &mut all.base.base.base;
         let marks = &mut table.base;
         marks.mark_vk_session = mark;
@@ -166,18 +195,19 @@ extern "C" fn table() -> *const g31_abi::Graphics {
     ptr::from_ref(all).cast()
 }
 
-struct Test {
-    core: &'static Core,
-    app: App,
+pub(super) struct Test {
+    pub(super) core: &'static Core,
+    pub(super) app: App,
     bytes: &'static Mutex<Vec<u8>>,
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
-    buffer: vk::Buffer,
+    /// Starts in the middle of the memory.
+    pub(super) buffer: vk::Buffer,
     pool: vk::QueryPool,
 }
 
 impl Test {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         // SAFETY: as in the other tests, with a queue that hands its work to
         // the functions above.
         unsafe {
@@ -196,6 +226,7 @@ impl Test {
                 busy: AtomicBool::new(false),
                 counters: AtomicUsize::new(0),
                 passes: Mutex::default(),
+                transfers: Mutex::default(),
                 colors: Mutex::default(),
                 wakers: Mutex::default(),
             }));
@@ -222,7 +253,9 @@ impl Test {
             let memory = memory::fixture_of(Some(render), bo, 4096);
             let app = App::with_memory(RGBA, api, memory);
             let d = &app.api;
-            let usage = vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+            let usage = vk::BufferUsageFlags::VERTEX_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::TRANSFER_DST;
             let info = vk::BufferCreateInfo::default().size(1024).usage(usage);
             let buffer = d.create_buffer(&info, None).unwrap();
             d.bind_buffer_memory(buffer, app.memory, 2048).unwrap();
@@ -251,7 +284,7 @@ impl Test {
         }
     }
 
-    fn pass(&self, draws: impl FnOnce(&dyn Fn(u32))) {
+    pub(super) fn pass(&self, draws: impl FnOnce(&dyn Fn(u32))) {
         let (d, cmd) = (&self.app.api, self.app.cmd);
         let begin = self.app.begin().clear_values(&[COLOR]);
         // SAFETY: valid commands, all objects of which live on.
@@ -283,7 +316,7 @@ impl Test {
         }
     }
 
-    fn submit(&self) {
+    pub(super) fn submit(&self) {
         let commands = [self.app.cmd];
         let info = vk::SubmitInfo::default().command_buffers(&commands);
         // SAFETY: the test waits before it records or submits again.

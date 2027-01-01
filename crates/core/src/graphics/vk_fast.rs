@@ -553,6 +553,7 @@ struct SessionState {
     kernels: Vec<(u64, Fence)>,
     /// Zeros for the blocks of compute shaders that have no buffer.
     nothing: Option<Buffer>,
+    transfer_codes: transfers::Codes,
     /// Deferred 2x2 linear mip blits coalesced into a single JS1 compute submission.
     pending_mips: Vec<PendingMip>,
     /// Deferred 4-byte-aligned linear uploads coalesced into a single JS1 transfer submission.
@@ -2646,6 +2647,7 @@ mod keep;
 mod kernel;
 mod mark;
 mod steps;
+mod transfers;
 mod whole;
 pub(super) use count::{create_vk_counter, destroy_vk_counter, read_vk_counter};
 use draws::{PreparedDraw, index_range, most_vertices, put_sizes};
@@ -2657,6 +2659,7 @@ pub(super) use steps::{
     set_vk_clear_words, submit_vk_counted_pass, submit_vk_depth_clears, submit_vk_pass,
     submit_vk_pass_msaa4, submit_vk_steps, submit_vk_tile_resolve4,
 };
+pub(super) use transfers::transfer_vk;
 use whole::Whole;
 
 type XyPair = [[[f32; 2]; 3]; 2];
@@ -6228,6 +6231,7 @@ pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
             pending_transfers: Vec::new(),
             kernels: Vec::new(),
             nothing: None,
+            transfer_codes: transfers::Codes::default(),
             pending_mips: Vec::new(),
             pending_copies: Vec::new(),
             staged: Vec::new(),

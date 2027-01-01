@@ -44,21 +44,23 @@ impl VkKernel {
 }
 
 /// A dispatch with everything that its shader reads.
-struct Ready<'a> {
-    kernel: &'a VkKernel,
-    code: Buffer,
-    uniforms: Vec<f32>,
-    image: Option<SampledImage>,
-    groups: [u32; 3],
+pub(super) struct Ready<'a> {
+    pub(super) program: &'a Program,
+    pub(super) code: Buffer,
+    pub(super) uniforms: Vec<f32>,
+    pub(super) image: Option<SampledImage>,
+    pub(super) groups: [u32; 3],
 }
 
 /// Dispatches that go to the GPU together.
 #[derive(Default)]
-struct Batch<'a> {
-    ready: Vec<Ready<'a>>,
-    buffers: Vec<Buffer>,
+pub(super) struct Batch<'a> {
+    pub(super) ready: Vec<Ready<'a>>,
+    pub(super) buffers: Vec<Buffer>,
     /// The reservations of the images that they sample.
     images: Vec<u64>,
+    /// Buffers only for these dispatches, and how much of each is in use.
+    pub(super) staging: Vec<(Buffer, u64)>,
 }
 
 impl SessionState {
@@ -193,7 +195,7 @@ unsafe fn prepare<'a>(
         }
     }
     batch.ready.push(Ready {
-        kernel,
+        program,
         code,
         uniforms,
         image,
@@ -203,7 +205,11 @@ unsafe fn prepare<'a>(
 }
 
 impl Batch<'_> {
-    fn submit(&mut self, session: &VkSession, st: &mut SessionState) -> io::Result<()> {
+    pub(super) fn is_full(&self) -> bool {
+        self.ready.len() >= MAX_BATCH
+    }
+
+    pub(super) fn submit(&mut self, session: &VkSession, st: &mut SessionState) -> io::Result<()> {
         let batch = std::mem::take(self);
         if batch.ready.is_empty() {
             return Ok(());
@@ -213,7 +219,7 @@ impl Batch<'_> {
             .ready
             .iter()
             .map(|ready| g31_linux::Dispatch {
-                program: &ready.kernel.inner.program,
+                program: ready.program,
                 uniforms: &ready.uniforms,
                 image: ready.image.as_ref(),
                 code: &ready.code,
@@ -238,6 +244,9 @@ impl Batch<'_> {
         for bo in &batch.buffers {
             let res = bo.mapping().reservation;
             st.kernels.push((res, fence.clone()));
+        }
+        for (bo, _) in batch.staging {
+            session.pool.retire_data(bo, &fence);
         }
         st.record_rw_fence(fence, &batch.images, &[]);
         Ok(())
@@ -281,7 +290,7 @@ unsafe fn dispatch_all(session: &VkSession, descs: &[abi::DispatchDesc]) -> io::
         if done.is_err() {
             failure = done;
         }
-        if batch.ready.len() == MAX_BATCH {
+        if batch.is_full() {
             batch.submit(session, &mut st)?;
         }
     }

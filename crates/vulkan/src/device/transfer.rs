@@ -157,118 +157,56 @@ impl Invocation {
             }
     }
 
+    /// Whether the GPU can do it, so that nobody has to wait.
+    pub(crate) fn has_words(&self) -> bool {
+        let from = match &self.source {
+            Source::Copy(_, at) => *at,
+            Source::Pattern(_) | Source::Update(_) => 0,
+        };
+        (from | self.offset | self.bytes).is_multiple_of(4)
+    }
+
+    /// Carry out transfers one after the other, behind everything so far.
+    pub(crate) fn execute(
+        all: &[&Self],
+        session: &graphics::vk_fast::Session,
+    ) -> std::result::Result<(), Error> {
+        let descs = all.iter().map(|transfer| transfer.describe());
+        session.transfer(&descs.collect::<std::result::Result<Vec<_>, _>>()?)?;
+        all.iter()
+            .for_each(|transfer| transfer.bump_image_generation());
+        Ok(())
+    }
+
+    fn describe(&self) -> std::result::Result<g31_abi::vk::Transfer, Error> {
+        let mut desc = g31_abi::vk::Transfer {
+            from: ptr::null_mut(),
+            from_offset: 0,
+            to: self.destination.bo,
+            to_offset: self.offset,
+            bytes: self.bytes,
+            data: ptr::null(),
+            pattern: [0; 2],
+        };
+        match &self.source {
+            Source::Copy(from, at) => (desc.from, desc.from_offset) = (from.bo, *at),
+            Source::Update(data) if data.len() as u64 == self.bytes => desc.data = data.as_ptr(),
+            Source::Update(_) => return Err(Error::InvalidRange),
+            Source::Pattern(bytes) => {
+                let words = bytes.as_chunks::<4>().0;
+                desc.pattern = [0, 1].map(|i| u32::from_le_bytes(words[i]));
+            }
+        }
+        if desc.to.is_null() || (desc.from.is_null() && matches!(self.source, Source::Copy(..))) {
+            return Err(Error::DeviceLost);
+        }
+        Ok(desc)
+    }
+
     pub(crate) fn bump_image_generation(&self) {
         if let Some(img) = &self.dst_image {
             img.written();
         }
-    }
-
-    pub(crate) fn execute_cpu(&self) -> std::result::Result<(), Error> {
-        let render = self.destination.render.as_ref().ok_or(Error::DeviceLost)?;
-        if !self.belongs_to(render) || self.destination.bo.is_null() {
-            return Err(Error::DeviceLost);
-        }
-        let dst = self.destination.bo;
-        let len = usize::try_from(self.bytes).map_err(|_| Error::InvalidRange)?;
-        if len == 0 {
-            self.bump_image_generation();
-            return Ok(());
-        }
-        match &self.source {
-            Source::Update(data) => {
-                if data.len() != len {
-                    return Err(Error::InvalidRange);
-                }
-                // SAFETY: `api.transfer(..., true)` reads `len` bytes from `data`.
-                let rc = unsafe {
-                    (render.api.transfer)(dst, self.offset, data.as_ptr().cast_mut(), len, true)
-                };
-                if rc != 0 {
-                    return Err(Error::DeviceLost);
-                }
-            }
-            Source::Pattern(texels) => {
-                let mut chunk = [0u8; 4096];
-                for slot in chunk.as_chunks_mut::<8>().0 {
-                    *slot = *texels;
-                }
-                let mut done = 0usize;
-                while done < len {
-                    let n = (len - done).min(chunk.len());
-                    // SAFETY: `chunk` is valid for `n` bytes; destination range was validated on record.
-                    let rc = unsafe {
-                        (render.api.transfer)(
-                            dst,
-                            self.offset + done as u64,
-                            chunk.as_mut_ptr(),
-                            n,
-                            true,
-                        )
-                    };
-                    if rc != 0 {
-                        return Err(Error::DeviceLost);
-                    }
-                    done += n;
-                }
-            }
-            Source::Copy(src, start) => {
-                if src.bo.is_null() {
-                    return Err(Error::DeviceLost);
-                }
-                const STACK_CAP: usize = 4096;
-                const HEAP_CHUNK: usize = 65536;
-                if len <= STACK_CAP {
-                    let mut buf = [0u8; STACK_CAP];
-                    // SAFETY: validated BO spans and private stack buffer.
-                    let rc_r = unsafe {
-                        (render.api.transfer)(src.bo, *start, buf.as_mut_ptr(), len, false)
-                    };
-                    if rc_r != 0 {
-                        return Err(Error::DeviceLost);
-                    }
-                    let rc_w = unsafe {
-                        (render.api.transfer)(dst, self.offset, buf.as_mut_ptr(), len, true)
-                    };
-                    if rc_w != 0 {
-                        return Err(Error::DeviceLost);
-                    }
-                } else {
-                    let mut buf = vec![0u8; len.min(HEAP_CHUNK)];
-                    let mut done = 0usize;
-                    while done < len {
-                        let n = (len - done).min(buf.len());
-                        // SAFETY: validated BO spans and private heap chunk buffer.
-                        let rc_r = unsafe {
-                            (render.api.transfer)(
-                                src.bo,
-                                *start + done as u64,
-                                buf.as_mut_ptr(),
-                                n,
-                                false,
-                            )
-                        };
-                        if rc_r != 0 {
-                            return Err(Error::DeviceLost);
-                        }
-                        let rc_w = unsafe {
-                            (render.api.transfer)(
-                                dst,
-                                self.offset + done as u64,
-                                buf.as_mut_ptr(),
-                                n,
-                                true,
-                            )
-                        };
-                        if rc_w != 0 {
-                            return Err(Error::DeviceLost);
-                        }
-                        done += n;
-                    }
-                }
-            }
-        }
-        self.bump_image_generation();
-        Ok(())
     }
 
     pub(crate) fn start(

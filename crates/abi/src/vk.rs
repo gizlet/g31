@@ -211,6 +211,22 @@ pub struct BoundBuffer {
     pub range: u64,
 }
 
+/// Bytes that a command puts into a buffer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Transfer {
+    /// The buffer that has them, or null.
+    pub from: Handle,
+    pub from_offset: u64,
+    pub to: Handle,
+    pub to_offset: u64,
+    pub bytes: u64,
+    /// Without a buffer, where they are during the call, or null.
+    pub data: *const u8,
+    /// Without either of them, two words that repeat.
+    pub pattern: [u32; 2],
+}
+
 /// A run of a compute shader. The arrays are in the order of `KernelInfo`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

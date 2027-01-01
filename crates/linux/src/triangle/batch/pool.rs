@@ -1010,6 +1010,20 @@ impl BatchPool {
         }
     }
 
+    /// Memory for what the jobs of one submission read: some that is free
+    /// again, or else new.
+    pub fn data_buffer(&self, device: &Device, bytes: u32) -> io::Result<Buffer> {
+        match self.take_data_buffer(device, bytes) {
+            Some(bo) => Ok(bo),
+            None => device.allocate(bytes, MemoryKind::Data),
+        }
+    }
+
+    /// Give it back. Others get it once the jobs have ended.
+    pub fn retire_data(&self, bo: Buffer, finish: &Fence) {
+        self.retire_data_buffer(bo, finish);
+    }
+
     pub(crate) fn take_data_buffer(&self, device: &Device, bytes: u32) -> Option<Buffer> {
         let cache = self.fast.as_deref()?;
         FastCache::take_data(cache, device, bytes)

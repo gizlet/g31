@@ -159,15 +159,15 @@ encoded inside `vkQueueSubmit` if nothing is ahead of it, which saves waking a
 thread. A present belongs to the second part. It waits for the picture and
 does not hold back later submissions.
 
-Only passes, blits, clears and image copies of the general graphics path and
+Only passes, blits, clears and image copies of the general graphics path,
+[transfers between buffers](#copies-updates-and-fills-of-buffers) and
 [dispatches of the general compiler](#compute-shaders) stay in flight, at most 32
 of them. The [session](../crates/core/src/graphics/vk_fast.rs) in the core keeps
 the last fence of every image and has the GPU wait where commands depend on each
 other, no matter which submission they come from. For buffers the kernel does
 that: it runs jobs that name the same buffer one after the other.
 Everything else waits for the whole session first: compute shaders of a special
-form, timestamps, events, and the buffer copies, updates and fills that the CPU
-carries out.
+form, timestamps and events.
 [Queries that count samples](#queries-that-count-samples) wait only when a
 command copies their results.
 
@@ -184,7 +184,7 @@ overtaking the GPU:
 | --- | --- |
 | Upload to an image | The GPU copies from 4 KiB on, and any amount that is a multiple of 4 bytes while passes in flight use the image. Otherwise the CPU copies, after the last command on that image. |
 | First use of an uploaded texture | The driver makes its tiled copy from the staging buffer, which the program must leave alone until the submission ends. Later it reads the image, after the last command on it. |
-| Buffer that a dispatch uses | The session keeps the last dispatches of each buffer. It waits for them before the CPU reads vertices, uniforms or the numbers of an indirect command there. |
+| Buffer that a dispatch or a transfer uses | The session keeps the last ones of each buffer. It waits for them before the CPU reads vertices, uniforms or the numbers of an indirect command there. |
 | Block-compressed texture | The GPU samples it in place. Passes record the image as read, so an update waits for them. |
 | Copy from an image to a buffer | Waits for the whole session, because vertex fetches in place leave no record of the buffer. |
 
@@ -219,9 +219,8 @@ from memory. Each draw keeps the bytes that its pipeline reads, so a later
 
 The numbers of an indirect draw are [read by the CPU](../crates/vulkan/src/device/graphics/vk_fast/arguments.rs)
 when its pass is about to go to the core, since the tiler of this GPU takes no
-numbers from memory. The buffer copies and image copies before the pass have
-ended by then, those of the same submission too, and it waits for the passes and
-dispatches that use the same memory. A command can have 65,535 draws. The forms
+numbers from memory. It waits for the passes, dispatches and transfers that use
+the same memory, those of the same submission too. A command can have 65,535 draws. The forms
 with a count read that at the same time.
 
 The images that a pass draws into can lie in one allocation, with the depth and
@@ -334,6 +333,24 @@ the normalized ones of 16 bits. Shaders read whole numbers with
 `isamplerBuffer` and `usamplerBuffer`. Images have no such formats yet.
 
 `vkcheck texels-` tests this on a board.
+
+## Copies, updates and fills of buffers
+
+`vkCmdCopyBuffer`, `vkCmdUpdateBuffer` and `vkCmdFillBuffer` are
+[dispatches of the core](../crates/core/src/graphics/vk_fast/transfers.rs). So
+they stay in flight between the passes, and nobody waits for the GPU. The
+commands that follow each other in a submission go there together
+(`transfer_vk`). Regions like the rows of a picture, which have the same
+distance, become one dispatch. The data of an update goes to the GPU in a
+staging buffer. There are eight shaders: for copies and fills, for single words
+and whole vectors, and for one piece or several rows.
+
+The CPU takes what it can do at once: copies of up to 4 KiB and writes of up to
+64 KiB, if nothing in flight uses the buffers. It also takes copies that do not
+have whole words, after everything that is in flight.
+
+`vkcheck transfer- changed overlap-` tests this on a board. `transfer-*` puts
+random transfers between passes that draw from the same buffers.
 
 ## Clears of images
 

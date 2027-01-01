@@ -615,6 +615,11 @@ pub struct GraphicsVkSteps {
     /// 0, `VK_RESOLVE_LAYERED` if the samples are still to be resolved, or a
     /// negative number without a device.
     pub submit_vk_steps: unsafe extern "C" fn(session: Handle, pass: *const vk::Steps) -> i32,
+    /// Carry out transfers one after the other. Each finds what everything
+    /// before it has written, and so do the commands that come later. Returns
+    /// before they end.
+    pub transfer_vk:
+        unsafe extern "C" fn(session: Handle, transfers: *const vk::Transfer, count: u32) -> i32,
 }
 
 impl Api {

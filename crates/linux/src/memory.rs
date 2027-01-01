@@ -1130,6 +1130,15 @@ impl Buffer {
         })
     }
 
+    /// Whether no job uses it, also if somebody else orders the accesses.
+    pub fn is_idle(&self) -> bool {
+        let mut wait = drm::WaitBo {
+            handle: self.handle(),
+            ..Default::default()
+        };
+        drm::WAIT_BO.call(&self.0.device.fd, &mut wait).is_ok()
+    }
+
     /// Whether there are no more than `handles` of it, and no job uses it.
     pub(super) fn is_free(&self, handles: usize) -> bool {
         if Arc::strong_count(&self.0) > handles || self.is_imported() {

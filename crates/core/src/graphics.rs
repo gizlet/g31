@@ -104,6 +104,7 @@ const VK_KERNELS: g31_abi::GraphicsVkKernels = g31_abi::GraphicsVkKernels {
 static VK_STEPS: g31_abi::GraphicsVkSteps = g31_abi::GraphicsVkSteps {
     base: VK_KERNELS,
     submit_vk_steps: vk_fast::submit_vk_steps,
+    transfer_vk: vk_fast::transfer_vk,
 };
 pub extern "C" fn table() -> *const Graphics {
     std::ptr::from_ref(&VK_STEPS).cast()

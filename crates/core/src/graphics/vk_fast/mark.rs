@@ -44,6 +44,7 @@ impl SessionState {
     /// Have the GPU finish with an image, so that the CPU can write to it.
     /// Everything else goes on.
     pub(super) fn settle(&mut self, bo: &Buffer) -> io::Result<()> {
+        self.settle_kernels(bo)?;
         let res = bo.mapping().reservation;
         if let Some(f) = self.last_fence.remove(&res)
             && let Err(e) = f.wait(WAIT_TIMEOUT)
