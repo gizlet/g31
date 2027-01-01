@@ -24,6 +24,8 @@ pub(super) struct Pass<'a> {
     /// One for each state if some of them have more buffers or attributes than their
     /// description, else none at all.
     pub vertices: &'a [abi::VertexLists],
+    /// One for each state, or none at all.
+    pub more: &'a [abi::StateMore],
 }
 
 /// What the draws go to.
@@ -241,6 +243,11 @@ unsafe fn lent<'a, T>(items: *const T, count: u32) -> io::Result<&'a [T]> {
     }
 }
 
+const _: () = assert!(
+    abi::MAX_LINE_WIDTH == g31_linux::MAX_LINE_WIDTH
+        && abi::MAX_POINT_SIZE == g31_linux::MAX_POINT_SIZE
+);
+
 impl<'a> Shared<'a> {
     /// The state of `desc` without the number of the first instance.
     fn of(
@@ -250,6 +257,7 @@ impl<'a> Shared<'a> {
         sample: Option<abi::Coverage4>,
         counter: Option<&'a Occlusion>,
         raster: u32,
+        more: abi::StateMore,
     ) -> io::Result<(Self, RasterState)> {
         if desc.program.is_null() || !desc.program.cast::<VkProgram>().is_aligned() {
             return Err(refused!());
@@ -303,8 +311,17 @@ impl<'a> Shared<'a> {
             || scissor[1] > 0
             || scissor[0] + scissor[2] < full[2]
             || scissor[1] + scissor[3] < full[3];
+        let primitive = primitive_of(desc.topology);
         let state = RasterState {
-            primitive: primitive_of(desc.topology),
+            primitive,
+            primitive_size: match primitive {
+                Primitive::Lines => more.line_width.clamp(1., abi::MAX_LINE_WIDTH),
+                Primitive::Points | Primitive::Triangles => 1.,
+            },
+            programmable_point_size: primitive == Primitive::Points
+                && prog.inner.program.writes_point_size(),
+            // The first row of an image is the top in Vulkan.
+            point_coord_lower_left: true,
             counter: counter.map_or(0, Occlusion::address),
             flip_y: false,
             front_ccw: desc.front_face == 0,
@@ -321,6 +338,7 @@ impl<'a> Shared<'a> {
                 factor: desc.depth_bias[1],
                 // OpenGL's units are two steps of the depths, those of Vulkan one.
                 units: desc.depth_bias[0] / 2.,
+                clamp: more.depth_bias_clamp,
             }),
             blend: blends[0],
             color_mask: masks[0],
@@ -556,7 +574,9 @@ impl<'a> Collector<'a, '_> {
         };
         // SAFETY: the caller lends them for the time of the call.
         let sources = unsafe { Sources::of(desc, lists)? };
-        let (shared, state) = Shared::of(desc, sources, &self.targets, sample, counter, raster)?;
+        let more = pass.more.get(number).copied().unwrap_or_default();
+        let (shared, state) =
+            Shared::of(desc, sources, &self.targets, sample, counter, raster, more)?;
         self.out.tests_depth |= state.depth.is_some() || state.stencil.is_some();
         self.out.writes_depth |= state.depth.is_some_and(|depth| depth.write)
             || state.stencil.is_some()

@@ -115,6 +115,10 @@ unsafe fn submit_steps(session: Handle, all: &abi::Steps) -> Option<i32> {
                 true => &[],
                 false => items(all.vertices, states)?,
             },
+            more: match all.more.is_null() {
+                true => &[],
+                false => items(all.more, states)?,
+            },
         }))
     }
 }
@@ -177,6 +181,7 @@ fn submit_apart(lent: &Lent<'_>, more: &More<'_>) -> i32 {
         colors,
         resolve: more.resolve,
         vertices: &[],
+        more: &[],
     })
 }
 

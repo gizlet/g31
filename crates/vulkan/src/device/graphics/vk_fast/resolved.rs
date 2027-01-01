@@ -20,7 +20,8 @@ struct ResolvedState {
     index: Option<(Arc<memory::Allocation>, u64, u64, u32)>,
     viewport: ([f32; 4], [f32; 2]),
     scissor: [i32; 4],
-    depth_bias: Option<[f32; 2]>,
+    depth_bias: Option<[f32; 3]>,
+    line_width: f32,
     blend_constants: [f32; 4],
     stencil: abi::StencilDesc,
     stencil_back: abi::StencilDesc,
@@ -88,6 +89,7 @@ impl RecordedState {
             viewport: self.viewport,
             scissor: self.scissor,
             depth_bias: self.depth_bias,
+            line_width: self.line_width,
             blend_constants: self.blend_constants,
             stencil: self.stencil,
             stencil_back: self.stencil_back,
@@ -743,6 +745,8 @@ impl ResolvedPass {
                 }
             })
             .collect();
+        let more: Vec<abi::StateMore> = self.states.iter().map(ResolvedEntry::more).collect();
+        let plain = more.iter().all(|more| *more == abi::StateMore::default());
         let pass = abi::PassDesc {
             submit_id,
             width: self.size[0],
@@ -772,6 +776,7 @@ impl ResolvedPass {
             colors: start(words.as_slice()),
             resolve: resolve.as_ref().map_or(ptr::null(), ptr::from_ref),
             vertices: start(&vertices),
+            more: if plain { ptr::null() } else { more.as_ptr() },
         })
     }
 }
@@ -874,6 +879,16 @@ impl ResolvedEntry {
             Self::Clear(_) => &[],
         }
     }
+
+    fn more(&self) -> abi::StateMore {
+        match self {
+            Self::Draws(state) => abi::StateMore {
+                line_width: state.line_width,
+                depth_bias_clamp: state.depth_bias.map_or(0., |[_, _, clamp]| clamp),
+            },
+            Self::Clear(_) => abi::StateMore::default(),
+        }
+    }
 }
 
 impl ResolvedState {
@@ -911,7 +926,9 @@ impl ResolvedState {
             depth_write: u32::from(p.depth_write),
             depth_compare: p.depth_compare,
             depth_bias_enable: u32::from(self.depth_bias.is_some()),
-            depth_bias: self.depth_bias.unwrap_or_default(),
+            depth_bias: self
+                .depth_bias
+                .map_or([0.; 2], |[constant, slope, _]| [constant, slope]),
             stencil_test: u32::from(p.stencil_test),
             stencil: self.stencil,
             stencil_back: self.stencil_back,

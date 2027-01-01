@@ -268,6 +268,8 @@ impl Primitive {
 pub struct DepthBias {
     pub factor: f32,
     pub units: f32,
+    /// The largest offset, or the smallest one if it is negative. Zero if there is no limit.
+    pub clamp: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

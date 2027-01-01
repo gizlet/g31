@@ -345,6 +345,7 @@ fn geometry_list_fetch_preserves_native_depth_and_one_primitive_per_slot() {
             depth_bias: (width == 3).then_some(DepthBias {
                 factor: 0.5,
                 units: -1.,
+                clamp: 0.,
             }),
             ..Default::default()
         };

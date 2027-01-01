@@ -938,6 +938,7 @@ mod tests {
                 depth_bias: Some(DepthBias {
                     factor: f32::INFINITY,
                     units: 0.,
+                    clamp: 0.,
                 }),
                 ..Default::default()
             },
@@ -945,6 +946,7 @@ mod tests {
                 depth_bias: Some(DepthBias {
                     factor: 0.,
                     units: f32::MAX,
+                    clamp: 0.,
                 }),
                 ..Default::default()
             },

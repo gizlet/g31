@@ -160,7 +160,8 @@ fn depth_bias_and_face_culling_are_polygon_state() {
             tri.depth_bias,
             Some(DepthBias {
                 factor: -1.25,
-                units: 3.
+                units: 3.,
+                clamp: 0.,
             })
         );
         let last = items[3].raster.resolve(16, false, true)?;
@@ -445,7 +446,11 @@ fn staged_depth_program_separates_polygon_bias_from_point_and_line_state() {
                 let (factor, units) = if i < 3 { (-2., 128.) } else { (1., -128.) };
                 assert_eq!(
                     state.depth_bias,
-                    (i % 3 == 0).then_some(DepthBias { factor, units })
+                    (i % 3 == 0).then_some(DepthBias {
+                        factor,
+                        units,
+                        clamp: 0.
+                    })
                 );
                 assert_eq!(state.programmable_point_size, i % 3 == 1);
             }
