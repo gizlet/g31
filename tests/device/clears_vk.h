@@ -67,6 +67,33 @@ static void clear_levels(int arg) {
     }
 }
 
+// Two images in one allocation. The second one is only cleared, always after a pass that has
+// drawn in the other format.
+static void clear_beside(int arg) {
+    static const color tints[] = {{0.2f, 0.6f, 0.4f, 1}, {0.8f, 0.2f, 0.6f, 1}, {0, 1, 1, 0}};
+    share_memory(8 << 20);
+    struct image *drawn = target(&formats[arg]), *cleared = target(&formats[RGBA8]);
+    struct pass draws = make_pass(drawn, 0, 0, 0), clears = make_pass(cleared, 0, 0, 0);
+    struct pipe p = PIPE(RECT_VS, COLOR_FS);
+    vertex_input(&p);
+    VkPipeline draw = build(&p, &draws);
+    for (int round = 0; round < 3; round++) {
+        begin();
+        for (int i = 0; i < 2; i++) {
+            enter_with(&draws, tints[(round + i) % 3], 1, 0);
+            use(draw);
+            rect(7, 9, 41, 50, tints[(round + i + 1) % 3], 0.5f), fill(drawn, 7, 9, 41, 50, tints[(round + i + 1) % 3]);
+            leave();
+            enter_with(&clears, tints[(round + i + 2) % 3], 1, 0);
+            leave();
+        }
+        run();
+        compare(cleared, "the image that is only cleared");
+        compare(drawn, "the other image");
+    }
+}
+
 static void add_clears(void) {
+    for (int i = 0; i < FORMATS; i++) add(clear_beside, i, "clear-beside-%s", formats[i].name);
     for (int i = 0; i < 2 * TEXEL_KINDS; i++) add(clear_levels, i, "clear-levels-%s%s", kind_name(i % TEXEL_KINDS), i < TEXEL_KINDS ? "" : "-drawn");
 }

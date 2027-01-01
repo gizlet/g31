@@ -229,12 +229,8 @@ unsafe fn dispatch(
         max_instances: INDIRECT_INSTANCES,
         max_vertices: INDIRECT_VERTICES,
     };
-    let dst = ColorAttachment {
-        buffer: target,
-        size: [draw.width, draw.height],
-        stride: draw.row_pitch,
-        bgra: draw.bgra != 0,
-    };
+    let size = [draw.width, draw.height];
+    let dst = ColorAttachment::of_bytes(target, size, draw.row_pitch, draw.bgra != 0);
     let clear = unsafe { draw.clear.cast::<[u8; 4]>().as_ref() }.copied();
     crate::fence::issue(|| {
         device.render_indirect_at(

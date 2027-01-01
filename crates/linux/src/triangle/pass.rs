@@ -137,6 +137,20 @@ impl DepthStencil<'_> {
     }
 }
 
+impl<'a> ColorAttachment<'a> {
+    /// An image with eight bits for each channel. Its buffer can have other images
+    /// as well, and knows the format of the last one only.
+    pub fn of_bytes(buffer: &'a Buffer, size: [u32; 2], stride: u32, bgra: bool) -> Self {
+        buffer.set_target_format(crate::TargetFormat::Rgba8);
+        Self {
+            buffer,
+            size,
+            stride,
+            bgra,
+        }
+    }
+}
+
 impl ColorAttachment<'_> {
     pub(super) fn validate(self, device: &Device, offset: u32) -> io::Result<()> {
         let texel = self.buffer.target_format().bytes_per_pixel();

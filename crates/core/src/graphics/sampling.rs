@@ -347,12 +347,8 @@ pub(super) unsafe fn draw_sampled(
             &*draw.vertices.cast::<Buffer>(),
         )
     };
-    let dst = ColorAttachment {
-        buffer: target,
-        size: [draw.width, draw.height],
-        stride: draw.row_pitch,
-        bgra: draw.bgra != 0,
-    };
+    let size = [draw.width, draw.height];
+    let dst = ColorAttachment::of_bytes(target, size, draw.row_pitch, draw.bgra != 0);
     let at = draw.target_offset;
     let len = u64::from(draw.row_pitch) * u64::from(draw.height) * u64::from(source.samples);
     if p.sampled_binding().is_none()
@@ -428,12 +424,8 @@ pub(super) unsafe extern "C" fn blit_sampled(
             &*target.target.cast::<Buffer>(),
         )
     };
-    let dst = ColorAttachment {
-        buffer: bo,
-        size: [target.width, target.height],
-        stride: target.row_pitch,
-        bgra: target.bgra != 0,
-    };
+    let size = [target.width, target.height];
+    let dst = ColorAttachment::of_bytes(bo, size, target.row_pitch, target.bgra != 0);
     crate::fence::issue(|| {
         let image = view.sample(d, src, dst, target.target_offset..stop)?;
         d.blit_sampled_at(
