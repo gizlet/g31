@@ -839,8 +839,6 @@ impl Device {
         pass.frame.encode(addresses, frame)?;
 
         let claims = pass.queries.begin()?;
-        let mut inputs: Vec<&Fence> = Vec::new();
-        claims.dependencies(waits.inputs, &mut inputs)?;
         // The first one is what puts both jobs of the pass in order.
         let mut vertex: Vec<u32> = Vec::with_capacity(3 + pieces.len() + others.len());
         for handle in [&geometry, &code, &heap].map(Buffer::handle) {
@@ -849,7 +847,6 @@ impl Device {
             }
         }
         vertex.extend(pieces.iter().chain(&others).map(Buffer::handle));
-        vertex.extend(pass.queries.buffers().map(Buffer::handle));
         let count = 8 + pieces.len() + 2 * pass.textures.len();
         let mut buffers: Vec<Buffer> = Vec::with_capacity(count);
         let mut planes: Vec<&Buffer> = Vec::new();
@@ -906,7 +903,11 @@ impl Device {
         let guard = guard.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         let extra = guard.as_deref().map_or(&[][..], Vec::as_slice);
         let samples = self.sample_reads(&planes, waits.writes, extra)?;
-        let before: Vec<&Fence> = waits.fragment.iter().copied().chain(&deferred).collect();
+        let mut inputs = waits.inputs.to_vec();
+        // Samples are counted by the fragment job alone.
+        let mut before: Vec<&Fence> = Vec::new();
+        claims.dependencies(waits.fragment, &mut before)?;
+        before.extend(&deferred);
         if vertices_sample {
             // What draws an image comes before the first shader that reads it.
             inputs.extend(&before);

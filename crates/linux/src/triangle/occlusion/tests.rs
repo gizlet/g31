@@ -4,8 +4,8 @@ use std::io::ErrorKind;
 
 fn batch(q: &Occlusion) -> Batch<'_> {
     Batch {
-        slots: Vec::new(),
         reports: vec![q.0.as_ref()],
+        ..Batch::default()
     }
 }
 
@@ -39,8 +39,8 @@ fn sparse_report_is_cleared_once_and_never_reads_before_js0() {
     claims.publish(&second);
     assert_eq!(r.read_with(|_, _| Ok(())).unwrap(), 0);
     let total = r
-        .read_with(|bo, dst| {
-            assert_eq!(bo.handle(), 1);
+        .read_with(|place, dst| {
+            assert_eq!((place.slab.handle(), place.offset), (1, 0));
             assert_eq!(dst.len(), 512);
             assert_eq!(r.read().unwrap_err().kind(), ErrorKind::WouldBlock);
             dst[0..8].copy_from_slice(&0x1_0000_0001u64.to_le_bytes());
@@ -91,12 +91,11 @@ fn failures_do_not_become_empty_busy_or_visible_prefixes() {
         assert!(q.read_with(|_, _| panic!("stale read")).is_err());
         assert!(b.begin().is_err());
     }
-    assert!(
-        Occlusion::initialize(&d, Buffer::retirement_fixture(&d), |_, _| Err(
-            ErrorKind::Other.into()
-        ))
-        .is_err()
-    );
+    let place = Place {
+        slab: Buffer::retirement_fixture(&d),
+        offset: 64,
+    };
+    assert!(Occlusion::initialize(&d, place, |_, _| Err(ErrorKind::Other.into())).is_err());
     let q = Occlusion::inert(&d, 1);
     assert!(q.check(&fixture()).is_err());
     let b = batch(&q);

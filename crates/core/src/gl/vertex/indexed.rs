@@ -110,7 +110,9 @@ impl Capture {
             ..Rare::NONE
         };
         let raster = c.inputs.share_raster(raster);
-        enqueue(c, Packet::with(state, raster, per_instance, rare))
+        let mut packet = Packet::with(state, raster, per_instance, rare);
+        packet.occlusion = c.inputs.queries.occlusion();
+        enqueue(c, packet)
     }
     fn indices(&self, v: usize) -> [usize; 3] {
         let ids = self.mesh.indices();
@@ -612,8 +614,9 @@ impl GeneralCapture {
             state,
             raster,
             per_instance,
+            occlusion: c.inputs.queries.occlusion(),
             general_mesh: Some(self),
-            rare: Rare::for_query(&c.inputs),
+            rare: None,
         };
         c.inputs.push_general_packet(packet, next)
     }
@@ -645,8 +648,9 @@ impl GeneralCapture {
             raster: self.raster(c, &state, active)?,
             state,
             per_instance,
+            occlusion: c.inputs.queries.occlusion(),
             general_mesh: Some(self),
-            rare: Rare::for_query(&c.inputs),
+            rare: None,
         };
         enqueue(c, packet)
     }

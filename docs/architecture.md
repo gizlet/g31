@@ -110,7 +110,7 @@ better:
 - A draw that differs from the one before only in vertices, uniforms and textures
   [takes everything else over](../crates/core/src/gl/objects/repeat.rs). It also
   knows the textures of a few draws before, since programs go back and forth
-  between them. Other draws
+  between them. A sample query may begin or end in between. Other draws
   [share their state](../crates/core/src/gl/vertex/recent.rs) with an earlier
   draw of the pass. Later steps then know from the address alone that they have
   seen a state, a program or an image.
@@ -1954,7 +1954,13 @@ deleted or reused names cannot redirect earlier draws. A full clear
 preserves previous queried draws even when it overwrites all their pixels.
 
 The [Linux report](../crates/linux/src/triangle/occlusion.rs) is allocated
-on demand and reused across pass splits and attachment changes. The
+on demand and reused across pass splits and attachment changes. Reports
+[share buffers](../crates/linux/src/triangle/occlusion/places.rs), because the
+kernel takes longer to make a buffer than the GPU for the draws of most
+queries. Each has lines of the GPU's cache to itself. The CPU clears it before
+its first job, reads it after the fence of its last one, and never waits for
+the jobs of its neighbors. Only the fragment job of a pass names these buffers,
+so that the vertices of the next pass can run beside it. The
 [hardware layout](../crates/bifrost/src/occlusion.rs) spans every core slot
 up to the highest present core, including holes. Each slot holds a
 little-endian 64-bit sample count. Only application draw descriptors name

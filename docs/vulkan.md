@@ -1108,8 +1108,8 @@ is reported.
 The queue goes through resets and ends in the order of the commands while it
 hands the passes to the GPU. After an end the query has its counter, which knows
 by itself when the passes are done. `vkGetQueryPoolResults` asks the counters.
-`vkCmdCopyQueryPoolResults` is work for the CPU and waits for the passes that
-count, not for the others. A query must begin and end in the same subpass, or
+`vkCmdCopyQueryPoolResults` is work for the CPU and waits for everything in front
+of it. A query must begin and end in the same subpass, or
 outside of all passes. Commands of secondary buffers inside of a query are
 refused.
 

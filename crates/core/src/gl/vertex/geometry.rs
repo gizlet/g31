@@ -197,7 +197,6 @@ pub(super) fn prepare<'a>(
         .try_reserve_exact(batches.len())
         .map_err(|_| OUT_OF_MEMORY)?;
     let rare = Rare {
-        occlusion: c.inputs.queries.occlusion(),
         generated: Some(Box::new(Generated {
             capacity,
             bytes,
@@ -206,7 +205,8 @@ pub(super) fn prepare<'a>(
         })),
         ..Rare::NONE
     };
-    let packet = Packet::with(state, raster.captured(), per_instance as usize, rare);
+    let mut packet = Packet::with(state, raster.captured(), per_instance as usize, rare);
+    packet.occlusion = c.inputs.queries.occlusion();
     Ok(Prepared {
         batches,
         capture,

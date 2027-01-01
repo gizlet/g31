@@ -3,10 +3,15 @@
 use crate::{Buffer, Device, Fence, MemoryKind, RasterDraw, Render, Status, invalid};
 use g31_bifrost::occlusion::{self, Counter};
 use g31_execution::Mapping;
+use places::Place;
+pub(crate) use places::Places;
 use std::{
     io,
     sync::{Arc, Mutex, MutexGuard, TryLockError, atomic::Ordering},
+    time::Duration,
 };
+
+mod places;
 
 const MAX_BYTES: usize = u64::BITS as usize * 8;
 type Storage = [u8; MAX_BYTES];
@@ -22,9 +27,18 @@ enum State {
 #[derive(Debug)]
 struct Report {
     owner: Arc<Render>,
-    bo: Buffer,
+    places: Arc<Places>,
+    place: Place,
     counter: Counter,
     state: Mutex<State>,
+}
+
+impl Drop for Report {
+    fn drop(&mut self) {
+        let last = self.state.get_mut().map(std::mem::take);
+        let last = last.unwrap_or(State::Failed);
+        self.places.give(self.place.clone(), last);
+    }
 }
 
 /// One per-core accumulator, shared by clones. Only application draws
@@ -39,30 +53,32 @@ impl Device {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
         let bytes = occlusion::bytes(self.info().shader_present).map_err(io::Error::other)?;
-        let bo = self.allocate(bytes as u32, MemoryKind::Data)?;
-        Occlusion::initialize(self, bo, |b, zero| b.write(0, zero))
+        let allocate = |bytes| self.allocate(bytes, MemoryKind::Data);
+        let place = self.1.counters.take(bytes, allocate)?;
+        Occlusion::initialize(self, place, Place::write)
     }
 }
 
 impl Occlusion {
     fn initialize(
         device: &Device,
-        bo: Buffer,
-        write: impl FnOnce(&Buffer, &[u8]) -> io::Result<()>,
+        place: Place,
+        write: impl FnOnce(&Place, &[u8]) -> io::Result<()>,
     ) -> io::Result<Self> {
         let counter =
-            Counter::new(bo.gpu_va(), device.info().shader_present).map_err(io::Error::other)?;
-        if bo.file_id() != device.id()
-            || !bo.address_data()
-            || bo.is_imported()
-            || bo.size() < counter.bytes()
+            Counter::new(place.gpu(), device.info().shader_present).map_err(io::Error::other)?;
+        if place.slab.file_id() != device.id()
+            || !place.slab.address_data()
+            || place.slab.is_imported()
+            || place.slab.size() < place.offset + counter.bytes()
         {
             return Err(invalid("invalid occlusion report storage"));
         }
-        write(&bo, &[0; MAX_BYTES][..counter.bytes() as usize])?;
+        write(&place, &[0; MAX_BYTES][..counter.bytes() as usize])?;
         Ok(Self(Arc::new(Report {
             owner: device.0.clone(),
-            bo,
+            places: device.1.counters.clone(),
+            place,
             counter,
             state: Mutex::new(State::Empty),
         })))
@@ -74,7 +90,7 @@ impl Occlusion {
     }
 
     pub(crate) fn check(&self, device: &Device) -> io::Result<()> {
-        if !Arc::ptr_eq(&self.0.owner, &device.0) || device.id() != self.0.bo.file_id() {
+        if !Arc::ptr_eq(&self.0.owner, &device.0) || device.id() != self.0.place.slab.file_id() {
             return Err(invalid("foreign occlusion report"));
         }
         self.0.acquire()?.prior()?;
@@ -84,13 +100,23 @@ impl Occlusion {
     /// A query with no submitted raster work returns NotFound. A live
     /// submission returns WouldBlock. All other failures are terminal.
     pub fn read(&self) -> io::Result<u64> {
-        self.read_with(|bo, dst| bo.read(0, dst))
+        self.read_with(Place::read)
     }
 
-    fn read_with(
-        &self,
-        read: impl FnOnce(&Buffer, &mut [u8]) -> io::Result<()>,
-    ) -> io::Result<u64> {
+    /// Wait until the GPU has counted for everything that was submitted. This
+    /// tells nothing about the result.
+    pub fn wait(&self, timeout: Duration) -> io::Result<()> {
+        let fence = match &*self.0.acquire()? {
+            State::Submitted(fence) => fence.clone(),
+            State::Empty | State::Failed => return Ok(()),
+        };
+        match fence.wait(timeout) {
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    fn read_with(&self, read: impl FnOnce(&Place, &mut [u8]) -> io::Result<()>) -> io::Result<u64> {
         let r = &self.0;
         let mut state = r.acquire()?;
         match &*state {
@@ -104,11 +130,11 @@ impl Occlusion {
             },
             State::Failed => return Err(io::Error::other("failed occlusion generation")),
         }
-        // Keep this generation stable from the fence observation through
-        // WAIT_BO, cache visibility and the complete per-core sum.
+        // Keep this generation stable from the fence observation through the
+        // complete per-core sum.
         let mut storage: Storage = [0; MAX_BYTES];
         let bytes = &mut storage[..r.counter.bytes() as usize];
-        let result = read(&r.bo, bytes)
+        let result = read(&r.place, bytes)
             .and_then(|_| r.live())
             .and_then(|_| r.counter.sum(bytes).map_err(io::Error::other));
         if result.is_err() {
@@ -153,12 +179,22 @@ pub(crate) struct Binding {
     pub counter: Counter,
 }
 
-/// The slot table freezes exact descriptor destinations. The unique list
-/// pins a BO and chains a predecessor only once per report in this pass.
+impl Binding {
+    /// Where the counter lies in its buffer.
+    fn offset(&self) -> Option<u64> {
+        let offset = self.counter.gpu().checked_sub(self.mapping.gpu_va)?;
+        let end = offset.checked_add(self.counter.bytes())?;
+        (end <= self.mapping.size).then_some(offset)
+    }
+}
+
+/// The slot table freezes exact descriptor destinations. Each report is there
+/// once, in the order of the addresses, and so are the buffers they lie in.
 #[derive(Default)]
 pub(crate) struct Batch<'a> {
     slots: Vec<Option<Binding>>,
     reports: Vec<&'a Report>,
+    buffers: Vec<&'a Buffer>,
 }
 impl RasterDraw<'_> {
     pub(in crate::triangle) fn check_query(&self, device: &Device) -> io::Result<()> {
@@ -195,7 +231,7 @@ impl<'a> Batch<'a> {
             draw.check_query(device)?;
             let report = q.0.as_ref();
             batch.slots.push(Some(Binding {
-                mapping: report.bo.mapping(),
+                mapping: report.place.slab.mapping(),
                 counter: report.counter,
             }));
             batch.reports.push(report);
@@ -212,30 +248,31 @@ impl<'a> Batch<'a> {
         batch.distinct()
     }
     fn distinct(mut self) -> io::Result<Self> {
-        self.reports.sort_unstable_by_key(|r| r.bo.handle());
+        self.reports.sort_unstable_by_key(|r| r.counter.gpu());
         self.reports.dedup_by(|a, b| std::ptr::eq(*a, *b));
-        if self
-            .reports
-            .windows(2)
-            .any(|pair| pair[0].bo.handle() == pair[1].bo.handle())
+        let mut pairs = self.reports.windows(2);
+        if pairs.any(|pair| pair[1].counter.gpu() < pair[0].counter.gpu() + pair[0].counter.bytes())
         {
             return Err(invalid("aliased occlusion generations"));
         }
+        self.buffers = self.reports.iter().map(|r| &r.place.slab).collect();
+        self.buffers.dedup_by_key(|slab| slab.handle());
         Ok(self)
     }
     /// Whether one of them counts at this address.
     pub fn counts_at(&self, address: u64) -> bool {
-        self.reports.iter().any(|r| r.counter.gpu() == address)
+        let at = |r: &&Report| r.counter.gpu();
+        self.reports.binary_search_by_key(&address, at).is_ok()
     }
     pub fn at(&self, i: usize) -> Option<&Binding> {
         self.slots.get(i)?.as_ref()
     }
     pub fn buffers(&self) -> impl ExactSizeIterator<Item = &'a Buffer> + '_ {
-        self.reports.iter().map(|r| &r.bo)
+        self.buffers.iter().copied()
     }
 
-    /// Acquire only private report locks in handle order. No retirement
-    /// callback takes these locks, and no GPU wait occurs while held.
+    /// Acquire only private report locks in the order of their addresses. No
+    /// retirement callback takes these locks, and no GPU wait occurs while held.
     pub fn begin(&self) -> io::Result<Claims<'_>> {
         let mut states = Vec::new();
         states
@@ -298,11 +335,7 @@ pub(super) fn validate_roles(
     let mut reports = std::collections::HashMap::new();
     for binding in records.iter().filter_map(|r| r.counter) {
         let m = binding.mapping;
-        if m.bda
-            || m.generation == 0
-            || m.gpu_va != binding.counter.gpu()
-            || m.size < binding.counter.bytes()
-        {
+        if m.bda || m.generation == 0 || binding.offset().is_none() {
             return Err(invalid("invalid occlusion mapping"));
         }
         if let Some(known) = reports.get(&m.reservation) {
@@ -346,7 +379,10 @@ pub(super) fn attach(
         .map_err(io::Error::other)?;
     if let Some(binding) = record.counter {
         let bo = space.insert(binding.mapping).map_err(io::Error::other)?;
-        let target = g31_execution::Address::new(bo, 0, binding.counter.bytes());
+        let offset = binding
+            .offset()
+            .ok_or_else(|| invalid("invalid occlusion mapping"))?;
+        let target = g31_execution::Address::new(bo, offset, binding.counter.bytes());
         first.reference(
             tiler,
             target,
@@ -364,15 +400,15 @@ impl Occlusion {
         // synthetic handles and reservations. Keep these domains disjoint
         // even when this test is the only one in the process.
         while crate::next_id().unwrap() <= 64 {}
-        Self::initialize(
-            device,
-            Buffer::retirement_fixture_at(device, handle),
-            |_, bytes| {
-                assert_eq!(bytes.len(), device.info().shader_span() as usize * 8);
-                assert!(bytes.iter().all(|b| *b == 0));
-                Ok(())
-            },
-        )
+        let place = Place {
+            slab: Buffer::retirement_fixture_at(device, handle),
+            offset: 0,
+        };
+        Self::initialize(device, place, |_, bytes| {
+            assert_eq!(bytes.len(), device.info().shader_span() as usize * 8);
+            assert!(bytes.iter().all(|b| *b == 0));
+            Ok(())
+        })
         .unwrap()
     }
 }

@@ -1051,18 +1051,36 @@ impl Buffer {
         self.write_slab(offset, src)
     }
     /// The same at any offset.
-    fn write_slab(&self, offset: u64, src: &[u8]) -> io::Result<()> {
+    pub(crate) fn write_slab(&self, offset: u64, src: &[u8]) -> io::Result<()> {
+        self.slab(offset, src.len(), |to| {
+            // SAFETY: a range of the mapping, which no job uses.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), to, src.len()) };
+            memory_barrier();
+        })
+    }
+    /// Read what a job has left in a part of a slab. The caller knows from its
+    /// fence that it is done. Others can use the rest of the slab.
+    pub(crate) fn read_slab(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        self.slab(offset, dst.len(), |from| {
+            memory_barrier();
+            // SAFETY: a range of the mapping, which no job changes.
+            unsafe { read_uncached(from, dst) }
+        })
+    }
+    /// Access a part of a private write-combined slab without waiting for the
+    /// jobs that use other parts of it.
+    fn slab(&self, offset: u64, bytes: usize, access: impl FnOnce(*mut u8)) -> io::Result<()> {
         if !self.transfer_data()
             || self.is_imported()
             || self.is_write_back()
             || self.is_sealed()
             || offset
-                .checked_add(src.len() as u64)
+                .checked_add(bytes as u64)
                 .is_none_or(|end| end > self.size())
         {
-            return Err(invalid("invalid mesh arena slice write"));
+            return Err(invalid("invalid access to a slab"));
         }
-        if src.is_empty() {
+        if bytes == 0 {
             return Ok(());
         }
         let mut guard = self.lock()?;
@@ -1070,16 +1088,8 @@ impl Buffer {
             Some(map) => map,
             None => guard.insert(Mapping::new(&self.0)?),
         };
-        // SAFETY: verified disjoint range within private WC mapping; lock
-        // serializes mapping initialization and barrier flushes WC buffers.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                src.as_ptr(),
-                map.ptr.as_ptr().add(offset as usize),
-                src.len(),
-            );
-        }
-        memory_barrier();
+        // SAFETY: the range lies in the mapping, and the lock keeps that.
+        access(unsafe { map.ptr.as_ptr().add(offset as usize) });
         Ok(())
     }
     pub(super) fn write_with(

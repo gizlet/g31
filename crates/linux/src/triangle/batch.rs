@@ -4793,9 +4793,7 @@ impl Device {
             // Panfrost kernel implicit DMA_RESV_USAGE_WRITE fences on shared
             // textures do not serialize FBO1 JS1 behind FBO0 JS0.
             let mut vt_bos: Vec<&Buffer> = Vec::with_capacity(
-                3 + mesh_slices.len().min(4)
-                    + plan.queries.buffers().len()
-                    + plan.mrt.map_or(0, |m| m.polygons.sources.len()),
+                3 + mesh_slices.len().min(4) + plan.mrt.map_or(0, |m| m.polygons.sources.len()),
             );
             vt_bos.push(&geometry);
             vt_bos.push(&code);
@@ -4808,7 +4806,6 @@ impl Device {
             {
                 vt_bos.push(bo);
             }
-            vt_bos.extend(plan.queries.buffers());
             let mut vt_deps: Vec<&Fence> = Vec::new();
             let vt_inputs: &[&Fence] = if let Some(mrt) = plan.mrt
                 && !mrt.polygons.sources.is_empty()
