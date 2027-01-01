@@ -2929,19 +2929,24 @@ impl Device {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
+        // A pass that only clears has no vertices, and its only job waits for all.
+        let alone = vt_handles.is_empty();
+        let (vt_waits, more_waits) = match alone {
+            true => (&[][..], vt_waits),
+            false => (vt_waits, &[][..]),
+        };
         // In release builds, when VT and FS share a BO (e.g. `geometry`),
         // Panfrost's `panfrost_attach_object_fences` +
         // `drm_sched_job_add_implicit_dependencies` strictly orders FS after
         // VT via `dma_resv`, eliminating per-pass `vt_sync` syncobj overhead.
-        let implicit_vt_fs = !cfg!(any(test, debug_assertions))
-            && !vt_handles.is_empty()
-            && fs_handles.contains(&vt_handles[0]);
+        let implicit_vt_fs =
+            alone || !cfg!(any(test, debug_assertions)) && fs_handles.contains(&vt_handles[0]);
         let fs_sync_start = usize::from(!implicit_vt_fs);
         let mut vt_in_syncs = [0u32; 9];
         let mut vt_in_count = 0usize;
         let mut fs_in_syncs = [0u32; 12];
         let mut fs_in_count = fs_sync_start;
-        let max_deps = vt_waits.len() + fs_waits.len();
+        let max_deps = vt_waits.len() + fs_waits.len() + more_waits.len();
         let mut deps = if max_deps == 0 {
             Vec::new()
         } else {
@@ -2965,7 +2970,7 @@ impl Device {
                 deps.push(prev.clone());
             }
         }
-        for &prev in fs_waits {
+        for &prev in fs_waits.iter().chain(more_waits) {
             if prev.0.render.id != self.id() {
                 return Err(invalid("foreign syncobj"));
             }
@@ -3114,26 +3119,38 @@ impl Device {
         }
         memory::memory_barrier();
         let gate_dep = self.0.slot_gate.acquire_pair();
-        if let Some(f) = gate_dep.as_ref()
-            && !vt_in_syncs[..vt_in_count].contains(&f.0.handle)
+        let limits = gate_dep.as_ref().map(|f| f.0.handle);
+        if let Some(handle) = limits.filter(|_| !alone)
+            && !vt_in_syncs[..vt_in_count].contains(&handle)
         {
-            vt_in_syncs[vt_in_count] = f.0.handle;
+            vt_in_syncs[vt_in_count] = handle;
             vt_in_count += 1;
+        }
+        let used = fs_in_count as usize;
+        if let Some(handle) = limits.filter(|_| alone)
+            && !fs_in_syncs[..used].contains(&handle)
+            && let Some(slot) = fs_in_syncs.get_mut(used)
+        {
+            *slot = handle;
+            fs_req.in_syncs = fs_in_syncs.as_ptr() as u64;
+            fs_req.in_sync_count = fs_in_count + 1;
         }
         if vt_in_count > 0 {
             vt_req.in_syncs = vt_in_syncs.as_ptr() as u64;
             vt_req.in_sync_count = vt_in_count as u32;
         }
-        if let Err(e) = issue(&self.0, &mut vt_req) {
+        if !alone && let Err(e) = issue(&self.0, &mut vt_req) {
             self.0.slot_gate.abort(gate_dep);
             drop((stack_locks, heap_locks));
             release_syncobj(&self.0, vt_sync, true);
             return Err(e);
         }
         if let Err(e) = issue(&self.0, &mut fs_req) {
-            self.0.slot_gate.abort(None);
-            drop(gate_dep);
+            self.0.slot_gate.abort(gate_dep.filter(|_| alone));
             drop((stack_locks, heap_locks));
+            if alone {
+                return Err(e);
+            }
             // JS1 was accepted by the kernel; keep its BOs pinned until JS1 finishes.
             if vt_sync == 0 {
                 if let Some(&geo) = vt_handles.first() {
