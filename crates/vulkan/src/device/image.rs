@@ -85,6 +85,8 @@ pub(crate) struct Binding {
     pub(crate) uid: u64,
     generation: AtomicU64,
     blit_destination: AtomicBool,
+    /// The program can change the texels at any time, without a command.
+    mapped: bool,
     pub(crate) array_layers: u32,
     /// Some(1) remains a 3D image and cannot acquire a 2D view.
     pub(crate) volume_depth: Option<u32>,
@@ -173,6 +175,7 @@ impl Binding {
             uid: NEXT_IMAGE_UID.fetch_add(1, Ordering::Relaxed),
             generation: AtomicU64::new(0),
             blit_destination: AtomicBool::new(false),
+            mapped: self.mapped,
             array_layers: 1,
             volume_depth: None,
             layer_stride: 0,
@@ -189,13 +192,15 @@ impl Binding {
     /// Let the core sample compatible live planes and include their reservation
     /// in both the fragment wait set and the resulting fence. It still checks
     /// view type, format, offset and mip/layer counts before using this path.
+    /// A copy of all other texels can stay until a command changes them.
     pub(super) fn sample_in_place(&self) -> bool {
-        self.usage.intersects(
+        let drawn = self.usage.intersects(
             Usage::STORAGE
                 | Usage::COLOR_ATTACHMENT
                 | Usage::DEPTH_STENCIL_ATTACHMENT
                 | Usage::INPUT_ATTACHMENT,
-        ) || self.blit_destination.load(Ordering::Acquire)
+        );
+        drawn || self.mapped || self.blit_destination.load(Ordering::Acquire)
     }
     pub(crate) fn live(&self) -> bool {
         let live = self.live.load(Ordering::Acquire) && self.backing.memory.live();
@@ -294,6 +299,7 @@ impl Image {
             uid: NEXT_IMAGE_UID.fetch_add(1, Ordering::Relaxed),
             generation: AtomicU64::new(0),
             blit_destination: AtomicBool::new(false),
+            mapped: false,
             array_layers: 1,
             volume_depth: None,
             layer_stride: 0,
@@ -393,6 +399,7 @@ impl Image {
             uid: NEXT_IMAGE_UID.fetch_add(1, Ordering::Relaxed),
             generation: AtomicU64::new(0),
             blit_destination: AtomicBool::new(false),
+            mapped: self.tiling == vk::ImageTiling::LINEAR,
             array_layers: self.array_layers,
             volume_depth: self.volume_depth,
             layer_stride: self.layer_stride,
