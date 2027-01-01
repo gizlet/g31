@@ -16,6 +16,8 @@ pub(super) struct Frame {
     opts: packed::ListSubmitOpts,
     /// Where the first color is in its buffer.
     offset: u32,
+    /// Nobody stores the color, see `MemoryKind::Unseen`.
+    unseen: bool,
     kind: Kind,
 }
 
@@ -61,6 +63,7 @@ impl Frame {
             depth: target.depth.map(DepthInfo::from),
             opts: target.opts,
             offset,
+            unseen: color.buffer.is_unseen(),
             kind: Kind::One {
                 stride: color.stride,
                 clear: target.clear,
@@ -87,6 +90,7 @@ impl Frame {
                 ..Default::default()
             },
             offset: pass.primary.offset as u32,
+            unseen: pass.primary.target.buffer.is_unseen(),
             kind: Kind::Several(Box::new(pass.frame)),
         }
     }
@@ -146,6 +150,14 @@ impl Frame {
     }
 
     pub fn encode(&self, addresses: Addresses, out: &mut [u8]) -> io::Result<()> {
+        self.encode_all(addresses, out)?;
+        if self.unseen {
+            g31_bifrost::leave_out_colors(out).map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    fn encode_all(&self, addresses: Addresses, out: &mut [u8]) -> io::Result<()> {
         // These functions look for the context of the tiler inside a record.
         let addresses = Addresses {
             geometry: addresses.geometry.wrapping_sub(triangle::CONTEXT as u64),
@@ -207,6 +219,7 @@ impl Frame {
             || !self.opts.allow_crc
             || self.opts.tile_bounds.is_some()
             || !self.opts.store_zs
+            || self.unseen
             || order != StoreOrder::Rgba
         {
             return None;

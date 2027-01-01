@@ -17,7 +17,10 @@ pub(super) struct Preload<'a> {
     pub(super) color: Option<&'a g31_linux::SampledImage>,
     pub(super) color_scissor: Option<[i32; 4]>,
     pub(super) depth_only: Option<&'a g31_linux::SampledImage>,
+    /// The pass stores them again.
     pub(super) depth_full: bool,
+    /// Their image has no stencil.
+    pub(super) only_depths: bool,
 }
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -814,7 +817,7 @@ impl Layout {
                 depth_read_bbox(size, packets, rasters)
             };
             if depth_scissor != Some([0, 0, 0, 0]) {
-                let (program, state) = if preload.depth_full {
+                let (program, state) = if preload.depth_full && !preload.only_depths {
                     (
                         g31_linux::depth_restore_program(),
                         g31_linux::RasterState::depth_restore(),

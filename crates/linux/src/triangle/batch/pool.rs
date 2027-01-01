@@ -1263,12 +1263,17 @@ fn encode_frame(
     let layout = dst.buffer.storage_layout();
     let format = dst.buffer.target_format();
     if let Some(d) = depth {
-        DepthInfo::from(d).frame_with_store_format(frame, order, mode, layout, format, a, out, true)
+        let d = DepthInfo::from(d);
+        d.frame_with_store_format(frame, order, mode, layout, format, a, out, true)?;
     } else {
         crate::triangle::raster::encode_color_frame_format(
             frame, order, mode, layout, format, a, out,
-        )
+        )?;
     }
+    if dst.buffer.is_unseen() {
+        g31_bifrost::leave_out_colors(out).map_err(io::Error::other)?;
+    }
+    Ok(())
 }
 
 /// Encode one draw record of a single-sample pass. The complete encoder also

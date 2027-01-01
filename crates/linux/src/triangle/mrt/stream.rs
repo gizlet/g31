@@ -262,7 +262,8 @@ fn check<'a>(
         .checked_mul(mode.color_planes())
         .ok_or(invalid("MRT plane exceeds the GPU address space"))?;
     let end = at + u64::from(bytes);
-    if !target.buffer.transfer_data() || end > target.buffer.size() {
+    let known = target.buffer.transfer_data() || target.buffer.is_unseen();
+    if !known || end > target.buffer.size() {
         return Err(invalid("invalid MRT storage"));
     }
     Ok(Span {

@@ -66,6 +66,7 @@ static void *lib;
 static const char *const *extensions; // that the next device has
 static uint32_t extension_count;
 
+static void share_memory(VkDeviceSize size);
 static void open_device(uint32_t version, const void *more) {
     lib = dlopen("libvulkan.so.1", RTLD_NOW);
     if (!lib) skip("no libvulkan.so.1: %s", dlerror());
@@ -100,12 +101,9 @@ static void open_device(uint32_t version, const void *more) {
     cmd = cmds[0];
     VkFenceCreateInfo f = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     must(vkCreateFence(dev, &f, 0, &fence), "vkCreateFence");
-}
-static void share_memory(VkDeviceSize size);
-static void start(void) {
-    open_device(VK_API_VERSION_1_0, 0);
     if (share) share_memory(64 << 20);
 }
+static void start(void) { open_device(VK_API_VERSION_1_0, 0); }
 
 // Change to a device that takes the number of draws from a buffer, if there is one.
 static int counted_draws(VkPhysicalDeviceVulkan12Features *f) {

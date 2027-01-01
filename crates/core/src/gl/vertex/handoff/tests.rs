@@ -486,7 +486,7 @@ fn a_failed_successor_is_detected_while_the_first_return_is_pending() {
 }
 
 #[test]
-fn only_a_fully_cleared_local_depth_texture_qualifies_for_detached_rendering() {
+fn a_pass_with_a_local_depth_texture_and_no_color_may_be_detached() {
     for packed in [false, true] {
         let (_ctx, error) = capture::open_program(
             0x30a0,
@@ -537,18 +537,18 @@ fn only_a_fully_cleared_local_depth_texture_qualifies_for_detached_rendering() {
         current(|c| {
             c.fbo_handoff = Mode::Pair;
             assert_eq!(written_slots(c), 0);
-            assert_eq!(depth_only_draw(c), !packed);
+            // The stencil beside the depths has to stay.
+            assert_eq!(only_depths(c), !packed);
             assert_eq!(c.frames.full_zs_view(), !packed);
             c.inputs.discard_zs = true;
-            assert!(!depth_only_draw(c));
+            assert!(!only_depths(c));
             c.inputs.discard_zs = false;
             c.fbo_handoff = Mode::Single;
-            assert!(!depth_only_draw(c));
+            assert!(!only_depths(c));
             c.fbo_handoff = Mode::Batch;
-            c.inputs.clears[0].0 = 1;
-            assert!(!depth_only_draw(c));
-            c.inputs.clears[0].0 = 0;
-            assert_eq!(depth_only_draw(c), !packed);
+            // It does not matter whether the pass clears them.
+            c.inputs.clears.clear();
+            assert_eq!(only_depths(c), !packed);
             Ok(())
         });
     }

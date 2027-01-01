@@ -556,6 +556,13 @@ impl Plane {
     fn storage(device: &Device, size: [u32; 2], samples: u32) -> Result<Self> {
         Self::storage_for_format(device, size, samples, true)
     }
+    /// The color of a pass that has no image for one.
+    fn unseen(device: &Device, size: [u32; 2], samples: u32) -> Result<Self> {
+        let (buffer, stride) = device
+            .allocate_unseen_color(size, samples)
+            .map_err(|_| OUT_OF_MEMORY)?;
+        Ok(Self::owned(size, samples, buffer, stride))
+    }
     /// Memory for the depths of a texture or a renderbuffer. The CPU can write
     /// it if it is `linear`, but then it is never compressed.
     pub(super) fn depths(
@@ -1543,12 +1550,12 @@ impl Frame {
                 {
                     p.clone()
                 } else {
-                    let plane = Plane::storage(d, extent.0, extent.1)?;
+                    let plane = Plane::unseen(d, extent.0, extent.1)?;
                     *cached = Some(plane.clone());
                     plane
                 }
             } else {
-                Plane::storage(d, extent.0, extent.1)?
+                Plane::unseen(d, extent.0, extent.1)?
             });
         }
 
@@ -1774,6 +1781,12 @@ impl Bindings {
                 (None, Some(s)) => s.zs_format() == STENCIL8,
                 _ => true,
             })
+    }
+    /// Whether the depths are alone in their image. A stencil beside them has to
+    /// stay, even if nobody has attached it.
+    pub(super) fn has_only_depths(&self) -> bool {
+        let alone = |f: &Frame| f.depth.is_some() && f.stencil.is_none();
+        self.draw != 0 && self.frame(DRAW).is_ok_and(alone) && self.full_zs_view()
     }
     pub fn require_draw(&self) -> Result<()> {
         if self.draw != 0 && self.frame(DRAW)?.status() != COMPLETE {
