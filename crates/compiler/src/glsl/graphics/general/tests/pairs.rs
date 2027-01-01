@@ -209,7 +209,7 @@ fn check(vertex: &str, fragment: &str, seeds: u32) -> std::result::Result<Lookup
                     company,
                     ..Default::default()
                 };
-                let found = machine::run(&version.ops, &push, &start).stored;
+                let found = machine::run_both(&version.ops, false, &push, &start).stored;
                 for (slot, value) in &found {
                     let expected = match slot {
                         0 => &position,
@@ -241,7 +241,7 @@ fn check(vertex: &str, fragment: &str, seeds: u32) -> std::result::Result<Lookup
                     company,
                     ..Default::default()
                 };
-                let end = machine::run(&version.ops, &push, &start);
+                let end = machine::run_both(&version.ops, true, &push, &start);
                 if let Some(most) = [0, !0].iter().position(|&c| c == company) {
                     lookups[most] = end.lookups.max(lookups[most]);
                 }
@@ -436,7 +436,9 @@ fn programs_of_a_folder_mean_the_same_as_their_graphs() {
         return;
     };
     let read = |file: String| std::fs::read_to_string(format!("{folder}/{file}")).unwrap();
-    let (mut right, mut others) = (0, 0);
+    // What the machine does not have.
+    let limits = ["not modelled", "flat texture", "level", "palette"];
+    let (mut right, mut others, mut wrong) = (0, 0, 0);
     for line in read("index.txt".into()).lines() {
         let name = line.split(' ').next().unwrap();
         let [vertex, fragment] = ["vert", "frag"].map(|end| read(format!("{name}.{end}")));
@@ -447,8 +449,16 @@ fn programs_of_a_folder_mean_the_same_as_their_graphs() {
                 others += 1;
                 println!("{line}: {why}");
             }
-            Err(_) => others += 1,
+            Err(why) => {
+                let why = why.downcast_ref::<String>().map_or("?", String::as_str);
+                match limits.iter().any(|limit| why.contains(limit)) {
+                    true => others += 1,
+                    false => wrong += 1,
+                }
+                println!("{line}: {}", why.lines().next().unwrap_or_default());
+            }
         }
     }
+    assert_eq!(wrong, 0, "{right} programs right, {others} others");
     println!("{right} programs right, {others} others");
 }

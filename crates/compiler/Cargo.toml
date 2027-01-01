@@ -7,3 +7,6 @@ publish.workspace = true
 
 [dependencies]
 g31-bifrost = { path = "../bifrost" }
+
+[dev-dependencies]
+g31-bifrost = { path = "../bifrost", features = ["model"] }

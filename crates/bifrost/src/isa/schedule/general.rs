@@ -18,6 +18,10 @@ use super::super::{
 };
 use crate::Error;
 pub(crate) mod compute;
+#[cfg(any(test, feature = "model"))]
+pub mod model;
+#[cfg(test)]
+mod rules;
 
 /// Result of scheduling and encoding one shader stage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,6 +49,16 @@ enum Src {
     Reg(u8),
     Push(u8),
     Lit(u32),
+}
+
+impl Src {
+    /// The register as a bit.
+    fn mask(self) -> u64 {
+        match self {
+            Self::Reg(reg) => 1 << reg,
+            Self::Push(_) | Self::Lit(_) => 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +99,8 @@ enum AluKind {
     /// Two floats. This gives 1.0 or 0.0 by itself.
     FloatCompare(FloatCmp),
     FSelect,
+    /// With a condition that is 1.0 or 0.0.
+    Pick,
     FCondSelect(FloatCmp),
     ClampIndex,
     USelectLt,
@@ -105,7 +121,10 @@ enum AluKind {
     IntegerToFloat {
         signed: bool,
     },
-    U8ToF32,
+    /// A byte of an integer, by its number.
+    U8ToF32(u8),
+    /// A half of an integer.
+    U16ToF32(u8),
     FloatToInt {
         signed: bool,
         round: u8,
@@ -152,16 +171,16 @@ impl AluKind {
             | WorkgroupAddress
             | Atomic(_) => Pipe::FmaOnly,
             FAdd | FSub | FAddV2F16 | FAbs | FloatCompare(_) | Move | Floor | RoundEven
-            | FrexpeLog | IAdd => Pipe::Either,
+            | FrexpeLog | IAdd | ISub | Pick => Pipe::Either,
             FMin
             | FMax
-            | ISub
             | Reciprocal
             | ReciprocalSqrt
             | SinTable
             | CosTable
             | IntegerToFloat { .. }
-            | U8ToF32
+            | U8ToF32(_)
+            | U16ToF32(_)
             | FloatToInt { .. }
             | FloatToIntNearest
             | FExp
@@ -169,6 +188,12 @@ impl AluKind {
             | Scale
             | ClperOld => Pipe::AddOnly,
         }
+    }
+
+    /// Whether this is `FSelect`, maybe for a condition that is known to be 1.0 or
+    /// 0.0.
+    fn selects(self) -> bool {
+        matches!(self, Self::FSelect | Self::Pick)
     }
 
     fn can_fma(self) -> bool {
@@ -185,7 +210,15 @@ impl AluKind {
         self.can_add()
             && !matches!(
                 self,
-                Reciprocal | ReciprocalSqrt | SinTable | CosTable | FExp | FLogD | Scale | ClperOld
+                Reciprocal
+                    | ReciprocalSqrt
+                    | SinTable
+                    | CosTable
+                    | FExp
+                    | FLogD
+                    | ClperOld
+                    | U8ToF32(1..)
+                    | U16ToF32(1..)
             )
     }
 
@@ -214,6 +247,7 @@ impl AluKind {
                 | FCompare(_)
                 | FloatCompare(_)
                 | FSelect
+                | Pick
                 | FCondSelect(_)
                 | ClampIndex
                 | USelectLt
@@ -244,6 +278,7 @@ impl AluKind {
                 | FCompare(_)
                 | FloatCompare(_)
                 | FSelect
+                | Pick
                 | FCondSelect(_)
                 | ClampIndex
                 | USelectLt
@@ -348,8 +383,8 @@ enum MsgKind {
     },
     Texc {
         dst_base: u8,
-        uv: [u8; 2],
-        desc_reg: u8,
+        uv: [Src; 2],
+        desc: Src,
         sr_count: u8,
         implicit_lod: bool,
     },
@@ -407,10 +442,11 @@ enum MsgKind {
         cov: u8,
     },
     SampleDepth,
+    /// Not a message, but a clause cannot have one beside it.
     Discard {
         cmp: DiscardComparison,
-        left: u8,
-        right: u8,
+        left: Src,
+        right: Src,
     },
     AlphaTest,
     AlphaTestF16 {
@@ -540,19 +576,8 @@ impl MsgKind {
         match self {
             Sample2D(_) | SampleDepth => (1u64 << 8) | (1u64 << 9),
             Sample2DInto { uv, .. } | Sample2DF16 { uv, .. } => (1u64 << uv[0]) | (1u64 << uv[1]),
-            Texc {
-                dst_base,
-                uv,
-                desc_reg,
-                sr_count,
-                ..
-            } => {
-                let sr = if sr_count == 0 {
-                    0
-                } else {
-                    ((1u64 << sr_count) - 1) << dst_base
-                };
-                (1u64 << uv[0]) | (1u64 << uv[1]) | (1u64 << desc_reg) | sr
+            Texc { uv, desc, .. } => {
+                uv[0].mask() | uv[1].mask() | desc.mask() | self.async_read_mask()
             }
             ThreadLocal {
                 store: true, reg, ..
@@ -566,7 +591,7 @@ impl MsgKind {
             LoadTile { pixel, cov, .. } => (1u64 << pixel) | (1u64 << cov),
             StoreVarying(n) => ((1u64 << n) - 1) | (1u64 << 4) | (1u64 << 5) | (1u64 << 6),
             StoreIdvsPosition => 0x000f | (1u64 << 4) | (1u64 << 58) | (1u64 << 59),
-            Discard { left, right, .. } => (1u64 << left) | (1u64 << right),
+            Discard { left, right, .. } => left.mask() | right.mask(),
             BranchZ { cond, .. } => 1u64 << cond,
             Jump { .. } => 0,
             AlphaTest => 1u64 << 3,
@@ -639,9 +664,31 @@ impl MsgKind {
             BlendF16(_) => 0x0003,
             Texc {
                 dst_base, sr_count, ..
-            } if sr_count > 0 => ((1u64 << sr_count) - 1) << dst_base,
+            } => span(dst_base, sr_count),
             _ => 0,
         }
+    }
+
+    /// Registers that it can read before they are written: the other instruction of
+    /// the same tuple hands over its result. Descriptors and what a message takes
+    /// from the registers later cannot come that way.
+    fn stage_t_mask(self) -> u64 {
+        use MsgKind::*;
+        let both = |uv: [u8; 2]| 1u64 << uv[0] | 1 << uv[1];
+        let (operands, others) = match self {
+            Sample2D(_) | SampleDepth => (both([8, 9]), 0),
+            Sample2DInto { uv, .. } | Sample2DF16 { uv, .. } => (both(uv), 0),
+            Texc { uv, desc, .. } => (uv[0].mask() | uv[1].mask(), desc.mask()),
+            Memory {
+                store: false,
+                address,
+                ..
+            } => (1 << address, 0),
+            LoadUniform { addr_lo, .. } => (1 << addr_lo, 0),
+            Discard { left, right, .. } => (left.mask() | right.mask(), 0),
+            _ => (0, 0),
+        };
+        operands & !(others | self.async_read_mask())
     }
 
     /// Regular register write encoded into the clause ring.
@@ -668,14 +715,12 @@ impl MsgKind {
                 | MsgKind::Barrier
                 | MsgKind::End
                 | MsgKind::LoadTile { .. }
-                | MsgKind::Discard { .. }
                 | MsgKind::EmitDepth(_)
                 | MsgKind::Blend(_)
                 | MsgKind::BlendDual(_)
                 | MsgKind::BlendF16(_)
                 | MsgKind::BranchZ { .. }
                 | MsgKind::Jump { .. }
-                | MsgKind::Texc { sr_count: 1.., .. }
         )
     }
 
@@ -803,6 +848,7 @@ fn lower_alu(dst: u8, op: Alu, replace: Option<(u8, Src)>) -> Option<AluInst> {
         Alu::FSelect { cond, yes, no } => {
             (AluKind::FSelect, [map(cond)?, map(yes)?, map(no)?, z], 3)
         }
+        Alu::Pick { cond, yes, no } => (AluKind::Pick, [map(cond)?, map(yes)?, map(no)?, z], 3),
         Alu::ClampIndex { src, limit } => {
             if matches!(replace, Some((_, Src::Push(_)))) {
                 return None;
@@ -1009,8 +1055,8 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
         {
             Lowered::Msg(MsgKind::Texc {
                 dst_base,
-                uv,
-                desc_reg,
+                uv: uv.map(Src::Reg),
+                desc: Src::Reg(desc_reg),
                 sr_count,
                 implicit_lod,
             })
@@ -1186,6 +1232,7 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
         }
         SampleDepth => Lowered::Msg(MsgKind::SampleDepth),
         Discard(cmp, left, right) if is_work_reg(left) && is_work_reg(right) => {
+            let [left, right] = [left, right].map(Src::Reg);
             Lowered::Msg(MsgKind::Discard { cmp, left, right })
         }
         AlphaTest => Lowered::Msg(MsgKind::AlphaTest),
@@ -1219,7 +1266,10 @@ struct Block {
     labels: Vec<u16>,
     alu: Vec<AluInst>,
     tail: Option<MsgKind>,
+    /// What somebody reads behind `alu`, with what `tail` reads.
     live_out: u64,
+    /// What somebody reads behind `tail` and comes from before it.
+    live_behind: u64,
 }
 
 fn can_fold_src_into(inst: &AluInst, replacement: Src) -> bool {
@@ -1383,6 +1433,16 @@ fn fold_fau_moves(ops: &mut Vec<AluInst>, live_out: u64, defer_shared: bool) -> 
     deferred
 }
 
+/// Whether somebody behind `ops[i]` reads what the register `r` has there. That can
+/// be the one that writes to it next.
+fn read_behind(ops: &[AluInst], i: usize, r: u8, live_out: u64) -> bool {
+    let touches = |op: &&AluInst| op.reg_mask() >> r & 1 != 0 || op.dst == r;
+    match ops[i + 1..].iter().find(touches) {
+        Some(op) => op.reg_mask() >> r & 1 != 0,
+        None => live_out >> r & 1 != 0,
+    }
+}
+
 /// The operation that reads the result of `ops[i]`, if there is only one and nothing
 /// behind the block needs the result.
 fn only_use(ops: &[AluInst], i: usize, live_out: u64) -> Option<usize> {
@@ -1399,14 +1459,113 @@ fn only_use(ops: &[AluInst], i: usize, live_out: u64) -> Option<usize> {
     found.filter(|_| live_out & r == 0)
 }
 
-/// Whether somebody behind `ops[i]` reads what the register `r` has there. That can
-/// be the one that writes to it next.
-fn read_behind(ops: &[AluInst], i: usize, r: u8, live_out: u64) -> bool {
-    let touches = |op: &&AluInst| op.reg_mask() >> r & 1 != 0 || op.dst == r;
-    match ops[i + 1..].iter().find(touches) {
-        Some(op) => op.reg_mask() >> r & 1 != 0,
-        None => live_out >> r & 1 != 0,
+/// A selection on two comparisons that are joined with "or" or "and" becomes two
+/// selections, each on one of them. Then every comparison and its selection are
+/// one instruction, and nothing has to join the results.
+fn split_selects(ops: &mut [AluInst], live_out: u64) {
+    let mut i = 0;
+    while i < ops.len() {
+        i += 1;
+        let joined = ops[i - 1];
+        let either = match joined.kind {
+            AluKind::FMax => true,
+            AluKind::FMin => false,
+            _ => continue,
+        };
+        let [Src::Reg(a), Src::Reg(b)] = [joined.srcs[0], joined.srcs[1]] else {
+            continue;
+        };
+        // The first selection writes to the register of the joined result, so the
+        // second one cannot find its comparison there.
+        let (a, b) = if a == joined.dst { (b, a) } else { (a, b) };
+        let Some(j) = only_use(ops, i - 1, live_out) else {
+            continue;
+        };
+        let select = ops[j];
+        let [cond, yes, no, _] = select.srcs;
+        if joined.clamp != 0
+            || joined.abs != 0
+            || !select.kind.selects()
+            || cond != Src::Reg(joined.dst)
+            || [yes, no].contains(&cond)
+        {
+            continue;
+        }
+        // The comparisons, with what they compare. Nobody else reads them.
+        let compared = |r: u8| {
+            let at = ops[..i - 1].iter().rposition(|op| op.dst == r)?;
+            let free = only_use(ops, at, live_out) == Some(i - 1);
+            let is_comparison = matches!(ops[at].kind, AluKind::FCompare(_));
+            (free && is_comparison).then_some((at, [ops[at].srcs[0], ops[at].srcs[1]]))
+        };
+        let (Some((_, first)), Some((_, second))) = (compared(a), compared(b)) else {
+            continue;
+        };
+        let between = if either { [yes, cond] } else { [cond, no] };
+        // What the selections read must still be there in front of the last one.
+        let read = [a, b]
+            .map(|r| 1u64 << r)
+            .into_iter()
+            .fold(0, |all, r| all | r)
+            | select.reg_mask() & !(1 << joined.dst);
+        let changed = ops[i..j].iter().fold(0u64, |all, op| all | 1 << op.dst);
+        if changed & read != 0
+            || !can_fuse_cond_select([first[0], first[1], between[0], between[1]])
+            || !can_fuse_cond_select([second[0], second[1], yes, no])
+        {
+            continue;
+        }
+        let inner = AluInst {
+            dst: joined.dst,
+            kind: AluKind::Pick,
+            srcs: [Src::Reg(b), yes, no, Src::Reg(0)],
+            nsrcs: 3,
+            clamp: 0,
+            abs: 0,
+        };
+        ops[j].srcs = [Src::Reg(a), between[0], between[1], Src::Reg(0)];
+        // It goes right in front of the other one.
+        ops[i - 1..j].rotate_left(1);
+        ops[j - 1] = inner;
+        i -= 1;
     }
+}
+
+/// Some messages read constants without a register in between.
+fn fold_into_message(b: &mut Block) {
+    let Some(mut tail) = b.tail else {
+        return;
+    };
+    let alu = &b.alu;
+    let constant = |operand: Src| {
+        let inst = alu.iter().rfind(|i| Src::Reg(i.dst) == operand)?;
+        let plain = inst.kind == AluKind::Move && inst.clamp == 0 && inst.abs == 0;
+        Some(inst.srcs[0]).filter(|src| plain && src.mask() == 0)
+    };
+    match &mut tail {
+        // One tuple has room for two literals or for a pair of constants of the draw.
+        MsgKind::Discard { left, right, .. } => {
+            let [a, b] = [*left, *right].map(|operand| constant(operand).unwrap_or(operand));
+            (*left, *right) = match (a, b) {
+                (Src::Push(_), Src::Lit(_)) | (Src::Lit(_), Src::Push(_)) => (*left, b),
+                (Src::Push(p), Src::Push(q)) if p / 2 != q / 2 => (*left, b),
+                both => both,
+            };
+        }
+        MsgKind::Texc { uv, desc, .. } => {
+            let literal = |operand| constant(operand).filter(|src| matches!(src, Src::Lit(_)));
+            if let Some(word) = literal(*desc) {
+                *desc = word;
+                let mut others = uv.iter_mut();
+                if let Some((at, number)) = others.find_map(|at| literal(*at).map(|n| (at, n))) {
+                    *at = number;
+                }
+            }
+        }
+        _ => return,
+    }
+    b.tail = Some(tail);
+    b.live_out = b.live_behind | tail.read_mask();
 }
 
 /// Peephole-optimize a single basic block of ALU instructions without altering
@@ -1447,6 +1606,8 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
         }
     }
 
+    split_selects(ops, live_out);
+
     // 2b. Fuse `FCompare(cmp, a, b)` -> `FSelect(c, yes, no)` into single-op
     // `FCondSelect(cmp, a, b, yes, no)` and `FCompare(cmp, a, b)` -> `FMul(c, k)`
     // (for finite literal `k`) into `FCondSelect(cmp, a, b, k, 0.0)`.
@@ -1469,7 +1630,7 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
         let mut overwritten = false;
         for (j, next) in ops.iter().enumerate().skip(i + 1) {
             if next.reg_mask() & (1 << c) != 0 {
-                if next.kind == AluKind::FSelect
+                if next.kind.selects()
                     && next.srcs[0] == Src::Reg(c)
                     && next.srcs[1] != Src::Reg(c)
                     && next.srcs[2] != Src::Reg(c)
@@ -1513,7 +1674,16 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
                 break;
             }
         }
-        if ok && !consumers.is_empty() && (overwritten || (live_out & (1 << c)) == 0) {
+        // One comparison for several selections fits into both pipes, and so do
+        // they.
+        let apart = consumers.len() > 1
+            && matches!(cmp, FloatCmp::Eq | FloatCmp::Gt | FloatCmp::Ge)
+            && consumers.iter().all(|&(j, ..)| ops[j].kind.selects());
+        if apart {
+            for (j, ..) in consumers {
+                ops[j].kind = AluKind::Pick;
+            }
+        } else if ok && !consumers.is_empty() && (overwritten || (live_out & (1 << c)) == 0) {
             for (j, yes, no) in consumers {
                 ops[j].kind = AluKind::FCondSelect(cmp);
                 ops[j].srcs = [a, b, yes, no];
@@ -1642,26 +1812,51 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
         }
     }
 
-    // 2b2b. Both signed and unsigned 32-bit conversions of (x & 255)
-    // equal U8ToF32(x), since the mask clears the sign bit.
+    // 2b2b. An unsigned conversion can pick a byte or a half by itself. None of
+    // them has a sign bit, so a signed conversion gives the same.
     for i in 0..ops.len() {
-        if ops[i].kind != AluKind::Bitwise(Bitwise::And) {
-            continue;
-        }
-        let x = if ops[i].srcs[1] == Src::Lit(0xFF) {
-            ops[i].srcs[0]
-        } else if ops[i].srcs[0] == Src::Lit(0xFF) {
-            ops[i].srcs[1]
-        } else {
-            continue;
+        let AluInst {
+            kind,
+            srcs: [a, b, shift, _],
+            dst: r,
+            ..
+        } = ops[i];
+        let ends = |mask: Src| match mask {
+            Src::Lit(0xff) => Some(AluKind::U8ToF32(0)),
+            Src::Lit(0xffff) => Some(AluKind::U16ToF32(0)),
+            _ => None,
         };
+        let (x, part) = match kind {
+            AluKind::Bitwise(Bitwise::And) => match (ends(a), ends(b)) {
+                (_, Some(part)) => (a, part),
+                (Some(part), _) => (b, part),
+                _ => continue,
+            },
+            AluKind::Bitwise(Bitwise::Shr) => match b {
+                Src::Lit(16) => (a, AluKind::U16ToF32(1)),
+                Src::Lit(24) => (a, AluKind::U8ToF32(3)),
+                _ => continue,
+            },
+            AluKind::ShiftBitwise {
+                right: true,
+                op: ShiftBitOp::And,
+            } => match (b, shift) {
+                (Src::Lit(0xff), Src::Lit(s @ (8 | 16 | 24))) => (a, AluKind::U8ToF32(s as u8 / 8)),
+                (Src::Lit(0xffff), Src::Lit(16)) => (a, AluKind::U16ToF32(1)),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        // The conversion would find what is left of it in the register of `x`.
         let Src::Reg(xr) = x else {
             continue;
         };
-        let r = ops[i].dst;
+        if r == xr {
+            continue;
+        }
         for next in ops.iter_mut().skip(i + 1) {
             if matches!(next.kind, AluKind::IntegerToFloat { .. }) && next.srcs[0] == Src::Reg(r) {
-                next.kind = AluKind::U8ToF32;
+                next.kind = part;
                 next.srcs[0] = x;
             }
             if next.dst == r || next.dst == xr {
@@ -2104,9 +2299,51 @@ fn ec0_packed(n_tuples: usize) -> bool {
     matches!(n_tuples, 3 | 5 | 6 | 8)
 }
 
+/// Constants of a clause, two words each. They need no memory of their own, because
+/// the scheduler copies them for every trial.
+#[derive(Clone, Copy, Debug, Default)]
+struct Constants {
+    words: [(u32, Option<u32>); 8],
+    len: usize,
+}
+
+impl Constants {
+    fn push(&mut self, pair: (u32, Option<u32>)) {
+        self.insert(self.len, pair);
+    }
+
+    fn insert(&mut self, at: usize, pair: (u32, Option<u32>)) {
+        self.words.copy_within(at..self.len, at + 1);
+        self.words[at] = pair;
+        self.len += 1;
+    }
+
+    fn remove(&mut self, at: usize) -> (u32, Option<u32>) {
+        let pair = self[at];
+        self.words.copy_within(at + 1..self.len, at);
+        self.len -= 1;
+        pair
+    }
+}
+
+impl std::ops::Deref for Constants {
+    type Target = [(u32, Option<u32>)];
+    fn deref(&self) -> &Self::Target {
+        &self.words[..self.len]
+    }
+}
+
+impl std::ops::DerefMut for Constants {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.words[..self.len]
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct ConstPool {
-    slots: Vec<(u32, Option<u32>)>,
+    slots: Constants,
+    /// The word whose upper half is the distance of the branch.
+    branch: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2119,6 +2356,16 @@ enum FauUse {
 }
 
 impl ConstPool {
+    /// The constant of a clause that has nothing but a branch.
+    fn of_branch() -> Self {
+        let mut slots = Constants::default();
+        slots.push((0, Some(0)));
+        Self {
+            slots,
+            branch: Some(0),
+        }
+    }
+
     /// Allocate 1 or 2 FP32 literals into a single 64-bit constant slot.
     /// Returns `(slot_index, lane_of_a, lane_of_b)` where lane is `4` (lo) or `5` (hi).
     fn try_alloc(&mut self, a: u32, b: Option<u32>, limit: usize) -> Option<(usize, u32, u32)> {
@@ -2190,8 +2437,10 @@ impl ConstPool {
             words[i] = u64::from(lo) | (u64::from(hi.unwrap_or(0)) << 32);
         }
         let start = usize::from(ec0_packed(n_tuples));
-        let mut i = start;
-        while i < count {
+        for i in (start..count)
+            .step_by(2)
+            .filter(|&i| Some(i) != self.branch)
+        {
             let last = i + 1 == count;
             let a1 = words[i] >> 60;
             let b1 = words[i + 1] >> 60;
@@ -2204,7 +2453,6 @@ impl ConstPool {
                     remap.swap(i, i + 1);
                 }
             }
-            i += 2;
         }
         // Build inverse mapping: old_slot -> new_slot.
         let mut inv = [0usize; 6];
@@ -2639,6 +2887,7 @@ fn pack_tuple_bits(
                 // Bifrost v7 IADDC.i32 with a zero carry-in (FMA selector 3)
                 // is the wrapping 32-bit sum on either signedness.
                 AluKind::IAdd => 0x27fc00 | s0 | (s1 << 3) | (3 << 6),
+                AluKind::ISub => 0x27fe00 | s0 | (s1 << 3) | (3 << 6),
                 AluKind::IMul => 0x73c0c0 | s0 | (s1 << 3),
                 AluKind::Bitwise(bw) => match bw {
                     Bitwise::AShr => 0x335018 | s0 | (s1 << 6),
@@ -2666,7 +2915,9 @@ fn pack_tuple_bits(
                 }
                 // FCMP.f32 with 1.0 for true.
                 AluKind::FloatCompare(cmp) => 0x250000 | ((cmp as u32) << 13) | s0 | (s1 << 3),
-                AluKind::FSelect => 0x2e1000 | s0 | (3 << 3) | (s1 << 6) | (s2 << 9),
+                AluKind::FSelect | AluKind::Pick => {
+                    0x2e1000 | s0 | (3 << 3) | (s1 << 6) | (s2 << 9)
+                }
                 AluKind::FCondSelect(cmp) => {
                     0x2e0000 | ((cmp as u32) << 12) | s0 | (s1 << 3) | (s2 << 6) | (s3 << 9)
                 }
@@ -2695,6 +2946,7 @@ fn pack_tuple_bits(
         }) => {
             let s0 = if nsrcs > 0 { sel_of(srcs[0]) } else { 0 };
             let s1 = if nsrcs > 1 { sel_of(srcs[1]) } else { 0 };
+            let s2 = if nsrcs > 2 { sel_of(srcs[2]) } else { 0 };
             let cbits = u32::from(clamp) << 11;
             let abs0 = u32::from(abs & 1);
             let abs1 = u32::from((abs >> 1) & 1);
@@ -2716,7 +2968,8 @@ fn pack_tuple_bits(
                 AluKind::SinTable => 0x67a80 | s0,
                 AluKind::CosTable => 0x67a88 | s0,
                 AluKind::IntegerToFloat { signed } => (if signed { 0x3cbc0 } else { 0x3cbc8 }) | s0,
-                AluKind::U8ToF32 => 0x3cb88 | s0,
+                AluKind::U8ToF32(lane) => 0x3cb88 | u32::from(lane) << 4 | s0,
+                AluKind::U16ToF32(lane) => 0x3cce8 | u32::from(lane) << 4 | s0,
                 AluKind::FloatToInt { signed, round } => {
                     (if signed { 0x3c980 } else { 0x3c988 }) | (u32::from(round) << 4) | s0
                 }
@@ -2725,6 +2978,8 @@ fn pack_tuple_bits(
                 AluKind::FrexpeLog => 0x3de28 | s0,
                 AluKind::FLogD => 0x66340 | s0,
                 AluKind::Scale => 0x74c00 | s0 | (s1 << 3),
+                // Any other bit would count, too.
+                AluKind::Pick => 0x74200 | s2 | (s1 << 3) | (s0 << 6),
                 AluKind::ClperOld => 0x3f0c0 | s0 | (s1 << 3),
                 _ => return None,
             }
@@ -3231,6 +3486,45 @@ impl Clause {
             sync_writes: 0,
         }
     }
+
+    /// The tuples and constants of this clause with one more constant, the
+    /// distance of a branch, if there is room for it in a clause of `n` tuples.
+    /// The distance is the upper half of a word. The word `beside` has a lower
+    /// half only, which joins it. Of the two words of a pair the first one alone
+    /// can be relative to the program counter, so another constant may have to go
+    /// to the second one.
+    fn with_distance(
+        &self,
+        n: usize,
+        beside: Option<usize>,
+    ) -> Option<(Vec<ScheduledTuple>, ConstPool)> {
+        let start = usize::from(ec0_packed(n));
+        let mut slots = self.consts.slots;
+        let low = beside.map_or(0, |k| slots.remove(k).0);
+        if slots.len() < start {
+            slots.push((0, Some(0)));
+        }
+        let branch = slots.len() - (slots.len() - start) % 2;
+        slots.insert(branch, (low, Some(0)));
+        if slots.len() > max_const_slots(n) {
+            return None;
+        }
+        let place = |k: usize| match beside {
+            Some(joined) if joined == k => branch,
+            _ => {
+                let k = k - usize::from(beside.is_some_and(|joined| joined < k));
+                k + usize::from(k >= branch)
+            }
+        };
+        let mut tuples = self.tuples.clone();
+        for tuple in &mut tuples {
+            if let FauUse::ConstSlot(k) = &mut tuple.fau {
+                *k = place(*k);
+            }
+        }
+        let branch = Some(branch);
+        Some((tuples, ConstPool { slots, branch }))
+    }
 }
 
 // TL fills always occupy a standalone clause. Start a fill before independent
@@ -3506,27 +3800,13 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
             ],
             FauUse::None,
         ),
-        MsgKind::Discard { left, right, .. } => (
-            [
-                ResolvedSrc::Reg(left),
-                ResolvedSrc::Reg(right),
-                ResolvedSrc::Reg(0),
-            ],
-            FauUse::None,
-        ),
+        // Their operands can be constants, which need a place in the clause.
+        MsgKind::Discard { .. } | MsgKind::Texc { .. } => return None,
         MsgKind::Sample2DInto { uv, .. } | MsgKind::Sample2DF16 { uv, .. } => (
             [
                 ResolvedSrc::Reg(uv[0]),
                 ResolvedSrc::Reg(uv[1]),
                 ResolvedSrc::Reg(0),
-            ],
-            FauUse::None,
-        ),
-        MsgKind::Texc { uv, desc_reg, .. } => (
-            [
-                ResolvedSrc::Reg(uv[0]),
-                ResolvedSrc::Reg(uv[1]),
-                ResolvedSrc::Reg(desc_reg),
             ],
             FauUse::None,
         ),
@@ -3634,7 +3914,6 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
         | MsgKind::SampleDepth
         | MsgKind::AlphaTest
         | MsgKind::AlphaTestF16 { .. } => 2,
-        MsgKind::Texc { sr_count: 0, .. } => 3,
         MsgKind::LoadUniform { .. }
         | MsgKind::Memory { store: false, .. }
         | MsgKind::BranchZ { .. } => 1,
@@ -3668,54 +3947,117 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
     })
 }
 
-/// The last tuple of a clause with a branch in its free ADD slot, and the
-/// constants of the clause. The distance is the upper half of a constant whose
-/// lower half can serve the instruction in the FMA slot. The branch can read
-/// what that one computes.
+/// A message that can read constants, in a tuple of its own behind those of the
+/// clause, or beside the last instruction, whose result it can take. In this case the
+/// constants are those in front of that tuple, and `written` says whether somebody else
+/// needs the result.
+fn message_tuple(
+    msg: MsgKind,
+    beside: Option<(&AluInst, usize, bool)>,
+    before: Option<&ScheduledTuple>,
+    consts: &ConstPool,
+    limit: usize,
+) -> Option<(ScheduledTuple, ConstPool)> {
+    let (operands, nsrcs) = match msg {
+        MsgKind::Discard { left, right, .. } => ([left, right, Src::Reg(0)], 2),
+        MsgKind::Texc { uv, desc, .. } => ([uv[0], uv[1], desc], 3),
+        _ => return None,
+    };
+    let inst = beside.map(|(inst, ..)| inst);
+    let result = inst.map(|inst| inst.dst);
+    let written = beside.is_some_and(|(.., written)| written);
+    if let Some(result) = result {
+        // What the message reads from the registers must be there before this tuple,
+        // and its answer must not meet the result.
+        let handed = msg.stage_t_mask() >> result & 1 != 0;
+        if !handed && msg.read_mask() >> result & 1 != 0
+            || written && msg.async_write_mask() >> result & 1 != 0
+        {
+            return None;
+        }
+    }
+    // The operands have the same choice as those of any addition.
+    let reads = AluInst {
+        dst: 0,
+        kind: AluKind::FAdd,
+        srcs: [operands[0], operands[1], operands[2], Src::Reg(0)],
+        nsrcs,
+        clamp: 0,
+        abs: 0,
+    };
+    let (fau, consts, fma, srcs) = resolve_fau_and_srcs(inst, Some(&reads), consts, limit)?;
+    let logical = before.map_or([None; 2], |t| t.logical_wr);
+    let mut srcs = srcs?;
+    let own = &mut srcs[..usize::from(nsrcs)];
+    for src in own.iter_mut() {
+        if result.is_some_and(|result| *src == ResolvedSrc::Reg(result)) {
+            *src = ResolvedSrc::Sel(3);
+        }
+    }
+    apply_prev_passthrough(own, logical, None);
+    let fma = match (inst, fma) {
+        (Some(inst), Some(mut srcs)) => {
+            apply_prev_passthrough(&mut srcs[..usize::from(inst.nsrcs)], logical, None);
+            Some(SlotOp::Alu {
+                kind: inst.kind,
+                srcs,
+                nsrcs: inst.nsrcs,
+                clamp: inst.clamp,
+                abs: inst.abs,
+            })
+        }
+        _ => None,
+    };
+    let tuple = ScheduledTuple {
+        fma,
+        add: Some(SlotOp::Msg(msg, [srcs[0], srcs[1], srcs[2]])),
+        fau,
+        logical_wr: [result, None],
+        phys_wr: [result.filter(|_| written), None],
+        alu_ids: [beside.map(|(_, id, _)| id), None],
+    };
+    Some((tuple, consts))
+}
+
+/// Whether the last tuple fits behind the others, which then have its writes in
+/// the first one.
+fn fits_behind(tuples: &[ScheduledTuple], last: &ScheduledTuple) -> bool {
+    let byte = |fau: FauUse| match fau {
+        FauUse::None | FauUse::Zero => 0,
+        FauUse::Uniform(p) => 0x80 + p,
+        FauUse::ConstSlot(k) => CONST_FAU_BASE[k],
+        FauUse::Special(v) => v,
+    };
+    let written = tuples.last().unwrap_or(last).phys_wr;
+    pack_tuple_bits(last, written, tuples.is_empty(), byte(last.fau)).is_some()
+        && tuples
+            .first()
+            .is_none_or(|t| pack_tuple_bits(t, last.phys_wr, true, byte(t.fau)).is_some())
+}
+
+/// The tuples and constants of a clause that has a branch in the free ADD slot of
+/// its last tuple. The distance is the upper half of a constant whose lower half
+/// can serve the instruction in the FMA slot. The branch can read what that one
+/// computes.
 fn branch_beside(
     clause: &Clause,
     ops: &[AluInst],
     msg: MsgKind,
     is_dead_beyond: &impl Fn(usize, Option<usize>) -> bool,
-) -> Option<(ScheduledTuple, ConstPool)> {
+) -> Option<(Vec<ScheduledTuple>, ConstPool)> {
     let n = clause.tuples.len();
-    let mut tuple = *clause.tuples.last()?;
-    let id = tuple.alu_ids[0].filter(|_| tuple.add.is_none())?;
-    let start = usize::from(ec0_packed(n));
-    let mut consts = clause.consts.clone();
-    let aligned = |k: usize| k >= start && (k - start).is_multiple_of(2);
-    let slot = match tuple.fau {
-        FauUse::None => {
-            let used = consts.slots.len().saturating_sub(start);
-            start + used.next_multiple_of(2)
-        }
-        FauUse::ConstSlot(k) => {
-            let (low, high) = consts.slots[k];
-            let shared = clause.tuples[..n - 1].iter().any(|t| t.fau == tuple.fau);
-            if high.is_some() || k + 1 != consts.slots.len() || (shared && !aligned(k)) {
-                return None;
-            }
-            let to = if aligned(k) { k } else { k + 1 };
-            consts.slots.truncate(k);
-            consts.slots.resize(to, (0, Some(0)));
-            consts.slots.push((low, None));
-            tuple.fau = FauUse::ConstSlot(to);
-            to
-        }
+    let last = clause.tuples.last()?;
+    let id = last.alu_ids[0].filter(|_| last.add.is_none())?;
+    let beside = match last.fau {
+        FauUse::None => None,
+        FauUse::ConstSlot(k) if clause.consts.slots[k].1.is_none() => Some(k),
         _ => return None,
     };
-    if slot >= max_const_slots(n) || slot + 1 >= 6 {
-        return None;
-    }
-    consts
-        .slots
-        .resize(slot.max(consts.slots.len()), (0, Some(0)));
-    match consts.slots.get_mut(slot) {
-        Some((_, high)) => *high = Some(0),
-        None => consts.slots.push((0, Some(0))),
-    }
+    let (mut tuples, consts) = clause.with_distance(n, beside)?;
+    let slot = consts.branch?;
+    let mut tuple = tuples.pop()?;
 
-    let before = (n >= 2).then(|| &clause.tuples[n - 2]);
+    let before = (n >= 2).then(|| &tuples[n - 2]);
     let logical = before.map_or([None; 2], |t| t.logical_wr);
     let branch = build_msg_tuple(msg, logical)?;
     let Some(SlotOp::Msg(_, mut srcs)) = branch.add else {
@@ -3741,10 +4083,89 @@ fn branch_beside(
     let written = before.map_or(tuple.phys_wr, |t| t.phys_wr);
     pack_tuple_bits(&tuple, written, n == 1, byte(tuple.fau))?;
     if n > 1 {
-        let first = &clause.tuples[0];
+        let first = &tuples[0];
         pack_tuple_bits(first, tuple.phys_wr, true, byte(first.fau))?;
     }
-    Some((tuple, consts))
+    tuples.push(tuple);
+    Some((tuples, consts))
+}
+
+/// The order that the instructions of a block have to keep.
+struct Order {
+    /// Words of a row, which has a bit for each instruction.
+    width: usize,
+    /// For each instruction a row with those that have to come later. Behind all of
+    /// these there are as many rows with those that read its result.
+    rows: Vec<u64>,
+    /// Whether another instruction writes to the same register later.
+    overwritten: Vec<bool>,
+}
+
+impl Order {
+    /// The order with the number of instructions that have to come before each.
+    fn new(ops: &[AluInst]) -> (Self, Vec<u32>) {
+        let (m, width) = (ops.len(), ops.len().div_ceil(64));
+        let mut order = Self {
+            width,
+            rows: vec![0; 2 * m * width],
+            overwritten: vec![false; m],
+        };
+        let mut waits = vec![0; m];
+        // Who has read each register since somebody wrote to it, and who that was.
+        let mut readers = vec![0u64; 64 * width];
+        let mut writer = [None::<usize>; 64];
+        for (i, inst) in ops.iter().enumerate() {
+            let (word, bit) = (i / 64, 1u64 << (i % 64));
+            let mut after = |before: usize, reads: bool| {
+                if reads {
+                    order.rows[(m + before) * width + word] |= bit;
+                }
+                let row = &mut order.rows[before * width + word];
+                waits[i] += u32::from(*row & bit == 0);
+                *row |= bit;
+            };
+            let mut reads = inst.reg_mask();
+            while reads != 0 {
+                let r = reads.trailing_zeros() as usize;
+                reads &= reads - 1;
+                if let Some(before) = writer[r] {
+                    after(before, true);
+                }
+                readers[r * width + word] |= bit;
+            }
+            let d = usize::from(inst.dst);
+            let row = &mut readers[d * width..][..width];
+            ones(row).filter(|&r| r != i).for_each(|r| after(r, false));
+            row.fill(0);
+            if let Some(before) = writer[d].replace(i) {
+                after(before, false);
+                order.overwritten[before] = true;
+            }
+        }
+        (order, waits)
+    }
+
+    /// Those that have to come after `i`.
+    fn after(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        ones(&self.rows[i * self.width..][..self.width])
+    }
+
+    /// Those that read the result of `i`.
+    fn readers(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        ones(&self.rows[(self.overwritten.len() + i) * self.width..][..self.width])
+    }
+}
+
+/// The numbers of the bits that are set, from the lowest.
+fn ones(words: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    words.iter().enumerate().flat_map(|(k, &word)| {
+        let mut left = word;
+        std::iter::from_fn(move || {
+            let bit = (left != 0).then(|| left.trailing_zeros() as usize)?;
+            left &= left - 1;
+            Some(64 * k + bit)
+        })
+    })
 }
 
 fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error> {
@@ -3753,9 +4174,16 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
     if m == 0 {
         if let Some(msg) = block.tail {
             let mut c = Clause::new();
-            let t = build_msg_tuple(msg, [None, None]).ok_or(Error::InvalidJob)?;
+            let own = message_tuple(msg, None, None, &c.consts, max_const_slots(1));
+            let t = match own {
+                Some((tuple, consts)) => {
+                    c.consts = consts;
+                    tuple
+                }
+                None => build_msg_tuple(msg, [None, None]).ok_or(Error::InvalidJob)?,
+            };
             if matches!(msg, MsgKind::BranchZ { .. } | MsgKind::Jump { .. }) {
-                c.consts.slots.push((0, Some(0)));
+                c.consts = ConstPool::of_branch();
             } else if matches!(msg, MsgKind::LoadTile { .. }) {
                 c.consts.slots.push((0x010e_d000, None));
             } else if let MsgKind::ThreadLocal { offset, .. } = msg {
@@ -3769,66 +4197,45 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
         return Ok(());
     }
 
-    // Build exact RAW, WAR, WAW DAG on `ops[0..m]`.
-    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); m];
-    let mut raw_succs: Vec<Vec<usize>> = vec![Vec::new(); m];
-    let mut has_waw_succ = vec![false; m];
-    let mut in_deg = vec![0u32; m];
-
-    let mut last_write = [None::<usize>; 64];
-    let mut readers_since_write: [Vec<usize>; 64] = std::array::from_fn(|_| Vec::new());
-
-    let mut add_edge = |u: usize, v: usize, is_raw: bool| {
-        if is_raw && !raw_succs[u].contains(&v) {
-            raw_succs[u].push(v);
-        }
-        if !succs[u].contains(&v) {
-            succs[u].push(v);
-            in_deg[v] += 1;
-        }
-    };
-
-    for (i, inst) in ops.iter().enumerate() {
-        let rmask = inst.reg_mask();
-        for r in 0..64usize {
-            if rmask & (1u64 << r) != 0 {
-                if let Some(w) = last_write[r] {
-                    add_edge(w, i, true);
-                }
-                readers_since_write[r].push(i);
-            }
-        }
-        let d = usize::from(inst.dst);
-        for &rd in &readers_since_write[d] {
-            if rd != i {
-                add_edge(rd, i, false);
-            }
-        }
-        if let Some(prev_w) = last_write[d] {
-            has_waw_succ[prev_w] = true;
-            add_edge(prev_w, i, false);
-        }
-        last_write[d] = Some(i);
-        readers_since_write[d].clear();
-    }
+    let (order, mut in_deg) = Order::new(ops);
 
     // Backward critical-path heights (boost chains feeding `block.tail` so address
     // computations become ready early enough to dual-issue with independent ALU ops).
     let tail_reads = block.tail.map_or(0, MsgKind::read_mask);
+    let branches = matches!(block.tail, Some(MsgKind::BranchZ { .. }));
+    // The message can share the tuple of one of its operands.
+    let handed = block.tail.map_or(0, MsgKind::stage_t_mask);
+    let last = {
+        let can = |i: &usize| {
+            let kind = ops[*i].kind;
+            handed >> ops[*i].dst & 1 != 0 && kind.can_fma() && order.after(*i).next().is_none()
+        };
+        let all = || (0..m).rev().filter(can);
+        let only = all().find(|&i| ops[i].kind.pipe() == Pipe::FmaOnly);
+        only.or_else(|| all().next())
+    };
     let mut height = vec![1u32; m];
     for i in (0..m).rev() {
-        let mut h = if tail_reads & (1u64 << ops[i].dst) != 0 && !has_waw_succ[i] {
+        let mut h = if tail_reads & (1u64 << ops[i].dst) != 0 && !order.overwritten[i] {
+            let free = || ops[i].kind.can_fma() && order.after(i).next().is_none();
+            if Some(i) == last || branches && free() {
+                // A branch can share the tuple of what it tests.
+                height[i] = 0;
+                continue;
+            }
             2
         } else {
             0
         };
-        for &v in &succs[i] {
+        for v in order.after(i) {
             h = h.max(height[v]);
         }
         height[i] = h + 1;
     }
 
     let mut ready: Vec<usize> = (0..m).filter(|&i| in_deg[i] == 0).collect();
+    // Those of them that the second pipe can do, the best ones first.
+    let mut adds: Vec<usize> = Vec::new();
     let mut scheduled = vec![false; m];
     let mut remaining = m;
 
@@ -3838,7 +4245,7 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
     // Helper: check if `u`'s register write is dead once only `sole_reader` consumes it.
     let is_dead_beyond = |u: usize, sole_reader: Option<usize>| -> bool {
         let d = ops[u].dst;
-        let has_other_raw = raw_succs[u].iter().any(|&v| Some(v) != sole_reader);
+        let has_other_raw = order.readers(u).any(|v| Some(v) != sole_reader);
         if has_other_raw {
             return false;
         }
@@ -3847,7 +4254,7 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
         {
             return true;
         }
-        has_waw_succ[u] || (block.live_out & (1 << d)) == 0
+        order.overwritten[u] || (block.live_out & (1 << d)) == 0
     };
 
     let try_build_tuple = |fma_id: Option<usize>,
@@ -3961,7 +4368,7 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                       remaining: &mut usize| {
             scheduled[id] = false;
             *remaining += 1;
-            for &v in &succs[id] {
+            for v in order.after(id) {
                 if in_deg[v] == 0 {
                     ready.retain(|&x| x != v);
                 }
@@ -3992,11 +4399,12 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                     let Some(prev_alu) = prev.alu_ids[pipe] else {
                         continue;
                     };
-                    let all_consumed_here = raw_succs[prev_alu].iter().all(|&v| v == fma_id);
+                    let all_consumed_here =
+                        order.readers(prev_alu).all(|v| scheduled[v] || v == fma_id);
                     let overwritten_here = ops[fma_id].dst == ops[prev_alu].dst;
                     if all_consumed_here
                         && (overwritten_here
-                            || has_waw_succ[prev_alu]
+                            || order.overwritten[prev_alu]
                             || (block.live_out & (1 << ops[prev_alu].dst)) == 0)
                     {
                         ep[pipe] = None;
@@ -4097,17 +4505,18 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                             continue;
                         };
                         // Dead if every RAW successor of `prev_alu` is in `{fma_id, add_id}`
-                        // and `prev_alu.dst` is overwritten later (or not live-out).
-                        let all_consumed_here = raw_succs[prev_alu]
-                            .iter()
-                            .all(|&v| Some(v) == fma_id || Some(v) == add_id);
+                        // or has taken it in the same tuple, and `prev_alu.dst` is
+                        // overwritten later (or not live-out).
+                        let all_consumed_here = order
+                            .readers(prev_alu)
+                            .all(|v| scheduled[v] || Some(v) == fma_id || Some(v) == add_id);
                         let overwritten_here = [fma_id, add_id]
                             .into_iter()
                             .flatten()
                             .any(|id| ops[id].dst == ops[prev_alu].dst);
                         if all_consumed_here
                             && (overwritten_here
-                                || has_waw_succ[prev_alu]
+                                || order.overwritten[prev_alu]
                                 || (block.live_out & (1 << ops[prev_alu].dst)) == 0)
                         {
                             ep[pipe] = None;
@@ -4119,6 +4528,7 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
             // Try building the best valid tuple for slot `ti`.
             let mut chosen: Option<(ScheduledTuple, ConstPool, [Option<u8>; 2])> = None;
             let mut chosen_height: u32 = 0;
+            adds.clear();
 
             // First try picking an FMA-capable primary from `ready`, then pairing an ADD op.
             for &fma_id in &ready {
@@ -4129,12 +4539,8 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
 
                 // 1. Try same-cycle `T` forwarding into an ADD consumer!
                 let mut defer_for_stage_t = false;
-                for &cand in &raw_succs[fma_id] {
-                    if scheduled[cand]
-                        || in_deg[cand] != 1
-                        || !succs[fma_id].contains(&cand)
-                        || !ops[cand].kind.allows_stage_t()
-                    {
+                for cand in order.readers(fma_id) {
+                    if scheduled[cand] || in_deg[cand] != 1 || !ops[cand].kind.allows_stage_t() {
                         continue;
                     }
                     let elide_fma = is_dead_beyond(fma_id, Some(cand));
@@ -4170,16 +4576,14 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
 
                 // 2. Otherwise try pairing an independent ready ADD op (`AddOnly` preferred).
                 if best_pair.is_none() && !(ti == 7 || (remaining == 2 && tail_standalone)) {
-                    let mut add_cands: Vec<usize> = ready
-                        .iter()
-                        .copied()
-                        .filter(|&id| id != fma_id && ops[id].kind.can_add())
-                        .collect();
-                    add_cands.sort_by_key(|&id| {
-                        let add_only = u32::from(ops[id].kind.pipe() == Pipe::AddOnly);
-                        std::cmp::Reverse((add_only, height[id]))
-                    });
-                    for add_id in add_cands {
+                    if adds.is_empty() {
+                        adds.extend(ready.iter().filter(|&&id| ops[id].kind.can_add()));
+                        adds.sort_by_key(|&id| {
+                            let add_only = u32::from(ops[id].kind.pipe() == Pipe::AddOnly);
+                            std::cmp::Reverse((add_only, height[id]))
+                        });
+                    }
+                    for &add_id in adds.iter().filter(|&&id| id != fma_id) {
                         let ep = effective_prev_phys(Some(fma_id), Some(add_id));
                         if let Some((t, nc)) = try_build_tuple(
                             Some(fma_id),
@@ -4271,7 +4675,7 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                     cur.sync_writes |= 1 << ops[id].dst;
                 }
                 for id in tuple.alu_ids.into_iter().flatten() {
-                    for &v in &succs[id] {
+                    for v in order.after(id) {
                         in_deg[v] -= 1;
                         if !scheduled[v] && in_deg[v] == 0 {
                             ready.push(v);
@@ -4303,6 +4707,37 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
         if let Some(msg) = block.tail {
             let mut attached = false;
             let is_branch = matches!(msg, MsgKind::BranchZ { .. } | MsgKind::Jump { .. });
+            if let MsgKind::Discard { .. } | MsgKind::Texc { .. } = msg {
+                let n = cur.tuples.len();
+                let free = cur.tuples.last().filter(|t| t.add.is_none());
+                let beside = free.and_then(|t| t.alu_ids[0]).and_then(|id| {
+                    let (consts, _) = snaps.last()?;
+                    let needed = !is_dead_beyond(id, None) && {
+                        // Nobody else may want it behind the message.
+                        let handed = msg.stage_t_mask() >> ops[id].dst & 1 != 0;
+                        !handed || block.live_behind >> ops[id].dst & 1 != 0
+                    };
+                    let (front, limit) = (&cur.tuples[..n - 1], max_const_slots(n));
+                    let inst = Some((&ops[id], id, needed));
+                    let (last, consts) = message_tuple(msg, inst, front.last(), consts, limit)?;
+                    fits_behind(front, &last).then_some((n - 1, last, consts))
+                });
+                let (tuples, limit) = (&cur.tuples[..], max_const_slots(n + 1));
+                let alone = || {
+                    let consts = &cur.consts;
+                    let (last, consts) =
+                        message_tuple(msg, None, tuples.last(), consts, limit).filter(|_| n < 8)?;
+                    fits_behind(tuples, &last).then_some((n, last, consts))
+                };
+                if let Some((at, last, consts)) = beside.or_else(alone) {
+                    cur.tuples.truncate(at);
+                    cur.tuples.push(last);
+                    cur.consts = consts;
+                    cur.msg = Some(msg);
+                    cur.sync_reads |= msg.read_mask();
+                    attached = true;
+                }
+            }
             // Try co-issuing `msg` in the ADD slot of a trailing FMA-only tuple
             // when `msg` has no synchronous register write or hazard with it.
             if !msg.standalone()
@@ -4314,17 +4749,23 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                 && last.alu_ids[1].is_none()
                 && let Some(fid) = last.alu_ids[0]
             {
-                let f_dst_mask = 1u64 << ops[fid].dst;
-                let f_rd_mask = ops[fid].reg_mask();
-                let no_hazard = f_dst_mask
-                    & (msg.read_mask() | msg.async_read_mask() | msg.async_write_mask())
-                    == 0
-                    && f_rd_mask & msg.async_write_mask() == 0;
-                if no_hazard {
+                let f_dst = 1u64 << ops[fid].dst;
+                // The message can take the result before it gets to its register,
+                // and then often nobody needs it there.
+                let handed = msg.stage_t_mask() & f_dst != 0;
+                let written = !handed || block.live_behind & f_dst != 0;
+                let hazards = match handed {
+                    true => 0,
+                    false => msg.read_mask() | msg.async_read_mask(),
+                };
+                // The answer comes when the tuple has read its operands.
+                if f_dst & hazards == 0 && !(written && msg.async_write_mask() & f_dst != 0) {
                     let n = cur.tuples.len();
                     let first_if_popped = n == 1;
                     let pp_logical = if n >= 2 {
-                        cur.tuples[n - 2].logical_wr
+                        // An older value of what this tuple computes is of no use.
+                        let old = handed.then_some(ops[fid].dst);
+                        cur.tuples[n - 2].logical_wr.map(|r| r.filter(|_| r != old))
                     } else {
                         [None, None]
                     };
@@ -4342,12 +4783,23 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                             None
                         };
                         if let Some(fau) = merged_fau {
+                            let own = ResolvedSrc::Reg(ops[fid].dst);
+                            let add = match mt.add {
+                                Some(SlotOp::Msg(msg, srcs)) if handed => {
+                                    let stage = |src| match src {
+                                        src if src == own => ResolvedSrc::Sel(3),
+                                        src => src,
+                                    };
+                                    Some(SlotOp::Msg(msg, srcs.map(stage)))
+                                }
+                                add => add,
+                            };
                             let merged = ScheduledTuple {
                                 fma: last.fma,
-                                add: mt.add,
+                                add,
                                 fau,
                                 logical_wr: [last.logical_wr[0], None],
-                                phys_wr: [last.phys_wr[0], None],
+                                phys_wr: [last.phys_wr[0].filter(|_| written), None],
                                 alu_ids: [Some(fid), None],
                             };
                             let fau_of = |f: FauUse| match f {
@@ -4375,9 +4827,10 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                     }
                 }
             }
-            if is_branch && let Some(tuple) = branch_beside(&cur, ops, msg, &is_dead_beyond) {
-                let (tuple, consts) = tuple;
-                *cur.tuples.last_mut().unwrap() = tuple;
+            if is_branch
+                && let Some((tuples, consts)) = branch_beside(&cur, ops, msg, &is_dead_beyond)
+            {
+                cur.tuples = tuples;
                 cur.consts = consts;
                 cur.msg = Some(msg);
                 cur.sync_reads |= msg.read_mask();
@@ -4392,27 +4845,16 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                 let next_n = cur.tuples.len() + 1;
                 let prev_logical = cur.tuples.last().map_or([None, None], |t| t.logical_wr);
                 let prev_phys = cur.tuples.last().map_or([None, None], |t| t.phys_wr);
-                let limit = max_const_slots(next_n);
-                let branch_slot = if is_branch {
-                    let start = usize::from(ec0_packed(next_n));
-                    let bs = start
-                        + cur
-                            .consts
-                            .slots
-                            .len()
-                            .saturating_sub(start)
-                            .next_multiple_of(2);
-                    (bs < limit && bs + 1 < 6).then_some(bs)
+                let fits = cur.consts.slots.len() <= max_const_slots(next_n);
+                let room = if is_branch {
+                    cur.with_distance(next_n, None)
                 } else {
-                    None
+                    fits.then(|| (cur.tuples.clone(), cur.consts.clone()))
                 };
-                let consts_ok = if is_branch {
-                    branch_slot.is_some()
-                } else {
-                    cur.consts.slots.len() <= limit
-                };
-                if consts_ok && let Some(msg_tuple) = build_msg_tuple(msg, prev_logical) {
-                    let fau_b = if let Some(bs) = branch_slot {
+                if let Some((tuples, consts)) = room
+                    && let Some(msg_tuple) = build_msg_tuple(msg, prev_logical)
+                {
+                    let fau_b = if let Some(bs) = consts.branch {
                         CONST_FAU_BASE[bs]
                     } else {
                         match msg_tuple.fau {
@@ -4425,7 +4867,7 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                     let t0_ok = if first {
                         pack_tuple_bits(&msg_tuple, msg_tuple.phys_wr, true, fau_b).is_some()
                     } else {
-                        let t0 = &cur.tuples[0];
+                        let t0 = &tuples[0];
                         let t0_fau = match t0.fau {
                             FauUse::None | FauUse::Zero => 0,
                             FauUse::Uniform(p) => 0x80 + p,
@@ -4436,11 +4878,8 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                             && pack_tuple_bits(t0, msg_tuple.phys_wr, true, t0_fau).is_some()
                     };
                     if t0_ok {
-                        if let Some(bs) = branch_slot {
-                            while cur.consts.slots.len() <= bs {
-                                cur.consts.slots.push((0, Some(0)));
-                            }
-                        }
+                        cur.tuples = tuples;
+                        cur.consts = consts;
                         cur.tuples.push(msg_tuple);
                         cur.msg = Some(msg);
                         cur.sync_reads |= msg.read_mask();
@@ -4466,9 +4905,16 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                     }
                 }
                 let mut mc = Clause::new();
-                let mt = build_msg_tuple(msg, [None, None]).ok_or(Error::InvalidJob)?;
+                let own = message_tuple(msg, None, None, &mc.consts, max_const_slots(1));
+                let mt = match own {
+                    Some((tuple, consts)) => {
+                        mc.consts = consts;
+                        tuple
+                    }
+                    None => build_msg_tuple(msg, [None, None]).ok_or(Error::InvalidJob)?,
+                };
                 if matches!(msg, MsgKind::BranchZ { .. } | MsgKind::Jump { .. }) {
-                    mc.consts.slots.push((0, Some(0)));
+                    mc.consts = ConstPool::of_branch();
                 } else if matches!(msg, MsgKind::LoadTile { .. }) {
                     mc.consts.slots.push((0x010e_d000, None));
                 } else if let MsgKind::ThreadLocal { offset, .. } = msg {
@@ -4531,8 +4977,9 @@ fn compute_liveness(blocks: &mut [Block], has_cfg: bool) -> Result<(), Error> {
                     live &= !LOST_WITH_BLEND;
                 }
                 live &= !msg.async_write_mask();
-                live |= msg.read_mask();
             }
+            b.live_behind = live;
+            live |= b.tail.map_or(0, MsgKind::read_mask);
             b.live_out = live;
             for inst in b.alu.iter().rev() {
                 live = (live & !(1 << inst.dst)) | inst.reg_mask();
@@ -4549,6 +4996,7 @@ fn compute_liveness(blocks: &mut [Block], has_cfg: bool) -> Result<(), Error> {
         let nb = blocks.len();
         let mut live_in = vec![0u64; nb];
         let mut live_out = vec![0u64; nb];
+        let mut live_behind = vec![0u64; nb];
         loop {
             let mut changed = false;
             for bi in (0..nb).rev() {
@@ -4579,6 +5027,7 @@ fn compute_liveness(blocks: &mut [Block], has_cfg: bool) -> Result<(), Error> {
                 let mut live = out_mask;
                 if let Some(msg) = blocks[bi].tail {
                     live &= !msg.async_write_mask();
+                    live_behind[bi] = live;
                     live |= msg.read_mask();
                 }
                 if live_out[bi] != live {
@@ -4599,6 +5048,7 @@ fn compute_liveness(blocks: &mut [Block], has_cfg: bool) -> Result<(), Error> {
         }
         for (bi, b) in blocks.iter_mut().enumerate() {
             b.live_out = live_out[bi];
+            b.live_behind = live_behind[bi];
         }
     }
     Ok(())
@@ -4618,15 +5068,25 @@ fn break_anti_deps_in_block(b: &mut Block, pending_async_w: u64) {
     let tail_async_w = b.tail.map_or(0, MsgKind::async_write_mask);
     let forbidden_global = pending_async_w | tail_async_w;
 
+    // What somebody needs behind each instruction, the last one that reads its
+    // result, and whether another one writes to the same register later.
     let mut live_after = vec![0u64; m];
-    let compute_la = |alu: &[AluInst], live_out: u64, out: &mut [u64]| {
-        let mut live = live_out;
-        for j in (0..alu.len()).rev() {
-            out[j] = live;
-            live = (live & !(1u64 << alu[j].dst)) | alu[j].reg_mask();
+    let mut uses = vec![(None, false); m];
+    let mut live = b.live_out;
+    let mut reader = [None; 64];
+    let mut later = 0u64;
+    for (j, inst) in b.alu.iter().enumerate().rev() {
+        live_after[j] = live;
+        let (to, from) = (1u64 << inst.dst, inst.reg_mask());
+        uses[j] = (reader[usize::from(inst.dst)].take(), later & to != 0);
+        later |= to;
+        live = live & !to | from;
+        let mut left = from;
+        while left != 0 {
+            reader[left.trailing_zeros() as usize].get_or_insert(j);
+            left &= left - 1;
         }
-    };
-    compute_la(&b.alu, b.live_out, &mut live_after);
+    }
 
     // The last instruction before `i` that reads or writes each register.
     let mut touched = [None; 64];
@@ -4641,9 +5101,8 @@ fn break_anti_deps_in_block(b: &mut Block, pending_async_w: u64) {
         }
         let d = b.alu[i].dst;
         let d_bit = 1u64 << d;
-        // Find the next redefinition of `d` in this block.
-        let redef = ((i + 1)..m).find(|&j| b.alu[j].dst == d);
-        if redef.is_none() && ((b.live_out | tail_reads) & d_bit) != 0 {
+        let (last_use, redefined) = uses[i];
+        if !redefined && ((b.live_out | tail_reads) & d_bit) != 0 {
             continue;
         }
         // Only rename if there is a WAR/WAW barrier before `i`, or `d` collides with
@@ -4653,11 +5112,7 @@ fn break_anti_deps_in_block(b: &mut Block, pending_async_w: u64) {
         if cur_barrier.is_none() && !hits_tail_w {
             continue;
         }
-        let end_scan = redef.map_or(m, |k| k + 1);
-        let Some(last_use) = ((i + 1)..end_scan)
-            .rev()
-            .find(|&j| (b.alu[j].reg_mask() & d_bit) != 0)
-        else {
+        let Some(last_use) = last_use else {
             continue;
         };
         // Registers busy anywhere in `[i..=last_use]` or live across `i..=last_use`.
@@ -4705,15 +5160,22 @@ fn break_anti_deps_in_block(b: &mut Block, pending_async_w: u64) {
                     }
                 }
             }
-            compute_la(&b.alu, b.live_out, &mut live_after);
+            for live in &mut live_after[i..last_use] {
+                *live = *live & !d_bit | 1u64 << new_r;
+            }
         }
     }
 }
 
-fn rename_anti_deps_across_blocks(blocks: &mut [Block], has_cfg: bool) {
+/// Do that in all blocks that `chosen` tells.
+fn rename_anti_deps_across_blocks(
+    blocks: &mut [Block],
+    has_cfg: bool,
+    chosen: impl Fn(usize) -> bool,
+) {
     let mut pending_w = [0u64; 6];
     let mut next_slot = 0usize;
-    for b in blocks.iter_mut() {
+    for (k, b) in blocks.iter_mut().enumerate() {
         if has_cfg && !b.labels.is_empty() {
             pending_w = [0; 6];
         }
@@ -4732,7 +5194,9 @@ fn rename_anti_deps_across_blocks(blocks: &mut [Block], has_cfg: bool) {
         for &slot in &pending_w {
             pending_mask |= slot;
         }
-        break_anti_deps_in_block(b, pending_mask);
+        if chosen(k) {
+            break_anti_deps_in_block(b, pending_mask);
+        }
         if let Some(msg) = b.tail {
             match msg {
                 MsgKind::Blend(_)
@@ -5115,6 +5579,214 @@ fn hoist_fma_into_prev_load_blocks(blocks: &mut [Block]) -> bool {
     any_moved
 }
 
+/// What a block needs from before it, if `live_out` is right.
+fn live_before(block: &Block) -> u64 {
+    block.alu.iter().rev().fold(block.live_out, |live, inst| {
+        live & !(1 << inst.dst) | inst.reg_mask()
+    })
+}
+
+/// The clauses of a block.
+fn clauses_of(block: &Block) -> Result<Vec<Clause>, Error> {
+    let mut clauses = Vec::new();
+    schedule_block(block, &mut clauses)?;
+    Ok(clauses)
+}
+
+/// Tuples and clauses, in this order of importance.
+type Cost = (usize, usize);
+
+fn cost(clauses: &[Clause]) -> Cost {
+    (clauses.iter().map(|c| c.tuples.len()).sum(), clauses.len())
+}
+
+/// How many instructions of a block need each of the pipes.
+#[derive(Clone, Copy)]
+struct Load {
+    fma_only: usize,
+    add_only: usize,
+    either: usize,
+    /// Tuples that nothing else fits into.
+    alone: usize,
+}
+
+impl Load {
+    fn of(block: &Block) -> Self {
+        let mut load = Self {
+            fma_only: 0,
+            add_only: 0,
+            either: 0,
+            alone: 0,
+        };
+        for inst in &block.alu {
+            *load.count(inst.kind) += 1;
+        }
+        match block.tail {
+            // A branch has a place beside another instruction.
+            Some(MsgKind::BranchZ { .. } | MsgKind::Jump { .. }) => load.add_only += 1,
+            Some(tail) if tail.standalone() => load.alone = 1,
+            Some(_) => load.add_only += 1,
+            None => {}
+        }
+        load
+    }
+
+    fn count(&mut self, kind: AluKind) -> &mut usize {
+        match kind.pipe() {
+            Pipe::FmaOnly => &mut self.fma_only,
+            Pipe::AddOnly => &mut self.add_only,
+            Pipe::Either => &mut self.either,
+        }
+    }
+
+    /// No order of the instructions can do with less.
+    fn least(self) -> Cost {
+        let all = self.fma_only + self.add_only + self.either;
+        let pairs = self.fma_only.max(self.add_only).max(all.div_ceil(2));
+        let clauses = pairs.div_ceil(8).max(1 - self.alone) + self.alone;
+        (pairs + self.alone, clauses)
+    }
+}
+
+/// The two blocks with the instructions `moved` on the other side of the message
+/// between them.
+fn moved_across([first, second]: [&Block; 2], moved: &[usize], up: bool) -> [Block; 2] {
+    let [stay, leave] = [false, true].map(|leaves| {
+        let from = if up { second } else { first };
+        let all = from.alu.iter().enumerate();
+        all.filter(|(i, _)| moved.contains(i) == leaves)
+            .map(|(_, inst)| *inst)
+            .collect::<Vec<_>>()
+    });
+    let (front, back) = match up {
+        true => ([first.alu.as_slice(), &leave].concat(), stay),
+        false => (stay, [leave.as_slice(), &second.alu].concat()),
+    };
+    let second = Block {
+        labels: Vec::new(),
+        alu: back,
+        ..*second
+    };
+    let tail = first.tail.map_or([0; 2], |m| [m.read_mask(), lost_with(m)]);
+    let live_behind = live_before(&second) & !tail[1];
+    let first = Block {
+        labels: first.labels.clone(),
+        alu: front,
+        live_out: live_behind | tail[0],
+        live_behind,
+        ..*first
+    };
+    [first, second]
+}
+
+/// The instructions that can go to the other side of the message between two
+/// blocks, in the order in which they have to go there. Those that come `up` must
+/// not need one of the registers in `late`, which would hold up the message.
+fn movable([first, second]: [&Block; 2], up: bool, late: u64) -> Vec<usize> {
+    let tail = first.tail.map_or([0; 2], |m| [m.read_mask(), lost_with(m)]);
+    // What stays has read and written so far.
+    let [mut read, mut written] = tail;
+    let ops = if up { &second.alu } else { &first.alu };
+    let order = (0..ops.len()).map(|i| if up { i } else { ops.len() - 1 - i });
+    let free = order.filter(|&i| {
+        let (from, to) = (ops[i].reg_mask(), 1 << ops[i].dst);
+        let goes = from & written == 0 && to & (read | written) == 0 && !(up && from & late != 0);
+        if !goes {
+            read |= from;
+            written |= to;
+        }
+        goes
+    });
+    free.collect()
+}
+
+/// Move instructions across the messages between blocks where that makes both
+/// shorter together. The tuple of a message often has room for one more, and a
+/// block may end with a tuple for a single one. The result has the clauses of all
+/// blocks, and whether a block has changed.
+fn balance(blocks: &mut [Block]) -> Result<Vec<(Vec<Clause>, bool)>, Error> {
+    /// Trials with more instructions take much longer than what they save is worth.
+    const LARGEST: usize = 48;
+    /// So many instructions are put in order for trials, at most.
+    const EFFORT: usize = 12_000;
+    /// More at once have never been of use.
+    const MOST: usize = 4;
+    let mut effort = 0;
+    // Answers that are on their way when a block starts.
+    let mut late = 0;
+    let mut all: Vec<(Vec<Clause>, bool)> = Vec::with_capacity(blocks.len());
+    for k in 0..blocks.len() {
+        let mut own = (clauses_of(&blocks[k])?, false);
+        let Some(before) = all.last_mut() else {
+            all.push(own);
+            continue;
+        };
+        let pair = [&blocks[k - 1], &blocks[k]];
+        let [first, second] = pair;
+        let Some(tail) = first.tail else {
+            late = 0;
+            all.push(own);
+            continue;
+        };
+        if first.alu.iter().any(|inst| inst.reg_mask() & late != 0) || tail.read_mask() & late != 0
+        {
+            late = 0;
+        }
+        let jumps = matches!(tail, MsgKind::BranchZ { .. } | MsgKind::Jump { .. });
+        let arrives = tail.async_write_mask();
+        if jumps || !second.labels.is_empty() {
+            late = 0;
+            all.push(own);
+            continue;
+        }
+        let size = first.alu.len() + second.alu.len();
+        if size > LARGEST || effort > EFFORT {
+            all.push(own);
+            late |= arrives;
+            continue;
+        }
+        let sum = |a: Cost, b: Cost| (a.0 + b.0, a.1 + b.1);
+        let mut best = sum(cost(&before.0), cost(&own.0));
+        let loads = pair.map(Load::of);
+        let mut chosen = None;
+        for up in [true, false] {
+            // Most often no trial can win, because one of the pipes is full.
+            let (mut from, mut to) = if up {
+                (loads[1], loads[0])
+            } else {
+                (loads[0], loads[1])
+            };
+            let ops = if up { &second.alu } else { &first.alu };
+            let moves = movable(pair, up, late);
+            for n in 1..=moves.len().min(MOST) {
+                let kind = ops[moves[n - 1]].kind;
+                *from.count(kind) -= 1;
+                *to.count(kind) += 1;
+                if sum(from.least(), to.least()) >= best {
+                    continue;
+                }
+                effort += size;
+                let trial = moved_across(pair, &moves[..n], up);
+                let (Ok(a), Ok(b)) = (clauses_of(&trial[0]), clauses_of(&trial[1])) else {
+                    continue;
+                };
+                let sum = sum(cost(&a), cost(&b));
+                if sum < best {
+                    best = sum;
+                    chosen = Some((trial, [a, b]));
+                }
+            }
+        }
+        if let Some(([first, second], [a, b])) = chosen {
+            (blocks[k - 1], blocks[k]) = (first, second);
+            (*before, own) = ((a, true), (b, true));
+        }
+        all.push(own);
+        late |= arrives;
+    }
+    Ok(all)
+}
+
 // ---------------------------------------------------------------------------
 // Public Entry Point
 // ---------------------------------------------------------------------------
@@ -5122,13 +5794,37 @@ fn hoist_fma_into_prev_load_blocks(blocks: &mut [Block]) -> bool {
 /// Schedule and encode `ops` into Bifrost v7 1..=8-tuple clauses.
 ///
 /// Returns `Ok(None)` when `ops` contains an unsupported rare instruction
-/// (e.g. `Discard`, `TexelLoad`, `EmitDepthStencil`, `SelectWord`) so the
-/// caller can fall back to the legacy 1-tuple encoder cleanly.
+/// (e.g. `TexelLoad`, `EmitDepthStencil`, `SelectWord`) so the caller can fall
+/// back to the legacy 1-tuple encoder cleanly.
 pub fn encode(
     ops: &[GraphicsOp],
     is_fragment: bool,
     code: &mut Vec<u8>,
 ) -> Result<Option<Encoded>, Error> {
+    match plan(ops, is_fragment)? {
+        Some(plan) => plan.write(is_fragment, code).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// All clauses of a stage in their order, and what each has to wait for.
+struct Plan {
+    clauses: Vec<Clause>,
+    /// The clause behind each label.
+    places: std::collections::HashMap<u16, usize>,
+    /// The scoreboard slot of each message.
+    slot_of: Vec<u64>,
+    wait_before: Vec<u8>,
+    drain_after: Vec<u8>,
+    /// The last clause that needs all pixels of a quad.
+    last_tex: Option<usize>,
+    ld_var_preload: Option<u8>,
+    has_quad_helpers: bool,
+    wide_regs: bool,
+    tls_per_thread: u32,
+}
+
+fn plan(ops: &[GraphicsOp], is_fragment: bool) -> Result<Option<Plan>, Error> {
     if ops.is_empty() {
         return Ok(None);
     }
@@ -5152,6 +5848,7 @@ pub fn encode(
                         alu: std::mem::take(&mut cur_alu),
                         tail: None,
                         live_out: 0,
+                        live_behind: 0,
                     });
                 }
                 cur_labels.push(id);
@@ -5208,6 +5905,7 @@ pub fn encode(
                     alu: std::mem::take(&mut cur_alu),
                     tail: Some(msg),
                     live_out: 0,
+                    live_behind: 0,
                 });
                 cur_alu = deferred;
             }
@@ -5219,6 +5917,7 @@ pub fn encode(
             alu: cur_alu,
             tail: None,
             live_out: 0,
+            live_behind: 0,
         });
     }
 
@@ -5398,25 +6097,37 @@ pub fn encode(
     // 2b. Intra-block peephole optimizations, anti-dependency (WAR) temp renaming,
     // and cross-block sinking of reg-only FMA ops into subsequent load blocks' empty FMA slots.
     for b in &mut blocks {
+        fold_into_message(b);
         peephole_block(b.alu.as_mut(), b.live_out);
     }
-    rename_anti_deps_across_blocks(&mut blocks, has_cfg);
+    rename_anti_deps_across_blocks(&mut blocks, has_cfg, |_| true);
     if sink_fma_into_load_blocks(&mut blocks) {
         compute_liveness(&mut blocks, has_cfg)?;
-        rename_anti_deps_across_blocks(&mut blocks, has_cfg);
+        rename_anti_deps_across_blocks(&mut blocks, has_cfg, |_| true);
     }
     if hoist_fma_into_prev_load_blocks(&mut blocks) {
         compute_liveness(&mut blocks, has_cfg)?;
-        rename_anti_deps_across_blocks(&mut blocks, has_cfg);
+        rename_anti_deps_across_blocks(&mut blocks, has_cfg, |_| true);
     }
-
     // 3. DAG-schedule every block into clauses.
+    let mut made = balance(&mut blocks)?;
+    if made.iter().any(|(_, changed)| *changed) {
+        let lives = |b: &Block| (b.live_out, b.live_behind);
+        let before: Vec<_> = blocks.iter().map(lives).collect();
+        compute_liveness(&mut blocks, has_cfg)?;
+        rename_anti_deps_across_blocks(&mut blocks, has_cfg, |k| made[k].1);
+        for (k, (own, changed)) in made.iter_mut().enumerate() {
+            if *changed || lives(&blocks[k]) != before[k] {
+                *own = clauses_of(&blocks[k])?;
+            }
+        }
+    }
     let mut clauses: Vec<Clause> = Vec::new();
     let mut pending_labels: Vec<u16> = Vec::new();
-    for b in &mut blocks {
+    for (b, (own, _)) in blocks.iter().zip(made) {
         pending_labels.extend_from_slice(&b.labels);
         let start_ci = clauses.len();
-        schedule_block(b, &mut clauses)?;
+        clauses.extend(own);
         if clauses.len() > start_ci && !pending_labels.is_empty() {
             clauses[start_ci].labels.append(&mut pending_labels);
         }
@@ -5641,177 +6352,204 @@ pub fn encode(
         }
     }
 
-    // 5. Precompute exact clause byte offsets and CFG predecessor counts.
-    let base_code_len = code.len();
-    let mut clause_byte_off = Vec::with_capacity(n_clauses + 1);
-    let mut cursor_bytes = 0usize;
-    for c in &clauses {
-        clause_byte_off.push(cursor_bytes);
-        let q = clause_quadwords(c.tuples.len(), c.consts.slots.len());
-        cursor_bytes += q * 16;
-    }
-    clause_byte_off.push(cursor_bytes);
-
-    let mut pred_count = vec![0usize; n_clauses];
-    for (ci, c) in clauses.iter().enumerate() {
-        match c.msg {
-            Some(MsgKind::Jump { target }) => {
-                let &t = label_to_clause.get(&target).ok_or(Error::InvalidJob)?;
-                pred_count[t] += 1;
-            }
-            Some(MsgKind::BranchZ { target, .. }) => {
-                if ci + 1 < n_clauses {
-                    pred_count[ci + 1] += 1;
-                }
-                let &t = label_to_clause.get(&target).ok_or(Error::InvalidJob)?;
-                pred_count[t] += 1;
-            }
-            _ => {
-                if ci + 1 < n_clauses {
-                    pred_count[ci + 1] += 1;
-                }
-            }
-        }
-    }
-
-    // 6. Bit-pack every clause and record MRT blend return offsets.
-    let mut returns = [0usize; 8];
-    let mut total_tuples = 0usize;
-
-    for (ci, c) in clauses.iter().enumerate() {
-        let (succ1, succ2, is_branch, is_jump, branch_target) = match c.msg {
-            Some(MsgKind::Jump { target }) => {
-                let t = label_to_clause[&target];
-                (Some(t), None, true, true, Some(t))
-            }
-            Some(MsgKind::BranchZ { target, .. }) => {
-                let t = label_to_clause[&target];
-                (
-                    (ci + 1 < n_clauses).then_some(ci + 1),
-                    Some(t),
-                    true,
-                    false,
-                    Some(t),
-                )
-            }
-            _ => (
-                (ci + 1 < n_clauses).then_some(ci + 1),
-                None,
-                false,
-                false,
-                None,
-            ),
-        };
-        let msg_ty = c.msg.map_or(0, MsgKind::message_type);
-        let next_msg_ty = succ1
-            .and_then(|s| clauses[s].msg)
-            .map_or(0, MsgKind::message_type);
-        let stg_reg = c.msg.map_or(0, MsgKind::staging_register);
-        let td = is_fragment && last_tex.is_none_or(|lt| ci > lt);
-
-        let mut header: u64 = (msg_ty << 35) | (slot_of[ci] << 32) | (stg_reg << 18);
-        if td {
-            header |= 1 << 15;
-        }
-        if succ1.is_some() || succ2.is_some() {
-            let reconverge = is_branch || succ1.is_some_and(|s| pred_count[s] > 1);
-            let flow: u64 = if reconverge { 2 } else { 3 };
-            let prefetch: u64 = u64::from(!is_jump && succ1.is_some());
-            let mut dep_wait = drain_after[ci];
-            if let Some(s) = succ1 {
-                dep_wait |= wait_before[s];
-            }
-            if let Some(s) = succ2 {
-                dep_wait |= wait_before[s];
-            }
-            header |=
-                (flow << 11) | (prefetch << 16) | (u64::from(dep_wait) << 24) | (next_msg_ty << 40);
-            let next_needs_sb =
-                |s: usize| matches!(clauses[s].msg, Some(MsgKind::Texc { sr_count: 1.., .. }));
-            if matches!(
-                c.msg,
-                Some(
-                    MsgKind::StoreVarying(_)
-                        | MsgKind::ThreadLocal { store: true, .. }
-                        | MsgKind::Memory { store: true, .. }
-                        | MsgKind::Atomic { .. }
-                        | MsgKind::Exchange { .. }
-                        | MsgKind::StoreIdvsPosition
-                        | MsgKind::Blend(_)
-                        | MsgKind::BlendDual(_)
-                        | MsgKind::BlendF16(_)
-                )
-            ) || succ1.is_some_and(next_needs_sb)
-                || succ2.is_some_and(next_needs_sb)
-            {
-                header |= 1 << 17; // staging_barrier
-            }
-        }
-
-        let n = c.tuples.len();
-        let (mut const_words, mut const_count, remap) = c.consts.finalize(n);
-        let branch_slot = if let Some(target_ci) = branch_target {
-            let bs = c.consts.slots.len() - 1;
-            debug_assert!(bs < 5 && (bs - usize::from(ec0_packed(n))).is_multiple_of(2));
-            let bytes = (clause_byte_off[target_ci] as i32) - (clause_byte_off[ci] as i32);
-            let raw = (bytes as u32) & !0xF000_0000;
-            // Format 12 constant pair with M1 = 4 (`A1 = 4`, `B1 = 0`): E0.hi is PC-relative.
-            // E0.lo is a constant like any other.
-            const_words[bs] =
-                (u64::from(raw) << 32) | (4u64 << 60) | u64::from(c.consts.slots[bs].0);
-            const_words[bs + 1] = 0;
-            const_count = const_count.max(bs + 1);
-            Some(bs)
-        } else {
-            None
-        };
-        let mut packed_tuples = [0u128; 8];
-        for i in 0..n {
-            let prev = if i == 0 { n - 1 } else { i - 1 };
-            let fau_byte = if i + 1 == n
-                && let Some(bs) = branch_slot
-            {
-                CONST_FAU_BASE[bs] | ((const_words[bs] & 0xf) as u8)
-            } else {
-                match c.tuples[i].fau {
-                    FauUse::None | FauUse::Zero => 0,
-                    FauUse::Uniform(p) => 0x80 + p,
-                    FauUse::ConstSlot(old_k) => {
-                        let k = remap[old_k];
-                        CONST_FAU_BASE[k] | ((const_words[k] & 0xf) as u8)
-                    }
-                    FauUse::Special(v) => v,
-                }
-            };
-            packed_tuples[i] =
-                pack_tuple_bits(&c.tuples[i], c.tuples[prev].phys_wr, i == 0, fau_byte)
-                    .ok_or(Error::InvalidJob)?;
-        }
-
-        emit_clause_bytes(&packed_tuples[..n], header, &const_words, const_count, code);
-        debug_assert_eq!(code.len() - base_code_len, clause_byte_off[ci + 1]);
-        total_tuples += n;
-
-        if let Some(MsgKind::Blend(slot) | MsgKind::BlendDual(slot) | MsgKind::BlendF16(slot)) =
-            c.msg
-            && succ1.is_some()
-        {
-            returns[usize::from(slot)] = code.len();
-        }
-    }
-
-    code.resize(code.len() + PREFETCH_PADDING, 0);
-    Ok(Some(Encoded {
-        returns,
-        tuples: total_tuples,
-        clauses: n_clauses,
-        wait_6: (wait_before[0] & (1 << 6)) != 0,
-        wait_7: (wait_before[0] & (1 << 7)) != 0,
+    Ok(Some(Plan {
+        clauses,
+        places: label_to_clause,
+        slot_of,
+        wait_before,
+        drain_after,
+        last_tex,
         ld_var_preload,
         has_quad_helpers,
         wide_regs,
         tls_per_thread,
     }))
+}
+
+impl Plan {
+    fn write(&self, is_fragment: bool, code: &mut Vec<u8>) -> Result<Encoded, Error> {
+        let Self {
+            clauses,
+            places: label_to_clause,
+            slot_of,
+            wait_before,
+            drain_after,
+            last_tex,
+            ..
+        } = self;
+        let n_clauses = clauses.len();
+        // 5. Precompute exact clause byte offsets and CFG predecessor counts.
+        let base_code_len = code.len();
+        let mut clause_byte_off = Vec::with_capacity(n_clauses + 1);
+        let mut cursor_bytes = 0usize;
+        for c in clauses {
+            clause_byte_off.push(cursor_bytes);
+            let q = clause_quadwords(c.tuples.len(), c.consts.slots.len());
+            cursor_bytes += q * 16;
+        }
+        clause_byte_off.push(cursor_bytes);
+
+        let mut pred_count = vec![0usize; n_clauses];
+        for (ci, c) in clauses.iter().enumerate() {
+            match c.msg {
+                Some(MsgKind::Jump { target }) => {
+                    let &t = label_to_clause.get(&target).ok_or(Error::InvalidJob)?;
+                    pred_count[t] += 1;
+                }
+                Some(MsgKind::BranchZ { target, .. }) => {
+                    if ci + 1 < n_clauses {
+                        pred_count[ci + 1] += 1;
+                    }
+                    let &t = label_to_clause.get(&target).ok_or(Error::InvalidJob)?;
+                    pred_count[t] += 1;
+                }
+                _ => {
+                    if ci + 1 < n_clauses {
+                        pred_count[ci + 1] += 1;
+                    }
+                }
+            }
+        }
+
+        // 6. Bit-pack every clause and record MRT blend return offsets.
+        let mut returns = [0usize; 8];
+        let mut total_tuples = 0usize;
+
+        for (ci, c) in clauses.iter().enumerate() {
+            let (succ1, succ2, is_branch, is_jump, branch_target) = match c.msg {
+                Some(MsgKind::Jump { target }) => {
+                    let t = label_to_clause[&target];
+                    (Some(t), None, true, true, Some(t))
+                }
+                Some(MsgKind::BranchZ { target, .. }) => {
+                    let t = label_to_clause[&target];
+                    (
+                        (ci + 1 < n_clauses).then_some(ci + 1),
+                        Some(t),
+                        true,
+                        false,
+                        Some(t),
+                    )
+                }
+                _ => (
+                    (ci + 1 < n_clauses).then_some(ci + 1),
+                    None,
+                    false,
+                    false,
+                    None,
+                ),
+            };
+            let msg_ty = c.msg.map_or(0, MsgKind::message_type);
+            let next_msg_ty = succ1
+                .and_then(|s| clauses[s].msg)
+                .map_or(0, MsgKind::message_type);
+            let stg_reg = c.msg.map_or(0, MsgKind::staging_register);
+            let td = is_fragment && last_tex.is_none_or(|lt| ci > lt);
+
+            let mut header: u64 = (msg_ty << 35) | (slot_of[ci] << 32) | (stg_reg << 18);
+            if td {
+                header |= 1 << 15;
+            }
+            if succ1.is_some() || succ2.is_some() {
+                let reconverge = is_branch || succ1.is_some_and(|s| pred_count[s] > 1);
+                let flow: u64 = if reconverge { 2 } else { 3 };
+                let prefetch: u64 = u64::from(!is_jump && succ1.is_some());
+                let mut dep_wait = drain_after[ci];
+                if let Some(s) = succ1 {
+                    dep_wait |= wait_before[s];
+                }
+                if let Some(s) = succ2 {
+                    dep_wait |= wait_before[s];
+                }
+                header |= (flow << 11)
+                    | (prefetch << 16)
+                    | (u64::from(dep_wait) << 24)
+                    | (next_msg_ty << 40);
+                let next_needs_sb =
+                    |s: usize| matches!(clauses[s].msg, Some(MsgKind::Texc { sr_count: 1.., .. }));
+                if matches!(
+                    c.msg,
+                    Some(
+                        MsgKind::StoreVarying(_)
+                            | MsgKind::ThreadLocal { store: true, .. }
+                            | MsgKind::Memory { store: true, .. }
+                            | MsgKind::Atomic { .. }
+                            | MsgKind::Exchange { .. }
+                            | MsgKind::StoreIdvsPosition
+                            | MsgKind::Blend(_)
+                            | MsgKind::BlendDual(_)
+                            | MsgKind::BlendF16(_)
+                    )
+                ) || succ1.is_some_and(next_needs_sb)
+                    || succ2.is_some_and(next_needs_sb)
+                {
+                    header |= 1 << 17; // staging_barrier
+                }
+            }
+
+            let n = c.tuples.len();
+            let (mut const_words, const_count, remap) = c.consts.finalize(n);
+            let branch_slot = c.consts.branch;
+            debug_assert_eq!(branch_slot.is_some(), branch_target.is_some());
+            if let (Some(target_ci), Some(bs)) = (branch_target, branch_slot) {
+                debug_assert!(bs < 5 && (bs - usize::from(ec0_packed(n))).is_multiple_of(2));
+                let bytes = (clause_byte_off[target_ci] as i32) - (clause_byte_off[ci] as i32);
+                let raw = (bytes as u32) & !0xF000_0000;
+                // Format 12 constant pair with M1 = 4, which is the difference of the
+                // upper four bits of both: E0.hi is PC-relative. E0.lo and E1 are
+                // constants like any other.
+                let m1 = ((const_words[bs + 1] >> 60) + 4) & 15;
+                const_words[bs] =
+                    (u64::from(raw) << 32) | (m1 << 60) | u64::from(c.consts.slots[bs].0);
+            }
+            let mut packed_tuples = [0u128; 8];
+            for i in 0..n {
+                let prev = if i == 0 { n - 1 } else { i - 1 };
+                let fau_byte = if i + 1 == n
+                    && let Some(bs) = branch_slot
+                {
+                    CONST_FAU_BASE[bs] | ((const_words[bs] & 0xf) as u8)
+                } else {
+                    match c.tuples[i].fau {
+                        FauUse::None | FauUse::Zero => 0,
+                        FauUse::Uniform(p) => 0x80 + p,
+                        FauUse::ConstSlot(old_k) => {
+                            let k = remap[old_k];
+                            CONST_FAU_BASE[k] | ((const_words[k] & 0xf) as u8)
+                        }
+                        FauUse::Special(v) => v,
+                    }
+                };
+                packed_tuples[i] =
+                    pack_tuple_bits(&c.tuples[i], c.tuples[prev].phys_wr, i == 0, fau_byte)
+                        .ok_or(Error::InvalidJob)?;
+            }
+
+            emit_clause_bytes(&packed_tuples[..n], header, &const_words, const_count, code);
+            debug_assert_eq!(code.len() - base_code_len, clause_byte_off[ci + 1]);
+            total_tuples += n;
+
+            if let Some(MsgKind::Blend(slot) | MsgKind::BlendDual(slot) | MsgKind::BlendF16(slot)) =
+                c.msg
+                && succ1.is_some()
+            {
+                returns[usize::from(slot)] = code.len();
+            }
+        }
+
+        code.resize(code.len() + PREFETCH_PADDING, 0);
+        Ok(Encoded {
+            returns,
+            tuples: total_tuples,
+            clauses: n_clauses,
+            wait_6: (wait_before[0] & (1 << 6)) != 0,
+            wait_7: (wait_before[0] & (1 << 7)) != 0,
+            ld_var_preload: self.ld_var_preload,
+            has_quad_helpers: self.has_quad_helpers,
+            wide_regs: self.wide_regs,
+            tls_per_thread: self.tls_per_thread,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -5853,7 +6591,7 @@ mod tests {
             peephole_block(&mut ops, 1);
             if mask == 255 {
                 assert_eq!(ops.len(), 1);
-                assert_eq!(ops[0].kind, AluKind::U8ToF32);
+                assert_eq!(ops[0].kind, AluKind::U8ToF32(0));
                 assert_eq!(ops[0].srcs(), &[Src::Reg(4)]);
             } else {
                 assert_eq!(ops.len(), 2);
@@ -6495,6 +7233,7 @@ mod tests {
                 alu,
                 tail: None,
                 live_out: 1 | 0x3f << 20,
+                live_behind: 1 | 0x3f << 20,
             };
             schedule_block(&block, &mut clauses).unwrap();
             let data = |tuple: &ScheduledTuple| match &tuple.add {

@@ -205,6 +205,10 @@ struct GenEmitter<'a> {
     quad_hint: Option<u8>,
     /// A lookup and the registers where its result is needed.
     arm_quad: Option<(usize, u8)>,
+    /// What r0 to r3 have at the end of the shader.
+    finals: [Option<usize>; 4],
+    /// Has 1.0 in the blocks of a long chain of conditions.
+    one: Option<u8>,
     wide_regs: bool,
     compact_alu: bool,
     r03_lits: [Option<u32>; 4],
@@ -4392,7 +4396,7 @@ impl<'a> GenEmitter<'a> {
                 }
             }
             _ => {
-                let op = joint::arithmetic(expr, lookup_reg, line)?;
+                let op = joint::instruction(&self.shader.nodes, node, lookup_reg, line)?;
                 if let Some(bits) = embed_lit {
                     self.emit(Op::ArithmeticLiteral {
                         dst,
@@ -5672,6 +5676,8 @@ fn build_general_stage(
             tex_skip_mask,
             quad_hint: None,
             arm_quad: None,
+            finals: [None; 4],
+            one: None,
             wide_regs,
             compact_alu,
             r03_lits: [None; 4],
@@ -5836,6 +5842,14 @@ fn build_general_stage(
                         }
                     }
                 }
+                let targets: Vec<(u8, usize)> = colors.iter().collect();
+                if let ([(_, entry)], None) = (&targets[..], colors.secondary)
+                    && let Some(color) = &shader.outputs.entries[*entry].value
+                {
+                    for (place, &node) in emitter.finals.iter_mut().zip(&color.idx[..color.len]) {
+                        *place = Some(node);
+                    }
+                }
                 if !shader.discards.is_empty() {
                     let mut d_roots = Vec::with_capacity(shader.discards.len() * 2);
                     for d in &shader.discards {
@@ -5859,7 +5873,6 @@ fn build_general_stage(
                         }
                     }
                 }
-                let targets: Vec<(u8, usize)> = colors.iter().collect();
                 if targets.is_empty()
                     && colors.secondary.is_none()
                     && shader.discards.is_empty()
@@ -6212,6 +6225,8 @@ fn build_general_idvs(
             tex_skip_mask: 0,
             quad_hint: None,
             arm_quad: None,
+            finals: [None; 4],
+            one: None,
             wide_regs: try_wide,
             compact_alu: false,
             r03_lits: [None; 4],
@@ -6368,6 +6383,8 @@ fn build_general_idvs(
             tex_skip_mask: 0,
             quad_hint: None,
             arm_quad: None,
+            finals: [None; 4],
+            one: None,
             wide_regs: try_wide,
             compact_alu: false,
             r03_lits: [None; 4],

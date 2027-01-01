@@ -114,6 +114,13 @@ pub enum Alu {
         yes: u8,
         no: u8,
     },
+    /// The same for a condition that is 1.0 or 0.0. This one fits into both pipes
+    /// (`general::encode`).
+    Pick {
+        cond: u8,
+        yes: u8,
+        no: u8,
+    },
     /// Unsigned clamp `CSEL.u32.ge(src, limit, 0, src)` (`general::encode`).
     ClampIndex {
         src: u8,
@@ -421,6 +428,7 @@ fn encode_alu(
         | Scale { .. }
         | FCompare(..)
         | FSelect { .. }
+        | Pick { .. }
         | ClampIndex { .. }
         | LaneId
         | ClperOld { .. }

@@ -177,7 +177,7 @@ fn run_shader(
         }
         for version in emit::VERSIONS.take() {
             let push = machine::constants(&version.slots, &uniforms);
-            for noise in [0x3f51_7cc1, 0xc2b2_ae35] {
+            for (noise, clauses) in [(0x3f51_7cc1, false), (0xc2b2_ae35, false), (!7, true)] {
                 let found = scene.run(size, shared, |thread| {
                     let start = machine::Start {
                         uniforms: uniforms.clone(),
@@ -186,13 +186,57 @@ fn run_shader(
                         jumps: version.jumps.clone(),
                         ..Default::default()
                     };
-                    machine::run(&version.ops, &push, &start);
+                    if clauses {
+                        let end = machine::run_clauses(&version.ops, false, &push, &start);
+                        assert!(end.is_some(), "the scheduler does not know an operation");
+                    } else {
+                        machine::run(&version.ops, &push, &start);
+                    }
                 });
-                assert_eq!(found, expected, "instructions, {tight} registers\n{source}");
+                let what = if clauses { "clauses" } else { "instructions" };
+                if clauses && found != expected {
+                    explain(&version.ops, &push, |f| {
+                        scene.run(size, shared, |thread| {
+                            f(
+                                thread,
+                                &machine::Start {
+                                    uniforms: uniforms.clone(),
+                                    noise,
+                                    thread: Some((thread, kernel.thread_words)),
+                                    ..Default::default()
+                                },
+                            )
+                        });
+                    });
+                }
+                assert_eq!(found, expected, "{what}, {tight} registers\n{source}");
             }
         }
     }
     Ok(expected)
+}
+
+/// Print the clauses and where each thread goes another way with them than with
+/// its operations.
+fn explain(
+    ops: &[g31_bifrost::isa::GraphicsOp],
+    push: &[u32],
+    run: impl Fn(&(dyn Fn(&Thread, &machine::Start<'_>) + Sync)),
+) {
+    let logs = [None, Some(false)].map(|clauses| {
+        let logs = std::sync::Mutex::new(std::collections::BTreeMap::new());
+        run(&|thread, start| {
+            let log = machine::log(ops, clauses, push, start);
+            logs.lock().unwrap().insert(thread.words[0], log);
+        });
+        logs.into_inner().unwrap()
+    });
+    for (thread, log) in &logs[0] {
+        let first = machine::first_difference(log, &logs[1][thread]);
+        println!("thread {thread}: {first}");
+    }
+    let model = g31_bifrost::isa::schedule::general::model::Model::new(ops, false);
+    println!("{}", model.unwrap());
 }
 
 /// The same for a shader that has to work, with many and with few registers.

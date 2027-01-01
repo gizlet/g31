@@ -66,18 +66,6 @@ fn weight(node: Expr) -> u32 {
     }
 }
 
-/// Whether a node is either 0 or 1.
-fn boolean(nodes: &[Expr], node: usize, depth: usize) -> bool {
-    let both = |a, b| depth > 0 && boolean(nodes, a, depth - 1) && boolean(nodes, b, depth - 1);
-    match nodes[node] {
-        Expr::Literal(_, bits) => bits == 0 || bits == 1f32.to_bits(),
-        Expr::FCompare(..) => true,
-        Expr::FMin(a, b) | Expr::FMax(a, b) => both(a, b),
-        Expr::FSelect { yes, no, .. } => both(yes, no),
-        _ => false,
-    }
-}
-
 impl Demand {
     /// None if no block would be worth its test. `roots` are what the shader
     /// exports, and `slots` tells which varyings are loaded together.
@@ -307,12 +295,14 @@ struct Merge {
     node: usize,
     /// None as long as no arm has a value.
     reg: Option<u8>,
+    /// Which register that should be. It is free until then.
+    place: Option<u8>,
     /// The arm that is in the register already, if the block of the other arm
     /// still reads it.
     old: Option<usize>,
 }
 
-/// A register that is not zero in pixels that do not want a block.
+/// A register that is 1.0 in pixels that do not want a block, and 0.0 in others.
 #[derive(Clone, Copy)]
 struct Others {
     reg: u8,
@@ -596,14 +586,21 @@ impl GenEmitter<'_> {
                     merges.push(Merge {
                         node,
                         reg: None,
+                        place: None,
                         old: None,
                     });
                 }
             }
             self.flush_mat_base_cache();
             self.eval_phase(&inputs)?;
+            for merge in &mut merges {
+                merge.place = self.final_reg(merge.node);
+            }
             self.emit_plan(demand, &plan, &mut merges, targets, None)?;
             for merge in merges {
+                if let Some(place) = merge.place.filter(|_| merge.place != merge.reg) {
+                    self.free_temp(place);
+                }
                 let reg = merge
                     .reg
                     .ok_or(error(1, "register of a selection missing"))?;
@@ -613,6 +610,18 @@ impl GenEmitter<'_> {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Where a selection has to be at the end of the shader, if that is free. No
+    /// value has to move there then.
+    fn final_reg(&mut self, node: usize) -> Option<u8> {
+        let lane = self.finals.iter().position(|&last| last == Some(node))?;
+        let taken = self.reserved_mask | self.pending_dead_mask();
+        if self.owner[lane].is_some() || taken >> lane & 1 != 0 {
+            return None;
+        }
+        self.owner[lane] = Some(TEMP_SENTINEL);
+        Some(lane as u8)
     }
 
     /// Emit the blocks of a plan, whose inputs have values. They write the
@@ -652,7 +661,7 @@ impl GenEmitter<'_> {
                     merge.old = Some(arm);
                     self.reserved_mask |= merge.reg.map_or(0, |reg| 1 << reg);
                 } else {
-                    self.write_arm(arm, &mut merge.reg, keep)?;
+                    self.write_arm(arm, merge, keep)?;
                 }
             }
         }
@@ -669,6 +678,7 @@ impl GenEmitter<'_> {
             self.make_room(kept(merges), |node| needed[node])?;
         }
 
+        let own_one = together && self.keep_one(merges)?;
         let (middle, end) = (self.alloc_label(), self.alloc_label());
         // The selections do not read the condition any more.
         let mut uses = if self.is_remat(self.shader.nodes[cond]) {
@@ -739,6 +749,7 @@ impl GenEmitter<'_> {
                 .map(|(merge, _)| Merge {
                     node: self.arms(merge.node)[side],
                     reg: merge.reg,
+                    place: merge.place,
                     old: merge.old.take(),
                 })
                 .collect();
@@ -756,7 +767,7 @@ impl GenEmitter<'_> {
                 })?;
                 self.emit(Op::Arithmetic {
                     dst: keep.reg,
-                    op: Alu::FSelect {
+                    op: Alu::Pick {
                         cond: others.reg,
                         yes: keep.reg,
                         no: one,
@@ -785,10 +796,53 @@ impl GenEmitter<'_> {
         }
         self.emit(Op::Label(end))?;
         self.reserved_mask = reserved_mask;
+        if let Some(one) = self.one.take_if(|_| own_one) {
+            self.free_temp(one);
+        }
         for _ in 0..uses {
             self.dec_use(cond);
         }
         Ok(())
+    }
+
+    /// Whether a condition compares with a number that is a constant of its
+    /// instruction.
+    fn has_constant(&self, cond: usize) -> bool {
+        let number =
+            |node: usize| matches!(self.shader.nodes[node], Expr::Literal(_, bits) if bits != 0);
+        matches!(self.shader.nodes[cond], Expr::FCompare(_, a, b) if number(a) || number(b))
+    }
+
+    /// Have 1.0 in a register if many conditions follow each other. A tuple has two
+    /// constants. If a test needs one of them only, the jump fits in with its
+    /// distance. Tells whether there was no such register before.
+    fn keep_one(&mut self, merges: &[Merge]) -> Result<bool> {
+        const MANY: usize = 3;
+        const FREE: usize = 10;
+        let Some(first) = merges.first().filter(|_| self.one.is_none()) else {
+            return Ok(false);
+        };
+        let nodes = &self.shader.nodes;
+        let chain = std::iter::successors(Some(first.node), |&node| match nodes[node] {
+            Expr::FSelect { no, .. } => Some(no),
+            _ => None,
+        });
+        let tests = chain.filter(
+            |&node| matches!(nodes[node], Expr::FSelect { cond, .. } if self.has_constant(cond)),
+        );
+        let tests = tests.count();
+        let free =
+            |&&r: &&u8| self.reserved_mask >> r & 1 == 0 && self.owner[usize::from(r)].is_none();
+        if tests < MANY || self.pool().iter().filter(free).count() < FREE {
+            return Ok(false);
+        }
+        let one = self.alloc_temp(0, self.shader.lines[first.node])?;
+        self.emit(Op::Literal {
+            dst: one,
+            bits: 1f32.to_bits(),
+        })?;
+        self.one = Some(one);
+        Ok(true)
     }
 
     /// Give the register of a condition back after its tests, if `uses` are
@@ -882,8 +936,14 @@ impl GenEmitter<'_> {
             return self.eval_phase(outputs);
         }
         let nodes: Vec<_> = arms.iter().map(|arm| arm.node).collect();
-        let regs: Vec<_> = arms.iter().map_while(|arm| arm.reg).collect();
-        if keep.is_none() && outputs.is_empty() && !arms.is_empty() && regs.len() == arms.len() {
+        let regs: Vec<_> = arms.iter().map_while(|arm| arm.reg.or(arm.place)).collect();
+        // The first values can go to the other pixels as well.
+        let first = arms.iter().all(|arm| arm.reg.is_none());
+        if (keep.is_none() || first)
+            && outputs.is_empty()
+            && !arms.is_empty()
+            && regs.len() == arms.len()
+        {
             // Until then the block can use the registers for anything, best
             // for the values themselves.
             for (arm, &reg) in arms.iter().zip(&regs) {
@@ -912,8 +972,12 @@ impl GenEmitter<'_> {
             }
             self.move_nodes_to_regs(&nodes, &regs, line)?;
             nodes.iter().for_each(|&node| self.release(node));
-            for reg in regs {
+            for (arm, reg) in arms.iter_mut().zip(regs) {
                 self.owner[usize::from(reg)] = Some(TEMP_SENTINEL);
+                arm.reg = Some(reg);
+            }
+            if let Some(others) = keep {
+                self.give_back(others);
             }
             return Ok(());
         }
@@ -922,7 +986,7 @@ impl GenEmitter<'_> {
         self.eval_phase(&targets)?;
         self.take_over(arms)?;
         for arm in arms {
-            self.write_arm(arm.node, &mut arm.reg, keep)?;
+            self.write_arm(arm.node, arm, keep)?;
         }
         if let Some(others) = keep {
             self.give_back(others);
@@ -956,7 +1020,8 @@ impl GenEmitter<'_> {
                 continue;
             };
             let lane = slot - GENERAL_LOOKUP_BASE;
-            let own = (usize::from(lane / 4), arm.reg?.checked_sub(lane as u8 % 4)?);
+            let reg = arm.reg.or(arm.place)?;
+            let own = (usize::from(lane / 4), reg.checked_sub(lane as u8 % 4)?);
             if *place.get_or_insert(own) != own {
                 return None;
             }
@@ -996,12 +1061,16 @@ impl GenEmitter<'_> {
 
     /// Put a value into the register of a selection, but not in pixels that
     /// `keep` tells. They have another arm.
-    fn write_arm(&mut self, node: usize, reg: &mut Option<u8>, keep: Option<Others>) -> Result<()> {
+    fn write_arm(&mut self, node: usize, to: &mut Merge, keep: Option<Others>) -> Result<()> {
         let line = self.shader.lines[node];
-        let Some(dst) = *reg else {
+        let Some(dst) = to.reg else {
             // The others get theirs later, and that writes over this one.
             let own = self.node_reg[node].filter(|_| self.rem_uses[node] == 1);
-            *reg = Some(if let Some(own) = own {
+            to.reg = Some(if let Some(place) = to.place {
+                self.move_nodes_to_regs(&[node], &[place], line)?;
+                self.release(node);
+                place
+            } else if let Some(own) = own {
                 self.drop_value(node);
                 self.owner[usize::from(own)] = Some(TEMP_SENTINEL);
                 own
@@ -1021,7 +1090,7 @@ impl GenEmitter<'_> {
         let (value, temporary) = self.materialize(node, 1 << dst | 1 << keep)?;
         self.emit(Op::Arithmetic {
             dst,
-            op: Alu::FSelect {
+            op: Alu::Pick {
                 cond: keep,
                 yes: dst,
                 no: value,
@@ -1051,7 +1120,7 @@ impl GenEmitter<'_> {
     ) -> Result<Others> {
         let line = self.shader.lines[cond];
         let (reg, temporary) = self.materialize(cond, 0)?;
-        if side == 1 && keep.is_none() && boolean(&self.shader.nodes, cond, 8) {
+        if side == 1 && keep.is_none() && joint::is_flag(&self.shader.nodes, cond, 8) {
             if temporary || !matches!(self.spilling, Spilling::Always { .. }) {
                 return Ok(Others { reg, temporary });
             }
@@ -1065,11 +1134,17 @@ impl GenEmitter<'_> {
         }
         // A selection takes any number above 0 for a condition that holds.
         let pins = 1u64 << reg | keep.map_or(0, |keep| 1 << keep.reg);
-        let one = self.alloc_temp(pins, line)?;
-        self.emit(Op::Literal {
-            dst: one,
-            bits: 1f32.to_bits(),
-        })?;
+        let known = self.one.filter(|_| self.has_constant(cond));
+        let one = match known {
+            Some(one) => one,
+            None => self.alloc_temp(pins, line)?,
+        };
+        if known.is_none() {
+            self.emit(Op::Literal {
+                dst: one,
+                bits: 1f32.to_bits(),
+            })?;
+        }
         let rest = if let Some(keep) = keep {
             keep.reg
         } else {
@@ -1079,7 +1154,9 @@ impl GenEmitter<'_> {
             zero
         };
         // The result can go where one of the operands was.
-        self.free_temp(one);
+        if known.is_none() {
+            self.free_temp(one);
+        }
         if temporary {
             self.free_temp(reg);
         }
@@ -1088,10 +1165,12 @@ impl GenEmitter<'_> {
         }
         let dst = self.alloc_temp(0, line)?;
         let [yes, no] = if side == 0 { [rest, one] } else { [one, rest] };
-        self.emit(Op::Arithmetic {
-            dst,
-            op: Alu::FSelect { cond: reg, yes, no },
-        })?;
+        let op = if joint::is_flag(&self.shader.nodes, cond, 8) {
+            Alu::Pick { cond: reg, yes, no }
+        } else {
+            Alu::FSelect { cond: reg, yes, no }
+        };
+        self.emit(Op::Arithmetic { dst, op })?;
         Ok(Others {
             reg: dst,
             temporary: true,
@@ -1106,7 +1185,7 @@ impl GenEmitter<'_> {
         target: u16,
         kept: u64,
     ) -> Result<()> {
-        let others = if boolean(&self.shader.nodes, cond, 8) {
+        let others = if joint::is_flag(&self.shader.nodes, cond, 8) {
             let (reg, temporary) = self.materialize(cond, 0)?;
             Others { reg, temporary }
         } else {

@@ -5,6 +5,43 @@ use super::*;
 mod fold;
 mod trig;
 
+/// Whether a value can only be 1.0 or 0.0.
+pub(super) fn is_flag(nodes: &[Expr], id: usize, depth: u8) -> bool {
+    let Some(depth) = depth.checked_sub(1) else {
+        return false;
+    };
+    let both = |a, b| is_flag(nodes, a, depth) && is_flag(nodes, b, depth);
+    match nodes[id] {
+        Expr::FCompare(..) => true,
+        Expr::Literal(_, bits) => bits == 0 || bits == 1f32.to_bits(),
+        Expr::FMin(a, b) | Expr::FMax(a, b) | Expr::FMul(a, b) => both(a, b),
+        Expr::FSelect { yes, no, .. } => both(yes, no),
+        Expr::FSub(one, a) => {
+            matches!(nodes[one], Expr::Literal(_, bits) if bits == 1f32.to_bits())
+                && is_flag(nodes, a, depth)
+        }
+        _ => false,
+    }
+}
+
+/// An instruction that computes the node `id` from the registers of its sources.
+pub(super) fn instruction(
+    nodes: &[Expr],
+    id: usize,
+    r: impl Fn(usize) -> u8,
+    line: usize,
+) -> Result<Alu> {
+    let op = arithmetic(nodes[id], r, line)?;
+    Ok(match (nodes[id], op) {
+        (Expr::FSelect { cond: test, .. }, Alu::FSelect { cond, yes, no })
+            if is_flag(nodes, test, 6) =>
+        {
+            Alu::Pick { cond, yes, no }
+        }
+        _ => op,
+    })
+}
+
 pub(super) fn arithmetic(e: Expr, r: impl Fn(usize) -> u8, line: usize) -> Result<Alu> {
     Ok(match e {
         Expr::IAdd(x, y) | Expr::SAdd(x, y) => Alu::Add(r(x), r(y)),

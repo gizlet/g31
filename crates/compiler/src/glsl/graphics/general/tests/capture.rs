@@ -101,7 +101,7 @@ fn buffers_get_what_the_vertices_compute() {
         ..Default::default()
     };
     let push = machine::constants(&version.slots, &uniforms);
-    let stored = machine::run(&version.ops, &push, &start).stored;
+    let stored = machine::run_both(&version.ops, false, &push, &start).stored;
     let int = |v: i32| f32::from_bits(v as u32);
     assert_eq!(stored.len(), 3);
     assert_eq!(stored[&0], [4.5, 6.0, 6.0, 28.0]);
