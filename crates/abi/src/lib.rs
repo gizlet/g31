@@ -647,6 +647,12 @@ pub struct GraphicsVkSteps {
     /// From a call with true to the matching one with false, small passes may wait for others,
     /// to go to the kernel together. 0 if all went well.
     pub collect_vk_passes: unsafe extern "C" fn(session: Handle, begin: bool) -> i32,
+    /// What an image with compressed depths of so many bytes takes, which have no stencil. 0 if
+    /// there is none.
+    pub compressed_depths: unsafe extern "C" fn(width: u32, height: u32, texel: u32) -> u32,
+    /// Have the only image of a buffer be like that. False if this is not possible.
+    pub mark_compressed_depths:
+        unsafe extern "C" fn(bo: Handle, width: u32, height: u32, texel: u32) -> bool,
     /// Whether there is memory that the CPU reads through its caches.
     pub has_cached_memory: unsafe extern "C" fn(device: Handle) -> bool,
     /// Like `Api::create`, with such memory.

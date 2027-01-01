@@ -3095,9 +3095,18 @@ fn fits_depth(
     layout: StorageLayout,
     bytes: u64,
 ) -> bool {
-    let all = u64::from(d.stride) * u64::from(size[1]) * u64::from(planes);
-    layout == StorageLayout::Linear
-        && size.into_iter().all(|n| (1..=16384).contains(&n))
+    let all = match layout {
+        StorageLayout::Linear => u64::from(d.stride) * u64::from(size[1]) * u64::from(planes),
+        // Such an image has the buffer for itself.
+        StorageLayout::AfbcDepth if planes == 1 && d.offset == 0 => {
+            match afbc_tiled_layout(size, format.bytes()) {
+                Ok(layout) => u64::from(layout.total_bytes),
+                Err(_) => return false,
+            }
+        }
+        _ => return false,
+    };
+    size.into_iter().all(|n| (1..=16384).contains(&n))
         && d.stride.is_multiple_of(64)
         && d.stride >= format.bytes() * size[0]
         && d.offset.checked_add(all).is_some_and(|end| end <= bytes)
@@ -4761,7 +4770,8 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         let size = [b.src_width, b.src_height];
         // Images of one allocation are rows of texels, and so are all in formats that
         // no pass can draw to.
-        let plane = textures::words_of_plane(b.src_format).filter(|_| !same_bo_disjoint);
+        let plane = textures::words_of_plane(b.src_format, src_bo.is_afbc());
+        let plane = plane.filter(|_| !same_bo_disjoint);
         let v = match plane {
             Some(plane) => session.device.sample_linear_with_sampler(
                 src_bo,
@@ -5436,6 +5446,32 @@ pub(super) unsafe extern "C" fn mark_image_afbc(
     0
 }
 
+pub(super) unsafe extern "C" fn compressed_depths(width: u32, height: u32, texel: u32) -> u32 {
+    afbc_tiled_layout([width, height], texel).map_or(0, |layout| layout.total_bytes)
+}
+
+pub(super) unsafe extern "C" fn mark_compressed_depths(
+    bo: Handle,
+    width: u32,
+    height: u32,
+    texel: u32,
+) -> bool {
+    if bo.is_null() || !bo.cast::<Buffer>().is_aligned() {
+        return false;
+    }
+    let Ok(layout) = afbc_tiled_layout([width, height], texel) else {
+        return false;
+    };
+    // SAFETY: the caller keeps the buffer for this call.
+    let buffer = unsafe { &*bo.cast::<Buffer>() };
+    let fits =
+        buffer.owner_device().info().has_afbc() && u64::from(layout.total_bytes) <= buffer.size();
+    if fits {
+        buffer.set_storage_layout(StorageLayout::AfbcDepth);
+    }
+    fits
+}
+
 pub(super) unsafe extern "C" fn image_to_rows(session: Handle, image: *const abi::Rows) -> i32 {
     // SAFETY: the caller keeps the description and the buffer for this call.
     let Some(image) = (unsafe { image.as_ref() }) else {
@@ -5468,6 +5504,12 @@ fn rows_inner(session: &VkSession, buffer: &Buffer, image: &abi::Rows) -> io::Re
         st.blit_tmp_target(&session.device, size)?
     };
     let whole = [0, 0, size[0] as i32, size[1] as i32];
+    // No pass has these depths as its colors, but numbers that are just the same.
+    let between_format = match image.format {
+        VK_FMT_D16_UNORM => VK_FMT_R16_UNORM,
+        VK_FMT_D32_SFLOAT => VK_FMT_R32_SFLOAT,
+        other => other,
+    };
     let there = abi::BlitDesc {
         src_bo: image.bo,
         src_offset: 0,
@@ -5480,7 +5522,7 @@ fn rows_inner(session: &VkSession, buffer: &Buffer, image: &abi::Rows) -> io::Re
         dst_width: size[0],
         dst_height: size[1],
         dst_stride: stride,
-        dst_format: image.format,
+        dst_format: between_format,
         src_rect: whole,
         dst_rect: whole,
         filter: 0,
@@ -5492,6 +5534,7 @@ fn rows_inner(session: &VkSession, buffer: &Buffer, image: &abi::Rows) -> io::Re
     let back = abi::BlitDesc {
         src_bo: there.dst_bo,
         src_stride: stride,
+        src_format: between_format,
         dst_bo: image.bo,
         dst_stride: image.stride,
         ..there
@@ -5899,6 +5942,17 @@ mod msaa_tests {
         ] {
             assert!(!d16_span(&d, size, layout, exact));
         }
+        // Eight by eight blocks of 512 bytes, and their headers.
+        let (start, layout) = (
+            abi::DepthAttachment { offset: 0, ..d },
+            StorageLayout::AfbcDepth,
+        );
+        let most = 4096 + 64 * 512;
+        assert!(d16_span(&start, [17, 33], layout, most));
+        assert!(!d16_span(&start, [17, 33], layout, most - 1));
+        assert!(!d16_span(&d, [17, 33], layout, 1 << 20));
+        let format = DepthFormat::D16;
+        assert!(!fits_depth(&start, format, [17, 33], 4, layout, 1 << 20));
         for bad in [
             abi::DepthAttachment { stride: 34, ..d },
             abi::DepthAttachment {

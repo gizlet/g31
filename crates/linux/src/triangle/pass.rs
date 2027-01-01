@@ -96,17 +96,26 @@ pub(super) fn plane_bytes(size: [u32; 2], stride: u32, cpp: u32) -> io::Result<u
 
 impl DepthStencil<'_> {
     pub(super) fn fits(self, size: [u32; 2]) -> io::Result<bool> {
+        let layout = self.buffer.storage_layout();
         if self.format != crate::DepthFormat::D24S8
-            && (self.buffer.storage_layout() != crate::StorageLayout::Linear
-                || self.clear_stencil != 0 && !self.format.has_stencil())
+            && (!self.format.takes(layout) || self.clear_stencil != 0 && !self.format.has_stencil())
         {
             return Ok(false);
         }
         Ok(self.offset.is_multiple_of(64)
-            && (self.offset == 0 || self.buffer.storage_layout() == crate::StorageLayout::Linear)
-            && u64::from(self.offset)
-                + u64::from(plane_bytes(size, self.stride, self.format.bytes())?)
-                <= self.buffer.size())
+            && (self.offset == 0 || layout == crate::StorageLayout::Linear)
+            && u64::from(self.offset) + u64::from(self.bytes(size)?) <= self.buffer.size())
+    }
+
+    /// What one plane takes.
+    fn bytes(self, size: [u32; 2]) -> io::Result<u32> {
+        let texel = self.format.bytes();
+        let rows = plane_bytes(size, self.stride, texel)?;
+        if !self.buffer.storage_layout().is_afbc() {
+            return Ok(rows);
+        }
+        let all = g31_bifrost::afbc_tiled_layout(size, texel).map_err(io::Error::other)?;
+        Ok(all.total_bytes)
     }
 
     pub(super) fn disjoint_from_color(

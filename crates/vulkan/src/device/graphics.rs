@@ -77,6 +77,12 @@ pub(crate) fn kernels(render: &Render) -> Option<&'static g31_abi::GraphicsVkKer
     unsafe { render.api.graphics_vk_kernels() }
 }
 
+/// What the core has for images with compressed depths.
+pub(crate) fn steps_table(render: &Render) -> Option<&'static g31_abi::GraphicsVkSteps> {
+    // SAFETY: as for `vk_table`.
+    unsafe { render.api.graphics_vk_steps() }
+}
+
 /// What the core needs for memory that the CPU reads through its caches, if there is such memory.
 pub(crate) fn cached_memory(render: &Render) -> Option<&'static g31_abi::GraphicsVkSteps> {
     if render.device.is_null() {

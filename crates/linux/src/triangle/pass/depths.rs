@@ -170,9 +170,8 @@ pub(in crate::triangle) fn restore(
     waits: &[&Fence],
 ) -> io::Result<(Vec<DepthLoad>, Fence)> {
     validate(device, depth, size)?;
-    let bytes = plane_bytes(size, depth.stride, depth.format.bytes())?;
     let (copy, ready) =
-        device.snapshot_writeback(depth.buffer, depth.offset, bytes, waits, None)?;
+        device.snapshot_writeback(depth.buffer, depth.offset, depth.bytes(size)?, waits, None)?;
     // The private snapshot is retained by the seed. Its only writer is the
     // copy fence, passed directly to the consuming job (including MRT).
     let copy = DepthStencil {

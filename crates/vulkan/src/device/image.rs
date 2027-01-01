@@ -360,6 +360,9 @@ pub(super) struct Image {
     cube_compatible: bool,
     vk_fast: bool,
     afbc: bool,
+    /// The bytes of a texel if it is a compressed depth without any stencil beside it, as in
+    /// shadow maps. Else zero.
+    depths: u32,
     /// The types of memory that it can have.
     types: u32,
     bound: OnceLock<Arc<Binding>>,
@@ -401,6 +404,7 @@ impl Image {
             cube_compatible: false,
             vk_fast: false,
             afbc: false,
+            depths: 0,
             types: 1,
             bytes: u64::from(stride) * u64::from(frame.size[1]),
             bound: OnceLock::new(),
@@ -505,6 +509,16 @@ impl Image {
             {
                 afbc_active = true;
             }
+        } else if self.depths != 0
+            && offset == 0
+            && memory.size <= self.bytes.saturating_add(4096)
+            && let Some(render) = memory.render.as_ref()
+            && let Some(steps) = graphics::steps_table(render)
+        {
+            let [width, height] = self.size;
+            // SAFETY: as above. Nothing else knows about the memory yet.
+            afbc_active =
+                unsafe { (steps.mark_compressed_depths)(memory.bo, width, height, self.depths) };
         }
         Ok(Arc::new(Binding {
             live: AtomicBool::new(true),
@@ -698,17 +712,36 @@ impl Image {
         if !block.height.is_multiple_of(4) && block.height > 1 {
             bytes += last.stride;
         }
-        // The native AFBC layout below uses four bytes per pixel. Z16 stays
-        // linear in its BO, including optimal images with attachment usage.
         let mut afbc = false;
-        if vk_fast
+        let single = vk_fast
             && width.min(height) >= SMALLEST_COMPRESSED
             && info.tiling == vk::ImageTiling::OPTIMAL
             && info.samples == vk::SampleCountFlags::TYPE_1
             && info.mip_levels == 1
             && info.array_layers == 1
             && info.image_type == vk::ImageType::TYPE_2D
-            && info.flags.is_empty()
+            && info.flags.is_empty();
+        // Nothing but passes and lookups knows compressed depths without a stencil.
+        let others = !(Usage::DEPTH_STENCIL_ATTACHMENT | Usage::SAMPLED | Usage::INPUT_ATTACHMENT);
+        let mut depths = match info.format {
+            F::D16_UNORM => 2,
+            F::D32_SFLOAT => 4,
+            _ => 0,
+        };
+        let passes = info.usage.contains(Usage::DEPTH_STENCIL_ATTACHMENT);
+        if !single || !passes || info.usage.intersects(others) {
+            depths = 0;
+        }
+        if depths != 0 {
+            let steps = (d.queue.backend.render.as_ref()).and_then(|r| graphics::steps_table(r));
+            // SAFETY: the function only computes a number.
+            let all = steps.map_or(0, |s| unsafe {
+                (s.compressed_depths)(width, height, depths)
+            });
+            bytes = bytes.max(all.into());
+            depths = if all == 0 { 0 } else { depths };
+        }
+        if single
             && !info.usage.contains(Usage::STORAGE)
             && info
                 .usage
@@ -746,6 +779,7 @@ impl Image {
             cube_compatible,
             vk_fast,
             afbc,
+            depths,
             // The CPU has no use for the others.
             types: match info.tiling {
                 vk::ImageTiling::LINEAR => super::memory::types(d),

@@ -45,7 +45,7 @@ pub fn afbc_tiled_layout(extent: [u32; 2], cpp: u32) -> Result<AfbcTiledLayout, 
     if !(1..=16384).contains(&width) || !(1..=16384).contains(&height) {
         return Err(Error::InvalidExtent);
     }
-    if cpp != 4 {
+    if !matches!(cpp, 2 | 4) {
         return Err(Error::InvalidTarget);
     }
     let sb_x = width.div_ceil(16).next_multiple_of(8);
@@ -1496,6 +1496,68 @@ mod tests {
             u32::from_le_bytes(tex[76..80].try_into().unwrap()),
             1_331_200
         );
+    }
+
+    #[test]
+    fn depths_without_a_stencil_are_compressed_as_well() {
+        use crate::texture::{Format, Sampler, Texture2D};
+        assert!(afbc_tiled_layout([64, 64], 8).is_err());
+        let depths = [
+            (Depth::D16(1.0), Format::Z16, 2, 1),
+            (Depth::D32(1.0), Format::Z32, 4, 14),
+        ];
+        for (depth, format, texel, code) in depths {
+            let size = [1024, 600];
+            let layout = afbc_tiled_layout(size, texel).unwrap();
+            // Blocks of 16 by 16 texels, eight rows of them together.
+            assert_eq!(layout.total_bytes, 40 * 1024 + 64 * 40 * 256 * texel);
+            let surface = |bytes| Surface {
+                gpu: 64 << 20,
+                bytes,
+                layout: Layout::AfbcTiled { ytr: false },
+            };
+            let whole = surface(layout.total_bytes.into());
+            let frame = |surface| {
+                let mut out = [0u8; 576];
+                let pass = ClearPass {
+                    extent: size,
+                    samples: Samples::One,
+                    colors: &[Target {
+                        surface: Surface {
+                            gpu: 80 << 20,
+                            bytes: 4096 * 600,
+                            layout: Layout::Linear { pitch: 4096 },
+                        },
+                        clear: Color::Rgba8([0; 4]),
+                        resolve: false,
+                    }],
+                    depth: Some((surface, depth)),
+                };
+                let encoded = pass.encode_for_tiler(40 << 20, 44 << 20, &mut out);
+                encoded.map(|_| out)
+            };
+            let out = frame(whole).unwrap();
+            let word = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+            assert_eq!(word(204), code | 13 << 4 | 1 << 10);
+            assert_eq!([word(208), word(216)], [64 << 20, 64]);
+            assert_eq!(word(224), (64 << 20) + 40 * 1024);
+            assert!(frame(surface(whole.bytes - 1)).is_err());
+
+            let texture = |surface: Surface| {
+                let texture = Texture2D {
+                    size,
+                    format,
+                    srgb: false,
+                    mips: &[surface],
+                };
+                texture.encode(50 << 20, Sampler::NEAREST)
+            };
+            let out = texture(whole).unwrap();
+            let word = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+            assert_eq!([word(64), word(72)], [64 << 20 | 0x38, 64 * 128]);
+            assert_eq!(word(76), layout.total_bytes);
+            assert!(texture(surface(whole.bytes - 1)).is_err());
+        }
     }
 
     #[test]
