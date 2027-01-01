@@ -3918,6 +3918,7 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
         MsgKind::LoadUniform { .. }
         | MsgKind::Memory { store: false, .. }
         | MsgKind::BranchZ { .. } => 1,
+        MsgKind::VaryingAddressOf { .. } => 3,
         _ => 0,
     };
     if n > 0 && !apply_prev_passthrough(&mut srcs[..n], prev_logical, Some(60)) {
@@ -6716,6 +6717,18 @@ mod tests {
         assert_eq!(wait(5), 1 << slot(5)); // fill reads the latest store
         assert_eq!(wait(6), 1 << slot(6)); // both fills target r10
         assert_eq!(wait(7), (1 << slot(3)) | (1 << slot(7))); // drain at ATEST
+    }
+
+    #[test]
+    fn messages_take_a_number_from_the_instruction_in_front() {
+        use GraphicsOp::*;
+        let ops = [
+            Literal { dst: 4, bits: 17 },
+            VaryingAddressOf(4),
+            StoreVarying,
+        ];
+        let model = model::Model::new(&ops, false).unwrap().to_string();
+        assert!(!model.contains("r62, r4"), "{model}");
     }
 
     #[test]
