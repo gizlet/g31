@@ -55,18 +55,17 @@ unsafe fn write(dst: &Set, w: &vk::WriteDescriptorSet<'_>) -> Result {
             // An immutable sampler makes the input sampler field ignored.
             // Do not construct a reference to a potentially uninitialized
             // VkDescriptorImageInfo on the application side of the ABI.
+            let first = span.start;
             for (index, slot) in data.values[span].iter_mut().enumerate() {
                 let info = info.add(index);
+                let fixed = dst.layout.fixed(first + index);
                 let mut image = vk::DescriptorImageInfo::default()
                     .image_view(ptr::addr_of!((*info).image_view).read());
-                if !dst.layout.immutable_sampler() {
+                if fixed.is_none() {
                     image.sampler = ptr::addr_of!((*info).sampler).read();
                 }
-                *slot = Some(Value::Texture(sampling::Descriptor::read(
-                    d,
-                    &image,
-                    dst.layout.immutable,
-                )?));
+                let descriptor = sampling::Descriptor::read(d, &image, fixed)?;
+                *slot = Some(Value::Texture(descriptor));
             }
         } else if s.ty == Ty::STORAGE_IMAGE {
             let info = w.p_image_info;
@@ -78,7 +77,7 @@ unsafe fn write(dst: &Set, w: &vk::WriteDescriptorSet<'_>) -> Result {
                 let info = info.add(index);
                 let handle = ptr::addr_of!((*info).image_view).read();
                 let view = handle.get()?;
-                view.storage(d)?;
+                view.stored(d)?;
                 *slot = Some(Value::StorageImage(Arc::downgrade(view)));
             }
         } else if matches!(s.ty, Ty::SAMPLED_IMAGE | Ty::INPUT_ATTACHMENT) {
@@ -104,18 +103,23 @@ unsafe fn write(dst: &Set, w: &vk::WriteDescriptorSet<'_>) -> Result {
             if info.is_null() || !info.is_aligned() {
                 return Err(INVALID);
             }
+            let first = span.start;
             for (index, slot) in data.values[span].iter_mut().enumerate() {
+                // The layout has its own one.
+                if dst.layout.fixed(first + index).is_some() {
+                    continue;
+                }
                 let info = info.add(index);
                 let sampler_h = ptr::addr_of!((*info).sampler).read();
                 let sampler = sampler_h.get()?;
                 sampler.settings(d)?;
                 *slot = Some(Value::Sampler(Arc::downgrade(sampler)));
             }
-        } else if s.ty == Ty::UNIFORM_TEXEL_BUFFER {
+        } else if matches!(s.ty, Ty::UNIFORM_TEXEL_BUFFER | Ty::STORAGE_TEXEL_BUFFER) {
             let views = items(w.p_texel_buffer_view, w.descriptor_count)?;
             for (slot, view) in data.values[span].iter_mut().zip(views) {
                 let view = view.get()?;
-                view.resolve(d)?;
+                view.resolve(d, s.ty == Ty::STORAGE_TEXEL_BUFFER)?;
                 *slot = Some(Value::Texels(Arc::downgrade(view)));
             }
         } else {
@@ -134,9 +138,9 @@ unsafe fn write(dst: &Set, w: &vk::WriteDescriptorSet<'_>) -> Result {
     Ok(())
 }
 
-fn copied(v: &Option<Value>, dst: &Layout) -> Option<Value> {
+fn copied(v: &Option<Value>, dst: &Layout, at: usize) -> Option<Value> {
     match v.clone()? {
-        Value::Texture(t) => Some(Value::Texture(t.copy_for(dst.immutable))),
+        Value::Texture(t) => Some(Value::Texture(t.copy_for(dst.fixed(at)))),
         buffer => Some(buffer),
     }
 }
@@ -152,8 +156,8 @@ fn between(
     if s.inline() {
         dst.words[to].copy_from_slice(&src.words[from]);
     } else {
-        for (out, input) in dst.values[to].iter_mut().zip(&src.values[from]) {
-            *out = copied(input, layout);
+        for (at, input) in to.zip(&src.values[from]) {
+            dst.values[at] = copied(input, layout, at);
         }
     }
     dst.touch(s);
@@ -189,7 +193,7 @@ unsafe fn copy(dst: &Arc<Set>, c: &vk::CopyDescriptorSet<'_>) -> Result {
             data.words.copy_within(from, to.start);
         } else {
             for (i, j) in from.zip(to) {
-                data.values[j] = copied(&data.values[i], &dst.layout);
+                data.values[j] = copied(&data.values[i], &dst.layout, j);
             }
         }
         data.touch(b);

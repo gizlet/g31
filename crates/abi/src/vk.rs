@@ -23,10 +23,16 @@ pub const MAX_MIPS: usize = 15;
 /// A core without them compiles no program that has any.
 pub const PUSH_SET: u32 = u32::MAX;
 
+/// The bindings in these records have the number of an element in their upper bits, which
+/// is zero for a descriptor that is in no array.
+pub const NEXT_ELEMENT: u32 = 1 << 20;
+
 /// Storage buffers that a shader can have.
 pub const MAX_STAGE_BUFFERS: u32 = 16;
 /// Storage and uniform buffers of a compute shader.
 pub const MAX_KERNEL_BUFFERS: usize = 32;
+/// Images of a compute shader that it loads texels from or stores them to.
+pub const MAX_KERNEL_IMAGES: usize = 16;
 /// Buffers of a compute shader start at multiples of this in their memory.
 pub const KERNEL_ALIGNMENT: u64 = 16;
 /// Workgroups along each axis, the threads in one of them along each axis and
@@ -96,6 +102,20 @@ pub struct KernelBuffer {
     pub changed: u32,
 }
 
+/// An image that a compute shader loads texels from or stores them to.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KernelImage {
+    pub set: u32,
+    pub binding: u32,
+    /// Not zero if its texels are those of a buffer.
+    pub buffer: u32,
+    /// Of a texel.
+    pub bytes: u32,
+    /// Not zero if the shader can change it.
+    pub changed: u32,
+}
+
 /// What a compute shader uses.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -104,8 +124,10 @@ pub struct KernelInfo {
     /// The end of the push constants that it reads.
     pub push_bytes: u32,
     pub buffer_count: u32,
+    pub image_count: u32,
     pub sampler_count: u32,
     pub buffers: [KernelBuffer; MAX_KERNEL_BUFFERS],
+    pub images: [KernelImage; MAX_KERNEL_IMAGES],
     pub samplers: [SamplerBinding; MAX_SAMPLERS],
 }
 
@@ -230,6 +252,23 @@ pub struct Transfer {
     pub pattern: [u32; 4],
 }
 
+/// The texels that a compute shader finds in an image, in the memory of the image.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BoundImage {
+    pub bo: Handle,
+    /// Where the first one is.
+    pub offset: u64,
+    /// What of the memory belongs to the image.
+    pub bytes: u64,
+    /// The number of texels in a row, of rows, and of layers or slices. None of them is
+    /// zero.
+    pub size: [u32; 3],
+    /// Bytes from one row to the next, and from one layer to the next.
+    pub row: u32,
+    pub layer: u32,
+}
+
 /// A run of a compute shader. The arrays are in the order of `KernelInfo`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -243,8 +282,10 @@ pub struct DispatchDesc {
     pub arguments: Handle,
     pub arguments_offset: u64,
     pub buffers: *const BoundBuffer,
+    pub images: *const BoundImage,
     pub textures: *const BoundTexture,
     pub buffer_count: u32,
+    pub image_count: u32,
     pub texture_count: u32,
 }
 

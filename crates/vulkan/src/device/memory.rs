@@ -132,7 +132,7 @@ impl Backing {
 pub(super) struct Buffer {
     pub(super) device: vk::Device,
     pub(super) size: u64,
-    usage: vk::BufferUsageFlags,
+    pub(super) usage: vk::BufferUsageFlags,
     /// Where its memory can start.
     alignment: u64,
     binding: OnceLock<Arc<Backing>>,
@@ -431,6 +431,9 @@ impl Buffer {
         if logical.vk_fast {
             supported |= vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER;
         }
+        if logical.kernels.is_some() {
+            supported |= vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER;
+        }
         if info.s_type != vk::StructureType::BUFFER_CREATE_INFO {
             return Err(INVALID);
         }
@@ -447,7 +450,8 @@ impl Buffer {
         }
         use vk::BufferUsageFlags as Usage;
         let blocks = Usage::STORAGE_BUFFER | Usage::UNIFORM_BUFFER;
-        let alignment = if info.usage.contains(Usage::UNIFORM_TEXEL_BUFFER) {
+        let texels = Usage::UNIFORM_TEXEL_BUFFER | Usage::STORAGE_TEXEL_BUFFER;
+        let alignment = if info.usage.intersects(texels) {
             super::texels::ALIGNMENT
         } else if logical.kernels.is_some() && info.usage.intersects(blocks) {
             g31_abi::vk::KERNEL_ALIGNMENT

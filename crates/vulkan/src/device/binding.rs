@@ -148,9 +148,9 @@ impl Bound {
         })
     }
 
-    fn delta(&self, s: Slot) -> u32 {
+    fn delta(&self, s: Slot, element: usize) -> u32 {
         if s.dynamic() {
-            self.deltas[usize::from(s.dynamic_index)]
+            self.deltas[usize::from(s.dynamic_index) + element]
         } else {
             0
         }
@@ -224,7 +224,7 @@ impl Bound {
             data.values[usize::from(s.first)]
                 .as_ref()
                 .is_some_and(|view| match view {
-                    Value::Buffer(v) => v.shifted(self.delta(s)).is_ok(),
+                    Value::Buffer(v) => v.shifted(self.delta(s, 0)).is_ok(),
                     Value::Texture(v) => v.resolve().is_ok(),
                     Value::SampledImage(v) | Value::StorageImage(v) => v.upgrade().is_some(),
                     Value::Sampler(v) => v.upgrade().is_some(),
@@ -236,7 +236,7 @@ impl Bound {
     pub(super) fn resolve(&self, pipeline: &PipelineLayout, index: usize) -> Result<View> {
         let s = self.primary(pipeline, index)?;
         match &self.contents(pipeline, index)?.values[usize::from(s.first)] {
-            Some(Value::Buffer(v)) => v.shifted(self.delta(s)),
+            Some(Value::Buffer(v)) => v.shifted(self.delta(s, 0)),
             _ => Err(INVALID),
         }
     }
@@ -315,7 +315,7 @@ impl Bound {
             let Some(Value::Buffer(v)) = &data.values[at] else {
                 return Err(INVALID);
             };
-            let mut view = v.shifted(self.delta(s))?;
+            let mut view = v.shifted(self.delta(s, 0))?;
             if u64::from(offset) + 4 > view.range {
                 // A missing binding, stale allocation, or invalid dynamic
                 // offset was already rejected. Never map a partial word.
@@ -367,27 +367,38 @@ impl LockedBound<'_> {
         self.buffer(binding, Slot::storage)
     }
     fn buffer(&self, binding: u32, is: fn(Slot) -> bool) -> Result<View> {
-        let s = self.layout.slot(binding).ok_or(INVALID)?;
+        let (s, at) = self.layout.place(binding).ok_or(INVALID)?;
         if !is(s) {
             return Err(INVALID);
         }
-        match &self.data.values[usize::from(s.first)] {
-            Some(Value::Buffer(v)) => v.shifted(self.bound.delta(s)),
+        let element = at - usize::from(s.first);
+        match &self.data.values[at] {
+            Some(Value::Buffer(v)) => v.shifted(self.bound.delta(s, element)),
             _ => Err(INVALID),
         }
     }
+    /// The value of a binding as a shader names it.
+    fn value(&self, binding: u32) -> Result<(Slot, usize, &Option<Value>)> {
+        let (s, at) = self.layout.place(binding).ok_or(INVALID)?;
+        Ok((s, at, &self.data.values[at]))
+    }
     pub(super) fn image_view(&self, binding: u32) -> Result<Arc<rendering::View>> {
-        let s = self.layout.slot(binding).ok_or(INVALID)?;
-        match &self.data.values[usize::from(s.first)] {
+        match self.value(binding)?.2 {
             Some(Value::SampledImage(v)) => v.upgrade().ok_or(INVALID),
             Some(Value::Texture(t)) => t.view(),
             _ => Err(INVALID),
         }
     }
     pub(super) fn texels(&self, binding: u32, device: vk::Device) -> Result<texels::Resolved> {
-        let s = self.layout.slot(binding).ok_or(INVALID)?;
-        match &self.data.values[usize::from(s.first)] {
-            Some(Value::Texels(view)) => view.upgrade().ok_or(INVALID)?.resolve(device),
+        let (s, _, value) = self.value(binding)?;
+        match value {
+            Some(Value::Texels(view)) => view.upgrade().ok_or(INVALID)?.resolve(device, s.stored()),
+            _ => Err(INVALID),
+        }
+    }
+    pub(super) fn stored_view(&self, binding: u32) -> Result<Arc<rendering::View>> {
+        match self.value(binding)?.2 {
+            Some(Value::StorageImage(v)) => v.upgrade().ok_or(INVALID),
             _ => Err(INVALID),
         }
     }
@@ -396,8 +407,11 @@ impl LockedBound<'_> {
         binding: u32,
         device: vk::Device,
     ) -> Result<sampling::Settings> {
-        let s = self.layout.slot(binding).ok_or(INVALID)?;
-        match &self.data.values[usize::from(s.first)] {
+        let (_, at, value) = self.value(binding)?;
+        if let Some(settings) = self.layout.fixed(at) {
+            return Ok(settings);
+        }
+        match value {
             Some(Value::Sampler(smp)) => smp.upgrade().ok_or(INVALID)?.settings(device),
             Some(Value::Texture(t)) => t.sampler_settings(),
             _ => Err(INVALID),

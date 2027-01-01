@@ -148,6 +148,20 @@ impl View {
         }
         Ok(image)
     }
+    /// For compute shaders that load single texels or store them.
+    pub(super) fn stored(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
+        let image = self.image.upgrade().filter(|i| i.live()).ok_or(INVALID)?;
+        if self.device != device
+            || self.swizzle != [0, 1, 2, 3]
+            || !image.usage.contains(U::STORAGE)
+            || image.samples != Samples::TYPE_1
+            || !image::stored(image.format)
+            || image.afbc
+        {
+            return Err(INVALID);
+        }
+        Ok(image)
+    }
     pub(super) fn sample(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
         let image = self.image.upgrade().filter(|i| i.live()).ok_or(INVALID)?;
         if self.device != device
@@ -318,7 +332,7 @@ unsafe extern "system" fn create_view(
             if target.usage.contains(U::DEPTH_STENCIL_ATTACHMENT) {
                 depth_format_vk(d.get()?, info.format)?;
             }
-        } else if !target.usage.contains(U::SAMPLED) {
+        } else if !target.usage.intersects(U::SAMPLED | U::STORAGE) {
             if vk_fast {
                 color_format_vk(info.format)?;
             } else {

@@ -10,9 +10,11 @@ use super::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 mod flow;
+mod images;
 mod live;
 mod memory;
 mod variants;
+pub use images::SpirvImage;
 pub use memory::SpirvBuffer;
 
 /// Location of the input that wants the number of the vertex, as a float. No
@@ -74,6 +76,8 @@ pub struct SpirvKernel {
     pub texture_sizes: Vec<SpirvTextureSize>,
     /// The buffers of `Kernel::buffers`, in the same order.
     pub buffers: Vec<SpirvBuffer>,
+    /// The images that have their place here as the binding in `Kernel::images`.
+    pub images: Vec<SpirvImage>,
     /// The text of the translator, in tests and debug builds.
     pub glsl: String,
 }
@@ -116,6 +120,7 @@ enum Ty {
         arrayed: bool,
         ms: bool,
     },
+    Storage(images::Storage),
     Subpass,
     Sampler,
     SampledImage(u32),
@@ -222,6 +227,15 @@ struct Decs {
     member_row_major: HashSet<u32>,
 }
 
+/// Descriptors that one variable has. Each of them is a variable of its own here, and they
+/// follow each other.
+#[derive(Clone, Copy, Debug)]
+struct Elements {
+    first: u32,
+    /// An array of them, or of such arrays.
+    ty: u32,
+}
+
 struct SpvModule {
     stage: Stage,
     glsl450: Option<u32>,
@@ -233,11 +247,17 @@ struct SpvModule {
     consts: HashMap<u32, (u32, ConstVal)>, // id -> (ty_id, val)
     globals: Vec<GlobalVar>,
     global_by_id: HashMap<u32, usize>,
+    /// The variables that are arrays of descriptors.
+    arrays: HashMap<u32, Elements>,
     funcs: HashMap<u32, Function>,
     decs: HashMap<u32, Decs>,
     /// First id that the module does not use.
     next_id: u32,
 }
+
+/// The bindings that this module names have the number of an element in their upper bits,
+/// which is zero for a descriptor that is in no array.
+pub const NEXT_ELEMENT: u32 = 1 << 20;
 
 /// One component of a constant expression, with 0 and 1 for booleans.
 fn constant_op(op: u32, x: &[u32]) -> Option<u32> {
@@ -352,6 +372,7 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
         types: HashMap::new(),
         consts: HashMap::new(),
         globals: Vec::new(),
+        arrays: HashMap::new(),
         global_by_id: HashMap::new(),
         funcs: HashMap::new(),
         decs: HashMap::new(),
@@ -469,14 +490,13 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                 m.types.insert(a[0], Ty::Subpass);
             }
             25 if a.len() >= 8 => {
-                m.types.insert(
-                    a[0],
-                    Ty::Image {
-                        dim: a[2],
-                        arrayed: a[4] != 0,
-                        ms: a[5] != 0,
-                    },
-                );
+                let storage = images::Storage::parse(m.texels(a[1]), &a[2..])?;
+                let sampled = Ty::Image {
+                    dim: a[2],
+                    arrayed: a[4] != 0,
+                    ms: a[5] != 0,
+                };
+                m.types.insert(a[0], storage.map_or(sampled, Ty::Storage));
             }
             26 if a.len() == 1 => {
                 m.types.insert(a[0], Ty::Sampler);
@@ -547,7 +567,14 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                         return Err(error(i, "non-function OpVariable inside function"));
                     }
                     f.locals.push((pointee, a[1], init));
+                } else if matches!(sc, 0 | 2 | 12)
+                    && let Some(elements) = m.elements_of(pointee)
+                {
+                    m.declare_array(a[1], sc, pointee, elements)?;
                 } else {
+                    if m.dec(a[1]).is_some_and(|d| d.binding >= Some(NEXT_ELEMENT)) {
+                        return Err(error(i, "a binding with a very high number"));
+                    }
                     let idx = m.globals.len();
                     m.globals.push(GlobalVar {
                         id: a[1],
@@ -686,6 +713,58 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
 impl SpvModule {
     fn dec(&self, id: u32) -> Option<&Decs> {
         self.decs.get(&id)
+    }
+
+    /// How many elements arrays in arrays have together, and their type.
+    fn elements_of(&self, ty: u32) -> Option<(u32, u32)> {
+        let &Ty::Array { elem, len } = self.types.get(&ty)? else {
+            return None;
+        };
+        match self.elements_of(elem) {
+            Some((count, inner)) => Some((count.checked_mul(len)?, inner)),
+            None => Some((len, elem)),
+        }
+    }
+
+    fn declare_array(&mut self, id: u32, sc: u32, ty: u32, elements: (u32, u32)) -> Result<()> {
+        let (count, pointee) = elements;
+        let own = self.dec(id).cloned().unwrap_or_default();
+        let binding = own.binding.unwrap_or(0);
+        let first = self.next_id;
+        let next = first
+            .checked_add(count)
+            .filter(|_| binding < NEXT_ELEMENT && (1..=u32::MAX / NEXT_ELEMENT).contains(&count));
+        self.next_id = next.ok_or_else(|| error(1, "a long array of descriptors"))?;
+        for k in 0..count {
+            let element = Decs {
+                binding: Some(binding + k * NEXT_ELEMENT),
+                input_attachment: own.input_attachment.map(|index| index + k),
+                ..own.clone()
+            };
+            self.decs.insert(first + k, element);
+            self.global_by_id.insert(first + k, self.globals.len());
+            self.globals.push(GlobalVar {
+                id: first + k,
+                pointee,
+                sc,
+                init: None,
+            });
+        }
+        self.arrays.insert(id, Elements { first, ty });
+        Ok(())
+    }
+
+    /// The element with a constant number, or the arrays in it.
+    fn element(&self, of: Elements, index: u32) -> Option<Elements> {
+        let &Ty::Array { elem, len } = self.types.get(&of.ty)? else {
+            return None;
+        };
+        let k = self.const_u32(index).filter(|&k| k < len)?;
+        let size = self.elements_of(elem).map_or(1, |(count, _)| count);
+        Some(Elements {
+            first: of.first + k * size,
+            ty: elem,
+        })
     }
 
     fn is_depth_unchanged(&self) -> bool {
@@ -1135,6 +1214,8 @@ struct UboPlan {
     use_push: bool,
     /// Static `vec4` slots actually read (when `use_push`).
     push_slots: BTreeSet<u32>,
+    /// Whether the shader reads any of it.
+    used: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1208,6 +1289,10 @@ enum Addr {
     },
     PerVertex(u32),
     Memory(memory::Place),
+    /// The number of an image.
+    Storage(usize),
+    Texel(images::Texel),
+    Elements(Elements),
 }
 
 #[derive(Clone, Debug)]
@@ -1240,6 +1325,8 @@ enum Val {
         set: u32,
         binding: u32,
     },
+    /// The number of an image.
+    Storage(usize),
 }
 
 /// Bits of the mask in front of the optional operands of an image instruction.
@@ -1288,6 +1375,7 @@ impl<'a> ImageOperands<'a> {
                 1,
                 match what {
                     "OpImageFetch" => "unsupported operands of OpImageFetch",
+                    "OpImageRead" | "OpImageWrite" => "unsupported operands of an image",
                     _ => "unsupported operands of a texture lookup",
                 },
             )),
@@ -1305,6 +1393,7 @@ struct Text {
     /// Location, components and whether they are integers.
     inputs: Vec<(u32, u8, bool)>,
     buffers: Vec<SpirvBuffer>,
+    images: Vec<SpirvImage>,
 }
 
 struct Emitter<'a> {
@@ -1324,6 +1413,7 @@ struct Emitter<'a> {
     /// How many blocks the text has.
     blocks: usize,
     memory: memory::Memory,
+    images: images::Images,
     body: String,
     local_decls: String,
 }
@@ -1402,6 +1492,7 @@ impl<'a> Emitter<'a> {
                         mat_array,
                         use_push: total_vec4 <= 12 && mat_array.is_none(),
                         push_slots: BTreeSet::new(),
+                        used: false,
                     },
                 );
             }
@@ -1416,9 +1507,26 @@ impl<'a> Emitter<'a> {
                 for ins in &b.insns {
                     if matches!(ins.op, 65 | 66) && ins.words.len() >= 3 {
                         let base = ins.words[2];
-                        if let Some(&ubo_id) = ptr_to_ubo.get(&base) {
+                        let mut indices = &ins.words[3..];
+                        let mut ubo = ptr_to_ubo.get(&base).copied();
+                        if let Some(&all) = m.arrays.get(&base) {
+                            let mut one = Some(all);
+                            while let Some(of) = one
+                                && m.elements_of(of.ty).is_some()
+                            {
+                                let next = indices.split_off_first();
+                                one = next.and_then(|&index| m.element(of, index));
+                            }
+                            ubo = one.map(|of| of.first);
+                            if ubo.is_none() {
+                                // Something else finds its way from there.
+                                let count = m.elements_of(all.ty).map_or(0, |(count, _)| count);
+                                ubo_dynamic.extend(all.first..all.first + count);
+                            }
+                        }
+                        if let Some(ubo_id) = ubo {
                             ptr_to_ubo.insert(ins.words[1], ubo_id);
-                            for &idx_id in &ins.words[3..] {
+                            for &idx_id in indices {
                                 if m.const_u32(idx_id).is_none() {
                                     ubo_dynamic.insert(ubo_id);
                                 }
@@ -1446,6 +1554,7 @@ impl<'a> Emitter<'a> {
             next_id: m.next_id,
             blocks: 0,
             memory: memory::Memory::default(),
+            images: images::Images::default(),
             body: String::new(),
             local_decls: String::new(),
         })
@@ -1510,6 +1619,7 @@ impl<'a> Emitter<'a> {
 
     fn ubo_vec4_expr(&mut self, var_id: u32, base_vec4: u32, dyn_vec4: &[String]) -> String {
         let plan = self.ubo_plans.get_mut(&var_id).expect("ubo plan");
+        plan.used = true;
         if plan.use_push && dyn_vec4.is_empty() {
             plan.push_slots.insert(base_vec4);
             format!("_u{}_{}_{}", plan.set, plan.binding, base_vec4)
@@ -1628,7 +1738,7 @@ impl<'a> Emitter<'a> {
             Ty::Mat(ct, cols) => {
                 let row_major = mat_layout.is_some_and(|ml| ml.row_major);
                 let stride = mat_layout.map_or(16, |ml| ml.stride);
-                if let Some(plan) = self.ubo_plans.get(&var_id)
+                if let Some(plan) = self.ubo_plans.get_mut(&var_id)
                     && plan.mat_array.is_some()
                     && !row_major
                     && stride == 16
@@ -1637,6 +1747,7 @@ impl<'a> Emitter<'a> {
                     && base_bytes.is_multiple_of(64)
                     && moving.words.is_empty()
                 {
+                    plan.used = true;
                     let (set, binding) = (plan.set, plan.binding);
                     let mut idx_parts: Vec<String> = Vec::new();
                     let mut ok = true;
@@ -1709,6 +1820,9 @@ impl<'a> Emitter<'a> {
             let expr = self.m.const_expr(id, &mut self.structs)?;
             return Ok(Val::Expr(expr, *ty_id));
         }
+        if let Some(&elements) = self.m.arrays.get(&id) {
+            return Ok(Val::Addr(Addr::Elements(elements)));
+        }
         if let Some(&gi) = self.m.global_by_id.get(&id) {
             let g = &self.m.globals[gi];
             if let Some(place) = self.memory_of(g)? {
@@ -1726,6 +1840,13 @@ impl<'a> Emitter<'a> {
                             .input_attachment
                             .ok_or(error(1, "missing InputAttachmentIndex"))?,
                     }),
+                    Some(&Ty::Storage(storage)) => {
+                        if self.m.stage != Stage::Compute {
+                            return Err(error(1, "a storage image outside of a compute shader"));
+                        }
+                        let image = storage.at(d.set.unwrap_or(0), d.binding.unwrap_or(0));
+                        Addr::Storage(self.images.find(image, storage))
+                    }
                     Some(Ty::Image { .. }) => Addr::ImageVar {
                         set: d.set.unwrap_or(0),
                         binding: d.binding.unwrap_or(0),
@@ -2132,6 +2253,10 @@ impl<'a> Emitter<'a> {
                             Val::Expr(t, ty_id)
                         }
                         Val::Addr(Addr::Input(input)) => Val::Input(input),
+                        Val::Addr(Addr::Storage(image)) => Val::Storage(image),
+                        Val::Addr(Addr::Texel(_)) => {
+                            return Err(error(1, "a load of a texel that is not atomic"));
+                        }
                         Val::Addr(Addr::ImageVar { set, binding, kind }) => {
                             Val::Image { set, binding, kind }
                         }
@@ -2197,6 +2322,18 @@ impl<'a> Emitter<'a> {
                     };
                     for &idx_id in idxs {
                         addr = match addr {
+                            Addr::Elements(all) => {
+                                let one = self.m.element(all, idx_id).ok_or_else(|| {
+                                    error(1, "an index of descriptors that is no constant")
+                                })?;
+                                match self.m.elements_of(one.ty) {
+                                    Some(_) => Addr::Elements(one),
+                                    None => match self.resolve_val(one.first, &ctx.env)? {
+                                        Val::Addr(one) => one,
+                                        _ => return Err(error(1, "an array without addresses")),
+                                    },
+                                }
+                            }
                             Addr::Memory(place) => {
                                 Addr::Memory(self.step_into(&place, idx_id, &ctx.env)?)
                             }
@@ -2505,7 +2642,13 @@ impl<'a> Emitter<'a> {
                 103 | 104 if w.len() >= 3 => {
                     // OpImageQuerySizeLod (103) / OpImageQuerySize (104)
                     let (ty_id, res, img_id) = (w[0], w[1], w[2]);
-                    let (set, binding, kind) = match self.resolve_val(img_id, &ctx.env)? {
+                    let image = self.resolve_val(img_id, &ctx.env)?;
+                    if let Val::Storage(image) = image {
+                        let size = self.image_size(image, ty_id)?;
+                        ctx.env.insert(res, Val::Expr(size, ty_id));
+                        continue;
+                    }
+                    let (set, binding, kind) = match image {
                         Val::Image { set, binding, kind } => (set, binding, kind),
                         Val::Sampled {
                             img_set,
@@ -2626,13 +2769,21 @@ impl<'a> Emitter<'a> {
                     let ty = self.m.glsl_type(w[0], &mut self.structs)?;
                     ctx.env.insert(w[1], Val::Expr(format!("{ty}(4)"), w[0]));
                 }
-                98 if w.len() == 4 || (w.len() == 5 && w[4] == 0) => {
+                60 if w.len() == 5 => self.texel_pointer(ins, ctx)?,
+                99 if w.len() >= 3 => self.emit_image_write(ins, ctx, indent)?,
+                98 if w.len() >= 4 => {
                     // OpImageRead on a single-sample SubpassData image uses the
                     // current framebuffer pixel plus a mandatory zero coordinate.
-                    let Val::Input(input) = self.resolve_val(w[2], &ctx.env)? else {
-                        return Err(error(1, "unsupported OpImageRead source"));
+                    let input = match self.resolve_val(w[2], &ctx.env)? {
+                        Val::Storage(image) => {
+                            self.emit_image_read(image, ins, ctx, indent)?;
+                            continue;
+                        }
+                        Val::Input(input) => input,
+                        _ => return Err(error(1, "unsupported OpImageRead source")),
                     };
                     if !self.m.subpass_coord(w[3])
+                        || !matches!(w[4..], [] | [0])
                         || self.m.glsl_type(w[0], &mut self.structs)? != "vec4"
                     {
                         return Err(error(1, "unsupported subpass read operands"));
@@ -3923,8 +4074,9 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(out, "uniform uint _tl{set}_{binding};");
         }
         self.declare_memory(&mut out);
+        self.images.declare(&mut out);
         // Emit UBO declarations.
-        for plan in self.ubo_plans.values() {
+        for plan in self.ubo_plans.values().filter(|plan| plan.used) {
             if plan.use_push {
                 for &slot in &plan.push_slots {
                     let _ = writeln!(
@@ -4020,6 +4172,7 @@ impl<'a> Emitter<'a> {
             sized,
             inputs,
             buffers: self.memory.buffers,
+            images: self.images.all(),
         })
     }
 }
@@ -4282,6 +4435,7 @@ pub fn link_spirv_compute(words: &[u32], entry: &str) -> Result<SpirvKernel> {
         uniform_copies,
         texture_sizes,
         buffers: text.buffers,
+        images: text.images,
         glsl: match cfg!(any(test, debug_assertions)) {
             true => source,
             false => String::new(),

@@ -96,6 +96,8 @@ An unsuccessful admission leaves the previous layout at the queue tail.
 A successful admission advances the projected layout. Visibility to a host
 reader still requires synchronization and completion.
 
+* `VK_KHR_get_physical_device_properties2` is there, because applications need it
+  to ask for other extensions.
 * **VK-04** covers dynamic offsets, inline uniform blocks, uniform buffers
   and update-after-bind descriptors in separate sets. The compute path accepts a scalar store or an indexed
   store using the X component of the global invocation ID.
@@ -295,8 +297,8 @@ The same translator and compiler take compute shaders. A shader can have storage
 and uniform buffers, textures, texel buffers, push constants, specialization
 constants, also for the size of a workgroup, shared memory, atomic operations,
 barriers and any control flow. The [compilers for special forms](#current-scope)
-only get what this one refuses: storage images, subgroups, device addresses and
-integers of 8, 16 and 64 bits.
+only get what this one refuses: subgroups, device addresses and integers of 8, 16
+and 64 bits.
 
 - [Buffers](../crates/compiler/src/glsl/graphics/spirv_glsl/memory.rs) are arrays
   of words in the translated text, and an access has the sum of the offsets that
@@ -312,15 +314,35 @@ integers of 8, 16 and 64 bits.
   to 256 jobs. Each job waits for the one before it, so barriers between them cost
   nothing more.
 - The CPU reads the numbers of an indirect dispatch.
+- [Storage images](../crates/compiler/src/glsl/graphics/spirv_glsl/images.rs) and
+  storage texel buffers are memory for a shader, as
+  [in OpenGL ES](architecture.md#images-of-a-dispatch). They work in the 16 formats
+  that every device must have, in all shapes, with atomic functions for `r32ui`
+  and `r32i`. Texels of such images are always in rows, never compressed. The
+  texture unit can still have old texels when a dispatch samples what an earlier
+  one of the same chain has stored, so [a new chain](../crates/core/src/graphics/vk_fast/kernel.rs)
+  starts there.
 
-A stage can have 16 storage buffers, 12 uniform buffers, 16 textures and 16
-samplers, in any mixture of sets. Buffers start at multiples of 16 bytes.
-Workgroups can have 128 threads and share 32 KB, and there can be 65,535 of them
-along each axis. Arrays of descriptors are not supported yet, and draws have no
-storage buffers.
+A stage can have 16 storage buffers, 12 uniform buffers, 16 textures, 16 samplers
+and 16 storage images, in any mixture of sets. Buffers start at multiples of 16
+bytes. Workgroups can have 128 threads and share 32 KB, and there can be 65,535 of
+them along each axis. Draws have no storage buffers and images yet.
 
-`vkcheck compute-` tests this on a board, most of it with the shaders that
-`glcheck compute-` has.
+`vkcheck compute- storage-` tests this on a board, most of the dispatches with the
+shaders that `glcheck compute-` has.
+
+## Arrays of descriptors
+
+A binding can be an array. Each element is [a binding of its own](../crates/compiler/src/glsl/graphics/spirv_glsl.rs)
+for the compiler and the core, with the number of the element in the upper bits
+(`NEXT_ELEMENT`), so nothing behind the translation has to know arrays. Shaders
+choose elements with constants, as Vulkan 1.0 allows without further features.
+Descriptors of a stage count one by one towards its limits.
+
+A layout can bring the samplers itself. [They stay with it](../crates/vulkan/src/device/binding/layout.rs),
+the sets have none of their own in these places, and updates leave them alone.
+
+`vkcheck arrays-` tests this on a board, in draws and dispatches.
 
 ## Texel buffers
 
@@ -330,9 +352,10 @@ they are, so whatever the application has written to the memory before the
 submission counts. Views start at multiples of 64 bytes, and buffers for them
 have the same alignment. There are 43 formats: all that Vulkan asks for, and
 the normalized ones of 16 bits. Shaders read whole numbers with
-`isamplerBuffer` and `usamplerBuffer`. Images have no such formats yet.
+`isamplerBuffer` and `usamplerBuffer`. Compute shaders can also load and store the
+texels of a view.
 
-`vkcheck texels-` tests this on a board.
+`vkcheck texels- storage-` tests this on a board.
 
 ## Copies, updates and fills of buffers
 

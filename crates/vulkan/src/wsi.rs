@@ -104,6 +104,8 @@ const XCB: u16 = 32;
 const XLIB: u16 = 64;
 #[cfg(test)]
 const HEADLESS: u16 = 128;
+/// Queries with chains of structures, which have nothing to do with a display.
+const PROPERTIES2: u16 = 256;
 const EXTENSIONS: &[(u16, &CStr, u32)] = &[
     (SURFACE, vk::KHR_SURFACE_NAME, vk::KHR_SURFACE_SPEC_VERSION),
     (DISPLAY, vk::KHR_DISPLAY_NAME, vk::KHR_DISPLAY_SPEC_VERSION),
@@ -138,9 +140,23 @@ const EXTENSIONS: &[(u16, &CStr, u32)] = &[
         vk::EXT_HEADLESS_SURFACE_NAME,
         vk::EXT_HEADLESS_SURFACE_SPEC_VERSION,
     ),
+    (
+        PROPERTIES2,
+        vk::KHR_GET_PHYSICAL_DEVICE_PROPERTIES2_NAME,
+        vk::KHR_GET_PHYSICAL_DEVICE_PROPERTIES2_SPEC_VERSION,
+    ),
 ];
 
 pub(crate) fn supported() -> u16 {
+    PROPERTIES2 | surfaces()
+}
+
+/// Whether an instance with these extensions can show images.
+pub(crate) fn presents(extensions: u16) -> bool {
+    extensions & SURFACE != 0
+}
+
+fn surfaces() -> u16 {
     #[cfg(test)]
     if fixture::enabled() {
         return SURFACE | HEADLESS;
@@ -244,7 +260,7 @@ pub(crate) unsafe fn requested(n: u32, pp: *const *const c_char) -> Result<u16> 
             .0;
         flags |= bit;
     }
-    if flags & SURFACE == 0
+    if (flags & !PROPERTIES2 != 0 && !presents(flags))
         || (flags & DIRECT != 0 && flags & DISPLAY == 0)
         || (flags & ACQUIRE_DRM != 0 && flags & DIRECT == 0)
     {

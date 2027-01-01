@@ -35,7 +35,7 @@ pub(in crate::device) mod pack;
 pub(super) use format::{Block, aspects, packs_depth};
 pub(crate) use format::{
     ImageCaps, drawn_vk, formats, formats_vk, is_depth, properties, properties_vk, sampled,
-    sampled_vk,
+    sampled_vk, stored,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -557,6 +557,7 @@ impl Image {
                     d16: d.d16_support(),
                     vector: d.vector_ops().is_some(),
                     msaa: d.msaa_support(),
+                    kernels: d.kernels.is_some(),
                 },
             )?
         } else {
@@ -616,6 +617,7 @@ impl Image {
             && info.mip_levels == 1
             && info.array_layers == 1
             && !cube_compatible
+            && !info.usage.contains(Usage::STORAGE)
             && info
                 .usage
                 .intersects(Usage::COLOR_ATTACHMENT | Usage::DEPTH_STENCIL_ATTACHMENT)

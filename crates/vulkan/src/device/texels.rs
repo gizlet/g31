@@ -55,6 +55,9 @@ pub(crate) fn bytes(format: vk::Format) -> Option<u32> {
     })
 }
 
+const FETCHED: vk::BufferUsageFlags = vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER;
+const STORED: vk::BufferUsageFlags = vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER;
+
 /// A view keeps neither its buffer nor the memory.
 pub(super) struct View {
     pub(super) device: vk::Device,
@@ -62,6 +65,8 @@ pub(super) struct View {
     format: vk::Format,
     offset: u64,
     texels: u32,
+    /// What its buffer was made for.
+    usage: vk::BufferUsageFlags,
 }
 impl Object for vk::BufferView {
     type Data = Arc<View>;
@@ -77,7 +82,8 @@ impl View {
         }
         // SAFETY: the application owns the buffer during this call.
         let buffer = unsafe { info.buffer.get()? };
-        let backing = buffer.backing(device, vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER)?;
+        let backing = buffer.backing(device, vk::BufferUsageFlags::empty())?;
+        let usage = buffer.usage;
         let size = u64::from(bytes(info.format).ok_or(UNSUPPORTED)?);
         let rest = buffer.size.checked_sub(info.offset).ok_or(INVALID)?;
         let whole = info.range == vk::WHOLE_SIZE;
@@ -91,6 +97,7 @@ impl View {
             || !range.is_multiple_of(size)
             || !info.offset.is_multiple_of(ALIGNMENT)
             || !(1..=MAX_TEXELS).contains(&texels)
+            || !usage.intersects(FETCHED | STORED)
         {
             return Err(INVALID);
         }
@@ -100,12 +107,19 @@ impl View {
             format: info.format,
             offset: info.offset,
             texels,
+            usage,
         })
     }
 
-    pub(super) fn resolve(&self, device: vk::Device) -> Result<Resolved> {
+    /// For lookups, or for loads and stores.
+    pub(super) fn resolve(&self, device: vk::Device, stored: bool) -> Result<Resolved> {
+        let fits = match stored {
+            true => self.usage.contains(STORED) && image::stored(self.format),
+            false => self.usage.contains(FETCHED),
+        };
         let backing = self.backing.upgrade().filter(|b| b.memory.live());
-        let backing = backing.filter(|_| self.device == device).ok_or(INVALID)?;
+        let backing = backing.filter(|_| self.device == device && fits);
+        let backing = backing.ok_or(INVALID)?;
         Ok(Resolved {
             memory: backing.memory.clone(),
             offset: backing.offset + self.offset,
@@ -149,6 +163,24 @@ impl Resolved {
         bound.mip_offsets[0] = self.offset;
         bound.mip_pitches[0] = row.next_multiple_of(ALIGNMENT as u32);
         bound
+    }
+
+    /// The same for loads and stores.
+    pub fn stored(&self) -> abi::BoundImage {
+        let range = self.range();
+        let bytes = range.end - range.start;
+        abi::BoundImage {
+            bo: self.memory.bo,
+            offset: self.offset,
+            bytes,
+            size: [self.texels, 1, 1],
+            row: bytes as u32,
+            layer: bytes as u32,
+        }
+    }
+
+    pub fn texel_bytes(&self) -> u32 {
+        bytes(self.format).unwrap_or(0)
     }
 }
 

@@ -20,7 +20,7 @@ pub(crate) use recorded::RecordedPass;
 pub(super) use recorded::record_draw;
 pub(in crate::device) use recorded::{Changes, ColorTarget, DepthTarget, Inside, ScopeData};
 pub(crate) use resolved::ResolvedPass;
-pub(in crate::device) use resources::{Sets, Texture, used_sets};
+pub(in crate::device) use resources::{Sets, Stored, Texture, used_sets};
 
 pub(crate) struct Session {
     render: Arc<Render>,
@@ -672,12 +672,10 @@ pub(super) unsafe fn try_compile(
                 if !request.logical.input_attachments
                     || binding.has_sampler != 0
                     || !slot.accepts(binding.smp_binding)
-                    || descriptor
-                        != Some((
-                            vk::DescriptorType::INPUT_ATTACHMENT,
-                            1,
-                            vk::ShaderStageFlags::FRAGMENT,
-                        ))
+                    || descriptor.is_none_or(|(ty, _, stages)| {
+                        ty != vk::DescriptorType::INPUT_ATTACHMENT
+                            || stages != vk::ShaderStageFlags::FRAGMENT
+                    })
                 {
                     return Err(INVALID);
                 }

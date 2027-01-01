@@ -1175,7 +1175,7 @@ fn the_texels_of_a_buffer_are_in_one_row() {
             _ => [0; 3],
         };
         let old = if (2..6).contains(&x) { x as i32 - 1 } else { 0 };
-        of.copy_from_slice(&[old, texel[0], texel[1], texel[2]]);
+        *of = [old, texel[0], texel[1], texel[2]];
     }
     expected[32..].copy_from_slice(&[4, 2, 3, 0]);
     let found: Vec<i32> = found[3].iter().map(|&v| v as i32).collect();

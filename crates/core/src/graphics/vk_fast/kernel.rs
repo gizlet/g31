@@ -3,11 +3,14 @@
 //! one after the other, so only the CPU has to wait for what they change.
 use super::*;
 use g31_compiler::graphics::{
-    DriverWord, MAX_GROUPS, MAX_LOCAL, MAX_SHARED, MAX_THREADS, STAGE_BUFFERS, SpirvKernel,
-    TRANSLATED_BUFFERS, link_spirv_compute,
+    DriverWord, MAX_GROUPS, MAX_IMAGES, MAX_LOCAL, MAX_SHARED, MAX_THREADS, STAGE_BUFFERS,
+    SpirvKernel, TRANSLATED_BUFFERS, link_spirv_compute,
 };
+use std::ops::Range;
 
 const _: () = assert!(TRANSLATED_BUFFERS as usize <= abi::MAX_KERNEL_BUFFERS);
+const _: () = assert!(MAX_IMAGES == abi::MAX_KERNEL_IMAGES);
+const _: () = assert!(g31_compiler::graphics::NEXT_ELEMENT == abi::NEXT_ELEMENT);
 const _: () = {
     assert!(STAGE_BUFFERS == abi::MAX_STAGE_BUFFERS);
     assert!(MAX_GROUPS == abi::MAX_KERNEL_GROUPS);
@@ -58,8 +61,10 @@ pub(super) struct Ready<'a> {
 pub(super) struct Batch<'a> {
     pub(super) ready: Vec<Ready<'a>>,
     pub(super) buffers: Vec<Buffer>,
-    /// The reservations of the images that they sample.
+    /// The reservations of the images that they use.
     images: Vec<u64>,
+    /// What their shaders can change, by the reservation of the memory.
+    changed: Vec<(u64, Range<u64>)>,
     /// Buffers only for these dispatches, and how much of each is in use.
     pub(super) staging: Vec<(Buffer, u64)>,
 }
@@ -89,6 +94,33 @@ impl SessionState {
     }
 }
 
+/// What a lookup in this texture can reach in its memory, or some more.
+fn reach(texture: &abi::BoundTexture) -> Range<u64> {
+    let levels = (texture.mip_count as usize).min(abi::MAX_MIPS);
+    let places = texture.mip_offsets[..levels]
+        .iter()
+        .zip(&texture.mip_pitches);
+    let ends = places.enumerate().map(|(i, (at, &row))| {
+        let rows = (texture.height >> i).max(1);
+        at + u64::from(row) * u64::from(rows)
+    });
+    let layers = u64::from(texture.base_layer) + u64::from(texture.layer_count);
+    let end = ends.max().unwrap_or(texture.base_offset);
+    texture.base_offset..end.saturating_add(layers * texture.layer_stride)
+}
+
+/// # Safety
+/// The caller keeps the image, and its memory during the command.
+unsafe fn memory_of(image: &abi::BoundImage) -> Option<&Buffer> {
+    if image.bo.is_null() || !image.bo.cast::<Buffer>().is_aligned() {
+        return None;
+    }
+    // SAFETY: as for this function.
+    let bo = unsafe { &*image.bo.cast::<Buffer>() };
+    let end = image.offset.checked_add(image.bytes)?;
+    (end <= bo.size() && !image.size.contains(&0)).then_some(bo)
+}
+
 /// # Safety
 /// The caller keeps what `desc` names during its command.
 unsafe fn prepare<'a>(
@@ -100,11 +132,15 @@ unsafe fn prepare<'a>(
 ) -> io::Result<()> {
     let slice = |count: u32| count as usize;
     // SAFETY: the caller keeps the kernel, and the arrays have these lengths.
-    let (kernel, buffers, textures, push) = unsafe {
+    let (kernel, buffers, images, textures, push) = unsafe {
         let kernel: &'a VkKernel = &*desc.kernel.cast::<VkKernel>();
         let buffers = match slice(desc.buffer_count) {
             0 => &[][..],
             n => std::slice::from_raw_parts(desc.buffers, n),
+        };
+        let images = match slice(desc.image_count) {
+            0 => &[][..],
+            n => std::slice::from_raw_parts(desc.images, n),
         };
         let textures = match slice(desc.texture_count) {
             0 => &[][..],
@@ -114,12 +150,30 @@ unsafe fn prepare<'a>(
             0 => &[][..],
             n => std::slice::from_raw_parts(desc.push, n),
         };
-        (kernel, buffers, textures, push)
+        (kernel, buffers, images, textures, push)
     };
     let program = &kernel.inner.program;
     let what = program.kernel().ok_or_else(|| refused!())?;
-    if buffers.len() != kernel.inner.buffers.len() || textures.len() < kernel.inner.samplers.len() {
+    if buffers.len() != kernel.inner.buffers.len()
+        || images.len() != kernel.inner.images.len()
+        || textures.len() < kernel.inner.samplers.len()
+    {
         return Err(refused!());
+    }
+    // The texture unit can have old texels of what these dispatches change.
+    let is_changed = |texture: &abi::BoundTexture| {
+        let bo = texture.bo.cast::<Buffer>();
+        if batch.changed.is_empty() || bo.is_null() || !bo.is_aligned() {
+            return false;
+        }
+        // SAFETY: the caller keeps it during the command.
+        let res = unsafe { &*bo }.mapping().reservation;
+        let seen = reach(texture);
+        let mut changed = batch.changed.iter();
+        changed.any(|(r, at)| *r == res && at.start < seen.end && seen.start < at.end)
+    };
+    if textures.iter().any(is_changed) {
+        batch.submit(session, st)?;
     }
     // Address and size of each block.
     let mut parts = Vec::with_capacity(buffers.len());
@@ -141,8 +195,38 @@ unsafe fn prepare<'a>(
         };
         let address = u32::try_from(bo.gpu_va() + start).map_err(io::Error::other)?;
         let bytes = u32::try_from(bytes).map_err(io::Error::other)?;
+        if what.buffers[parts.len()].changed {
+            let range = start..start + u64::from(bytes);
+            batch.changed.push((bo.mapping().reservation, range));
+        }
         parts.push((address, bytes));
         used.push(bo);
+    }
+    // The words of an image in the order of `ImageWord`. Without an image there are no
+    // texels, but the address still has to be one that the shader can read from.
+    let mut found = [[0; 6]; MAX_IMAGES];
+    for (own, words) in what.images.iter().zip(&mut found) {
+        if !own.used {
+            continue;
+        }
+        let image = images.get(own.binding as usize).ok_or_else(|| refused!())?;
+        // SAFETY: the caller keeps it during the command.
+        let Some(bo) = (unsafe { memory_of(image) }) else {
+            let bo = st.nothing(&session.device)?;
+            words[0] = bo.gpu_va() as u32;
+            used.push(bo);
+            continue;
+        };
+        let address = u32::try_from(bo.gpu_va() + image.offset).map_err(io::Error::other)?;
+        let [width, height, layers] = image.size;
+        *words = [address, width, height, layers, image.row, image.layer];
+        let res = bo.mapping().reservation;
+        if own.changed {
+            let range = image.offset..image.offset + image.bytes;
+            batch.changed.push((res, range));
+        }
+        batch.images.push(res);
+        used.push(bo.clone());
     }
 
     let mut uniforms = vec![0f32; program.uniform_words()];
@@ -170,7 +254,7 @@ unsafe fn prepare<'a>(
             // No access goes over the end of the last whole word.
             DriverWord::Last(k, bytes) => (part(k).1 & !3).saturating_sub(bytes.into()),
             DriverWord::Groups(axis) => groups[usize::from(axis)],
-            DriverWord::Image(..) => return Err(refused!()),
+            DriverWord::Image(k, word) => found[usize::from(k)][word as usize],
         };
         uniforms[usize::from(word)] = f32::from_bits(number);
     }
@@ -404,6 +488,7 @@ pub(crate) unsafe extern "C" fn vk_kernel_info(kernel: Handle, out: *mut abi::Ke
         local_size: what.local_size,
         push_bytes: kernel.push_bytes,
         buffer_count: kernel.inner.buffers.len() as u32,
+        image_count: kernel.inner.images.len() as u32,
         sampler_count: kernel.inner.samplers.len() as u32,
         ..Default::default()
     };
@@ -414,6 +499,19 @@ pub(crate) unsafe extern "C" fn vk_kernel_info(kernel: Handle, out: *mut abi::Ke
             binding: from.binding,
             uniform: from.uniform.into(),
             changed: block.changed.into(),
+        };
+    }
+    for own in &what.images {
+        let k = own.binding as usize;
+        let (Some(from), Some(to)) = (kernel.inner.images.get(k), info.images.get_mut(k)) else {
+            return false;
+        };
+        *to = abi::KernelImage {
+            set: from.set,
+            binding: from.binding,
+            buffer: from.buffer.into(),
+            bytes: own.format.bytes(),
+            changed: own.changed.into(),
         };
     }
     for (to, from) in info.samplers.iter_mut().zip(&kernel.inner.samplers) {

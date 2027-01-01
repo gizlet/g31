@@ -3,7 +3,6 @@
 
 # vkcheck
 samples4-part
-limit-maxDescriptorSetStorageImages
 limit-maxVertexInputAttributes
 limit-maxVertexInputBindings
 limit-maxVertexOutputComponents
