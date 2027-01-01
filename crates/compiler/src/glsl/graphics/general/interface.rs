@@ -258,7 +258,9 @@ impl<'a> Reader<'a> {
         loop {
             let name = self.language.identifier(&mut self.p)?;
             let ty = self.array_of(ty, shared, line)?;
-            if ty.array.is_open() || !q.uniform && ty.element().is_array() {
+            // SPIR-V can have arrays of arrays there.
+            let nested = !q.uniform && ty.element().is_array() && !self.translated;
+            if ty.array.is_open() || nested {
                 return Err(error(line, "unsupported array between the stages"));
             }
             names += 1;

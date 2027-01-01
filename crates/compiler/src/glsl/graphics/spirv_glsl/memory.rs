@@ -331,9 +331,6 @@ impl<'a> Emitter<'a> {
         for (i, part) in parts.iter().enumerate() {
             let value = match ty {
                 Some(Ty::Vec(..)) => format!("{name}.{}", COMP_CHARS[i]),
-                Some(Ty::Mat(column, columns)) => {
-                    mat_col_access(&name, columns, self.m.vec_len(column), i as u32)
-                }
                 Some(Ty::Struct(_)) => format!("{name}._m{i}"),
                 _ => format!("{name}[{i}]"),
             };

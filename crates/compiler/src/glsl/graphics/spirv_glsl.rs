@@ -13,6 +13,7 @@ mod flow;
 mod images;
 mod live;
 mod memory;
+mod stages;
 mod variants;
 pub use images::SpirvImage;
 pub use memory::SpirvBuffer;
@@ -202,7 +203,6 @@ struct MatLayout {
 
 #[derive(Clone, Debug, Default)]
 struct StructDecls {
-    mat_structs: BTreeMap<(u32, u32), String>,
     user_structs: BTreeMap<u32, String>,
 }
 
@@ -210,6 +210,7 @@ struct StructDecls {
 struct Decs {
     builtin: Option<u32>,
     location: Option<u32>,
+    component: Option<u32>,
     index: Option<u32>,
     input_attachment: Option<u32>,
     binding: Option<u32>,
@@ -225,6 +226,10 @@ struct Decs {
     member_builtin: HashMap<u32, u32>,
     member_matrix_stride: HashMap<u32, u32>,
     member_row_major: HashSet<u32>,
+    member_location: HashMap<u32, u32>,
+    member_component: HashMap<u32, u32>,
+    member_flat: HashSet<u32>,
+    member_relaxed: HashSet<u32>,
 }
 
 /// Descriptors that one variable has. Each of them is a variable of its own here, and they
@@ -431,6 +436,7 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                     11 if a.len() >= 3 => d.builtin = Some(a[2]),
                     14 => d.flat = true,
                     30 if a.len() >= 3 => d.location = Some(a[2]),
+                    31 if a.len() >= 3 => d.component = Some(a[2]),
                     32 if a.len() >= 3 => d.index = Some(a[2]),
                     33 if a.len() >= 3 => d.binding = Some(a[2]),
                     34 if a.len() >= 3 => d.set = Some(a[2]),
@@ -442,6 +448,9 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                 // OpMemberDecorate
                 let d = m.decs.entry(a[0]).or_default();
                 match a[2] {
+                    0 => {
+                        d.member_relaxed.insert(a[1]);
+                    }
                     4 => {
                         d.member_row_major.insert(a[1]);
                     }
@@ -453,6 +462,15 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                     }
                     11 if a.len() >= 4 => {
                         d.member_builtin.insert(a[1], a[3]);
+                    }
+                    14 => {
+                        d.member_flat.insert(a[1]);
+                    }
+                    30 if a.len() >= 4 => {
+                        d.member_location.insert(a[1], a[3]);
+                    }
+                    31 if a.len() >= 4 => {
+                        d.member_component.insert(a[1], a[3]);
                     }
                     35 if a.len() >= 4 => {
                         d.member_offset.insert(a[1], a[3]);
@@ -801,10 +819,6 @@ impl SpvModule {
         Some((*cols, *rows))
     }
 
-    fn is_non_square_mat(&self, ty_id: u32) -> bool {
-        self.mat_dims(ty_id).is_some_and(|(c, r)| c != r)
-    }
-
     /// Type of the components of a scalar or a vector of 32 bits or booleans.
     fn lane_type(&self, ty_id: u32) -> Option<(u32, ScalarTy)> {
         match *self.types.get(&ty_id)? {
@@ -977,20 +991,10 @@ impl SpvModule {
                     Some(Ty::Vec(_, n)) => *n,
                     _ => return Err(error(1, "unsupported matrix column type")),
                 };
-                if rows == *cols {
-                    Ok(format!("mat{cols}"))
-                } else {
-                    let name = format!("_M{cols}x{rows}");
-                    structs.mat_structs.entry((*cols, rows)).or_insert_with(|| {
-                        let mut body = format!("struct {name} {{\n");
-                        for c in 0..*cols {
-                            let _ = writeln!(body, "    vec{rows} _c{c};");
-                        }
-                        body.push_str("};\n");
-                        body
-                    });
-                    Ok(name)
-                }
+                Ok(match rows == *cols {
+                    true => format!("mat{cols}"),
+                    false => format!("mat{cols}x{rows}"),
+                })
             }
             Some(Ty::Struct(fields)) => {
                 let name = format!("_S{ty_id}");
@@ -1007,23 +1011,21 @@ impl SpvModule {
                 Ok(name)
             }
             Some(Ty::Array { elem, len }) => {
-                if let Some(Ty::Array { .. }) = self.types.get(elem) {
-                    return Err(error(1, "unsupported array of arrays"));
-                }
-                Ok(format!("{}[{len}]", self.glsl_type(*elem, structs)?))
+                // The length of the outer one comes first.
+                let inner = self.glsl_type(*elem, structs)?;
+                let at = inner.find('[').unwrap_or(inner.len());
+                let (name, lengths) = inner.split_at(at);
+                Ok(format!("{name}[{len}]{lengths}"))
             }
             _ => Err(error(1, "unsupported SPIR-V type in GLSL")),
         }
     }
 
     fn glsl_var_decl(&self, ty_id: u32, name: &str, structs: &mut StructDecls) -> Result<String> {
-        if let Some(Ty::Array { elem, len }) = self.types.get(&ty_id) {
-            let base = self.glsl_type(*elem, structs)?;
-            Ok(format!("{base} {name}[{len}]"))
-        } else {
-            let base = self.glsl_type(ty_id, structs)?;
-            Ok(format!("{base} {name}"))
-        }
+        let whole = self.glsl_type(ty_id, structs)?;
+        let at = whole.find('[').unwrap_or(whole.len());
+        let (base, lengths) = whole.split_at(at);
+        Ok(format!("{base} {name}{lengths}"))
     }
 
     fn const_expr(&self, id: u32, structs: &mut StructDecls) -> Result<String> {
@@ -1258,13 +1260,6 @@ impl Moving {
 enum Addr {
     Input(InputAttachment),
     Expr(String, u32), // (lvalue expr, pointee_ty_id)
-    NonSquareDynCol {
-        base: String,
-        col_ty: u32,
-        cols: u32,
-        idx_expr: String,
-        lane: Option<(String, u32)>,
-    },
     Ubo {
         var_id: u32,
         pointee_ty: u32,
@@ -1293,6 +1288,7 @@ enum Addr {
     Storage(usize),
     Texel(images::Texel),
     Elements(Elements),
+    Group(stages::Group),
 }
 
 #[derive(Clone, Debug)]
@@ -1414,6 +1410,7 @@ struct Emitter<'a> {
     blocks: usize,
     memory: memory::Memory,
     images: images::Images,
+    shared: stages::Shared,
     body: String,
     local_decls: String,
 }
@@ -1440,6 +1437,9 @@ fn sampler_type(kind: SamplerKind, texels: TexelClass) -> String {
 }
 
 const COMP_CHARS: [char; 4] = ['x', 'y', 'z', 'w'];
+/// Calls in a shader, and bytes of its text.
+const MAX_CALLS: u32 = 4096;
+const MAX_TEXT: usize = 4 << 20;
 
 impl<'a> Emitter<'a> {
     fn new(m: &'a SpvModule) -> Result<Self> {
@@ -1555,6 +1555,7 @@ impl<'a> Emitter<'a> {
             blocks: 0,
             memory: memory::Memory::default(),
             images: images::Images::default(),
+            shared: m.shared_locations(),
             body: String::new(),
             local_decls: String::new(),
         })
@@ -1743,7 +1744,7 @@ impl<'a> Emitter<'a> {
                     && !row_major
                     && stride == 16
                     && cols == 4
-                    && !self.m.is_non_square_mat(ty_id)
+                    && self.m.mat_dims(ty_id) == Some((4, 4))
                     && base_bytes.is_multiple_of(64)
                     && moving.words.is_empty()
                 {
@@ -1891,12 +1892,7 @@ impl<'a> Emitter<'a> {
                     } else if self.m.is_per_vertex(g.pointee) {
                         Addr::PerVertex(g.pointee)
                     } else {
-                        let loc = d.location.unwrap_or(0);
-                        let name = match self.m.stage {
-                            Stage::Vertex => format!("_a{loc}"),
-                            _ => format!("_v{loc}"),
-                        };
-                        Addr::Expr(name, g.pointee)
+                        self.exchanged(g)?
                     }
                 }
                 2 | 9 => Addr::Ubo {
@@ -1917,15 +1913,7 @@ impl<'a> Emitter<'a> {
                     } else if self.m.is_per_vertex(g.pointee) {
                         Addr::PerVertex(g.pointee)
                     } else {
-                        let loc = d.location.unwrap_or(0);
-                        let name = match self.m.stage {
-                            Stage::Vertex => format!("_v{loc}"),
-                            _ => match d.index.unwrap_or(0) {
-                                0 => format!("_o{loc}"),
-                                idx => format!("_o{loc}_{idx}"),
-                            },
-                        };
-                        Addr::Expr(name, g.pointee)
+                        self.exchanged(g)?
                     }
                 }
                 6 => Addr::Expr(format!("_p{}", g.id), g.pointee),
@@ -2010,7 +1998,8 @@ impl<'a> Emitter<'a> {
             .ok_or_else(|| error(1, "missing SPIR-V function"))?;
         let call_id = self.next_call_id;
         self.next_call_id += 1;
-        if call_id > 128 {
+        // Each call is a copy of its function.
+        if call_id > MAX_CALLS || self.body.len() > MAX_TEXT {
             return Err(error(1, "SPIR-V function call limit exceeded"));
         }
         let mut env: HashMap<u32, Val> = HashMap::new();
@@ -2183,36 +2172,17 @@ impl<'a> Emitter<'a> {
                     }
                     let val = match self.resolve_val(ptr_id, &ctx.env)? {
                         Val::Addr(Addr::Expr(name, _)) => {
-                            // Snapshot mutable local/global into a temp so later stores don't alias.
-                            if let Some(Ty::Array { .. }) = self.m.types.get(&ty_id) {
-                                Val::Expr(name, ty_id)
-                            } else {
-                                let t = self.fresh_tmp("t");
-                                let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
-                                let _ = writeln!(self.body, "{indent}{dt} {t} = {name};");
-                                Val::Expr(t, ty_id)
-                            }
-                        }
-                        Val::Addr(Addr::NonSquareDynCol {
-                            base,
-                            cols,
-                            idx_expr,
-                            lane,
-                            ..
-                        }) => {
-                            let mut expr = String::new();
-                            let suffix = lane.as_ref().map(|(l, _)| l.as_str()).unwrap_or("");
-                            for c in (0..cols).rev() {
-                                let col_e = format!("{base}._c{c}{suffix}");
-                                if expr.is_empty() {
-                                    expr = col_e;
-                                } else {
-                                    expr = format!("((int({idx_expr}) == {c}) ? {col_e} : {expr})");
-                                }
-                            }
+                            // Later stores change the variable, but not this value.
                             let t = self.fresh_tmp("t");
-                            let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
-                            let _ = writeln!(self.body, "{indent}{dt} {t} = {expr};");
+                            let decl = self.m.glsl_var_decl(ty_id, &t, &mut self.structs)?;
+                            let _ = writeln!(self.body, "{indent}{decl} = {name};");
+                            Val::Expr(t, ty_id)
+                        }
+                        Val::Addr(Addr::Group(group)) => {
+                            let value = self.load_group(group)?;
+                            let t = self.fresh_tmp("t");
+                            let decl = self.m.glsl_var_decl(ty_id, &t, &mut self.structs)?;
+                            let _ = writeln!(self.body, "{indent}{decl} = {value};");
                             Val::Expr(t, ty_id)
                         }
                         Val::Addr(Addr::Ubo {
@@ -2357,35 +2327,7 @@ impl<'a> Emitter<'a> {
                                     _ => Addr::Expr("_pos".into(), ft),
                                 }
                             }
-                            Addr::NonSquareDynCol {
-                                base,
-                                col_ty,
-                                cols,
-                                idx_expr,
-                                lane: None,
-                            } => match self.m.types.get(&col_ty) {
-                                Some(Ty::Vec(et, _)) => {
-                                    let lane_suffix = if let Some(c) = self.m.const_u32(idx_id) {
-                                        format!(".{}", COMP_CHARS[c as usize])
-                                    } else {
-                                        let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
-                                        format!("[{ie}]")
-                                    };
-                                    Addr::NonSquareDynCol {
-                                        base,
-                                        col_ty,
-                                        cols,
-                                        idx_expr,
-                                        lane: Some((lane_suffix, *et)),
-                                    }
-                                }
-                                _ => {
-                                    return Err(error(
-                                        1,
-                                        "unsupported dynamic non-square matrix OpAccessChain",
-                                    ));
-                                }
-                            },
+                            Addr::Group(group) => self.part_of(group, idx_id)?,
                             Addr::Expr(mut base, cur_ty) => match self.m.types.get(&cur_ty) {
                                 Some(Ty::Struct(fields)) => {
                                     let fi = self
@@ -2414,26 +2356,10 @@ impl<'a> Emitter<'a> {
                                     let _ = write!(base, "[{ie}]");
                                     Addr::Expr(base, *elem)
                                 }
-                                Some(Ty::Mat(ct, cols)) => {
-                                    if self.m.is_non_square_mat(cur_ty) {
-                                        if let Some(c) = self.m.const_u32(idx_id) {
-                                            let _ = write!(base, "._c{c}");
-                                            Addr::Expr(base, *ct)
-                                        } else {
-                                            let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
-                                            Addr::NonSquareDynCol {
-                                                base,
-                                                col_ty: *ct,
-                                                cols: *cols,
-                                                idx_expr: ie,
-                                                lane: None,
-                                            }
-                                        }
-                                    } else {
-                                        let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
-                                        let _ = write!(base, "[{ie}]");
-                                        Addr::Expr(base, *ct)
-                                    }
+                                Some(Ty::Mat(ct, _)) => {
+                                    let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
+                                    let _ = write!(base, "[{ie}]");
+                                    Addr::Expr(base, *ct)
                                 }
                                 Some(Ty::Vec(et, _)) => {
                                     if let Some(c) = self.m.const_u32(idx_id) {
@@ -2985,21 +2911,7 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(self.body, "{indent}{name} = {value};");
             }
             Val::Addr(Addr::Memory(place)) => self.store_memory(&place, value, indent)?,
-            Val::Addr(Addr::NonSquareDynCol {
-                base,
-                cols,
-                idx_expr,
-                lane,
-                ..
-            }) => {
-                let suffix = lane.as_ref().map(|(l, _)| l.as_str()).unwrap_or("");
-                for c in 0..cols {
-                    let kw = if c == 0 { "if" } else { "} else if" };
-                    let _ = writeln!(self.body, "{indent}{kw} (int({idx_expr}) == {c}) {{");
-                    let _ = writeln!(self.body, "{indent}    {base}._c{c}{suffix} = {value};");
-                }
-                let _ = writeln!(self.body, "{indent}}}");
-            }
+            Val::Addr(Addr::Group(group)) => self.store_group(group, value, indent)?,
             _ => return Err(error(1, "unsupported OpStore pointer")),
         }
         Ok(())
@@ -3399,11 +3311,7 @@ impl<'a> Emitter<'a> {
                             ct = et;
                         }
                         Some(Ty::Mat(col, _)) => {
-                            if self.m.is_non_square_mat(ct) {
-                                let _ = write!(cur, "._c{idx}");
-                            } else {
-                                let _ = write!(cur, "[{idx}]");
-                            }
+                            let _ = write!(cur, "[{idx}]");
                             ct = col;
                         }
                         Some(Ty::Struct(fields)) => {
@@ -3429,20 +3337,10 @@ impl<'a> Emitter<'a> {
             84 if w.len() == 3 => {
                 // OpTranspose
                 let (m, mt) = self.val_expr(w[2], env)?;
-                let Some((cols, rows)) = self.m.mat_dims(mt) else {
+                if self.m.mat_dims(mt).is_none() {
                     return Err(error(1, "OpTranspose expects matrix operand"));
-                };
-                let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
-                let out_cols: Vec<String> = (0..rows)
-                    .map(|r| {
-                        let ch = COMP_CHARS[r as usize];
-                        let elems: Vec<String> = (0..cols)
-                            .map(|c| format!("{}.{ch}", mat_col_access(&m, cols, rows, c)))
-                            .collect();
-                        format!("vec{cols}({})", elems.join(", "))
-                    })
-                    .collect();
-                format!("{dt}({})", out_cols.join(", "))
+                }
+                format!("transpose({m})")
             }
             116 if w.len() == 3 => {
                 // OpQuantizeToF16. What is too small for a normal number is zero.
@@ -3559,74 +3457,12 @@ impl<'a> Emitter<'a> {
                 let (b, _) = self.val_expr(w[3], env)?;
                 format!("(({a}) - ({b}) * (sign(({a}) / ({b})) * floor(abs(({a}) / ({b})))))")
             }
-            143 => {
-                // OpMatrixTimesScalar
-                let (a, at) = self.val_expr(w[2], env)?;
+            // OpMatrixTimesScalar, OpVectorTimesMatrix, OpMatrixTimesVector and
+            // OpMatrixTimesMatrix
+            143..=146 => {
+                let (a, _) = self.val_expr(w[2], env)?;
                 let (b, _) = self.val_expr(w[3], env)?;
-                let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
-                let (cols, rows) = self.m.mat_dims(at).unwrap_or((4, 4));
-                let parts: Vec<String> = (0..cols)
-                    .map(|c| format!("({} * {b})", mat_col_access(&a, cols, rows, c)))
-                    .collect();
-                format!("{dt}({})", parts.join(", "))
-            }
-            144 => {
-                // OpVectorTimesMatrix: vecR * matCxR -> vecC
-                let (v, _) = self.val_expr(w[2], env)?;
-                let (m, mt) = self.val_expr(w[3], env)?;
-                if let Some((cols, rows)) = self.m.mat_dims(mt)
-                    && cols != rows
-                {
-                    let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
-                    let parts: Vec<String> = (0..cols)
-                        .map(|c| format!("dot({v}, ({m})._c{c})"))
-                        .collect();
-                    format!("{dt}({})", parts.join(", "))
-                } else {
-                    format!("({v} * {m})")
-                }
-            }
-            145 => {
-                // OpMatrixTimesVector: matCxR * vecC -> vecR
-                let (m, mt) = self.val_expr(w[2], env)?;
-                let (v, _) = self.val_expr(w[3], env)?;
-                if let Some((cols, rows)) = self.m.mat_dims(mt)
-                    && cols != rows
-                {
-                    let terms: Vec<String> = (0..cols as usize)
-                        .map(|c| format!("(({m})._c{c} * ({v}).{})", COMP_CHARS[c]))
-                        .collect();
-                    format!("({})", terms.join(" + "))
-                } else {
-                    format!("({m} * {v})")
-                }
-            }
-            146 => {
-                // OpMatrixTimesMatrix: matKxR * matCxK -> matCxR
-                let (a, at) = self.val_expr(w[2], env)?;
-                let (b, bt) = self.val_expr(w[3], env)?;
-                let a_dims = self.m.mat_dims(at);
-                let b_dims = self.m.mat_dims(bt);
-                if let (Some((a_cols, a_rows)), Some((b_cols, b_rows))) = (a_dims, b_dims)
-                    && (a_cols != a_rows || b_cols != b_rows || self.m.is_non_square_mat(ty_id))
-                {
-                    let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
-                    let out_cols: Vec<String> = (0..b_cols)
-                        .map(|c| {
-                            let bcol = mat_col_access(&b, b_cols, b_rows, c);
-                            let terms: Vec<String> = (0..a_cols as usize)
-                                .map(|k| {
-                                    let acol = mat_col_access(&a, a_cols, a_rows, k as u32);
-                                    format!("({acol} * ({bcol}).{})", COMP_CHARS[k])
-                                })
-                                .collect();
-                            format!("({})", terms.join(" + "))
-                        })
-                        .collect();
-                    format!("{dt}({})", out_cols.join(", "))
-                } else {
-                    format!("({a} * {b})")
-                }
+                format!("({a} * {b})")
             }
             147 => {
                 // OpOuterProduct: vecR x vecC -> matCxR
@@ -3969,12 +3805,18 @@ impl<'a> Emitter<'a> {
                     .collect();
                 Ok(format!("{dt}({})", parts.join(", ")))
             }
-            Some(Ty::Mat(ct, cols)) => {
-                let rows = self.m.vec_len(ct);
+            // A column of a matrix is like an element of an array.
+            Some(
+                Ty::Mat(ct, cols)
+                | Ty::Array {
+                    elem: ct,
+                    len: cols,
+                },
+            ) => {
                 let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
                 let mut parts = Vec::with_capacity(cols as usize);
                 for c in 0..cols {
-                    let cur_col = mat_col_access(comp, cols, rows, c);
+                    let cur_col = format!("({comp})[{c}]");
                     if c == first {
                         if rest.is_empty() {
                             parts.push(obj.to_string());
@@ -4036,13 +3878,7 @@ impl<'a> Emitter<'a> {
         flow::widen_scopes(&mut self.body, &mut self.local_decls);
 
         let mut out = String::new();
-        if self.m.stage == Stage::Fragment
-            && self
-                .m
-                .globals
-                .iter()
-                .any(|g| g.sc == 3 && self.m.dec(g.id).is_some_and(|d| d.index.is_some()))
-        {
+        if self.m.has_second_color() {
             out.push_str("#extension GL_EXT_blend_func_extended : require\n");
         }
         out.push_str("precision highp float;\nprecision highp int;\n");
@@ -4059,9 +3895,6 @@ impl<'a> Emitter<'a> {
                 out,
                 "layout(local_size_x = {x}, local_size_y = {y}, local_size_z = {z}) in;"
             );
-        }
-        for s in self.structs.mat_structs.values() {
-            out.push_str(s);
         }
         for s in self.structs.user_structs.values() {
             out.push_str(s);
@@ -4104,53 +3937,7 @@ impl<'a> Emitter<'a> {
             let ty = sampler_type(s.kind, s.texels);
             let _ = writeln!(out, "uniform highp {ty} {};", s.name);
         }
-        // Emit inputs and outputs.
-        let mut inputs = Vec::new();
-        for g in &self.m.globals {
-            let d = self.m.dec(g.id).cloned().unwrap_or_default();
-            if d.builtin.is_some() || self.m.is_per_vertex(g.pointee) {
-                continue;
-            }
-            if g.sc == 1 {
-                let loc = d.location.unwrap_or(0);
-                let flat = if d.flat { "flat " } else { "" };
-                let t = self.m.glsl_type(g.pointee, &mut self.structs)?;
-                let name = match self.m.stage {
-                    Stage::Vertex => {
-                        let comps = self.m.vec_len(g.pointee) as u8;
-                        let is_int = self.m.is_int_or_ivec(g.pointee).is_some();
-                        inputs.push((loc, comps, is_int));
-                        format!("_a{loc}")
-                    }
-                    _ => format!("_v{loc}"),
-                };
-                // Only what a fragment shader reads can be stored with fewer bits.
-                let coarse = d.relaxed && !d.flat && self.m.stage == Stage::Fragment;
-                let precision = if coarse { "mediump " } else { "" };
-                let _ = writeln!(
-                    out,
-                    "layout(location = {loc}) {flat}in {precision}{t} {name};"
-                );
-            } else if g.sc == 3 {
-                let loc = d.location.unwrap_or(0);
-                let flat = if d.flat { "flat " } else { "" };
-                let t = self.m.glsl_type(g.pointee, &mut self.structs)?;
-                let idx = d.index.unwrap_or(0);
-                let name = match self.m.stage {
-                    Stage::Vertex => format!("_v{loc}"),
-                    _ if idx == 0 => format!("_o{loc}"),
-                    _ => format!("_o{loc}_{idx}"),
-                };
-                if self.m.stage == Stage::Fragment && d.index.is_some() {
-                    let _ = writeln!(
-                        out,
-                        "layout(location = {loc}, index = {idx}) {flat}out {t} {name};"
-                    );
-                } else {
-                    let _ = writeln!(out, "layout(location = {loc}) {flat}out {t} {name};");
-                }
-            }
-        }
+        let inputs = self.declare_exchanged(&mut out)?;
         out.push_str("void main() {\n");
         if self.m.stage == Stage::Vertex {
             out.push_str("    vec4 _pos = vec4(0.0, 0.0, 0.0, 1.0);\n");
@@ -4163,7 +3950,6 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(out, "    {POSITION}");
         }
         out.push_str("}\n");
-        inputs.sort_by_key(|&(loc, _, _)| loc);
         let mut sized = self.tex_sizes;
         sized.extend(self.tex_levels);
         Ok(Text {
@@ -4233,14 +4019,6 @@ fn expr_mentions_ident(expr: &str, ident: &str) -> bool {
         at = start + 1;
     }
     false
-}
-
-fn mat_col_access(expr: &str, cols: u32, rows: u32, col: u32) -> String {
-    if cols == rows {
-        format!("({expr})[{col}]")
-    } else {
-        format!("({expr})._c{col}")
-    }
 }
 
 fn int_cast(expr: &str, len: u32, signed: bool) -> String {
