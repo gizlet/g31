@@ -430,6 +430,31 @@ static void kernel_limits(int arg) {
     expect(b, 1, &want, "only the threads of the calls without an error");
 }
 
+// The program changes a part of a buffer about when the dispatch ends that wrote to it.
+static void kernel_ends(int arg) {
+    (void)arg;
+    enum { N = 3000, ROUNDS = 3000 };
+    static uint32_t want[N];
+    memset(want, 0, sizeof want);
+    kernel("#version 310 es\nlayout(local_size_x = 60) in;\nlayout(std430, binding = 0) buffer Data { uint v[]; };\n"
+           "void main() { uint i = gl_GlobalInvocationID.x; v[i] = v[i] * 3u + i; }\n");
+    unsigned b = storage(0, N, want);
+    for (uint32_t round = 0; round < ROUNDS; round++) {
+        dispatch(N / 60, 1, 1);
+        glFlush();
+        struct timespec from, to;
+        clock_gettime(CLOCK_MONOTONIC, &from);
+        do clock_gettime(CLOCK_MONOTONIC, &to);
+        while ((to.tv_sec - from.tv_sec) * 1000000 + (to.tv_nsec - from.tv_nsec) / 1000 < (long)(round % 300));
+        for (uint32_t i = 0; i < N; i++) want[i] = want[i] * 3 + i;
+        const uint32_t words[3] = {round, round * 31, ~round}, at = round * 7 % (N - 3);
+        change(b, 4 * at, 12, words);
+        no_error("glBufferSubData");
+        memcpy(want + at, words, 12);
+    }
+    expect(b, N, want, "the buffer at the end");
+}
+
 static void add_compute(void) {
     add_kernels();
     add(kernel_uniforms, 0, "compute-uniforms");
@@ -437,6 +462,7 @@ static void add_compute(void) {
     add(kernel_between, 0, "compute-between");
     add(kernel_between, 1, "compute-between-elements");
     for (int i = 0; i < KERNEL_MAPS; i++) add(kernel_mapped, i, "compute-buffer-%s", kernel_maps[i]);
+    add(kernel_ends, 0, "compute-buffer-ends");
     static const int textures[] = {2, 3, 9, 16};
     for (int i = 0; i < 4; i++) add(kernel_many_textures, textures[i], "compute-textures-%d", textures[i]);
     add(kernel_block_array, 0, "compute-range-array");

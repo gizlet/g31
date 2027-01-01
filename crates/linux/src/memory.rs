@@ -692,11 +692,15 @@ impl Buffer {
     }
     /// Write only if that takes no waiting. Returns false if a job has it.
     pub fn write_idle(&self, offset: u64, src: &[u8]) -> io::Result<bool> {
-        let free = self.is_free(usize::MAX);
-        if free {
-            self.write(offset, src)?;
+        if !self.is_free(usize::MAX) {
+            return Ok(false);
         }
-        Ok(free)
+        match self.write(offset, src) {
+            // The kernel knows that the last job has ended, but the thread that
+            // gives back what it held has not got there yet.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            done => done.map(|()| true),
+        }
     }
     pub(crate) fn mark_retired(&self) {
         if self.0.dma_buf.is_none() {
