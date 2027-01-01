@@ -1,6 +1,7 @@
 //! Single owner of DRM objects. All pointers crossing this boundary are opaque.
 //! Callers must keep a handle alive until the last invocation using it returns.
 mod afbc;
+mod compress;
 mod compute;
 mod fence;
 pub mod gl;

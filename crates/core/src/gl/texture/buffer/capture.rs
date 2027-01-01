@@ -127,5 +127,6 @@ pub(in crate::gl) fn capture_texels(c: &Binding, unit: i32, class: TexelClass) -
         sampler: Sampler::NEAREST,
         params: SamplerParams::default(),
         cached_host: None,
+        settled: Default::default(),
     }))
 }

@@ -1121,7 +1121,9 @@ though. If an image in a format of eight bits has been the same for four passes,
 seems to be complete, and gets a copy in tiles with the smallest texels that have
 room for its colors. The CPU makes these copies, so each pass starts at most a
 megabyte of them, or one larger image. Images that are shown once or change again
-and again never get one. The next change of an image drops its copy.
+and again never get one. The next change of an image drops its copy. A large image in
+RGBA8 gets [a compressed copy](architecture.md#textures-that-stay-the-same) instead if
+its texels are easy to compress.
 
 Images in RGBA8 and depths with 24 bits are compressed if nothing speaks against
 it. Lookups read them like that. If such an image turns out to need rows, for views

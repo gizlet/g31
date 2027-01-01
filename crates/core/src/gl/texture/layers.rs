@@ -221,6 +221,7 @@ impl Stack {
             sampler,
             params,
             cached_host: None,
+            settled: Default::default(),
         })
     }
 }

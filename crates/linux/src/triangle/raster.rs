@@ -10,6 +10,7 @@ use g31_bifrost::{
 };
 use samples::SAMPLES;
 use std::io;
+mod compress;
 mod images;
 mod mips;
 pub(super) mod pair;

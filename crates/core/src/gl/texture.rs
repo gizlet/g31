@@ -525,6 +525,8 @@ pub(super) struct SampleInner {
     sampler: Sampler,
     params: SamplerParams,
     cached_host: Option<std::sync::OnceLock<(u64, blocks::gpu::View<SampledImage>)>>,
+    /// What stays in the place of that one: a compressed copy, or the same if there is none.
+    settled: std::sync::OnceLock<(u64, blocks::gpu::View<SampledImage>)>,
 }
 impl Sample {
     /// The same for samples that nothing has changed in between.
@@ -834,12 +836,18 @@ impl Sample {
     }
 
     fn descriptor(&self, device: &Device) -> std::io::Result<blocks::gpu::View<SampledImage>> {
+        if let Some((dev_id, view)) = self.settled.get()
+            && *dev_id == device.id()
+            && !device.is_lost()
+        {
+            return Ok(view.clone());
+        }
         if let Some(cell) = &self.cached_host
             && let Some((dev_id, view)) = cell.get()
             && *dev_id == device.id()
             && !device.is_lost()
         {
-            return Ok(view.clone());
+            return self.compressed(device, view);
         }
         let view = self.descriptor_uncached(device)?;
         if let Some(cell) = &self.cached_host
@@ -847,6 +855,31 @@ impl Sample {
         {
             let _ = cell.set((device.id(), view.clone()));
         }
+        Ok(view)
+    }
+
+    /// The compressed copy of a texture that stays the same. `view` has its tiles.
+    fn compressed(
+        &self,
+        device: &Device,
+        view: &blocks::gpu::View<SampledImage>,
+    ) -> std::io::Result<blocks::gpu::View<SampledImage>> {
+        let Source::Owned(pixels) = &self.level.source else {
+            return Ok(view.clone());
+        };
+        let once = self.utiled && self.chain.is_none();
+        let settled = !once || {
+            let image = || (&view.image, self.level.size);
+            lock(&self.level.gpu).compress(device, image, &pixels.budget)
+        };
+        if !settled {
+            return Ok(view.clone());
+        }
+        let view = match once {
+            true => self.descriptor_uncached(device)?,
+            false => view.clone(),
+        };
+        let _ = self.settled.set((device.id(), view.clone()));
         Ok(view)
     }
 
@@ -1157,6 +1190,18 @@ struct Cache<T = SampledImage, P = Plane> {
     load_plane: Option<Arc<P>>,
     key: Option<(u64, Option<g31_linux::TextureFormat>, bool)>,
     views: [Option<(Sampler, SamplerParams, blocks::gpu::View<T>)>; 2],
+    copy: Compressed,
+}
+/// What is known about a compressed copy of a texture in tiles.
+#[derive(Default)]
+enum Compressed {
+    #[default]
+    Unused,
+    /// When a pass has read the texture for the first time.
+    Since(std::time::Instant),
+    Asked(Arc<crate::compress::Smaller>),
+    /// It is there, or there is none.
+    Settled,
 }
 impl<T, P> Default for Cache<T, P> {
     fn default() -> Self {
@@ -1164,6 +1209,7 @@ impl<T, P> Default for Cache<T, P> {
             load_plane: None,
             key: None,
             views: [None, None],
+            copy: Compressed::default(),
         }
     }
 }
@@ -1182,6 +1228,7 @@ impl<T: Clone, P> Cache<T, P> {
             // the image generation. A texel update resets the whole cache.
             self.key = Some(key);
             self.views = [None, None];
+            self.copy = Compressed::default();
         }
         if let Some(i) = self.views.iter().position(|slot| {
             slot.as_ref()
@@ -1209,10 +1256,50 @@ impl Cache {
         let views = self.views.iter().flatten();
         views.map(|(_, _, view)| &view.image).collect()
     }
+    /// Whether the views are what they will be from now on. A texture that stays the same gets
+    /// a compressed copy after a while, which takes the place of the tiles.
+    fn compress<'a>(
+        &mut self,
+        device: &Device,
+        tiles: impl FnOnce() -> (&'a SampledImage, [u32; 2]),
+        budget: &Arc<AtomicUsize>,
+    ) -> bool {
+        /// Textures that an application makes for a few frames never get that old.
+        const WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+        match &self.copy {
+            Compressed::Unused => self.copy = Compressed::Since(std::time::Instant::now()),
+            Compressed::Since(start) if start.elapsed() < WAIT => (),
+            Compressed::Since(_) => {
+                let (image, size) = tiles();
+                let copy = crate::compress::Smaller::of(device, image, size, budget, MAX_STORAGE);
+                self.copy = copy.map_or(Compressed::Settled, Compressed::Asked);
+            }
+            Compressed::Asked(copy) => {
+                let Some(copy) = copy.get() else {
+                    return false;
+                };
+                if let Some((image, charge)) = copy {
+                    let view = blocks::gpu::View {
+                        image: image.clone(),
+                        charge: Some(charge.clone()),
+                    };
+                    let (sampler, params) = (Sampler::NEAREST, SamplerParams::default());
+                    self.views = [Some((sampler, params, view)), None];
+                }
+                self.copy = Compressed::Settled;
+            }
+            Compressed::Settled => (),
+        }
+        matches!(self.copy, Compressed::Settled)
+    }
     /// Write a part of the level again, whose texels are all in `texels`. False
     /// if draws need another image for that.
     fn change(&mut self, texels: &[u8], at: [u32; 2], size: [u32; 2]) -> bool {
         self.load_plane = None;
+        // A copy that is being made has the older texels.
+        if !matches!(self.copy, Compressed::Settled) {
+            self.copy = Compressed::default();
+        }
         let images = self.images();
         SampledImage::change_utiled(&images, texels, at, size).is_ok_and(|done| done)
     }
@@ -1536,6 +1623,7 @@ impl Texture {
             sampler: sampling.sampler(mip),
             params,
             cached_host: None,
+            settled: Default::default(),
         };
         if allow_utiled {
             inner.utiled = inner.owned_utiled(self);
@@ -1810,6 +1898,7 @@ fn plain_sample(level: Arc<Level>, linear: bool) -> SampleInner {
         },
         params: SamplerParams::default(),
         cached_host: None,
+        settled: Default::default(),
     }
 }
 
@@ -2900,6 +2989,7 @@ impl Units {
                     sampler: sample.sampler,
                     params,
                     cached_host: None,
+                    settled: Default::default(),
                 }))
             }
             SamplerKind::Tex2DMS => self.capture_samples(index, texels),
