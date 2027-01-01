@@ -533,13 +533,14 @@ fn in_place(
     Ok(view)
 }
 
-/// Images that commands have written more than once, and for how many passes each of
-/// them has been the same. Many applications fill every level with a command of its
-/// own, and never change the image again.
+/// For how many passes each image has been the same. Many applications fill every level
+/// with a command of its own and never change the image again. Others show a picture once.
 #[derive(Default)]
 pub(super) struct Settling {
     pass: u64,
     images: FastMap<u64, Settled>,
+    /// The bytes of texels that the current pass has copied into tiles.
+    copied: usize,
 }
 
 struct Settled {
@@ -552,19 +553,36 @@ struct Settled {
 impl Settling {
     /// An image that stays the same for so many passes seems to be complete.
     const PASSES: u32 = 4;
-    const MOST: usize = 1024;
+    const MOST: usize = 4096;
+    /// After so many passes without it nobody seems to need an image.
+    const IDLE: u64 = 256;
+    /// The CPU copies images into tiles, which takes it some milliseconds for a megabyte.
+    /// A pass with many new ones leaves the rest of them to those that follow.
+    const ROOM: usize = 1 << 20;
 
     pub fn next_pass(&mut self) {
         self.pass += 1;
+        self.copied = 0;
+    }
+
+    /// Whether the current pass can copy so many bytes. One image can have more.
+    fn has_room(&mut self, bytes: usize) -> bool {
+        let room = self.copied == 0 || self.copied + bytes <= Self::ROOM;
+        if room {
+            self.copied += bytes;
+        }
+        room
     }
 
     /// Whether nothing seems to change the texels any more.
     fn is_complete(&mut self, tex: &abi::BoundTexture) -> bool {
-        if tex.image_gen <= 1 {
-            return true;
-        }
         if self.images.len() >= Self::MOST && !self.images.contains_key(&tex.image_uid) {
-            self.images.clear();
+            let pass = self.pass;
+            self.images
+                .retain(|_, image| image.pass + Self::IDLE >= pass);
+            if self.images.len() >= Self::MOST {
+                self.images.clear();
+            }
         }
         let start = Settled {
             generation: tex.image_gen,
@@ -692,7 +710,10 @@ fn resolve_single_texture(
             st.insert_tex(key, view.clone(), None);
             return Ok((view, key, None));
         }
-        if let Some((view, charge)) = in_tiles(device, budget, st, tex, bo, (sampler, params))? {
+        let bytes = 4 * tex.width as usize * tex.height as usize * tex.layer_count as usize;
+        if st.settling.has_room(bytes)
+            && let Some((view, charge)) = in_tiles(device, budget, st, tex, bo, (sampler, params))?
+        {
             // Nobody asks for the older texels of the image again.
             let current = |k: &TexImageKey| k.uid != tex.image_uid || k.generation == tex.image_gen;
             st.tex_cache.retain(|k, _| current(&k.image));
@@ -1034,10 +1055,10 @@ mod tests {
         one.mip_count = 1;
         assert!(fits_tiles(&one));
 
-        // One write is enough to know. After several the image has to stay the same
-        // for some passes, however often each of them reads it.
+        // The image has to stay the same for some passes, however often each of them
+        // reads it.
         let mut settling = Settling::default();
-        assert!(settling.is_complete(&still));
+        assert!(!settling.is_complete(&still));
         let mut filled = abi::BoundTexture {
             image_uid: 5,
             image_gen: 7,
@@ -1054,6 +1075,33 @@ mod tests {
         assert_eq!(passes(&mut settling, &filled), Some(0));
         filled.image_gen = 8;
         assert_eq!(passes(&mut settling, &filled), Some(3));
+
+        // One large image, or several small ones in one pass.
+        assert!(settling.has_room(Settling::ROOM * 3));
+        assert!(!settling.has_room(1));
+        settling.next_pass();
+        assert!(settling.has_room(Settling::ROOM / 2) && settling.has_room(Settling::ROOM / 2));
+        assert!(!settling.has_room(1));
+    }
+
+    #[test]
+    fn images_that_nobody_reads_any_more_make_room() {
+        let mut settling = Settling::default();
+        let image = |image_uid| abi::BoundTexture {
+            image_uid,
+            image_gen: 1,
+            ..Default::default()
+        };
+        for number in 0..Settling::MOST as u64 {
+            settling.is_complete(&image(number));
+        }
+        for _ in 0..=Settling::IDLE {
+            settling.next_pass();
+            settling.is_complete(&image(7));
+        }
+        settling.is_complete(&image(1 << 40));
+        assert_eq!(settling.images.len(), 2);
+        assert!(settling.is_complete(&image(7)));
     }
 
     #[test]

@@ -197,7 +197,7 @@ overtaking the GPU:
 | Access | Rule |
 | --- | --- |
 | Upload to an image | The GPU copies from 4 KiB on, and any amount that is a multiple of 4 bytes while passes in flight use the image. Otherwise the CPU copies, after the last command on that image. |
-| First use of an uploaded texture | The driver makes its tiled copy from the staging buffer, which the program must leave alone until the submission ends. Later it reads the image, after the last command on it. |
+| Copy of a texture in tiles | The CPU makes it after the last command on the image. If the upload belongs to the same submission, it reads the staging buffer, which the program must leave alone until the submission ends. |
 | Buffer that a dispatch or a transfer uses | The session keeps the last ones of each buffer. It waits for them before the CPU reads vertices, uniforms or the numbers of an indirect command there. |
 | Block-compressed texture | The GPU samples it in place. Passes record the image as read, so an update waits for them. |
 | Copy from an image to a buffer | Waits for the whole session, because vertex fetches in place leave no record of the buffer. |
@@ -1061,8 +1061,9 @@ the descriptor names the rows of each level, layer and slice. Nobody waits for t
 passes or copies that have filled the image. Rows are slow for the texture cache,
 though. If an image in a format of eight bits has been the same for four passes, it
 seems to be complete, and gets a copy in tiles with the smallest texels that have
-room for its colors. An image that only one command has written gets it at once.
-The next change of the image drops the copy.
+room for its colors. The CPU makes these copies, so each pass starts at most a
+megabyte of them, or one larger image. Images that are shown once or change again
+and again never get one. The next change of an image drops its copy.
 
 Images in RGBA8 and depths with 24 bits are compressed if nothing speaks against
 it. Lookups read them like that. If such an image turns out to need rows, for views
