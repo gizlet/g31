@@ -537,17 +537,17 @@ impl Device {
         Ok((buffer, stride))
     }
 
-    /// Allocate rows for the depths of a format, with a plane for each of `samples`.
-    pub fn allocate_depth(
+    /// Allocate rows for texels of so many bytes, with a plane for each of `samples`.
+    pub fn allocate_rows(
         &self,
         size: [u32; 2],
-        format: crate::DepthFormat,
+        texel: u32,
         samples: u32,
     ) -> io::Result<(Buffer, u32)> {
-        let (bytes, stride) = color_layout_bpp(size, format.bytes())?;
+        let (bytes, stride) = color_layout_bpp(size, texel)?;
         let bytes = bytes
             .checked_mul(samples.max(1))
-            .ok_or(invalid("depths exceed the GPU address space"))?;
+            .ok_or(invalid("an image exceeds the GPU address space"))?;
         Ok((self.allocate(bytes, MemoryKind::Data)?, stride))
     }
 
