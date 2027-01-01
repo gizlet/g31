@@ -1181,6 +1181,8 @@ pub(super) struct Texture {
     /// Copies in the memory of the CPU of levels that the GPU has written, for
     /// an image of such a texture.
     copies: Vec<(usize, Arc<Level>)>,
+    /// How often the CPU has read such images back for a draw.
+    read_backs: u32,
     /// Set on a texture with several samples. `level` is a view of that image.
     samples: Option<super::framebuffer::Multisampled>,
     immutable: bool,
@@ -3141,6 +3143,9 @@ pub(super) fn parameter(c: &Binding, target: u32, p: u32, v: Value) -> Result<()
         let mut tex = lock(slot);
         if tex.params.set(c.client, p, v)? {
             bump_slot_mutation(Arc::as_ptr(slot) as usize);
+        }
+        if matches!(p, BASE_LEVEL | MAX_LEVEL) {
+            tex.hand_on_limits();
         }
     }
     if matches!(p, BASE_LEVEL | MAX_LEVEL) {

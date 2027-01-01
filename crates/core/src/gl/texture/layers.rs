@@ -61,7 +61,7 @@ pub(super) struct Stack {
 }
 
 /// The image or slice, and the level, of all that a stack has, in its order.
-fn order(layers: Layers, levels: usize) -> impl Iterator<Item = (usize, usize)> {
+pub(super) fn order(layers: Layers, levels: usize) -> impl Iterator<Item = (usize, usize)> {
     let volume = matches!(layers, Layers::Volume(_));
     let outer = if volume { levels } else { layers.surfaces() };
     (0..outer).flat_map(move |i| {
@@ -254,8 +254,21 @@ impl Texture {
                 changes,
             )
         };
-        let sides = || Arc::new((0..6).map(side).collect());
-        self.images.get_or_insert_with(sides).clone()
+        if self.images.is_none() {
+            self.images = Some(Arc::new((0..6).map(side).collect()));
+            self.hand_on_limits();
+        }
+        self.images.clone().unwrap_or_default()
+    }
+
+    /// The images have the limits of their texture for levels, because framebuffers
+    /// ask an image whether its levels are complete.
+    pub(super) fn hand_on_limits(&self) {
+        let (base, max) = (self.params.base_level, self.params.max_level);
+        for image in self.images.iter().flat_map(|images| images.iter()) {
+            let params = &mut lock(image).params;
+            (params.base_level, params.max_level) = (base, max);
+        }
     }
 
     /// The first `count` layers or slices.
@@ -267,8 +280,10 @@ impl Texture {
             for n in images.len()..count {
                 images.push(image_of(self.name, Place::Layer(n as u32), changes));
             }
+            self.hand_on_limits();
         }
-        images[..count].to_vec()
+        let images = self.images.as_ref();
+        images.map_or_else(Vec::new, |images| images[..count].to_vec())
     }
 
     /// Layers or slices of a level.
@@ -465,7 +480,18 @@ impl Texture {
                 let Some(stack) = found else {
                     return Ok(None);
                 };
-                let stack = Arc::new(stack);
+                // Passes leave the images where they are, so the descriptors for them
+                // stay right.
+                let old = self.stack.as_ref().filter(|(_, base, old)| {
+                    let images = old.images.iter().zip(&stack.images);
+                    old.rows
+                        && stack.rows
+                        && *base == first
+                        && [old.levels, old.images.len()] == [stack.levels, stack.images.len()]
+                        && images.into_iter().all(|(a, b)| Arc::ptr_eq(a, b))
+                });
+                let old = old.map(|(.., old)| old.clone());
+                let stack = old.unwrap_or_else(|| Arc::new(stack));
                 self.stack = changes.map(|count| (count, first, stack.clone()));
                 stack
             }
@@ -479,6 +505,10 @@ impl Texture {
         }
         let mut params = sampling.params()?;
         params.swizzle = self.params.swizzle;
+        if stack.rows && matches!(texels, RGB | RGB8) {
+            // Nobody has to write an alpha that the format does not have.
+            params.swizzle = params.swizzle.map(|from| if from == 3 { 5 } else { from });
+        }
         params.border = stack.images[0].border(params.border);
         if let Some(depths) = Depths::of(stack.images[0].internal) {
             params.swizzle = depths.channels(stack.stencil, params.swizzle);
@@ -512,18 +542,28 @@ impl Units {
         })
     }
 
-    /// Whether `capture_stack` reads images back that passes have written.
-    pub(in crate::gl) fn needs_stack_sync(&self, unit: i32, kind: SamplerKind) -> bool {
-        let Some((slot, target)) = self.stacked(unit, kind) else {
-            return false;
-        };
-        let texture = lock(slot);
+    /// The texture of `capture_stack` if that reads images back that passes have
+    /// written, and how often it has been so.
+    pub(in crate::gl) fn needs_stack_sync(
+        &self,
+        unit: i32,
+        kind: SamplerKind,
+    ) -> Option<(Slot, u32)> {
+        let (slot, target) = self.stacked(unit, kind)?;
+        let state = self.samplers[unit as usize].as_ref();
+        let state = state.map(|s| *lock(&s.state));
+        let mut texture = lock(slot);
+        let mip = state.unwrap_or(texture.params.sampling).min >= 0x2700;
         let changes = texture.changes.as_ref().map(|n| n.load(Ordering::Acquire));
         let known = texture.stack.as_ref().map(|(count, ..)| *count);
-        let images = texture.images.iter().flat_map(|images| images.iter());
-        (known.is_none() || known != changes)
-            && images.into_iter().any(|i| lock(i).reads_back())
-            && texture.in_rows(target, true).is_none()
+        let mut images = texture.images.iter().flat_map(|images| images.iter());
+        let needed = (known.is_none() || known != changes)
+            && images.any(|i| lock(i).reads_back())
+            && texture.in_rows(target, mip).is_none();
+        needed.then(|| {
+            texture.read_backs = texture.read_backs.saturating_add(1);
+            (slot.clone(), texture.read_backs)
+        })
     }
 
     pub(super) fn capture_stack(
@@ -713,9 +753,17 @@ pub(super) unsafe extern "C" fn image(
     })
 }
 
-/// The images that a change of a part of a level is about, and its format.
+/// The images that the program is going to change in a part of a level, and the
+/// format.
 fn part(c: &Binding, target: u32, level: i32, z: i32, count: i32) -> Result<(Vec<Slot>, u32)> {
     let slot = bound(c, target)?;
+    let found = images_of(&slot, target, level, z, count)?;
+    // Draws that are done leave the images to this change.
+    lock(&slot).stack = None;
+    Ok(found)
+}
+
+fn images_of(slot: &Slot, target: u32, level: i32, z: i32, count: i32) -> Result<(Vec<Slot>, u32)> {
     let last = match target {
         TEXTURE_3D => MAX_3D.ilog2() as i32,
         _ => 14,
@@ -723,7 +771,7 @@ fn part(c: &Binding, target: u32, level: i32, z: i32, count: i32) -> Result<(Vec
     if !(0..=last).contains(&level) || z < 0 || count < 0 {
         return Err(INVALID_VALUE);
     }
-    let mut texture = lock(&slot);
+    let mut texture = lock(slot);
     let depth = texture.depth(level as usize);
     if depth == 0 {
         return Err(INVALID_OPERATION);
@@ -732,19 +780,17 @@ fn part(c: &Binding, target: u32, level: i32, z: i32, count: i32) -> Result<(Vec
     if z + count > depth {
         return Err(INVALID_VALUE);
     }
-    // Draws that are done leave the images to this change.
-    texture.stack = None;
     let mut images = texture.layers_up_to(depth);
     let internal = lock(&images[0]).at(level as usize).map(|l| l.internal);
     images.truncate(z + count);
     images.drain(..z);
-    bump_slot_mutation(Arc::as_ptr(&slot) as usize);
+    bump_slot_mutation(Arc::as_ptr(slot) as usize);
     Ok((images, internal.ok_or(INVALID_OPERATION)?))
 }
 
-/// The layer that a copy writes a part of.
+/// The layer that a copy writes a part of. It can stay where draws find it.
 pub(super) fn written(c: &Binding, target: u32, level: i32, layer: i32) -> Result<Slot> {
-    let (mut images, _) = part(c, target, level, layer, 1)?;
+    let (mut images, _) = images_of(&bound(c, target)?, target, level, layer, 1)?;
     images.pop().ok_or(INVALID_OPERATION)
 }
 

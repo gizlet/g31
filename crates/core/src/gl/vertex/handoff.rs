@@ -4151,12 +4151,22 @@ pub(in crate::gl) fn before_sample(
     kind: g31_compiler::graphics::SamplerKind,
 ) -> Result<()> {
     use g31_compiler::graphics::SamplerKind;
-    let reads_back = match kind {
-        SamplerKind::Tex2D | SamplerKind::Tex2DShadow => c.textures.needs_mip_sync(unit),
-        _ => c.textures.needs_stack_sync(unit, kind),
+    if matches!(kind, SamplerKind::Tex2D | SamplerKind::Tex2DShadow) {
+        return match c.textures.needs_mip_sync(unit) && pending(c) {
+            true => wait_mip_sync(c),
+            false => Ok(()),
+        };
+    }
+    let Some((texture, times)) = c.textures.needs_stack_sync(unit, kind) else {
+        return Ok(());
     };
-    if reads_back && pending(c) {
+    if pending(c) {
         wait_mip_sync(c)?;
+    }
+    // An image that passes draw once is worth the copy that the CPU makes, which the
+    // GPU reads faster. The second time it seems to happen again and again.
+    if times >= 2 {
+        crate::gl::texture::image::share(c, &texture)?;
     }
     Ok(())
 }

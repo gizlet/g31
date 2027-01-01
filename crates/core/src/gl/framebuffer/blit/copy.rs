@@ -118,12 +118,12 @@ unsafe fn run(c: &mut Binding, req: TexCopy, target: *const Target) -> Result<()
         return Err(LOST);
     }
     // Fast zero-wait coalescing GPU blit quad path for offscreen RGBA8
-    // `glCopyTexSubImage2D` (e.g. PPSSPP bloom / framebuffer-to-texture copies).
+    // `glCopyTexSubImage2D` (e.g. PPSSPP bloom / framebuffer-to-texture copies),
+    // also into the layers of an array and the sides of a cube.
     // Check before building `Plan` so steady-state copies avoid constructing
     // and immediately dropping an unused plan and relocking both textures.
     if !cfg!(any(test, debug_assertions))
         && req.sub
-        && req.target == TEXTURE_2D
         && c.frames.read != 0
         && c.frames.read_color()
         && req.rect[0] >= 0
@@ -138,9 +138,9 @@ unsafe fn run(c: &mut Binding, req: TexCopy, target: *const Target) -> Result<()
         && let Some((src_size, pre_sample)) = texture::copy_src_rgba8(src_slot, *sl)
         && i64::from(req.rect[0]) + i64::from(req.rect[2]) <= i64::from(src_size[0])
         && i64::from(req.rect[1]) + i64::from(req.rect[3]) <= i64::from(src_size[1])
-        && let Ok(dst_slot) = c.textures.active(TEXTURE_2D)
+        && let Ok(dst_slot) = texture::copy::destination(c, &req)
         && let Some((dst_size, dst_local, dst_has_gpu, dst_format)) =
-            texture::copy_dst_rgba8(dst_slot, req.level)
+            texture::copy_dst_rgba8(&dst_slot, req.level)
         && dst_local
         && let swizzle = texture::copied_channels(dst_format)
         && (pre_sample.is_some() || swizzle == [0, 1, 2, 3])
@@ -149,7 +149,6 @@ unsafe fn run(c: &mut Binding, req: TexCopy, target: *const Target) -> Result<()
     {
         let src_slot = src_slot.clone();
         let sl = *sl;
-        let dst_slot = dst_slot.clone();
         let pre_sample = pre_sample.map(|sample| sample.swizzled(swizzle));
         let area = Region::unit_copy(
             [req.rect[0], req.rect[1]],
