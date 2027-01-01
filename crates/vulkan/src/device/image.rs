@@ -31,9 +31,10 @@ const FORMATS: [F; 4] = [
 const BAD_FORMAT: vk::Result = vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
 
 mod format;
-pub(super) use format::{Block, aspects, is_depth};
+pub(super) use format::{Block, aspects, packs_depth};
 pub(crate) use format::{
-    ImageCaps, formats, formats_vk, properties, properties_vk, sampled, sampled_vk,
+    ImageCaps, drawn_vk, formats, formats_vk, is_depth, properties, properties_vk, sampled,
+    sampled_vk,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,7 +407,7 @@ impl Image {
             && let Some(render) = memory.render.as_ref()
             && let Some(ops) = graphics::vk_table(render)
         {
-            let is_depth = u32::from(self.format == F::D24_UNORM_S8_UINT);
+            let is_depth = u32::from(packs_depth(self.format));
             // SAFETY: BO is freshly bound at offset 0 with size >= afbc_bytes.
             if unsafe { (ops.mark_image_afbc)(memory.bo, self.size[0], self.size[1], is_depth) }
                 == 0
@@ -620,8 +621,7 @@ impl Image {
             && (matches!(
                 info.format,
                 F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM | F::A8B8G8R8_UNORM_PACK32
-            ) || (info.format == F::D24_UNORM_S8_UINT
-                && !info.usage.intersects(Usage::TRANSFER_SRC)))
+            ) || (packs_depth(info.format) && !info.usage.intersects(Usage::TRANSFER_SRC)))
             && let Some(render) = d.queue.backend.render.as_ref()
             && let Some(ops) = graphics::vk_table(render)
         {

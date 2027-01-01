@@ -226,10 +226,6 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                     let sub = r.image_subresource;
                     let (aspect_ok, buf_block, copy_bpp) =
                         if i.format == vk::Format::D24_UNORM_S8_UINT {
-                            if UPLOAD {
-                                // Packed D24S8 uploads need an aspect-preserving read-modify-write.
-                                return Err(UNSUPPORTED);
-                            }
                             if sub.aspect_mask == vk::ImageAspectFlags::DEPTH {
                                 (true, block, 4u32)
                             } else if sub.aspect_mask == vk::ImageAspectFlags::STENCIL {
@@ -489,8 +485,8 @@ unsafe fn image_copy<const RESOLVE: bool>(
                         | vk::Format::A8B8G8R8_UNORM_PACK32
                 )
             };
-            let packed = |image: &Binding| image.format == vk::Format::D24_UNORM_S8_UINT;
-            if packed(a) != packed(b) {
+            let packed = |image: &Binding| image::packs_depth(image.format);
+            if (packed(a) || packed(b)) && a.format != b.format {
                 return Err(INVALID);
             }
             let use_afbc_blit = !RESOLVE

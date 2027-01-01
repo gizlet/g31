@@ -958,6 +958,42 @@ the source block endpoints. These checks cover the decoded values and
 software rendering. Skipped direct formats contribute no compressed
 sampling evidence. Native G31 pixels still need board tests.
 
+### Images on the boards
+
+What has been said so far is about the diagnostic path. On a board,
+[one table](../crates/vulkan/src/device/image/format.rs) says for each format how
+many bytes a texel has, and whether shaders, filters, blits, passes and depth tests
+can use it. All formats that Vulkan 1.0 asks for can be sampled, also integers,
+half floats, shared exponents and depths, and all compressed formats that the GPU
+knows. Images can have one, two or three dimensions, 256 layers and all their
+levels, and views can be cubes.
+
+Shaders read the texels
+[where the application has them](../crates/core/src/graphics/vk_fast/textures.rs):
+the descriptor names the rows of each level, layer and slice. Nobody waits for the
+passes or copies that have filled the image. Rows are slow for the texture cache,
+though. If an image in a format of eight bits has been the same for four passes, it
+seems to be complete, and gets a copy in tiles with the smallest texels that have
+room for its colors. An image that only one command has written gets it at once.
+The next change of the image drops the copy.
+
+`sampler2DMS` reads single samples of a color target with four samples, which lie
+side by side in memory. Without a level of detail, such a lookup is
+[a fetch with the number of the sample](../crates/compiler/src/glsl/graphics/spirv_glsl.rs).
+
+A blit is a draw that samples the source in the same way, so it reads every format
+that a shader can read with a filter. Its target is one that a pass could have.
+Slices of a volume are blitted one by one, but not scaled.
+
+Depths with 24 bits take the first three bytes of a word. `D24_UNORM_S8_UINT` has
+the stencil in the last one, `X8_D24_UNORM_PACK32` has nothing there. Copies of the
+depth or the stencil of such an image
+[leave the other one as it is](../crates/core/src/graphics/vk_fast.rs): a blit with
+a mask brings the bytes to the image from a plane in between.
+
+`vkcheck image- blit-from- samples4- depth- owndepth-` tests all of this: each
+format, five shapes in nine formats, and copies of depths and stencils.
+
 ## Imageless framebuffers
 
 The diagnostic graphics path exposes `imagelessFramebuffer` through both

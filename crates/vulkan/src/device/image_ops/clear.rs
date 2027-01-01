@@ -227,11 +227,8 @@ pub(super) unsafe extern "system" fn depth_stencil(
             }
             let dst = image.get()?.binding(cmd.get()?.device, U::TRANSFER_DST)?;
             let value = items(value, 1)?[0];
-            if !matches!(
-                dst.format,
-                vk::Format::D16_UNORM | vk::Format::D24_UNORM_S8_UINT
-            ) || !(0.0..=1.0).contains(&value.depth)
-            {
+            let drawn = dst.format == vk::Format::D16_UNORM || image::packs_depth(dst.format);
+            if !drawn || !(0.0..=1.0).contains(&value.depth) {
                 return Err(INVALID);
             }
             // The driver has no such images with more samples.

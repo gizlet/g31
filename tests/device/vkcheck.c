@@ -191,8 +191,9 @@ static const struct format formats[] = {
 enum { FORMATS = sizeof formats / sizeof *formats, RGBA8 = 0, BGRA8 = 1, SRGB = 3, R8 = 5, RG16F = 7 };
 static const struct format depth_formats[] = {
     {"d16", VK_FORMAT_D16_UNORM, 1, 1, 0, 2}, {"d24s8", VK_FORMAT_D24_UNORM_S8_UINT, 1, 1, 0, 4}, {"d32f", VK_FORMAT_D32_SFLOAT, 1, 1, 0, 4},
+    {"x8d24", VK_FORMAT_X8_D24_UNORM_PACK32, 1, 1, 0, 4},
 };
-enum { DEPTHS = 3 };
+enum { DEPTHS = 4 };
 
 static VkFormatFeatureFlags can(const struct format *f) {
     VkFormatProperties p;
@@ -236,7 +237,7 @@ struct image {
 static struct image *image_in(struct image *old, const struct format *f, int w, int h, VkImageUsageFlags usage, int samples) {
     struct image *r = calloc(1, sizeof *r);
     r->f = f, r->w = w, r->h = h, r->samples = samples;
-    r->aspect = f->f == VK_FORMAT_D16_UNORM || f->f == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT
+    r->aspect = f->f == VK_FORMAT_D16_UNORM || f->f == VK_FORMAT_D32_SFLOAT || f->f == VK_FORMAT_X8_D24_UNORM_PACK32 ? VK_IMAGE_ASPECT_DEPTH_BIT
               : f->f == VK_FORMAT_D24_UNORM_S8_UINT ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageCreateInfo c = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f->f, .extent = {w, h, 1},
         .mipLevels = 1, .arrayLayers = 1, .samples = samples, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage};
@@ -3590,6 +3591,7 @@ static void lanes(int small) {
 #include "draws_vk.h"
 #include "transfers_vk.h"
 #include "starts_vk.h"
+#include "images_vk.h"
 
 // The limits that Vulkan 1.0 asks of every device. Optional features that the
 // device does not have need no limit.
@@ -3703,6 +3705,7 @@ int main(int argc, char **argv) {
     add_draws();
     add_transfers();
     add_starts();
+    add_images();
     add(many_indirect, 65, "indirect-65");
     add(many_indirect, 1500, "indirect-1500");
     add(many_indirect, 12000, "indirect-12000");

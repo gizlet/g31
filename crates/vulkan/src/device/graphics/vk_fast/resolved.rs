@@ -602,6 +602,9 @@ impl ResolvedPass {
                         (abi::DEPTH_D16, abi::LOAD_OP_DONT_CARE, 0)
                     }
                     vk::Format::D24_UNORM_S8_UINT => (abi::DEPTH_D24S8, *stencil_load, *stencil),
+                    vk::Format::X8_D24_UNORM_PACK32 => {
+                        (abi::DEPTH_D24S8, abi::LOAD_OP_DONT_CARE, 0)
+                    }
                     _ => return Err(Error::InvalidRange),
                 };
                 Some(abi::DepthAttachment {
