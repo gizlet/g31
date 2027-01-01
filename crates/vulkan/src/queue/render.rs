@@ -154,7 +154,7 @@ pub(super) struct Clear {
     pub rgba: u32,
 }
 
-use crate::device::{general, graphics::vk_fast};
+use crate::device::{general, graphics::vk_fast, transfer};
 
 pub(super) enum Work {
     Graphics(crate::device::graphics::Invocation),
@@ -167,7 +167,7 @@ pub(super) enum Work {
     Clear(Clear),
     Compute(crate::device::Invocation),
     Address(crate::device::address::Invocation),
-    Transfer(crate::device::transfer::Invocation),
+    Transfer(transfer::Invocation),
     Event(crate::device::event::Invocation),
     Query(crate::device::query::Invocation),
     Samples(crate::device::query::samples::Step),
@@ -186,8 +186,9 @@ impl Work {
     }
 
     /// Whether these take the CPU so little time that waking the encoding
-    /// thread is not worth it. It must not wait for a dispatch either.
-    pub(super) fn light(work: &[Self]) -> bool {
+    /// thread is not worth it. It must not wait for a dispatch either, nor for
+    /// transfers, which only a session hands to the GPU without a wait.
+    pub(super) fn light(work: &[Self], session: bool) -> bool {
         const DRAWS: usize = 32;
         let dispatched = work.iter().any(|job| matches!(job, Self::VkDispatch(_)));
         work.len() <= DRAWS
@@ -197,6 +198,7 @@ impl Work {
                     Self::VkPass(pass) if dispatched && pass.is_indirect() => None,
                     Self::VkPass(pass) => Some(sum + pass.draw_count()),
                     Self::VkDispatch(dispatch) if !dispatch.is_indirect() => Some(sum + 1),
+                    Self::Transfer(copy) if session && copy.has_words() => Some(sum + 1),
                     Self::VkBlit(_) | Self::VkCopy(_) | Self::VkClear(_) => Some(sum),
                     Self::Samples(step) if !step.waits() => Some(sum),
                     _ => None,
@@ -297,6 +299,18 @@ impl Active {
                 *flight = Flight::Own;
                 return Ok(None);
             }
+            Work::Transfer(first) if let Some(s) = vk_session => {
+                let next = rest.as_slice().iter().map_while(|job| match job {
+                    Work::Transfer(transfer) => Some(transfer),
+                    _ => None,
+                });
+                let all: Vec<_> = std::iter::once(first).chain(next).collect();
+                let more = all.len() - 1;
+                transfer::Invocation::execute(&all, s)?;
+                rest.by_ref().take(more).for_each(drop);
+                *flight = Flight::Own;
+                return Ok(None);
+            }
             // The passes before it do not have to be done.
             Work::Samples(step) if !step.waits() => {
                 step.run()?;
@@ -346,13 +360,7 @@ impl Active {
                 Some(job) => job,
                 None => return Ok(None),
             },
-            Work::Transfer(transfer) => {
-                if vk_session.is_some() {
-                    transfer.execute_cpu()?;
-                    return Ok(None);
-                }
-                transfer.start()?
-            }
+            Work::Transfer(transfer) => transfer.start()?,
             Work::Clear(clear) => {
                 let image = &clear.image;
                 let device = &image.render;

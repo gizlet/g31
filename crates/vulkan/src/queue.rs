@@ -259,7 +259,7 @@ impl Queue {
         }
         let cancel = self.service.cancellation();
         let submit_id = self.submit_seq.fetch_add(1, Ordering::Relaxed);
-        let light = Work::light(&batch.work);
+        let light = Work::light(&batch.work, self.vk_session.is_some());
         let vk_session = self.vk_session.clone();
         let handover = render::Handover::default();
         let handed = handover.clone();

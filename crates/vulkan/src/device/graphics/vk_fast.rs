@@ -115,6 +115,17 @@ impl Session {
         }
     }
 
+    /// Carry out transfers one after the other, behind everything so far.
+    pub(crate) fn transfer(&self, transfers: &[abi::Transfer]) -> std::result::Result<(), Error> {
+        let count = transfers.len() as u32;
+        // SAFETY: the core borrows the descriptions, and what they name, for
+        // this call only.
+        match unsafe { (self.steps.transfer_vk)(self.raw, transfers.as_ptr(), count) } {
+            0 => Ok(()),
+            _ => Err(Error::DeviceLost),
+        }
+    }
+
     /// Copy out what some memory holds after everything so far.
     fn read(
         &self,
