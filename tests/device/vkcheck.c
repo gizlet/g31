@@ -3614,6 +3614,7 @@ static void lanes(int small) {
 #include "linear_vk.h"
 #include "sizes_vk.h"
 #include "kept_vk.h"
+#include "copies_vk.h"
 
 // The limits that Vulkan 1.0 asks of every device. Optional features that the
 // device does not have need no limit.
@@ -3742,6 +3743,7 @@ int main(int argc, char **argv) {
     add_samples();
     add_memory();
     add_linear();
+    add_copies();
     add(many_indirect, 65, "indirect-65");
     add(many_indirect, 1500, "indirect-1500");
     add(many_indirect, 12000, "indirect-12000");

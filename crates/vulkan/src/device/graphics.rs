@@ -77,6 +77,18 @@ pub(crate) fn kernels(render: &Render) -> Option<&'static g31_abi::GraphicsVkKer
     unsafe { render.api.graphics_vk_kernels() }
 }
 
+/// What the core needs for memory that the CPU reads through its caches, if there is such memory.
+pub(crate) fn cached_memory(render: &Render) -> Option<&'static g31_abi::GraphicsVkSteps> {
+    if render.device.is_null() {
+        return None;
+    }
+    // SAFETY: as for `vk_table`, and the device is live.
+    unsafe {
+        let steps = render.api.graphics_vk_steps()?;
+        (steps.has_cached_memory)(render.device).then_some(steps)
+    }
+}
+
 /// The general shaders and passes, which need everything up to the newest table.
 pub(crate) fn vk_table(render: &Render) -> Option<&'static g31_abi::GraphicsVk> {
     if render.device.is_null() {

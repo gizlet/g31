@@ -22,6 +22,8 @@ pub(crate) const MAX_DIMENSION: u32 = 16384;
 /// The same for each side of a volume.
 pub(crate) const MAX_DEPTH: u32 = 2048;
 pub(crate) const MAX_LAYERS: u32 = 256;
+/// Smaller images are not worth the work with a compressed one, as in OpenGL.
+const SMALLEST_COMPRESSED: u32 = 64;
 const FORMATS: [F; 4] = [
     F::R8G8B8A8_UNORM,
     F::B8G8R8A8_UNORM,
@@ -358,6 +360,8 @@ pub(super) struct Image {
     cube_compatible: bool,
     vk_fast: bool,
     afbc: bool,
+    /// The types of memory that it can have.
+    types: u32,
     bound: OnceLock<Arc<Binding>>,
 }
 
@@ -397,6 +401,7 @@ impl Image {
             cube_compatible: false,
             vk_fast: false,
             afbc: false,
+            types: 1,
             bytes: u64::from(stride) * u64::from(frame.size[1]),
             bound: OnceLock::new(),
         };
@@ -446,7 +451,7 @@ impl Image {
         vk::MemoryRequirements {
             size: self.bytes,
             alignment: ALIGNMENT,
-            memory_type_bits: 1,
+            memory_type_bits: self.types,
         }
     }
 
@@ -697,6 +702,7 @@ impl Image {
         // linear in its BO, including optimal images with attachment usage.
         let mut afbc = false;
         if vk_fast
+            && width.min(height) >= SMALLEST_COMPRESSED
             && info.tiling == vk::ImageTiling::OPTIMAL
             && info.samples == vk::SampleCountFlags::TYPE_1
             && info.mip_levels == 1
@@ -740,6 +746,11 @@ impl Image {
             cube_compatible,
             vk_fast,
             afbc,
+            // The CPU has no use for the others.
+            types: match info.tiling {
+                vk::ImageTiling::LINEAR => super::memory::types(d),
+                _ => 1,
+            },
             bytes,
             bound: OnceLock::new(),
         })

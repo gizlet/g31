@@ -50,3 +50,74 @@ fn transfers_between_passes_wait_for_nobody() {
     );
     test.core.finish();
 }
+
+#[test]
+fn copies_of_compressed_images_count_blocks() {
+    let test = Test::new();
+    let (d, cmd) = (&test.app.api, test.app.cmd);
+    let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
+    let info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(F::ETC2_R8G8B8_UNORM_BLOCK)
+        .extent(vk::Extent3D {
+            width: 30,
+            height: 22,
+            depth: 1,
+        })
+        .mip_levels(2)
+        .array_layers(3)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .usage(usage);
+    // SAFETY: valid commands, all objects of which live on.
+    unsafe {
+        let image = d.create_image(&info, None).unwrap();
+        d.bind_image_memory(image, test.app.memory, 0).unwrap();
+        // The level has 15 by 11 texels, which are four by three blocks.
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(8)
+            .buffer_row_length(20)
+            .buffer_image_height(12)
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 1,
+                base_array_layer: 1,
+                layer_count: 2,
+            })
+            .image_offset(vk::Offset3D { x: 4, y: 8, z: 0 })
+            .image_extent(vk::Extent3D {
+                width: 11,
+                height: 3,
+                depth: 1,
+            });
+        let copy = |region| {
+            let layout = vk::ImageLayout::GENERAL;
+            test.app.record(|| {
+                d.cmd_copy_buffer_to_image(cmd, test.buffer, image, layout, &[region]);
+            })
+        };
+        copy(region).unwrap();
+        test.submit();
+        d.device_wait_idle().unwrap();
+        let copies = std::mem::take(&mut *test.core.copies.lock().unwrap());
+        // Each layer has six rows of 64 bytes, and behind them the three of the second level.
+        let layer = |n: u64| {
+            (
+                8,
+                2048 + 8 + n * 3 * 40,
+                40,
+                384 + (n + 1) * 576,
+                [1, 2, 3, 1],
+            )
+        };
+        assert_eq!(copies, [layer(0), layer(1)]);
+        // Blocks stay whole, and there are three layers.
+        let mut wrong = [region; 3];
+        wrong[0].image_offset.x = 2;
+        wrong[1].image_extent.width = 13;
+        wrong[2].image_subresource.layer_count = 3;
+        for region in wrong {
+            assert!(copy(region).is_err());
+        }
+        d.destroy_image(image, None);
+    }
+}

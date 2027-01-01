@@ -1,6 +1,7 @@
-//! Copies into buffers, updates and fills. The GPU does them between the passes
-//! and dispatches around them, so that nobody has to wait. The CPU is faster for
-//! a few bytes, if nothing in flight uses the buffers.
+//! Copies into buffers, updates and fills, and copies between buffers and images.
+//! The GPU does them between the passes and dispatches around them, so that
+//! nobody has to wait. The CPU is faster for a few bytes, if nothing in flight
+//! uses the buffers.
 use super::kernel::{Batch, Ready};
 use super::*;
 use g31_compiler::graphics::{
@@ -494,6 +495,121 @@ fn transfer_all(session: &VkSession, all: &[Transfer<'_>]) -> io::Result<()> {
     }
     batch.submit(session, st)?;
     failure
+}
+
+/// Copy texels between an image and a buffer that both have them in rows.
+pub(super) fn copy_rows(
+    session: &VkSession,
+    c: &abi::ImageBufferCopy,
+    buffer: &Buffer,
+    image: &Buffer,
+) -> io::Result<()> {
+    let [bytes, count] = [c.width * c.bpp, c.height].map(u64::from);
+    let [row, of_buffer] = [c.image_row_pitch, c.buffer_row_pitch].map(u64::from);
+    let at = c.image_offset + u64::from(c.y) * row + u64::from(c.x * c.bpp);
+    let mut sides = [(buffer, c.buffer_offset, of_buffer), (image, at, row)];
+    if c.upload == 0 {
+        sides.reverse();
+    }
+    let [(from, from_at, from_row), (to, to_at, to_row)] = sides;
+    let at = [from_at, to_at];
+    let pieces = if count == 1 || [from_row, to_row] == [bytes; 2] {
+        Pieces::one(at, bytes * count)
+    } else {
+        Pieces {
+            at,
+            bytes,
+            count,
+            step: [from_row, to_row],
+        }
+    };
+    let [from_end, to_end] = pieces.ends();
+    if from_end > from.size() || to_end > to.size() || from_row < bytes || to_row < bytes {
+        return Err(refused!());
+    }
+    let from = From::Buffer(from);
+    transfer_all(session, &[Transfer { from, to, pieces }])
+}
+
+/// The same for an image that is compressed, or whose texels hold something else as well. The
+/// GPU draws the texels where they belong.
+pub(super) fn copy_packed(
+    session: &VkSession,
+    c: &abi::ImageBufferCopy,
+    buffer: &Buffer,
+) -> io::Result<()> {
+    let bytes = c.width * c.bpp;
+    // The buffer is like an image then. No pass may touch what lies between its rows.
+    let like_image = (c.buffer_offset | u64::from(c.buffer_row_pitch)).is_multiple_of(64)
+        && (c.upload != 0 || c.buffer_row_pitch == bytes);
+    let keeps = match (c.upload != 0, c.format) {
+        (true, VK_FMT_D24_UNORM_S8_UINT) => 0b1000,
+        _ => 0,
+    };
+    if like_image {
+        let plane = (buffer, c.buffer_offset, c.buffer_row_pitch);
+        return blit_packed(session, c, plane, keeps);
+    }
+    let (plane, pitch) = {
+        let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.blit_tmp_target(&session.device, [c.width, c.height])?
+    };
+    let rows = abi::ImageBufferCopy {
+        image_offset: 0,
+        image_row_pitch: pitch,
+        x: 0,
+        y: 0,
+        ..*c
+    };
+    if c.upload != 0 {
+        copy_rows(session, &rows, buffer, &plane)?;
+        blit_packed(session, c, (&plane, 0, pitch), keeps)
+    } else {
+        blit_packed(session, c, (&plane, 0, pitch), keeps)?;
+        copy_rows(session, &rows, buffer, &plane)
+    }
+}
+
+/// Draw the texels of such a copy from a plane with nothing else, or to it. `keeps` has a bit
+/// for each byte of a texel that stays as it is.
+pub(super) fn blit_packed(
+    session: &VkSession,
+    c: &abi::ImageBufferCopy,
+    (plane, at, pitch): (&Buffer, u64, u32),
+    keeps: u32,
+) -> io::Result<()> {
+    let plane = std::ptr::from_ref(plane).cast_mut().cast();
+    let size = [c.width, c.height];
+    let whole = [0, 0, c.width as i32, c.height as i32];
+    let [x, y] = [c.x as i32, c.y as i32];
+    let part = [x, y, x + whole[2], y + whole[3]];
+    let of_image = (c.image_bo, c.image_offset, c.image_row_pitch);
+    let extent = [c.image_width, c.image_height];
+    let mut sides = [((plane, at, pitch), size, whole), (of_image, extent, part)];
+    if c.upload == 0 {
+        sides.reverse();
+    }
+    let [(src, src_size, src_rect), (dst, dst_size, dst_rect)] = sides;
+    let blit = abi::BlitDesc {
+        src_bo: src.0,
+        src_offset: src.1,
+        src_width: src_size[0],
+        src_height: src_size[1],
+        src_stride: src.2,
+        src_format: c.format,
+        dst_bo: dst.0,
+        dst_offset: dst.1,
+        dst_width: dst_size[0],
+        dst_height: dst_size[1],
+        dst_stride: dst.2,
+        dst_format: c.format,
+        src_rect,
+        dst_rect,
+        filter: keeps << abi::BLIT_KEEPS,
+        extra_rects: std::ptr::null(),
+        extra_count: 0,
+    };
+    blit_inner(session, &blit)
 }
 
 pub(crate) unsafe extern "C" fn transfer_vk(

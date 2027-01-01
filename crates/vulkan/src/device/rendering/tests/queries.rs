@@ -17,11 +17,17 @@ pub(super) struct Core {
     pub(super) passes: Mutex<Vec<Vec<Option<usize>>>>,
     /// What each call has to transfer: where from, where to and how much.
     pub(super) transfers: Mutex<Vec<Vec<(From, u64, u64)>>>,
+    /// What copies between images and buffers have to do.
+    pub(super) copies: Mutex<Vec<Copied>>,
     /// For each pass what it does with its first color, and its clear color.
     pub(super) starts: Mutex<Vec<(u32, [u32; 4])>>,
     /// Who wants to know when the GPU is done.
     wakers: Mutex<Vec<(g31_abi::MarkWake, usize)>>,
 }
+
+/// The bytes of a texel, the place and the pitch in the buffer, the place of the level in the
+/// memory of the image, and the part of the level.
+type Copied = (u32, u64, u32, u64, [u32; 4]);
 
 /// The source of a transfer.
 #[derive(Debug, PartialEq)]
@@ -130,6 +136,20 @@ unsafe extern "C" fn carry_out(session: Token, list: *const abi::Transfer, count
     core(session).transfers.lock().unwrap().push(all);
     0
 }
+unsafe extern "C" fn copy(session: Token, copy: *const abi::ImageBufferCopy) -> i32 {
+    // SAFETY: the queue hands over a complete description.
+    let c = unsafe { &*copy };
+    let part = [c.x, c.y, c.width, c.height];
+    let copy = (
+        c.bpp,
+        c.buffer_offset,
+        c.buffer_row_pitch,
+        c.image_offset,
+        part,
+    );
+    core(session).copies.lock().unwrap().push(copy);
+    0
+}
 unsafe extern "C" fn create(session: Token) -> Token {
     let core = core(session);
     Box::into_raw(Box::new(Counter {
@@ -164,6 +184,9 @@ unsafe extern "C" fn transfer(bo: Token, at: u64, data: *mut u8, len: usize, wri
     0
 }
 unsafe extern "C" fn destroy(_: Token) {}
+unsafe extern "C" fn no_cached_memory(_: Token) -> bool {
+    false
+}
 
 extern "C" fn table() -> *const g31_abi::Graphics {
     static TABLE: OnceLock<GraphicsVkSteps> = OnceLock::new();
@@ -178,6 +201,7 @@ extern "C" fn table() -> *const g31_abi::Graphics {
         };
         all.submit_vk_steps = submit;
         all.transfer_vk = carry_out;
+        all.has_cached_memory = no_cached_memory;
         let table = &mut all.base.base.base;
         let marks = &mut table.base;
         marks.mark_vk_session = mark;
@@ -187,6 +211,7 @@ extern "C" fn table() -> *const g31_abi::Graphics {
         vk.create_vk_session = session;
         vk.destroy_vk_session = destroy;
         vk.wait_vk_session = wait;
+        vk.copy_vk_image_buffer = copy;
         table.create_vk_counter = create;
         table.read_vk_counter = read;
         table.destroy_vk_counter = drop_counter;
@@ -227,6 +252,7 @@ impl Test {
                 counters: AtomicUsize::new(0),
                 passes: Mutex::default(),
                 transfers: Mutex::default(),
+                copies: Mutex::default(),
                 starts: Mutex::default(),
                 wakers: Mutex::default(),
             }));

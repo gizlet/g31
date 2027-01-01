@@ -5002,7 +5002,8 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
     let total = (row_bytes * h) as u64;
     let dst_off = c.image_offset + u64::from(c.y) * ip as u64 + u64::from(c.x) * c.bpp as u64;
     // Depths and stencils come apart, and each of them leaves the other as it is.
-    let half = c.upload != 0 && c.format == VK_FMT_D24_UNORM_S8_UINT;
+    let packs_depth = c.format == VK_FMT_D24_UNORM_S8_UINT;
+    let half = c.upload != 0 && packs_depth;
     // The CPU is quicker with little, unless it has to wait for the image. The
     // pitches do not matter for a single row.
     let by_gpu = linear_upload
@@ -5067,171 +5068,63 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
             return Ok(());
         }
     }
-    if c.upload == 0 {
-        // Vertex fetches may read the buffer in place, which leaves no record.
-        st.drain_all()?;
-    } else if linear_upload && !half {
-        st.settle(img_bo)?;
+    if !img_bo.is_afbc() && !half && !(c.upload == 0 && c.bpp == 1 && packs_depth) {
+        drop(st);
+        return transfers::copy_rows(session, c, buf_bo, img_bo);
     }
+    if c.bpp == 4 && !(c.upload == 0 && packs_depth) {
+        drop(st);
+        return transfers::copy_packed(session, c, buf_bo);
+    }
+    // The CPU writes to the buffer or reads it. Passes that read it in place leave no record.
+    st.drain_all()?;
     if c.upload != 0 {
-        if half || img_bo.is_afbc() {
-            // Bytes of a texel that stay as they are.
-            let keeps = match (half, c.bpp) {
-                (false, 4) => 0,
-                (true, 4) => 0b1000,
-                (true, 1) => 0b0111,
-                _ => return Err(unsupported!()),
-            };
-            let (tmp_bo, tmp_stride) = session.device.allocate_color([c.width, c.height])?;
-            let ts = tmp_stride as usize;
-            if c.bpp == 1 {
-                let mut words = vec![0; 4 * row_bytes];
-                for y in 0..h {
-                    let row =
-                        st.read_scratch(buf_bo, c.buffer_offset + (y * bp) as u64, row_bytes)?;
-                    for (word, &stencil) in words.as_chunks_mut::<4>().0.iter_mut().zip(row) {
-                        word[3] = stencil;
-                    }
-                    tmp_bo.write((y * ts) as u64, &words)?;
-                }
-            } else if bp == row_bytes && ts == row_bytes {
-                let source = st.read_scratch(buf_bo, c.buffer_offset, row_bytes * h)?;
-                tmp_bo.write(0, source)?;
-            } else {
-                let src_span = (h - 1) * bp + row_bytes;
-                let src_tmp = st.read_scratch(buf_bo, c.buffer_offset, src_span)?;
-                for y in 0..h {
-                    let s0 = y * bp;
-                    tmp_bo.write((y * ts) as u64, &src_tmp[s0..s0 + row_bytes])?;
-                }
-            }
-            drop(st);
-            let tmp_handle: Handle = std::ptr::from_ref(&tmp_bo).cast_mut().cast();
-            let desc = abi::BlitDesc {
-                src_bo: tmp_handle,
-                src_offset: 0,
-                src_width: c.width,
-                src_height: c.height,
-                src_stride: tmp_stride,
-                src_format: c.format,
-                dst_bo: c.image_bo,
-                dst_offset: c.image_offset,
-                dst_width: c.image_width,
-                dst_height: c.image_height,
-                dst_stride: c.image_row_pitch,
-                dst_format: c.format,
-                src_rect: [0, 0, c.width as i32, c.height as i32],
-                dst_rect: [
-                    c.x as i32,
-                    c.y as i32,
-                    (c.x + c.width) as i32,
-                    (c.y + c.height) as i32,
-                ],
-                filter: keeps << abi::BLIT_KEEPS,
-                extra_rects: std::ptr::null(),
-                extra_count: 0,
-            };
-            let blitted = blit_inner(session, &desc);
-            // The blit keeps the plane for as long as it needs it.
-            let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
-            let plane = tmp_bo.generation();
-            st.rt_view_cache.retain(|k, _| k.bo_gen != plane);
-            return blitted;
+        // Only the stencil. The depths stay as they are.
+        if !half || c.bpp != 1 {
+            return Err(unsupported!());
         }
-        if bp == row_bytes && ip == row_bytes {
-            let source = st.read_scratch(buf_bo, c.buffer_offset, row_bytes * h)?;
-            img_bo.write(dst_off, source)?;
-        } else {
-            let src_span = (h - 1) * bp + row_bytes;
-            let src_tmp = st.read_scratch(buf_bo, c.buffer_offset, src_span)?;
-            for y in 0..h {
-                let s0 = y * bp;
-                let dst_off = c.image_offset
-                    + (u64::from(c.y) + y as u64) * ip as u64
-                    + u64::from(c.x) * c.bpp as u64;
-                img_bo.write(dst_off, &src_tmp[s0..s0 + row_bytes])?;
-            }
-        }
-    } else if c.format == VK_FMT_D24_UNORM_S8_UINT && c.bpp == 1 {
-        // Stencil-only readback from linear packed Z24S8: extract byte 3 of each 32-bit texel.
-        let src_row_bytes = (c.width as usize) * 4;
-        if st.scratch.len() < src_row_bytes {
-            st.scratch.resize(src_row_bytes, 0);
-        }
-        let mut dst_row = vec![0u8; c.width as usize];
+        let size = [c.width, c.height];
+        let (plane, pitch) = st.blit_tmp_target(&session.device, size)?;
+        let mut words = vec![0; 4 * row_bytes];
         for y in 0..h {
-            let src_off =
-                c.image_offset + (u64::from(c.y) + y as u64) * ip as u64 + u64::from(c.x) * 4;
-            img_bo.read(src_off, &mut st.scratch[..src_row_bytes])?;
-            for (x, out) in dst_row.iter_mut().enumerate() {
-                *out = st.scratch[x * 4 + 3];
+            let row = st.read_scratch(buf_bo, c.buffer_offset + (y * bp) as u64, row_bytes)?;
+            for (word, &stencil) in words.as_chunks_mut::<4>().0.iter_mut().zip(row) {
+                word[3] = stencil;
             }
-            buf_bo.write(c.buffer_offset + (y * bp) as u64, &dst_row)?;
+            plane.write(y as u64 * u64::from(pitch), &words)?;
         }
-    } else if img_bo.is_afbc() {
-        let (lin, lin_stride) = if matches!(
-            c.format,
-            VK_FMT_R8G8B8A8_UNORM | VK_FMT_A8B8G8R8_UNORM_PACK32
-        ) && let Ok(off) = u32::try_from(c.image_offset)
-            && let Some(decoded) = crate::afbc::try_read_rect(
-                img_bo,
-                off,
-                [c.image_width, c.image_height],
-                [c.x, c.y, c.width, c.height],
-            )? {
-            decoded
-        } else {
+        drop(st);
+        transfers::blit_packed(session, c, (&plane, 0, pitch), 0b0111)
+    } else {
+        // Depths of a compressed image, or the last byte of each texel, which is the stencil.
+        let part = [c.x, c.y, c.width, c.height];
+        let (texels, pitch) = if img_bo.is_afbc() {
             let pooled = session.device.with_batch_pool(&session.pool);
-            let src = ColorAttachment {
+            let source = ColorAttachment {
                 buffer: img_bo,
                 size: [c.image_width, c.image_height],
                 stride: c.image_row_pitch,
-                bgra: targets::blue_first(c.format),
+                bgra: false,
             };
-            pooled.linearize_rect(src, c.image_offset as u32, [c.x, c.y, c.width, c.height])?
-        };
-        let ls = lin_stride as usize;
-        if bp == row_bytes && ls == row_bytes {
-            buf_bo.write(c.buffer_offset, &lin[..row_bytes * h])?;
-        } else if bp == row_bytes {
-            let total = row_bytes * h;
-            if st.scratch.len() < total {
-                st.scratch.resize(total, 0);
-            }
-            for y in 0..h {
-                st.scratch[y * row_bytes..(y + 1) * row_bytes]
-                    .copy_from_slice(&lin[y * ls..y * ls + row_bytes]);
-            }
-            buf_bo.write(c.buffer_offset, &st.scratch[..total])?;
+            pooled.linearize_rect(source, c.image_offset as u32, part)?
         } else {
-            for y in 0..h {
-                buf_bo.write(
-                    c.buffer_offset + (y * bp) as u64,
-                    &lin[y * ls..y * ls + row_bytes],
-                )?;
+            let at = c.image_offset + u64::from(c.y) * ip as u64 + 4 * u64::from(c.x);
+            let bytes = (h - 1) * ip + 4 * c.width as usize;
+            let texels = st.read_scratch(img_bo, at, bytes)?.to_vec();
+            (texels, c.image_row_pitch)
+        };
+        for y in 0..h {
+            let row = &texels[y * pitch as usize..][..4 * c.width as usize];
+            let to = c.buffer_offset + (y * bp) as u64;
+            if c.bpp == 4 {
+                buf_bo.write(to, row)?;
+            } else {
+                let stencils: Vec<u8> = row.as_chunks::<4>().0.iter().map(|t| t[3]).collect();
+                buf_bo.write(to, &stencils)?;
             }
         }
-    } else if bp == row_bytes && ip == row_bytes {
-        let total = row_bytes * h;
-        if st.scratch.len() < total {
-            st.scratch.resize(total, 0);
-        }
-        let src_off = c.image_offset + u64::from(c.y) * ip as u64 + u64::from(c.x) * c.bpp as u64;
-        img_bo.read(src_off, &mut st.scratch[..total])?;
-        buf_bo.write(c.buffer_offset, &st.scratch[..total])?;
-    } else {
-        if st.scratch.len() < row_bytes {
-            st.scratch.resize(row_bytes, 0);
-        }
-        for y in 0..h {
-            let src_off = c.image_offset
-                + (u64::from(c.y) + y as u64) * ip as u64
-                + u64::from(c.x) * c.bpp as u64;
-            img_bo.read(src_off, &mut st.scratch[..row_bytes])?;
-            buf_bo.write(c.buffer_offset + (y * bp) as u64, &st.scratch[..row_bytes])?;
-        }
+        Ok(())
     }
-    Ok(())
 }
 
 pub(super) unsafe extern "C" fn compile_vk(
