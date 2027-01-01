@@ -238,6 +238,9 @@ Pipelines can have a depth bias, fixed or dynamic, without the clamp.
 Vertices can come in all formats of 8, 16 and 32 bits per component that Vulkan
 has, normalized, scaled or whole, and in those of 10 bits.
 
+A pipeline can go without a fragment shader, for a pass that only writes depths,
+and it can discard all of its triangles. `vkcheck pipeline-` tests that.
+
 Both stages can read textures. A texture that both read is one entry in the
 table of the draw. Only the encoder above has a table for vertex shaders.
 
@@ -1024,6 +1027,9 @@ though. If an image in a format of eight bits has been the same for four passes,
 seems to be complete, and gets a copy in tiles with the smallest texels that have
 room for its colors. An image that only one command has written gets it at once.
 The next change of the image drops the copy.
+
+A sampler can take its coordinates in texels, look up to 16 times along the longer
+side of a pixel, and mirror a texture once. `vkcheck sampler-` tests these three.
 
 `sampler2DMS` reads single samples of a color target with four samples, which lie
 side by side in memory. Without a level of detail, such a lookup is

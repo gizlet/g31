@@ -180,13 +180,19 @@ fn pipeline(d: &ash::Device, pass: vk::RenderPass, layout: vk::PipelineLayout) -
             .multisample_state(&ms)
             .depth_stencil_state(&ds)
             .color_blend_state(&blend);
-        if pass_vk_info(d.handle(), pass, 0).unwrap().1 == Some(F::D16_UNORM) {
-            let stencil = ds.stencil_test_enable(true);
-            let invalid = info.depth_stencil_state(&stencil);
-            assert!(
-                d.create_graphics_pipelines(vk::PipelineCache::null(), &[invalid], None)
-                    .is_err()
-            );
+        // With a test of stencils, which D16 does not have. Without a fragment shader, and
+        // without any state behind a rasterizer that discards everything.
+        let stencil = ds.stencil_test_enable(true);
+        let discard = rs.rasterizer_discard_enable(true);
+        let no_fragments = info.stages(&stages[..1]);
+        let mut no_pixels = no_fragments.rasterization_state(&discard);
+        no_pixels.p_viewport_state = std::ptr::null();
+        no_pixels.p_multisample_state = std::ptr::null();
+        no_pixels.p_depth_stencil_state = std::ptr::null();
+        no_pixels.p_color_blend_state = std::ptr::null();
+        for other in [info.depth_stencil_state(&stencil), no_fragments, no_pixels] {
+            let made = d.create_graphics_pipelines(vk::PipelineCache::null(), &[other], None);
+            d.destroy_pipeline(made.unwrap()[0], None);
         }
         let p = d
             .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)

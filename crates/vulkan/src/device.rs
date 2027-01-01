@@ -476,6 +476,10 @@ pub(super) unsafe extern "system" fn open(
                 swapchain_enabled = true;
             } else if name == vk::KHR_GET_MEMORY_REQUIREMENTS2_NAME {
                 get_mem_req2_enabled = true;
+            } else if name == vk::KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_NAME {
+                if !physical.vk_fast() {
+                    return Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT);
+                }
             } else if name != vk::KHR_DEDICATED_ALLOCATION_NAME {
                 return Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT);
             }
@@ -509,7 +513,8 @@ pub(super) unsafe extern "system" fn open(
         if enabled.zero_workgroup && !physical.workgroup() {
             return Err(UNSUPPORTED);
         }
-        if enabled.dual_src_blend && !physical.dual_src_blend()
+        if enabled.anisotropy && !physical.vk_fast()
+            || enabled.dual_src_blend && !physical.dual_src_blend()
             || enabled.precise_queries && !physical.counts_samples()
         {
             return Err(UNSUPPORTED);

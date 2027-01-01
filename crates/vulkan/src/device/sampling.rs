@@ -11,7 +11,7 @@ pub(super) struct Settings {
     pub min: Filter,
     pub mag: Filter,
     pub mip: Mip,
-    // Validated VkSamplerAddressMode (0..=3) and VkCompareOp (0..=7).
+    // Validated VkSamplerAddressMode (0..=4) and VkCompareOp (0..=7).
     // These bytes also live in every queued graphics invocation.
     pub wrap: [u8; 3],
     pub compare: Option<u8>,
@@ -20,6 +20,8 @@ pub(super) struct Settings {
     pub bias: u32,
     pub min_lod: u32,
     pub max_lod: u32,
+    /// The bits of `SamplerDesc::mipmap_mode` beside the mode. The older paths know none.
+    pub more: u32,
 }
 impl Settings {
     pub fn blit(filter: Filter) -> Self {
@@ -33,19 +35,28 @@ impl Settings {
             bias: 0,
             min_lod: 0,
             max_lod: 0,
+            more: 0,
         }
     }
-    fn from_info(s: &vk::SamplerCreateInfo<'_>, volume: bool) -> Result<Self> {
+    /// `volume` if the core has textures with a depth, `modern` if it has all modes.
+    fn from_info(s: &vk::SamplerCreateInfo<'_>, volume: bool, modern: bool) -> Result<Self> {
+        use g31_abi::vk::{SAMPLER_ANISOTROPY, SAMPLER_IN_TEXELS};
         if s.s_type != vk::StructureType::SAMPLER_CREATE_INFO {
             return Err(INVALID);
         }
+        let in_texels = s.unnormalized_coordinates != 0;
+        let ratio = match s.anisotropy_enable {
+            0 => 0,
+            _ if (1.0..=16.).contains(&s.max_anisotropy) => s.max_anisotropy as u32,
+            _ => return Err(INVALID),
+        };
+        let more = ratio << SAMPLER_ANISOTROPY | if in_texels { SAMPLER_IN_TEXELS } else { 0 };
         if !s.flags.is_empty()
-            || s.anisotropy_enable != 0
+            || more != 0 && !modern
             || (s.compare_enable != 0
                 && (!volume
                     || s.compare_enable != vk::TRUE
                     || !(0..=7).contains(&s.compare_op.as_raw())))
-            || s.unnormalized_coordinates != 0
             || ![s.mag_filter, s.min_filter]
                 .into_iter()
                 .all(|v| matches!(v, Filter::NEAREST | Filter::LINEAR))
@@ -59,7 +70,7 @@ impl Settings {
                             | Wrap::MIRRORED_REPEAT
                             | Wrap::CLAMP_TO_EDGE
                             | Wrap::CLAMP_TO_BORDER
-                    )
+                    ) || modern && v == Wrap::MIRROR_CLAMP_TO_EDGE
                 })
             || ![s.min_lod, s.max_lod, s.mip_lod_bias]
                 .into_iter()
@@ -72,7 +83,8 @@ impl Settings {
         let wrap = [
             s.address_mode_u,
             s.address_mode_v,
-            if volume {
+            // Images with coordinates in texels have no depth.
+            if volume && !in_texels {
                 s.address_mode_w
             } else {
                 Wrap::CLAMP_TO_EDGE
@@ -96,6 +108,7 @@ impl Settings {
             bias: s.mip_lod_bias.to_bits(),
             min_lod: s.min_lod.to_bits(),
             max_lod: s.max_lod.to_bits(),
+            more,
         })
     }
 }
@@ -132,7 +145,8 @@ unsafe extern "system" fn create_sampler(
         if !d.get()?.sampled {
             return Err(UNSUPPORTED);
         }
-        let settings = Settings::from_info(&items(info, 1)?[0], d.get()?.volume_support())?;
+        let (info, logical) = (&items(info, 1)?[0], d.get()?);
+        let settings = Settings::from_info(info, logical.volume_support(), logical.vk_fast)?;
         create(
             out,
             alloc,
