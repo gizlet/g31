@@ -104,6 +104,8 @@ fn client(internal: u32) -> Result<(u32, u32)> {
     Ok(match internal {
         RED | R8 => (RED, U8),
         RG | RG8 => (RG, U8),
+        SR8 => (RED, U8),
+        SRG8 => (RG, U8),
         // Host memory has eight bits for the channels of the packed ones, too.
         RGB | RGB8 | SRGB8 | RGB565 => (RGB, U8),
         RGBA | RGBA8 | SRGB8_ALPHA8 | RGBA4 | RGB5_A1 => (RGBA, U8),
@@ -161,6 +163,11 @@ pub(in crate::gl) fn read(
         let row = row.ok_or(INVALID_OPERATION)?;
         match image.internal {
             _ if stored == bytes => out.extend_from_slice(row),
+            _ if let Some(floats) = Floats::of(image.internal) => {
+                let size = bytes / floats.known().len();
+                let parts = |texel| floats.known().iter().map(move |i| part(texel, *i, size));
+                out.extend(row.chunks_exact(stored).flat_map(parts).flatten());
+            }
             ALPHA => out.extend(row.as_chunks::<4>().0.iter().map(|t| t[3])),
             LUMINANCE_ALPHA => out.extend(row.as_chunks::<4>().0.iter().flat_map(|t| [t[0], t[3]])),
             // A channel that the program does not know comes last.
@@ -168,6 +175,11 @@ pub(in crate::gl) fn read(
         }
     }
     Ok(out)
+}
+
+/// One of the numbers of a texel that have this size.
+fn part(texel: &[u8], i: usize, size: usize) -> &[u8] {
+    &texel[i * size..(i + 1) * size]
 }
 
 /// The opposite of `read`.
@@ -206,7 +218,10 @@ pub(in crate::gl) fn are_alike(a: u32, b: u32) -> bool {
     }
     // The formats that belong to no class are only like themselves.
     let class = |format| match format {
-        R8 | RG8 | RGB8 | SRGB8 | RGBA8 | SRGB8_ALPHA8 => Some(components(format) as usize),
+        R8 | RG8 | RGB8 | SRGB8 | RGBA8 | SRGB8_ALPHA8 | SR8 | SRG8 => {
+            Some(components(format) as usize)
+        }
+        _ if Floats::of(format).is_some_and(|floats| floats.spread().is_some()) => None,
         _ => client_bytes(format),
     };
     let large = |blocks: blocks::Spec, texels| {

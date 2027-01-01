@@ -1,7 +1,8 @@
-//! Formats of floats, and of bytes that stand for numbers from −1 to 1. A level
-//! keeps its texels as the program has uploaded them. The GPU knows no texels of
-//! three half floats or three such bytes, so those get a fourth channel, which
-//! is one.
+//! Formats of floats, and of integers that stand for numbers from −1 to 1 or with 16
+//! bits for numbers from 0 to 1. A level keeps its texels as the program has uploaded
+//! them. The GPU knows no texels of three numbers with 8 or 16 bits, so those get a
+//! fourth channel, which is one. The formats of OpenGL ES 2.0 without red, green and
+//! blue become colors with all four.
 use super::*;
 
 /// The largest number of RGB9_E5.
@@ -17,6 +18,18 @@ enum Kind {
     Shared,
     /// Bytes from −127 to 127, for numbers from −1 to 1.
     Signed,
+    /// The same with 16 bits.
+    LongSigned,
+    /// 16 bits for numbers from 0 to 1.
+    Long,
+}
+
+/// The only channels of a format that has neither red nor green nor blue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Old {
+    Luminance,
+    Alpha,
+    Both,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +37,7 @@ pub(in crate::gl) struct Floats {
     /// Those that the program knows.
     pub channels: u8,
     kind: Kind,
+    old: Option<Old>,
 }
 
 impl Floats {
@@ -43,14 +57,94 @@ impl Floats {
             RG8_SNORM => (2, Kind::Signed),
             RGB8_SNORM => (3, Kind::Signed),
             RGBA8_SNORM => (4, Kind::Signed),
-            _ => return None,
+            R16_SNORM => (1, Kind::LongSigned),
+            RG16_SNORM => (2, Kind::LongSigned),
+            RGB16_SNORM => (3, Kind::LongSigned),
+            RGBA16_SNORM => (4, Kind::LongSigned),
+            R16 => (1, Kind::Long),
+            RG16 => (2, Kind::Long),
+            RGB16 => (3, Kind::Long),
+            RGBA16 => (4, Kind::Long),
+            _ => return Self::of_old(internal),
         };
-        Some(Self { channels, kind })
+        Some(Self {
+            channels,
+            kind,
+            old: None,
+        })
     }
 
-    /// Whether the numbers are bytes with a sign.
-    pub fn signed(self) -> bool {
-        self.kind == Kind::Signed
+    fn of_old(internal: u32) -> Option<Self> {
+        let (old, kind) = match internal {
+            ALPHA32F => (Old::Alpha, Kind::Single),
+            LUMINANCE32F => (Old::Luminance, Kind::Single),
+            LUMINANCE_ALPHA32F => (Old::Both, Kind::Single),
+            ALPHA16F => (Old::Alpha, Kind::Half),
+            LUMINANCE16F => (Old::Luminance, Kind::Half),
+            LUMINANCE_ALPHA16F => (Old::Both, Kind::Half),
+            _ => return None,
+        };
+        Some(Self {
+            channels: if old == Old::Both { 2 } else { 1 },
+            kind,
+            old: Some(old),
+        })
+    }
+
+    /// Channels of a texel in a level.
+    fn stored(self) -> usize {
+        match (self.kind, self.old) {
+            (_, Some(_)) => 4,
+            (Kind::Half | Kind::Signed | Kind::LongSigned | Kind::Long, _)
+                if self.channels == 3 =>
+            {
+                4
+            }
+            _ => self.channels.into(),
+        }
+    }
+
+    /// What OpenGL calls numbers like these.
+    pub fn component_type(self) -> u32 {
+        match self.kind {
+            Kind::Signed | Kind::LongSigned => 0x8f9c,
+            Kind::Long => 0x8c17,
+            _ => FLOAT,
+        }
+    }
+
+    /// Where the channels that the program knows are in a texel of a level.
+    pub fn known(self) -> &'static [usize] {
+        match self.old {
+            Some(Old::Luminance) => &[0],
+            Some(Old::Alpha) => &[3],
+            Some(Old::Both) => &[0, 3],
+            None => &[0, 1, 2, 3][..self.channels.into()],
+        }
+    }
+
+    /// Whether the numbers are integers in memory, with a sign or without.
+    pub fn is_normalized(self) -> bool {
+        matches!(self.kind, Kind::Signed | Kind::LongSigned | Kind::Long)
+    }
+
+    /// Where the channels of a level come from in what the program gives, if they are not
+    /// simply the first ones. 4 stands for zero and 5 for one.
+    pub fn spread(self) -> Option<[u8; 4]> {
+        self.old.map(|old| match old {
+            Old::Luminance => [0, 0, 0, 5],
+            Old::Alpha => [4, 4, 4, 0],
+            Old::Both => [0, 0, 0, 1],
+        })
+    }
+
+    /// The same for what a pass has left in a framebuffer.
+    pub fn copied(self) -> Option<[u8; 4]> {
+        self.old.map(|old| match old {
+            Old::Luminance => [0, 0, 0, 5],
+            Old::Alpha => [4, 4, 4, 3],
+            Old::Both => [0, 0, 0, 3],
+        })
     }
 
     /// Whether copies from a framebuffer can write the format.
@@ -66,22 +160,34 @@ impl Floats {
             Kind::Packed => [11, 11, 10, 0],
             Kind::Shared => [9, 9, 9, 0],
             Kind::Signed => [8; 4],
+            Kind::LongSigned | Kind::Long => [16; 4],
         };
-        std::array::from_fn(|i| if i < self.channels.into() { bits[i] } else { 0 })
+        match self.old {
+            Some(Old::Luminance) => [0; 4],
+            Some(_) => [0, 0, 0, bits[3]],
+            None => std::array::from_fn(|i| if i < self.channels.into() { bits[i] } else { 0 }),
+        }
     }
 
     /// Format and type of the texels that become those of a level without a
     /// change.
     pub fn client(self) -> (u32, u32) {
-        let formats = [RED, RG, RGB, RGBA];
+        let format = match self.old {
+            Some(Old::Luminance) => LUMINANCE,
+            Some(Old::Alpha) => ALPHA,
+            Some(Old::Both) => LUMINANCE_ALPHA,
+            None => [RED, RG, RGB, RGBA][usize::from(self.channels) - 1],
+        };
         let ty = match self.kind {
             Kind::Half => HALF_FLOAT,
             Kind::Single => FLOAT,
             Kind::Packed => UNSIGNED_INT_10F_11F_11F_REV,
             Kind::Shared => UNSIGNED_INT_5_9_9_9_REV,
             Kind::Signed => BYTE,
+            Kind::LongSigned => SHORT,
+            Kind::Long => U16,
         };
-        (formats[usize::from(self.channels) - 1], ty)
+        (format, ty)
     }
 
     /// Bytes of a texel in the memory of a program that uses one of these types,
@@ -90,7 +196,8 @@ impl Floats {
         let channels = usize::from(self.channels);
         match (self.kind, ty) {
             (Kind::Signed, BYTE) => Some(channels),
-            (Kind::Signed, _) => None,
+            (Kind::LongSigned, SHORT) | (Kind::Long, U16) => Some(2 * channels),
+            (Kind::Signed | Kind::LongSigned | Kind::Long, _) => None,
             (Kind::Packed | Kind::Shared, _) if ty == self.client().1 => Some(4),
             (_, FLOAT) => Some(4 * channels),
             (Kind::Single, _) => None,
@@ -101,14 +208,11 @@ impl Floats {
 
     /// Bytes of a texel in a level.
     pub fn bytes(self) -> usize {
-        let channels = usize::from(self.channels);
         match self.kind {
-            Kind::Half if channels == 3 => 8,
-            Kind::Half => 2 * channels,
-            Kind::Single => 4 * channels,
+            Kind::Half | Kind::LongSigned | Kind::Long => 2 * self.stored(),
+            Kind::Single => 4 * self.stored(),
             Kind::Packed | Kind::Shared => 4,
-            Kind::Signed if channels == 3 => 4,
-            Kind::Signed => channels,
+            Kind::Signed => self.stored(),
         }
     }
 
@@ -118,6 +222,8 @@ impl Floats {
         match (self.kind, self.channels) {
             (Kind::Half, 3) => &[0, 0x3c],
             (Kind::Signed, 3) => &[127],
+            (Kind::LongSigned, 3) => &[255, 127],
+            (Kind::Long, 3) => &[255, 255],
             _ => &[],
         }
     }
@@ -125,7 +231,8 @@ impl Floats {
     /// How the GPU samples a level.
     pub fn texture(self) -> g31_linux::TextureFormat {
         use g31_linux::TextureFormat as F;
-        match (self.kind, self.channels) {
+        let channels = if self.old.is_some() { 4 } else { self.channels };
+        match (self.kind, channels) {
             (Kind::Half, 1) => F::R16Float,
             (Kind::Half, 2) => F::Rg16Float,
             // Passes leave any number as the alpha of these.
@@ -140,6 +247,14 @@ impl Floats {
             (Kind::Signed, 1) => F::R8Snorm,
             (Kind::Signed, 2) => F::Rg8Snorm,
             (Kind::Signed, _) => F::Rgba8Snorm,
+            (Kind::LongSigned, 1) => F::R16Snorm,
+            (Kind::LongSigned, 2) => F::Rg16Snorm,
+            (Kind::LongSigned, 3) => F::Rgbx16Snorm,
+            (Kind::LongSigned, _) => F::Rgba16Snorm,
+            (Kind::Long, 1) => F::R16Unorm,
+            (Kind::Long, 2) => F::Rg16Unorm,
+            (Kind::Long, 3) => F::Rgbx16Unorm,
+            (Kind::Long, _) => F::Rgba16Unorm,
         }
     }
 
@@ -147,7 +262,10 @@ impl Floats {
     /// are zero, and alpha is one.
     pub fn load(self, texel: &[u8]) -> [f32; 4] {
         let mut color = [0.0, 0.0, 0.0, 1.0];
-        let known = &mut color[..self.channels.into()];
+        let known = match self.old {
+            Some(_) => &mut color[..],
+            None => &mut color[..self.channels.into()],
+        };
         match self.kind {
             Kind::Half => {
                 for (value, &bits) in known.iter_mut().zip(texel.as_chunks().0) {
@@ -176,11 +294,21 @@ impl Floats {
                     *value = (f32::from(byte as i8) / 127.0).max(-1.0);
                 }
             }
+            Kind::LongSigned => {
+                for (value, &bytes) in known.iter_mut().zip(texel.as_chunks().0) {
+                    *value = (f32::from(i16::from_le_bytes(bytes)) / 32767.0).max(-1.0);
+                }
+            }
+            Kind::Long => {
+                for (value, &bytes) in known.iter_mut().zip(texel.as_chunks().0) {
+                    *value = f32::from(u16::from_le_bytes(bytes)) / 65535.0;
+                }
+            }
         }
         color
     }
 
-    /// Write a color as a texel of a level.
+    /// Write a color as a texel of a level, which has the channels of the level already.
     pub fn store(self, color: [f32; 4], texel: &mut [u8]) {
         let [r, g, b, _] = color;
         let alpha = if self.channels == 3 { 1.0 } else { color[3] };
@@ -203,6 +331,16 @@ impl Floats {
                     *byte = signed_byte(value);
                 }
             }
+            Kind::LongSigned => {
+                for (bytes, value) in texel.as_chunks_mut().0.iter_mut().zip(color) {
+                    *bytes = signed_word(value).to_le_bytes();
+                }
+            }
+            Kind::Long => {
+                for (bytes, value) in texel.as_chunks_mut().0.iter_mut().zip(color) {
+                    *bytes = unsigned_word(value).to_le_bytes();
+                }
+            }
         }
     }
 
@@ -210,8 +348,10 @@ impl Floats {
     pub fn read_as(self, client: Client, format: u32, ty: u32) -> bool {
         let all = client == Client::Desktop && matches!(format, RED | RG | RGB);
         let types = match ty {
-            BYTE => self.signed(),
-            FLOAT | HALF_FLOAT => !self.signed() || client == Client::Desktop,
+            BYTE => self.kind == Kind::Signed,
+            SHORT => self.kind == Kind::LongSigned,
+            U16 => self.kind == Kind::Long,
+            FLOAT | HALF_FLOAT => !self.is_normalized() || client == Client::Desktop,
             _ => false,
         };
         (format, ty) == self.client() || types && (format == RGBA || all)
@@ -232,7 +372,7 @@ impl Floats {
         let step = count
             * match ty {
                 FLOAT => 4,
-                HALF_FLOAT => 2,
+                HALF_FLOAT | SHORT | U16 => 2,
                 _ => 1,
             };
         for (texel, out) in row.chunks_exact(stored).zip(out.chunks_exact_mut(step)) {
@@ -248,6 +388,16 @@ impl Floats {
                         *bytes = f32_to_f16(value).to_le_bytes();
                     }
                 }
+                SHORT => {
+                    for (bytes, value) in out.as_chunks_mut().0.iter_mut().zip(color) {
+                        *bytes = signed_word(value).to_le_bytes();
+                    }
+                }
+                U16 => {
+                    for (bytes, value) in out.as_chunks_mut().0.iter_mut().zip(color) {
+                        *bytes = unsigned_word(value).to_le_bytes();
+                    }
+                }
                 _ => {
                     for (byte, value) in out.iter_mut().zip(color) {
                         *byte = signed_byte(value);
@@ -261,6 +411,14 @@ impl Floats {
 /// The nearest of the numbers from −1 to 1 that a byte has.
 fn signed_byte(v: f32) -> u8 {
     (v.clamp(-1.0, 1.0) * 127.0).round_ties_even() as i8 as u8
+}
+
+fn signed_word(v: f32) -> i16 {
+    (v.clamp(-1.0, 1.0) * 32767.0).round_ties_even() as i16
+}
+
+fn unsigned_word(v: f32) -> u16 {
+    (v.clamp(0.0, 1.0) * 65535.0).round_ties_even() as u16
 }
 
 fn word(texel: &[u8]) -> u32 {
@@ -355,7 +513,7 @@ fn share_exponent(color: [f32; 3]) -> u32 {
 mod tests {
     use super::*;
 
-    const ALL: [u32; 14] = [
+    const ALL: [u32; 22] = [
         R16F,
         RG16F,
         RGB16F,
@@ -370,6 +528,14 @@ mod tests {
         RG8_SNORM,
         RGB8_SNORM,
         RGBA8_SNORM,
+        R16,
+        RG16,
+        RGB16,
+        RGBA16,
+        R16_SNORM,
+        RG16_SNORM,
+        RGB16_SNORM,
+        RGBA16_SNORM,
     ];
 
     fn stored(format: Floats, color: [f32; 4]) -> Vec<u8> {
@@ -387,9 +553,11 @@ mod tests {
                 assert_eq!(raw.texture(), format.texture(), "{internal:#x}");
             }
             assert_eq!(format.texture().block_bytes() as usize, format.bytes());
-            let color = match format.signed() {
-                true => [1.0, -1.0, 9.0 / 127.0, -100.0 / 127.0],
-                false => [0.75, 2.0, 0.125, 0.5],
+            let color = match format.component_type() {
+                0x8f9c if format.bits()[0] == 8 => [1.0, -1.0, 9.0 / 127.0, -100.0 / 127.0],
+                0x8f9c => [1.0, -1.0, 9.0 / 32767.0, -7000.0 / 32767.0],
+                0x8c17 => [1.0, 0.0, 9.0 / 65535.0, 40000.0 / 65535.0],
+                _ => [0.75, 2.0, 0.125, 0.5],
             };
             let mut want = [0.0, 0.0, 0.0, 1.0];
             let known = ..usize::from(format.channels);

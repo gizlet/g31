@@ -34,7 +34,7 @@ impl Spec {
         match self.format {
             Bc4 | Bc4Snorm | EacR11 | EacR11Snorm => 1,
             Bc5 | Bc5Snorm | EacRg11 | EacRg11Snorm => 2,
-            Etc2Rgb8 | Bc1Rgb => 3,
+            Etc2Rgb8 | Bc1Rgb | Bc6hUfloat | Bc6hSfloat => 3,
             _ => 4,
         }
     }
@@ -53,6 +53,7 @@ impl Spec {
             Bc5Snorm => Bc5,
             EacR11Snorm => EacR11,
             EacRg11Snorm => EacRg11,
+            Bc6hSfloat => Bc6hUfloat,
             other => other,
         }
     }
@@ -63,6 +64,7 @@ impl Spec {
         }
         match self.format {
             EacR11 | EacR11Snorm | EacRg11 | EacRg11Snorm => 11,
+            Bc6hUfloat | Bc6hSfloat => 16,
             Etc2Rgb8A1 | Bc1Rgba if channel == 3 => 1,
             _ => 8,
         }
@@ -80,10 +82,12 @@ const DXT1_RGBA: u32 = 0x83f1;
 const DXT3_RGBA: u32 = 0x83f2;
 const DXT5_RGBA: u32 = 0x83f3;
 const ETC1_RGB8: u32 = 0x8d64;
-
-fn is_desktop_block(token: u32) -> bool {
-    matches!(token, 0x8dbb..=0x8dbe)
-}
+/// One and two channels, without a sign and with one.
+const RGTC: std::ops::RangeInclusive<u32> = 0x8dbb..=0x8dbe;
+const SRGB_DXT1: u32 = 0x8c4c;
+const SRGB_DXT5: u32 = 0x8c4f;
+const RGBA_BPTC: u32 = 0x8e8c;
+const RGB_BPTC_UFLOAT: u32 = 0x8e8f;
 
 pub(super) fn spec(token: u32) -> Option<Spec> {
     use BlockFormat::*;
@@ -92,6 +96,13 @@ pub(super) fn spec(token: u32) -> Option<Spec> {
         DXT1_RGBA => Bc1Rgba,
         DXT3_RGBA => Bc2Rgba,
         DXT5_RGBA => Bc3Rgba,
+        SRGB_DXT1 => Bc1Rgb,
+        0x8c4d => Bc1Rgba,
+        0x8c4e => Bc2Rgba,
+        SRGB_DXT5 => Bc3Rgba,
+        RGBA_BPTC | 0x8e8d => Bc7,
+        0x8e8e => Bc6hSfloat,
+        RGB_BPTC_UFLOAT => Bc6hUfloat,
         0x8dbb => Bc4,
         0x8dbc => Bc4Snorm,
         0x8dbd => Bc5,
@@ -111,7 +122,10 @@ pub(super) fn spec(token: u32) -> Option<Spec> {
     };
     Some(Spec {
         format,
-        srgb: matches!(token, 0x9275 | 0x9277 | 0x9279 | 0x93d0..=0x93dd),
+        srgb: matches!(
+            token,
+            0x9275 | 0x9277 | 0x9279 | 0x93d0..=0x93dd | SRGB_DXT1..=SRGB_DXT5 | 0x8e8d
+        ),
     })
 }
 
@@ -119,15 +133,20 @@ pub(super) fn spec(token: u32) -> Option<Spec> {
 /// sampling vs lossless host decode is selected per device at upload time.
 pub(super) fn formats(client: Client) -> impl Iterator<Item = u32> {
     (DXT1_RGB..=DXT5_RGBA)
-        .chain(0x8dbb..=0x8dbe)
+        .chain(SRGB_DXT1..=SRGB_DXT5)
+        .chain(RGTC)
         .chain(std::iter::once(ETC1_RGB8))
         .chain(0x9270..=0x9279)
         .chain(0x93b0..=0x93bd)
         .chain(0x93d0..=0x93dd)
-        .filter(move |&token| (client == Client::Desktop) == is_desktop_block(token))
+        .filter(move |&token| is_allowed(client, token))
+}
+/// Desktop OpenGL has only those of its version 3.0.
+fn is_allowed(client: Client, token: u32) -> bool {
+    client == Client::Es || RGTC.contains(&token)
 }
 pub(super) fn supported(client: Client, token: u32) -> Option<Spec> {
-    spec(token).filter(|_| (client == Client::Desktop) == is_desktop_block(token))
+    spec(token).filter(|_| is_allowed(client, token))
 }
 
 fn storage(c: &mut Binding, len: usize) -> Result<Pixels> {

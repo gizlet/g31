@@ -6,7 +6,7 @@
 //! full integer constant expressions, `#extension`, `#pragma`, `#line`, and `#error`.
 //! Expanded tokens stay zero-copy (`&'a str`) and preserve use-site physical lines.
 use super::super::{MAX_DEPTH, MAX_TOKENS, Token};
-use super::{Parser, Result, error};
+use super::{Extensions, Parser, Result, error, extensions};
 use crate::quick::{Map, Set};
 use std::sync::OnceLock;
 
@@ -908,35 +908,6 @@ fn parse_define<'a>(args: &[Token<'a>], line: usize) -> Result<(&'a str, Macro<'
     Ok((name, Macro { params, body }))
 }
 
-/// Extensions that a shader has to ask for before it uses them.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Extensions {
-    pub blend_func_extended: bool,
-    pub image_atomic: bool,
-}
-impl Extensions {
-    fn set(&mut self, name: &str, on: bool) {
-        match name {
-            "GL_EXT_blend_func_extended" => self.blend_func_extended = on,
-            "GL_OES_shader_image_atomic" => self.image_atomic = on,
-            "all" if !on => *self = Self::default(),
-            _ => (),
-        }
-    }
-}
-
-fn supported_extension(name: &str) -> bool {
-    matches!(
-        name,
-        "GL_OES_standard_derivatives"
-            | "GL_EXT_shader_framebuffer_fetch"
-            | "GL_EXT_shader_framebuffer_fetch_non_coherent"
-            | "GL_EXT_blend_func_extended"
-            | "GL_EXT_frag_depth"
-            | "GL_OES_shader_image_atomic"
-    )
-}
-
 fn version_str(version: u16) -> &'static str {
     match version {
         100 => "100",
@@ -986,21 +957,10 @@ pub(super) fn apply(
     highp: bool,
 ) -> Result<Extensions> {
     coalesce_spliced(&mut p.tokens, p.at)?;
-    if !p.tokens[p.at..].iter().any(|t| {
-        matches!(
-            t.text,
-            "#" | "GL_ES"
-                | "__VERSION__"
-                | "__LINE__"
-                | "__FILE__"
-                | "GL_FRAGMENT_PRECISION_HIGH"
-                | "GL_EXT_shader_framebuffer_fetch"
-                | "GL_EXT_shader_framebuffer_fetch_non_coherent"
-                | "GL_EXT_blend_func_extended"
-                | "GL_EXT_frag_depth"
-                | "GL_OES_shader_image_atomic"
-        )
-    }) {
+    let needed = |t: &Token<'_>| {
+        matches!(t.text, "#" | "__VERSION__" | "__LINE__" | "__FILE__") || t.text.starts_with("GL_")
+    };
+    if !p.tokens[p.at..].iter().any(needed) {
         return Ok(Extensions::default());
     }
     let mut macros: Map<&str, Macro<'_>> = Map::default();
@@ -1019,20 +979,13 @@ pub(super) fn apply(
                 body: vec![("1", false)],
             },
         );
-        for ext in [
-            "GL_EXT_shader_framebuffer_fetch",
-            "GL_EXT_shader_framebuffer_fetch_non_coherent",
-            "GL_EXT_blend_func_extended",
-            "GL_EXT_frag_depth",
-            "GL_OES_shader_image_atomic",
-        ] {
-            macros.insert(
-                ext,
-                Macro {
+        for name in p.tokens[p.at..].iter().map(|t| t.text) {
+            if name.starts_with("GL_") && extensions::is_known(name) {
+                macros.entry(name).or_insert_with(|| Macro {
                     params: None,
                     body: vec![("1", false)],
-                },
-            );
+                });
+            }
         }
     }
     if highp {
@@ -1046,7 +999,7 @@ pub(super) fn apply(
     }
     let mut hidesets = Hidesets::default();
     let mut stack: Vec<CondFrame> = Vec::new();
-    let mut extensions = Extensions::default();
+    let mut asked = Extensions::default();
     let mut out: Vec<Token<'_>> = Vec::new();
     out.try_reserve(p.tokens.len())
         .map_err(|_| error(1, "out of memory"))?;
@@ -1181,21 +1134,24 @@ pub(super) fn apply(
             "extension" => match args {
                 [ext, colon, behavior] if colon.text == ":" && is_ident_word(ext.text) => {
                     match behavior.text {
-                        "warn" => extensions.set(ext.text, true),
-                        "disable" => extensions.set(ext.text, false),
+                        "warn" => {
+                            asked.switch(ext.text, true);
+                        }
+                        "disable" => {
+                            asked.switch(ext.text, false);
+                        }
                         "enable" => {
                             // GLSL ES 3.00 §3.3 allows unknown extensions with `: enable`
                             // (treated as unsupported with a warning); `all` may not be enabled.
                             if ext.text == "all" {
                                 return Err(error(t.line, "cannot enable all extensions"));
                             }
-                            extensions.set(ext.text, true);
+                            asked.switch(ext.text, true);
                         }
                         "require" => {
-                            if ext.text == "all" || !supported_extension(ext.text) {
+                            if ext.text == "all" || !asked.switch(ext.text, true) {
                                 return Err(error(t.line, "unsupported required extension"));
                             }
-                            extensions.set(ext.text, true);
                         }
                         _ => {
                             return Err(error(t.line, "unsupported or malformed #extension"));
@@ -1228,5 +1184,5 @@ pub(super) fn apply(
     )?;
     out.push(p.tokens[src]);
     p.tokens = out;
-    Ok(extensions)
+    Ok(asked)
 }

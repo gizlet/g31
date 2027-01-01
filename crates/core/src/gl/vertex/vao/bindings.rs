@@ -146,8 +146,9 @@ fn array(c: &mut Binding) -> Result<&mut Array> {
     c.inputs.vaos.active_mut()
 }
 
-fn format(index: u32, format: Format, relative: u32) {
+fn format(index: u32, mut format: Format, relative: u32) {
     vertices(|c| {
+        format.ty = crate::gl::texture::asked::type_of(c.client, format.ty);
         let index = location(index)?;
         if relative > MAX_RELATIVE {
             return Err(INVALID_VALUE);

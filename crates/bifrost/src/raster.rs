@@ -657,6 +657,22 @@ pub enum RawFormat {
     Rgba8Snorm,
     /// With memory for an alpha that nobody reads.
     Rgbx16Float,
+    R16Unorm,
+    Rg16Unorm,
+    Rgba16Unorm,
+    R16Snorm,
+    Rg16Snorm,
+    Rgba16Snorm,
+}
+
+/// The numbers that a target can have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Range {
+    All,
+    /// From 0 to 1.
+    Unsigned,
+    /// From −1 to 1.
+    Signed,
 }
 
 /// What a target holds that the blend unit can store, but neither blend nor
@@ -667,9 +683,8 @@ pub struct RawColors {
     /// How many channels the target has at most.
     pub channels: u8,
     pub class: Class,
-    /// Whether it only has numbers from −1 to 1. Colors get these limits before
-    /// they blend.
-    pub normalized: bool,
+    /// Colors get these limits before they blend.
+    pub range: Range,
 }
 impl RawColors {
     /// The channels that a draw with a color mask writes. Those that the tile
@@ -684,7 +699,7 @@ impl RawColors {
 }
 
 impl RawFormat {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 34] = [
         Self::R8Uint,
         Self::R8Sint,
         Self::Rg8Uint,
@@ -713,6 +728,12 @@ impl RawFormat {
         Self::Rg8Snorm,
         Self::Rgba8Snorm,
         Self::Rgbx16Float,
+        Self::R16Unorm,
+        Self::Rg16Unorm,
+        Self::Rgba16Unorm,
+        Self::R16Snorm,
+        Self::Rg16Snorm,
+        Self::Rgba16Snorm,
     ];
 
     /// The number of its channels, and how a texture has them.
@@ -747,6 +768,12 @@ impl RawFormat {
             Self::Rg8Snorm => (2, Pixel::Rg8Snorm),
             Self::Rgba8Snorm => (4, Pixel::Rgba8Snorm),
             Self::Rgbx16Float => (3, Pixel::Rgbx16Float),
+            Self::R16Unorm => (1, Pixel::R16Unorm),
+            Self::Rg16Unorm => (2, Pixel::Rg16Unorm),
+            Self::Rgba16Unorm => (4, Pixel::Rgba16Unorm),
+            Self::R16Snorm => (1, Pixel::R16Snorm),
+            Self::Rg16Snorm => (2, Pixel::Rg16Snorm),
+            Self::Rgba16Snorm => (4, Pixel::Rgba16Snorm),
         }
     }
     pub const fn channels(self) -> u8 {
@@ -763,8 +790,13 @@ impl RawFormat {
             _ => Class::Float,
         }
     }
-    pub const fn is_normalized(self) -> bool {
-        matches!(self, Self::R8Snorm | Self::Rg8Snorm | Self::Rgba8Snorm)
+    pub const fn range(self) -> Range {
+        match self {
+            Self::R16Unorm | Self::Rg16Unorm | Self::Rgba16Unorm => Range::Unsigned,
+            Self::R8Snorm | Self::Rg8Snorm | Self::Rgba8Snorm => Range::Signed,
+            Self::R16Snorm | Self::Rg16Snorm | Self::Rgba16Snorm => Range::Signed,
+            _ => Range::All,
+        }
     }
     pub const fn bytes(self) -> u32 {
         self.texture().block_bytes()
@@ -816,10 +848,23 @@ impl TargetFormat {
             Self::Raw(format) => 8 + format as u8,
         }
     }
-    /// Whether it has floats of 32 bits, so that half floats lose something.
+    /// Whether it has more bits of a number than half floats.
     pub const fn has_wide_floats(self) -> bool {
         use RawFormat::*;
-        matches!(self, Self::Raw(R32Float | Rg32Float | Rgba32Float))
+        matches!(
+            self,
+            Self::Raw(
+                R32Float
+                    | Rg32Float
+                    | Rgba32Float
+                    | R16Unorm
+                    | Rg16Unorm
+                    | Rgba16Unorm
+                    | R16Snorm
+                    | Rg16Snorm
+                    | Rgba16Snorm
+            )
+        )
     }
     pub const fn bytes_per_pixel(self) -> u32 {
         match self {
@@ -832,16 +877,16 @@ impl TargetFormat {
     }
     /// What the tile holds if the blend unit can only store it.
     pub const fn raw(self) -> Option<RawColors> {
-        let (channels, class, normalized) = match self {
-            Self::Rg16Float => (2, Class::Float, false),
-            Self::Rgba16Float => (4, Class::Float, false),
-            Self::Raw(raw) => (raw.channels(), raw.class(), raw.is_normalized()),
+        let (channels, class, range) = match self {
+            Self::Rg16Float => (2, Class::Float, Range::All),
+            Self::Rgba16Float => (4, Class::Float, Range::All),
+            Self::Raw(raw) => (raw.channels(), raw.class(), raw.range()),
             _ => return None,
         };
         Some(RawColors {
             channels,
             class,
-            normalized,
+            range,
         })
     }
     /// How a texture reads the same texels, and whether it decodes sRGB.
@@ -961,8 +1006,12 @@ impl ColorState {
             }
         }
         a.constant = if a.uses_constant() {
-            let most = if target.normalized { 1. } else { f32::MAX };
-            let limited = |bits| f32::from_bits(bits).clamp(-most, most);
+            let [least, most] = match target.range {
+                Range::All => [f32::MIN, f32::MAX],
+                Range::Unsigned => [0., 1.],
+                Range::Signed => [-1., 1.],
+            };
+            let limited = |bits| f32::from_bits(bits).clamp(least, most);
             a.constant.map(|bits| limited(bits).to_bits())
         } else {
             Default::default()

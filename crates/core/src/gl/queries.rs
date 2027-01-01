@@ -22,7 +22,7 @@ const TEXTURE_UNITS: u32 = g31_compiler::graphics::MAX_SAMPLERS as u32;
 
 /// The components of a state variable.
 pub(super) struct Answer {
-    values: [f64; 4],
+    values: [f64; 8],
     count: usize,
     /// Colors and depths. As integers they fill the range of 32 bits.
     normalized: bool,
@@ -30,7 +30,7 @@ pub(super) struct Answer {
 
 impl Answer {
     pub(super) fn numbers<T: Into<f64>, const N: usize>(numbers: [T; N]) -> Self {
-        let mut values = [0.; 4];
+        let mut values = [0.; 8];
         for (dst, src) in values.iter_mut().zip(numbers) {
             *dst = src.into();
         }
@@ -63,14 +63,23 @@ impl Answer {
     }
 }
 
-/// How the implementation should decide where a program does not care. None of
-/// them changes anything here.
+/// How the implementation should decide where a program does not care, and what the
+/// program knows about its draws. None of it changes anything here.
 #[derive(Clone, Copy)]
-pub(super) struct Hints([u32; 5]);
+pub(super) struct Hints {
+    modes: [u32; 5],
+    /// The corners of a box around all vertices of a draw.
+    bounds: [f32; 8],
+    threads: u32,
+}
 
 impl Default for Hints {
     fn default() -> Self {
-        Self([DONT_CARE; 5])
+        Self {
+            modes: [DONT_CARE; 5],
+            bounds: [-1., -1., -1., 1., 1., 1., 1., 1.],
+            threads: u32::MAX,
+        }
     }
 }
 
@@ -95,10 +104,12 @@ pub(super) fn answer(c: &Binding, name: u32) -> Result<Option<Answer>> {
         None => match name {
             0x0c22 => Some(Answer::normalized(c.clear_color)),
             0x80aa => Some(Answer::numbers([c.raster.samples.value])),
+            0x91b0 => Some(Answer::numbers([c.hints.threads])),
+            0x92be if c.client == Client::Es => Some(Answer::numbers(c.hints.bounds)),
             0x0d52..=0x0d57 => Some(Answer::numbers([c.frames.bits(name - 0x0d52)?])),
             _ => Hints::slot(c.client, name)
                 .ok()
-                .map(|slot| Answer::numbers([c.hints.0[slot]])),
+                .map(|slot| Answer::numbers([c.hints.modes[slot]])),
         },
     };
     if answer.is_some() && c.legacy.in_begin() {
@@ -137,6 +148,8 @@ fn limit(c: &Binding, name: u32) -> Option<Answer> {
         0x910e..=0x9110 => one(4),
         // Nanoseconds, which the wait does not count.
         0x9111 => Some(Answer::numbers([i32::MAX])),
+        // What is left of a context that is no longer current still gets done.
+        0x82fb => one(0x82fc),
         0x9315 | 0x9316 => one(MAX_SIZE),
         0x9318 => one(4),
         _ if desktop => match name {
@@ -183,7 +196,25 @@ extern "C" fn hint(target: u32, mode: u32) {
         if !matches!(mode, DONT_CARE | FASTEST | NICEST) {
             return Err(INVALID_ENUM);
         }
-        c.hints.0[slot] = mode;
+        c.hints.modes[slot] = mode;
+        Ok(())
+    })
+}
+
+#[rustfmt::skip]
+extern "C" fn bounds(x0: f32, y0: f32, z0: f32, w0: f32, x1: f32, y1: f32, z1: f32, w1: f32) {
+    current(|c| {
+        if c.client != Client::Es {
+            return Err(INVALID_OPERATION);
+        }
+        c.hints.bounds = [x0, y0, z0, w0, x1, y1, z1, w1];
+        Ok(())
+    })
+}
+
+extern "C" fn compiler_threads(count: u32) {
+    current(|c| {
+        c.hints.threads = count;
         Ok(())
     })
 }
@@ -235,6 +266,8 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
     match name {
         b"glClearColor" => clear_color as _,
         b"glHint" => hint as _,
+        b"glMaxShaderCompilerThreads" => compiler_threads as _,
+        b"glPrimitiveBoundingBox" => bounds as _,
         b"glGetShaderPrecisionFormat" => precision as _,
         b"glReleaseShaderCompiler" => release_compiler as _,
         b"glShaderBinary" => shader_binary as _,

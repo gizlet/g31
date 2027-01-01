@@ -37,15 +37,14 @@ pub(in crate::gl::texture) fn select(
     sampler: Sampler,
     caps: BlockSupport,
 ) -> io::Result<TextureFormat> {
-    let fallback = g31_blocks::decoded_format(spec.format, spec.srgb).ok_or(INVALID)?;
     let linear = sampler.min == Filter::Linear
         || sampler.mag == Filter::Linear
         || sampler.mip == Some(Filter::Linear);
     if caps.sampled && (!linear || caps.filterable) {
-        Ok(TextureFormat::Block(spec.format))
-    } else {
-        Ok(fallback)
+        return Ok(TextureFormat::Block(spec.format));
     }
+    // Nothing here decodes BPTC.
+    Ok(g31_blocks::decoded_format(spec.format, spec.srgb).ok_or(INVALID)?)
 }
 
 /// The texels of one image in the format that `select` chose instead.
@@ -439,5 +438,19 @@ mod tests {
         drop(levels);
         assert_eq!(budget.load(Ordering::Acquire), 0);
         assert_eq!(other.load(Ordering::Acquire), 0);
+    }
+    #[test]
+    fn blocks_that_nothing_decodes_are_for_the_gpu() {
+        for token in 0x8e8c..=0x8e8f {
+            let spec = spec(token).unwrap();
+            let native = BlockSupport {
+                sampled: true,
+                filterable: true,
+                ..Default::default()
+            };
+            let found = select(spec, Sampler::NEAREST, native).unwrap();
+            assert_eq!(found, TextureFormat::Block(spec.format));
+            assert!(select(spec, Sampler::NEAREST, BlockSupport::default()).is_err());
+        }
     }
 }

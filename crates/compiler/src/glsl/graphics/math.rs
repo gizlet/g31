@@ -796,7 +796,7 @@ impl Reader<'_> {
         )
     }
 
-    /// Whether desktop GLSL turns integers among the arguments into
+    /// Whether the language turns integers among the arguments into
     /// floating-point numbers. Some functions have a version for integers, but
     /// that takes nothing else.
     pub(super) fn converts(&self, name: &str, args: &[Value]) -> bool {
@@ -805,7 +805,9 @@ impl Reader<'_> {
             "abs" | "sign" | "min" | "max" | "clamp" => integers == args.len(),
             _ => false,
         };
-        matches!(self.language, Language::Desktop(120..))
+        let allowed = matches!(self.language, Language::Desktop(120..))
+            || self.extensions.has(Feature::Conversions);
+        allowed
             && self.profile == Profile::General
             && integers > 0
             && !takes

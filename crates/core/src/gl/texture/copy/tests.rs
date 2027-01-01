@@ -328,7 +328,7 @@ fn copies_convert_to_and_from_all_floats() {
         }
         // The other way round, as far as a level of bytes can have the colors.
         floats.store([0.2, 9.0, -1.0, 1.0], &mut want);
-        let red = if floats.signed() { 50 } else { 51 };
+        let red = if floats.is_normalized() { 50 } else { 51 };
         let got = copy_one(R8, &[7; 16], stored([1, 1], internal, &want)).unwrap();
         assert_eq!(got[12..], [red, 7, 7, 7], "{internal:#x}");
     }

@@ -12,7 +12,10 @@ pub enum BlockFormat {
     EacR11Snorm,
     EacRg11,
     EacRg11Snorm,
-    Astc { width: u8, height: u8 },
+    Astc {
+        width: u8,
+        height: u8,
+    },
     Bc1Rgb,
     Bc1Rgba,
     Bc2Rgba,
@@ -21,6 +24,10 @@ pub enum BlockFormat {
     Bc4Snorm,
     Bc5,
     Bc5Snorm,
+    /// Half floats without a sign.
+    Bc6hUfloat,
+    Bc6hSfloat,
+    Bc7,
 }
 
 impl BlockFormat {
@@ -42,7 +49,10 @@ impl BlockFormat {
             | Bc2Rgba
             | Bc3Rgba
             | Bc5
-            | Bc5Snorm => 16,
+            | Bc5Snorm
+            | Bc6hUfloat
+            | Bc6hSfloat
+            | Bc7 => 16,
         }
     }
 
@@ -65,6 +75,9 @@ impl BlockFormat {
             Bc4Snorm => 11,
             Bc5 => 12,
             Bc5Snorm => 13,
+            Bc6hUfloat => 14,
+            Bc6hSfloat => 15,
+            Bc7 => 16,
             EacR11Snorm => 17,
             EacRg11Snorm => 18,
             Etc2Rgb8A1 => 19,
@@ -90,9 +103,8 @@ impl BlockFormat {
                     | (10, 5 | 6 | 8 | 10)
                     | (12, 10 | 12)
             ),
-            EacR11 | EacR11Snorm | EacRg11 | EacRg11Snorm | Bc4 | Bc4Snorm | Bc5 | Bc5Snorm => {
-                !srgb
-            }
+            EacR11 | EacR11Snorm | EacRg11 | EacRg11Snorm | Bc4 | Bc4Snorm | Bc5 | Bc5Snorm
+            | Bc6hUfloat | Bc6hSfloat => !srgb,
             _ => true,
         }
     }
@@ -120,7 +132,7 @@ impl BlockFormat {
     const fn order(self) -> u32 {
         use BlockFormat::*;
         match self {
-            Etc2Rgb8A1 | Etc2Rgba8 | Astc { .. } | Bc1Rgba | Bc2Rgba | Bc3Rgba => 0,
+            Etc2Rgb8A1 | Etc2Rgba8 | Astc { .. } | Bc1Rgba | Bc2Rgba | Bc3Rgba | Bc7 => 0,
             // On v7 R001 and RG01 use RGB1. Unstored channels read zero.
             _ => 16,
         }
@@ -154,8 +166,13 @@ pub enum Format {
     Rgb9E5Float,
     R16Unorm,
     Rg16Unorm,
+    /// A number for each channel, and with three of them one in front of the next texel.
+    Rgba16Unorm,
+    Rgbx16Unorm,
     R16Snorm,
     Rg16Snorm,
+    Rgba16Snorm,
+    Rgbx16Snorm,
     R16Float,
     Rg16Float,
     Rgba16Float,
@@ -198,7 +215,14 @@ impl Format {
             | Self::R16Snorm
             | Self::R16Float
             | Self::Z16 => 2,
-            Self::Rgba16Float | Self::Rgbx16Float | Self::Rg32Float | Self::Z32X32 => 8,
+            Self::Rgba16Unorm
+            | Self::Rgbx16Unorm
+            | Self::Rgba16Snorm
+            | Self::Rgbx16Snorm
+            | Self::Rgba16Float
+            | Self::Rgbx16Float
+            | Self::Rg32Float
+            | Self::Z32X32 => 8,
             Self::Rgb32Float => 12,
             Self::Rgba32Float => 16,
             Self::Texel(format) => format.stride(),
@@ -208,6 +232,7 @@ impl Format {
     pub const fn valid(self, srgb: bool) -> bool {
         match self {
             Self::Block(b) => b.valid(srgb),
+            Self::R8Unorm | Self::Rg8Unorm => true,
             Self::Rgba8 | Self::Bgra8 | Self::Rgbx8 | Self::Bgrx8 => true,
             _ => !srgb,
         }
@@ -290,8 +315,12 @@ impl Format {
             Self::Rgb9E5Float => (91, 16),
             Self::R16Unorm => (164, 16),
             Self::Rg16Unorm => (172, 16),
+            Self::Rgba16Unorm => (188, 0),
+            Self::Rgbx16Unorm => (188, 16),
             Self::R16Snorm => (100, 16),
             Self::Rg16Snorm => (108, 16),
+            Self::Rgba16Snorm => (124, 0),
+            Self::Rgbx16Snorm => (124, 16),
             Self::R16Float => (199, 16),
             Self::Rg16Float => (207, 16),
             Self::Rgba16Float => (223, 0),
@@ -317,6 +346,8 @@ impl Format {
             | Self::Rgba8Snorm
             | Self::R16Snorm
             | Self::Rg16Snorm
+            | Self::Rgba16Snorm
+            | Self::Rgbx16Snorm
             | Self::Block(EacR11Snorm | EacRg11Snorm | Bc4Snorm | Bc5Snorm) => {
                 channel.clamp(-1., 1.)
             }
@@ -331,7 +362,8 @@ impl Format {
             | Self::Rgb32Float
             | Self::Rgba32Float
             | Self::Z32
-            | Self::Z32X32 => channel,
+            | Self::Z32X32
+            | Self::Block(Bc6hUfloat | Bc6hSfloat) => channel,
             _ => channel.clamp(0., 1.),
         }
     }
@@ -360,15 +392,20 @@ mod tests {
             (Format::Rg32Float, 8, 175, 16),
             (Format::Rgb32Float, 12, 183, 16),
             (Format::Rgba32Float, 16, 191, 0),
+            (Format::Z16, 2, 75, 16),
             (Format::Z24X8, 4, 77, 16),
             (Format::Z32, 4, 76, 16),
             (Format::Z32X32, 8, 87, 16),
+            (Format::Rgba16Unorm, 8, 188, 0),
+            (Format::Rgbx16Unorm, 8, 188, 16),
+            (Format::Rgba16Snorm, 8, 124, 0),
         ];
         for (fmt, bpp, index, order) in cases {
             assert_eq!(fmt.block_bytes(), bpp);
             let encoded = fmt.pixel_format(false, [0; 4]).unwrap();
             assert_eq!(encoded, order | (index << 12));
-            assert!(!fmt.valid(true));
+            let srgb = matches!(fmt, Format::R8Unorm | Format::Rg8Unorm);
+            assert_eq!(fmt.valid(true), srgb);
         }
         // The same numbers as in the table of the attributes.
         use crate::texel::Format as Texel;

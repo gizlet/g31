@@ -364,17 +364,15 @@ extern "C" fn copy(src: u32, dst: u32, from: isize, to: isize, len: isize) {
 
 pub(super) fn lookup(name: &[u8]) -> *const c_void {
     match name {
-        b"glGetBufferParameteriv" | b"glGetBufferParameterivARB" => parameter::<i32> as _,
+        b"glGetBufferParameteriv" => parameter::<i32> as _,
         b"glGetBufferParameteri64v" => parameter::<i64> as _,
-        b"glGetBufferPointerv" | b"glGetBufferPointervOES" | b"glGetBufferPointervARB" => {
-            pointer as _
-        }
-        b"glGetBufferSubData" | b"glGetBufferSubDataARB" => readback as _,
+        b"glGetBufferPointerv" => pointer as _,
+        b"glGetBufferSubData" => readback as _,
         b"glCopyBufferSubData" => copy as _,
-        b"glMapBufferRange" | b"glMapBufferRangeEXT" => map_range as _,
-        b"glUnmapBuffer" | b"glUnmapBufferOES" | b"glUnmapBufferARB" => unmap as _,
-        b"glFlushMappedBufferRange" | b"glFlushMappedBufferRangeEXT" => flush_range as _,
-        b"glMapBuffer" | b"glMapBufferOES" | b"glMapBufferARB" => map as _,
+        b"glMapBufferRange" => map_range as _,
+        b"glUnmapBuffer" => unmap as _,
+        b"glFlushMappedBufferRange" => flush_range as _,
+        b"glMapBuffer" => map as _,
         _ => null(),
     }
 }

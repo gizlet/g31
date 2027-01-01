@@ -9,7 +9,7 @@ use super::{ADD_NOP, FMA_NOP, PREFETCH_PADDING, clause, extended, ports};
 use crate::{
     Error, MAX_COLORS,
     blend::{Arithmetic, Channel, Equation, Factor, LogicOp},
-    raster::{BlendMode, ColorState, TargetFormat},
+    raster::{BlendMode, ColorState, Range, TargetFormat},
 };
 
 const NEXT: u128 = (3 << 11) | (1 << 16);
@@ -126,8 +126,11 @@ impl Shader {
     fn limits(&self) -> u32 {
         match self.format.raw() {
             None => SAT,
-            Some(raw) if raw.normalized => SIGNED,
-            Some(_) => 0,
+            Some(raw) => match raw.range {
+                Range::All => 0,
+                Range::Unsigned => SAT,
+                Range::Signed => SIGNED,
+            },
         }
     }
 

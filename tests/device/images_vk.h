@@ -156,7 +156,7 @@ static void image_shapes(int which) {
     if (!(kind_features(k) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) skip("%s is not sampled", kind_name(k));
     struct image *t = target(&formats[RGBA8]);
     struct shown images[SHAPES];
-    struct buffer b = buffer(65536, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0);
+    struct buffer b = buffer(131072, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0);
     VkBufferImageCopy copies[SHAPES][16];
     int counts[SHAPES] = {0};
     VkDeviceSize at = 0;

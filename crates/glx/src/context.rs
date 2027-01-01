@@ -848,8 +848,8 @@ pub fn proc(name: &[u8]) -> Proc {
         b"glClear" => clear as Proc,
         b"glFlush" => flush as Proc,
         b"glFinish" => finish as Proc,
-        b"glBlitFramebuffer" | b"glBlitFramebufferEXT" => blit_framebuffer as Proc,
-        b"glBindFramebuffer" | b"glBindFramebufferEXT" => bind_framebuffer as Proc,
+        b"glBlitFramebuffer" => blit_framebuffer as Proc,
+        b"glBindFramebuffer" => bind_framebuffer as Proc,
         b"glReadPixels" => read_pixels as Proc,
         _ => null(),
     }
@@ -867,7 +867,6 @@ mod tests {
             ERROR.set(error);
         }
         assert_eq!(proc(b"glBindFramebuffer"), bind_framebuffer as Proc);
-        assert_eq!(proc(b"glBindFramebufferEXT"), bind_framebuffer as Proc);
         let mut state = State {
             color: [0; 4],
             lost: false,
@@ -977,7 +976,6 @@ mod tests {
     #[test]
     fn blit_aliases_are_routed_before_core_only_procs_and_loss_is_sticky() {
         assert_eq!(proc(b"glBlitFramebuffer"), blit_framebuffer as Proc);
-        assert_eq!(proc(b"glBlitFramebufferEXT"), blit_framebuffer as Proc);
         // With no GLX context these entry points cannot open a display.
         blit_framebuffer(0, 0, 7, 8, 0, 0, 7, 8, 0x4000, 0x2600);
         extern "C" fn record(_: u32) {}

@@ -21,6 +21,7 @@ pub(super) mod copy;
 pub(super) fn compressed_formats(client: Client) -> impl Iterator<Item = u32> {
     blocks::formats(client)
 }
+pub(super) mod asked;
 pub(super) mod given;
 mod parameter;
 pub(super) mod readback;
@@ -59,6 +60,7 @@ const TEXTURE_CUBE_MAP_NEGATIVE_Z: u32 = 0x851a;
 const TEXTURE_2D_ARRAY: u32 = 0x8c1a;
 const TEXTURE_3D: u32 = 0x806f;
 const MAX_3D: i32 = 2048;
+pub(super) const VOLUME: u32 = TEXTURE_3D;
 pub(super) const UNIT0: u32 = 0x84c0;
 pub(super) const UNITS: usize = 48;
 /// Those of desktop OpenGL, whose old functions have a bit for each.
@@ -109,7 +111,22 @@ pub(super) const R8_SNORM: u32 = 0x8f94;
 pub(super) const RG8_SNORM: u32 = 0x8f95;
 pub(super) const RGB8_SNORM: u32 = 0x8f96;
 pub(super) const RGBA8_SNORM: u32 = 0x8f97;
+const R16: u32 = 0x822a;
+const RG16: u32 = 0x822c;
+const RGB16: u32 = 0x8054;
+const RGBA16: u32 = 0x805b;
+const R16_SNORM: u32 = 0x8f98;
+const RG16_SNORM: u32 = 0x8f99;
+const RGB16_SNORM: u32 = 0x8f9a;
+const RGBA16_SNORM: u32 = 0x8f9b;
+const ALPHA32F: u32 = 0x8816;
+const LUMINANCE32F: u32 = 0x8818;
+const LUMINANCE_ALPHA32F: u32 = 0x8819;
+const ALPHA16F: u32 = 0x881c;
+const LUMINANCE16F: u32 = 0x881e;
+const LUMINANCE_ALPHA16F: u32 = 0x881f;
 const BYTE: u32 = 0x1400;
+const SHORT: u32 = 0x1402;
 const HALF_FLOAT: u32 = 0x140b;
 const UNSIGNED_INT_2_10_10_10_REV: u32 = 0x8368;
 const UNSIGNED_INT_10F_11F_11F_REV: u32 = 0x8c3b;
@@ -121,6 +138,9 @@ const RG8: u32 = 0x822b;
 const RGB8: u32 = 0x8051;
 pub(super) const SRGB8: u32 = 0x8c41;
 const SRGB8_ALPHA8: u32 = 0x8c43;
+/// Only red, or red and green, in sRGB.
+const SR8: u32 = 0x8fbd;
+const SRG8: u32 = 0x8fbe;
 const ALPHA: u32 = 0x1906;
 const LUMINANCE: u32 = 0x1909;
 const LUMINANCE_ALPHA: u32 = 0x190a;
@@ -133,8 +153,14 @@ const BGRA8: u32 = 0x93a1;
 /// matters only for pixels on their way in and out.
 pub(super) fn kept_as(client: Client, internal: u32) -> u32 {
     match internal {
-        BGRA if client == Client::Es => RGBA,
-        BGRA8 if client == Client::Es => RGBA8,
+        _ if client != Client::Es => internal,
+        BGRA => RGBA,
+        BGRA8 => RGBA8,
+        // The older formats with a size, and ten bits without an alpha.
+        0x803c => ALPHA,
+        0x8040 => LUMINANCE,
+        0x8043 | 0x8045 => LUMINANCE_ALPHA,
+        0x8052 => RGB,
         _ => internal,
     }
 }
@@ -268,7 +294,8 @@ impl Level {
             .map_or_else(|| components(self.internal), |spec| spec.channels())
     }
     fn srgb(&self) -> bool {
-        matches!(self.internal, SRGB8 | SRGB8_ALPHA8) || self.block().is_some_and(|info| info.srgb)
+        matches!(self.internal, SRGB8 | SRGB8_ALPHA8 | SR8 | SRG8)
+            || self.block().is_some_and(|info| info.srgb)
     }
     /// RGBA8 storage of a color without alpha. A pass leaves the fourth byte
     /// undefined, so it has to read as one. Raw formats have no spare byte.
@@ -283,9 +310,9 @@ impl Level {
         let components = self.channels() as usize;
         let [l, _, _, a] = color;
         match self.internal {
-            ALPHA => return [0., 0., 0., a],
-            LUMINANCE => return [l, l, l, 1.],
-            LUMINANCE_ALPHA => return [l, l, l, a],
+            ALPHA | ALPHA16F | ALPHA32F => return [0., 0., 0., a],
+            LUMINANCE | LUMINANCE16F | LUMINANCE32F => return [l, l, l, 1.],
+            LUMINANCE_ALPHA | LUMINANCE_ALPHA16F | LUMINANCE_ALPHA32F => return [l, l, l, a],
             _ => (),
         }
         if components < 4 {
@@ -404,7 +431,8 @@ fn only_on_host(internal: u32) -> bool {
 /// for one that is filtered and that some framebuffer takes. All floats are
 /// filtered with GL_OES_texture_float_linear.
 fn makes_mipmaps(client: Client, internal: u32) -> bool {
-    converts(internal) && !(client == Client::Es && only_on_host(internal))
+    let old = Floats::of(internal).is_some_and(|floats| floats.spread().is_some());
+    converts(internal) && (client != Client::Es || old || !only_on_host(internal))
 }
 pub(super) fn native_bpp(internal: u32) -> Option<usize> {
     match internal {
@@ -444,13 +472,15 @@ pub(super) fn copied_channels(internal: u32) -> [u8; 4] {
         ALPHA => [ZERO, ZERO, ZERO, 3],
         LUMINANCE => [0, 0, 0, ONE],
         LUMINANCE_ALPHA => [0, 0, 0, 3],
-        _ => [0, 1, 2, 3],
+        _ => Floats::of(internal)
+            .and_then(Floats::copied)
+            .unwrap_or([0, 1, 2, 3]),
     }
 }
 fn components(format: u32) -> u32 {
     match format {
-        ALPHA | LUMINANCE | RED | R8 => 1,
-        LUMINANCE_ALPHA | RG | RG8 => 2,
+        ALPHA | LUMINANCE | RED | R8 | SR8 => 1,
+        LUMINANCE_ALPHA | RG | RG8 | SRG8 => 2,
         RGB | RGB8 | SRGB8 | RGB565 => 3,
         _ if is_depth_format(format) => 1,
         _ => match Floats::of(format) {
@@ -1190,6 +1220,9 @@ pub(super) struct Texture {
     /// When a change of the texture had to wait for the GPU.
     waited: Option<std::time::Instant>,
     cached_sample: Option<(sampler::Sampling, [u8; 4], usize, usize, bool, Sample)>,
+}
+pub(super) fn is_volume(slot: &Slot) -> bool {
+    lock(slot).target == VOLUME
 }
 /// Whether an attachment call can name an image with this target.
 pub(super) fn is_flat_image(target: u32) -> bool {
@@ -2130,6 +2163,7 @@ impl Unpack {
     fn raw_rows(self, size: [u32; 2], internal: u32, format: u32, ty: u32) -> Result<Rows> {
         let (_, stored_type) = raw_layout(internal).ok_or(INVALID_ENUM)?;
         let bpp = raw_client_bpp(internal, format, ty).ok_or(INVALID_OPERATION)?;
+        let spread = Floats::of(internal).and_then(Floats::spread);
         let (span, start, pitch, row_bytes) = self.layout(size, bpp)?;
         Ok(Rows {
             span,
@@ -2138,7 +2172,7 @@ impl Unpack {
             row_bytes,
             format,
             half_float: half_float_bpp(internal).is_some(),
-            convert: (ty != stored_type).then_some(ty),
+            convert: (ty != stored_type || spread.is_some()).then_some(ty),
             packed: None,
             raw: Some(internal),
         })
@@ -2150,7 +2184,7 @@ impl Unpack {
         let packed = match (format, ty) {
             (RGB, UNSIGNED_SHORT_5_6_5) => Some(2),
             (RGBA, UNSIGNED_SHORT_4_4_4_4 | UNSIGNED_SHORT_5_5_5_1) => Some(2),
-            (RGBA, UNSIGNED_INT_2_10_10_10_REV) => Some(4),
+            (RGB | RGBA, UNSIGNED_INT_2_10_10_10_REV) => Some(4),
             _ => None,
         };
         if ty != U8 && !half_float && packed.is_none() {
@@ -2240,13 +2274,22 @@ impl Rows {
                 }
                 continue;
             };
+            let Some(floats) = Floats::of(internal) else {
+                return;
+            };
             for (texel, out) in row
                 .chunks_exact(client_bpp)
                 .zip(output.chunks_exact_mut(bpp))
             {
-                if let Some(floats) = Floats::of(internal) {
-                    floats.store(floats::color_of(ty, texel), out);
-                }
+                let given = floats::color_of(ty, texel);
+                let color = floats.spread().map_or(given, |from| {
+                    from.map(|i| match i {
+                        4 => 0.0,
+                        5 => 1.0,
+                        _ => given[usize::from(i)],
+                    })
+                });
+                floats.store(color, out);
             }
         }
     }
@@ -4123,18 +4166,18 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glGenTextures" => generate as _,
         b"glDeleteTextures" => delete as _,
         b"glIsTexture" => is_texture as _,
-        b"glActiveTexture" | b"glActiveTextureARB" => active as _,
+        b"glActiveTexture" => active as _,
         b"glBindTexture" => bind as _,
         b"glBindImageTexture" => image::bind as _,
         b"glTexBuffer" => buffer::attach as _,
         b"glTexBufferRange" => buffer::range as _,
         b"glPixelStorei" => pixel_store as _,
         b"glGetTexImage" => readback::get_image as _,
-        b"glCompressedTexImage2D" | b"glCompressedTexImage2DARB" => blocks::image as _,
-        b"glCompressedTexSubImage2D" | b"glCompressedTexSubImage2DARB" => blocks::sub as _,
+        b"glCompressedTexImage2D" => blocks::image as _,
+        b"glCompressedTexSubImage2D" => blocks::sub as _,
         b"glCompressedTexImage3D" => layers::compressed as _,
         b"glCompressedTexSubImage3D" => layers::compressed_sub as _,
-        b"glGetCompressedTexImage" | b"glGetCompressedTexImageARB" => blocks::readback as _,
+        b"glGetCompressedTexImage" => blocks::readback as _,
         b"glTexImage2D" => image as _,
         b"glTexSubImage2D" => sub as _,
         b"glTexImage3D" => layers::image as _,
@@ -4143,7 +4186,7 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glTexStorage2DMultisample" => samples::storage as _,
         b"glTexImage2DMultisample" => samples::image as _,
         b"glTexStorage3D" => layers::storage as _,
-        b"glGenerateMipmap" | b"glGenerateMipmapEXT" => generate_mipmap as _,
+        b"glGenerateMipmap" => generate_mipmap as _,
         b"glEGLImageTargetTexture2DOES" => image_target as _,
         _ => sampler::lookup(name),
     }

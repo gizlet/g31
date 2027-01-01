@@ -144,8 +144,8 @@ unsafe extern "C" fn get(
 
 pub(super) fn lookup(name: &[u8]) -> *const c_void {
     match name {
-        b"glTransformFeedbackVaryings" | b"glTransformFeedbackVaryingsEXT" => set as _,
-        b"glGetTransformFeedbackVarying" | b"glGetTransformFeedbackVaryingEXT" => get as _,
+        b"glTransformFeedbackVaryings" => set as _,
+        b"glGetTransformFeedbackVarying" => get as _,
         _ => std::ptr::null(),
     }
 }

@@ -10,7 +10,7 @@ use g31_bifrost::Error;
 use g31_bifrost::texture::{BlockFormat, Format};
 
 /// Translate VkFormat values from the pinned Vulkan registry to storage and sRGB state.
-/// BC6H and BC7 are separate capabilities and have no compatible fallback in this implementation.
+/// BC6H and BC7 have no fallback here.
 pub fn vulkan_format(token: u32) -> Option<(Format, bool)> {
     use BlockFormat::*;
     let block = match token {
@@ -24,6 +24,9 @@ pub fn vulkan_format(token: u32) -> Option<(Format, bool)> {
         140 => Bc4Snorm,
         141 => Bc5,
         142 => Bc5Snorm,
+        143 => Bc6hUfloat,
+        144 => Bc6hSfloat,
+        145 | 146 => Bc7,
         147 | 148 => Etc2Rgb8,
         149 | 150 => Etc2Rgb8A1,
         151 | 152 => Etc2Rgba8,
@@ -52,7 +55,7 @@ pub fn vulkan_format(token: u32) -> Option<(Format, bool)> {
         }
         _ => return None,
     };
-    let srgb = matches!(token, 131..=138 | 147..=152 | 157..=184) && token.is_multiple_of(2);
+    let srgb = matches!(token, 131..=138 | 145..=152 | 157..=184) && token.is_multiple_of(2);
     Some((Format::Block(block), srgb))
 }
 
@@ -69,6 +72,7 @@ pub fn decoded_format(format: BlockFormat, srgb: bool) -> Option<Format> {
         Bc4Snorm | EacR11Snorm => Format::R16Snorm,
         Bc5 | EacRg11 => Format::Rg16Unorm,
         Bc5Snorm | EacRg11Snorm => Format::Rg16Snorm,
+        Bc6hUfloat | Bc6hSfloat | Bc7 => return None,
         _ => Format::Rgba8,
     })
 }
@@ -109,6 +113,7 @@ pub fn decode(
                 bc::rgtc(data, matches!(format, Bc4Snorm | Bc5Snorm), tile)
             }
             Bc1Rgb | Bc1Rgba | Bc2Rgba | Bc3Rgba => bc::s3tc(data, format, tile),
+            Bc6hUfloat | Bc6hSfloat | Bc7 => return Err(Error::InvalidTarget),
         }
         let x = (i % columns) * bw;
         let y = (i / columns) * bh;

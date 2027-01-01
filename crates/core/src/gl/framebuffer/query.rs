@@ -76,7 +76,7 @@ pub(in crate::gl) fn bits(format: u32) -> Result<[u32; 6]> {
 pub(in crate::gl) fn component_type(format: u32) -> u32 {
     const FLOAT: u32 = 0x1406;
     if let Some(floats) = texture::Floats::of(format) {
-        return if floats.signed() { 0x8f9c } else { FLOAT };
+        return floats.component_type();
     }
     match format {
         0 => 0,

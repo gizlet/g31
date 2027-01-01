@@ -321,7 +321,7 @@ pub(in crate::gl::vertex) fn lookup(name: &[u8]) -> *const c_void {
         b"glTexCoordPointer" => pointer::<TEX> as _,
         b"glArrayElement" => element as _,
         b"glGetPointerv" => get_pointer as _,
-        b"glClientActiveTexture" | b"glClientActiveTextureARB" => client_texture as _,
+        b"glClientActiveTexture" => client_texture as _,
         _ => std::ptr::null(),
     }
 }

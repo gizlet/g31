@@ -193,10 +193,9 @@ fn formats_and_layouts_use_absolute_offsets_and_preserve_distinct_sampler_fields
     let levels = [mip(128, 128), mip(1600, 64), mip(2048, 64), mip(2368, 64)];
     let known = [37, 43, 44, 50]
         .into_iter()
-        .chain(131..=142)
-        .chain(147..=184)
+        .chain(131..=184)
         .collect::<Vec<_>>();
-    assert_eq!(known.len(), 54);
+    assert_eq!(known.len(), 58);
     for token in 0..=200 {
         let desc = sample(&levels, token);
         if !known.contains(&token) {
@@ -206,8 +205,10 @@ fn formats_and_layouts_use_absolute_offsets_and_preserve_distinct_sampler_fields
         let v = View::parse(&desc, &levels).unwrap();
         assert_eq!(
             v.srgb,
-            matches!(token, 43 | 50 | 132 | 134 | 136 | 138 | 148 | 150 | 152)
-                || token >= 157 && token % 2 == 0
+            matches!(
+                token,
+                43 | 50 | 132 | 134 | 136 | 138 | 146 | 148 | 150 | 152
+            ) || token >= 157 && token % 2 == 0
         );
         assert!(v.format.valid(v.srgb));
         assert_eq!(v.sampler.min, Filter::Linear);
