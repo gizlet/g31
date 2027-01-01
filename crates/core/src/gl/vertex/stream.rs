@@ -213,7 +213,8 @@ pub(super) fn pass_tile_bounds(
                     && packet.indexed.is_none()
                     && packet.generated.is_none()
                     && if let Some(gm) = &packet.general_mesh {
-                        (prog.direct_clip_xy() && gm.mesh.xyuv_bounds().is_some())
+                        (gm.mesh.is_small() && prog.positions().is_some())
+                            || (prog.direct_clip_xy() && gm.mesh.xyuv_bounds().is_some())
                             || (gm.mesh.primitives() <= 128
                                 && (prog.affine_pos2d().is_some()
                                     || prog.linear_pos3d().is_some()
@@ -291,7 +292,12 @@ pub(super) fn pass_tile_bounds(
                 true
             };
             let prog = &packet.state.program;
-            let ok = if prog.direct_clip_xy() {
+            let values = &packet.state.values;
+            let mesh = packet.general_mesh.as_ref();
+            let small = mesh.and_then(|gm| gm.mesh.bounds(prog, values, |_| false));
+            let ok = if let Some([left, top, right, bottom]) = small {
+                push_ndc(left, top) && push_ndc(right, bottom)
+            } else if prog.direct_clip_xy() {
                 tiles::direct_xy(packet, 128, &mut push_ndc)
             } else if let Some(aff) = prog.affine_pos2d() {
                 if let Some(gm) = &packet.general_mesh {

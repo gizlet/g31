@@ -1,0 +1,18 @@
+#version 450
+// The six vertices of a rectangle, each with a place and a color.
+layout(local_size_x = 6) in;
+layout(push_constant) uniform Place {
+    vec4 rect;
+    vec4 color;
+} place;
+layout(set = 0, binding = 0) buffer Vertices {
+    float words[];
+};
+
+void main() {
+    uint n = gl_LocalInvocationID.x;
+    vec2 corner = vec2(uvec2(0x32u >> n & 1u, 0x2cu >> n & 1u));
+    vec2 at = mix(place.rect.xy, place.rect.zw, corner);
+    float all[7] = float[7](at.x, at.y, 0.3, place.color.x, place.color.y, place.color.z, place.color.w);
+    for (uint i = 0u; i < 7u; i++) words[7u * n + i] = all[i];
+}

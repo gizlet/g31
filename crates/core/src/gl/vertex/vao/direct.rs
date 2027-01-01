@@ -720,6 +720,7 @@ impl<'a> Direct<'a> {
             },
         ); MAX_DIRECT_BUFFERS];
         let mut divisors = [0; MAX_DIRECT_BUFFERS];
+        let mut settled = (1 << used) - 1;
         let mut found = None;
         for (i, group) in groups[..used].iter().flatten().enumerate() {
             let (first, count) = match group.divisor {
@@ -756,6 +757,7 @@ impl<'a> Direct<'a> {
                     }
                     if let Some((buffer, at)) = data.written_on(device, from..to) {
                         lasting = false;
+                        settled &= !(1 << i);
                         (buffer, at, None)
                     } else if !data.writes.is_empty() {
                         return Ok(None);
@@ -852,7 +854,7 @@ impl<'a> Direct<'a> {
         )
         .and_then(|mesh| mesh.starting_at(first as u32));
         Ok(mesh.ok().map(|mesh| Found {
-            mesh: Arc::new(mesh),
+            mesh: Arc::new(mesh.with_settled(settled)),
             corners: found,
             lasting,
         }))

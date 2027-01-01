@@ -733,6 +733,7 @@ pub struct Program {
     affine_pos2d: Option<AffinePos2D>,
     linear_pos3d: Option<LinearPos3D>,
     tile_position: Option<Box<general::TilePosition>>,
+    positions: Option<Box<general::Positions>>,
     locations: [Option<u8>; 3],
     color: Option<String>,
     /// What a program with only a fragment stage takes from another one.
@@ -1018,6 +1019,10 @@ impl Program {
     /// Only bounds possible coverage. This cannot establish that any pixel is covered.
     pub fn tile_position(&self) -> Option<&general::TilePosition> {
         self.tile_position.as_deref()
+    }
+    /// What the CPU needs to follow single vertices, if it can.
+    pub fn positions(&self) -> Option<&general::Positions> {
+        self.positions.as_deref()
     }
     pub fn color_attribute(&self) -> Option<&str> {
         self.color.as_deref()
@@ -3683,6 +3688,7 @@ fn link_bound(
         affine_pos2d,
         linear_pos3d,
         tile_position: None,
+        positions: None,
         locations: vertex.locations,
         color,
         uv: vertex

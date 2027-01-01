@@ -908,7 +908,7 @@ impl AttrFormat {
     }
 
     /// How many lanes of 32 bits it has, if it has any.
-    const fn words(self) -> Option<usize> {
+    pub const fn words(self) -> Option<usize> {
         match self {
             Self::R32F | Self::R32Uint | Self::R32Sint => Some(1),
             Self::Rg32F | Self::Rg32Uint | Self::Rg32Sint => Some(2),

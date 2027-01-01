@@ -2212,6 +2212,23 @@ inside of the viewports and scissors of the draws are loaded and stored. The
 checks `shadow-pass-*` of `glcheck` and `pass-shadow-*` of `vkcheck` look at all
 of this.
 
+## Small changes of large images
+
+A pass that keeps what its images have brings it into the tiles first and stores it
+again afterwards. Programs that copy from the screen, draw and copy again do that
+for a whole screen each time, and change a small part of it. The GPU only has to go
+through the tiles that the draws can reach. Viewports and scissors say little about
+that in most programs, so the CPU computes where the vertices go.
+
+The linker keeps the [part of the vertex shader](../crates/compiler/src/glsl/graphics/emit/general/positions.rs)
+that makes `gl_Position`, with the same operations as the tests have for whole
+shaders. For draws with up to 16 vertices the CPU reads these back from the
+[buffers](../crates/linux/src/triangle/batch/packed/general.rs) and runs it. It does
+not look at vertices that a job writes, and not at shaders with lookups, loops or
+more than 96 operations for the position. Then the pass takes all tiles. The checks
+`keptplace-*` of `glcheck` and `vkcheck` draw rectangles whose place comes to the
+shader in different ways.
+
 ## Tile blending
 
 The [GL state](../crates/core/src/gl/raster/indexed.rs) captures the
