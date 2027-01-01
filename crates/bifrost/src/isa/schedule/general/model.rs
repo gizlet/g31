@@ -342,7 +342,7 @@ impl MsgKind {
             }
             WorkgroupAddress { src, .. } => [Some(src), None, None],
             LoadUniform { addr_lo, .. } => [Some(addr_lo), None, None],
-            VaryingAddressOf { reg, .. } => [None, None, Some(reg)],
+            VaryingAddressOf { reg, .. } | AttributeOf { reg, .. } => [None, None, Some(reg)],
             BranchZ { cond, .. } => [Some(cond), None, None],
             AlphaTest => [None, Some(3), None],
             AlphaTestF16 { src, .. } => [None, Some(src), None],
@@ -370,6 +370,15 @@ impl MsgKind {
                 index,
                 dst_base,
                 signed: reg_fmt == 2,
+            },
+            Self::AttributeOf {
+                reg,
+                dst_base,
+                reg_fmt,
+            } => Op::AttributeOf {
+                reg,
+                dst_base,
+                signed: (reg_fmt != 1).then_some(reg_fmt == 2),
             },
             Self::VaryingAddress {
                 index,

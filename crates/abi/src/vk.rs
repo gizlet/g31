@@ -4,8 +4,11 @@ use crate::Handle;
 
 pub const MAX_SAMPLERS: usize = 16;
 pub const MAX_UBOS: usize = 8;
+/// What `DrawDesc` has room for.
 pub const MAX_VERTEX_BINDINGS: usize = 8;
 pub const MAX_VERTEX_ATTRS: usize = 8;
+/// What a draw can have with [`VertexLists`].
+pub const MAX_VERTEX_INPUTS: usize = 16;
 pub const MAX_COLOR_ATTACHMENTS: usize = 8;
 pub const MAX_INPUT_ATTACHMENTS: u32 = 8;
 /// GRAPHICS_VK_INPUT. No sampler, `smp_binding` holds InputAttachmentIndex.
@@ -575,6 +578,17 @@ pub struct Lists {
     pub texture_count: u32,
 }
 
+/// All vertex buffers and attributes of a state. Its description has the first ones of them
+/// as well, as far as there is room.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VertexLists {
+    pub vbs: *const BoundVb,
+    pub attrs: *const VertexAttr,
+    pub vb_count: u32,
+    pub attr_count: u32,
+}
+
 /// A pass whose draws lie apart from what they have in common.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -600,6 +614,8 @@ pub struct Steps {
     pub colors: *const [u32; 4],
     /// Where the GPU may put the average of the samples at once, or null.
     pub resolve: *const ColorAttachment,
+    /// One for each state, or null if the descriptions have room for all.
+    pub vertices: *const VertexLists,
 }
 
 impl Default for Steps {

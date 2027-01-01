@@ -22,7 +22,7 @@ use crate::glsl::graphics::{
         GENERAL_POINT_COORD, GENERAL_ROW_SIGN, GENERAL_THREAD_BASE, GENERAL_TILE_BASE,
         GENERAL_UBO_TAG, GENERAL_VARYING_BASE, GeneralUniform, Lengths, Lookups, MAX_ATTRIBUTES,
         MAX_DECLARED_ATTRIBUTES, MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS, MAX_SAMPLERS,
-        MAX_VARYINGS, Varying,
+        MAX_VARYINGS, VERTEX_ID, Varying,
     },
     lookups, opt, scalar_of,
     terms::Terms,
@@ -361,6 +361,7 @@ impl<'a> GenEmitter<'a> {
             }
             Op::AttributeInto { dst_base, .. }
             | Op::AttributeIntoTyped { dst_base, .. }
+            | Op::AttributeOf { dst_base, .. }
             | Op::InterpolateInto { dst_base, .. }
             | Op::Sample2DInto { dst_base, .. }
             | Op::Texc { dst_base, .. }
@@ -1101,7 +1102,20 @@ impl<'a> GenEmitter<'a> {
         }
         let dst_base = self.alloc_quad(pinned, line)?;
         let index = hw_idx;
-        self.emit(match self.shader.general_attrs[decl_idx].sign() {
+        let signed = self.shader.general_attrs[decl_idx].sign();
+        if index >= 16 {
+            // The instruction has four bits for a number of its own.
+            self.emit(Op::Literal {
+                dst: dst_base,
+                bits: index.into(),
+            })?;
+        }
+        self.emit(match signed {
+            _ if index >= 16 => Op::AttributeOf {
+                reg: dst_base,
+                dst_base,
+                signed,
+            },
             Some(signed) => Op::AttributeIntoTyped {
                 index,
                 dst_base,
@@ -6874,7 +6888,9 @@ fn link_once(
             continue;
         }
         let hw = general_attributes.len() as u8;
-        if usize::from(hw) >= MAX_ATTRIBUTES {
+        // The number of the vertex has a place of its own.
+        let hidden = general_attributes.iter().any(|a| a.name == VERTEX_ID);
+        if usize::from(hw) >= MAX_ATTRIBUTES + usize::from(hidden || decl.name == VERTEX_ID) {
             return Err(error(decl.line, "too many vertex attributes"));
         }
         vs_attr_hw_slot[k] = Some(hw);

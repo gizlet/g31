@@ -439,8 +439,8 @@ pub(super) unsafe fn try_compile(
             }
             Ok(())
         })?;
-        if vi.vertex_binding_description_count as usize > abi::MAX_VERTEX_BINDINGS
-            || vi.vertex_attribute_description_count as usize > abi::MAX_VERTEX_ATTRS
+        if vi.vertex_binding_description_count as usize > abi::MAX_VERTEX_INPUTS
+            || vi.vertex_attribute_description_count as usize > abi::MAX_VERTEX_INPUTS
         {
             return Err(UNSUPPORTED);
         }

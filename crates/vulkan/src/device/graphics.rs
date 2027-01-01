@@ -217,7 +217,7 @@ pub(super) struct State {
     pub(super) vk_pipeline: Weak<vk_fast::VkPipeline>,
     pub(super) sets: [Option<binding::Bound>; pipeline::MAX_SETS],
     input: Option<Input>,
-    pub(super) inputs: [Option<Input>; g31_abi::vk::MAX_VERTEX_BINDINGS],
+    pub(super) inputs: [Option<Input>; g31_abi::vk::MAX_VERTEX_INPUTS],
     dynamic_stride: Option<u32>,
     index: Option<(Input, u32)>,
     viewport: Option<[u32; 2]>,
@@ -1095,7 +1095,7 @@ unsafe extern "system" fn bind2(
             if vk_fast
                 && first
                     .checked_add(n)
-                    .is_none_or(|e| e as usize > g31_abi::vk::MAX_VERTEX_BINDINGS)
+                    .is_none_or(|e| e as usize > g31_abi::vk::MAX_VERTEX_INPUTS)
             {
                 return Err(UNSUPPORTED);
             }
@@ -1159,7 +1159,7 @@ unsafe extern "system" fn bind2(
                         end: inp.end,
                     });
                 }
-                if slot < g31_abi::vk::MAX_VERTEX_BINDINGS {
+                if slot < g31_abi::vk::MAX_VERTEX_INPUTS {
                     state.inputs[slot] = Some(inp);
                 }
             }

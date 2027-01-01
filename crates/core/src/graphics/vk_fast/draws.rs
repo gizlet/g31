@@ -21,6 +21,9 @@ pub(super) struct Pass<'a> {
     /// All bits of the colors to start with, if the caller has them.
     pub colors: Option<[ClearColor; abi::MAX_COLOR_ATTACHMENTS]>,
     pub resolve: Option<&'a abi::ColorAttachment>,
+    /// One for each state if some of them have more buffers or attributes than their
+    /// description, else none at all.
+    pub vertices: &'a [abi::VertexLists],
 }
 
 /// What the draws go to.
@@ -35,6 +38,7 @@ pub(super) struct Targets<'a> {
 /// What draws with the same state have in common.
 pub(super) struct Shared<'a> {
     pub prog: &'a VkProgram,
+    pub sources: Sources<'a>,
     pub blends: [BlendMode; 8],
     pub masks: [u8; 8],
     /// Where the samples are counted.
@@ -43,6 +47,60 @@ pub(super) struct Shared<'a> {
     raster: u32,
     /// The mesh of the first draw, if the GPU reads its vertices in place.
     base: Option<Base>,
+}
+
+/// The buffers that the vertices come from, and what an element of them has.
+#[derive(Clone, Copy)]
+pub(super) struct Sources<'a> {
+    pub vbs: &'a [abi::BoundVb],
+    pub attrs: &'a [abi::VertexAttr],
+}
+
+impl<'a> Sources<'a> {
+    /// # Safety
+    /// The caller lends what the lists name.
+    unsafe fn of(desc: &'a abi::DrawDesc, lists: Option<&abi::VertexLists>) -> io::Result<Self> {
+        let Some(lists) = lists else {
+            return Ok(Self {
+                vbs: &desc.vbs[..desc.vbs.len().min(desc.vb_count as usize)],
+                attrs: &desc.attrs[..desc.attrs.len().min(desc.attr_count as usize)],
+            });
+        };
+        if lists.vb_count.max(lists.attr_count) as usize > abi::MAX_VERTEX_INPUTS {
+            return Err(refused!());
+        }
+        // SAFETY: just what the caller promises.
+        unsafe {
+            Ok(Self {
+                vbs: lent(lists.vbs, lists.vb_count)?,
+                attrs: lent(lists.attrs, lists.attr_count)?,
+            })
+        }
+    }
+}
+
+/// A draw with its numbers, and with all buffers.
+pub(super) struct Drawn<'a> {
+    desc: abi::DrawDesc,
+    pub vbs: &'a [abi::BoundVb],
+    pub attrs: &'a [abi::VertexAttr],
+}
+
+impl<'a> Drawn<'a> {
+    pub fn new(desc: &abi::DrawDesc, step: &abi::Step, sources: Sources<'a>) -> Self {
+        Self {
+            desc: with_numbers(desc, step),
+            vbs: sources.vbs,
+            attrs: sources.attrs,
+        }
+    }
+}
+
+impl std::ops::Deref for Drawn<'_> {
+    type Target = abi::DrawDesc;
+    fn deref(&self) -> &abi::DrawDesc {
+        &self.desc
+    }
 }
 
 struct Base {
@@ -143,7 +201,7 @@ impl<'a> std::ops::Deref for PreparedDraw<'a> {
 }
 
 /// The numbers of a draw in the place where older code looks for them.
-pub(super) fn with_numbers(desc: &abi::DrawDesc, step: &abi::Step) -> abi::DrawDesc {
+fn with_numbers(desc: &abi::DrawDesc, step: &abi::Step) -> abi::DrawDesc {
     abi::DrawDesc {
         count: step.count,
         instances: step.instances,
@@ -187,6 +245,7 @@ impl<'a> Shared<'a> {
     /// The state of `desc` without the number of the first instance.
     fn of(
         desc: &'a abi::DrawDesc,
+        sources: Sources<'a>,
         targets: &Targets<'_>,
         sample: Option<abi::Coverage4>,
         counter: Option<&'a Occlusion>,
@@ -275,6 +334,7 @@ impl<'a> Shared<'a> {
         };
         let shared = Self {
             prog,
+            sources,
             blends,
             masks,
             counter,
@@ -489,7 +549,13 @@ impl<'a> Collector<'a, '_> {
         }
         let counter = pass.counters.get(number).copied().flatten();
         let raster = self.out.raster.len() as u32;
-        let (shared, state) = Shared::of(desc, &self.targets, sample, counter, raster)?;
+        let lists = match pass.vertices {
+            [] => None,
+            all => Some(all.get(number).ok_or_else(|| refused!())?),
+        };
+        // SAFETY: the caller lends them for the time of the call.
+        let sources = unsafe { Sources::of(desc, lists)? };
+        let (shared, state) = Shared::of(desc, sources, &self.targets, sample, counter, raster)?;
         self.out.tests_depth |= state.depth.is_some() || state.stencil.is_some();
         self.out.writes_depth |= state.depth.is_some_and(|depth| depth.write)
             || state.stencil.is_some()
@@ -629,7 +695,7 @@ impl<'a> Collector<'a, '_> {
             return Ok(NONE);
         };
         let near = match &shared.base {
-            Some(base) => mesh_like(self.st, base, desc, step)?,
+            Some(base) => mesh_like(self.st, base, desc, shared.sources.vbs, step)?,
             None => None,
         };
         let mesh = if let Some(mesh) = near {
@@ -649,7 +715,7 @@ impl<'a> Collector<'a, '_> {
                 && step.count <= 96
                 && shared.prog.inner.program.affine_pos2d().is_some();
             let (device, id) = (&self.session.device, self.out.pass.desc.submit_id);
-            let whole = with_numbers(desc, step);
+            let whole = Drawn::new(desc, step, shared.sources);
             let found = build_or_get_mesh(self.st, device, id, shared.prog, &whole, covers)?;
             let Some((mesh, coverage)) = found else {
                 return Ok(NONE);
@@ -872,6 +938,7 @@ struct Part {
 /// None if the draw takes a closer look.
 fn part_of(
     desc: &abi::DrawDesc,
+    vbs: &[abi::BoundVb],
     step: &abi::Step,
     vertex: i64,
     kind: IndexType,
@@ -922,8 +989,7 @@ fn part_of(
         let bytes = (start + vertices as i64).checked_mul(vb.stride.into())?;
         vb.offset.checked_add_signed(bytes)
     };
-    let used = &desc.vbs[..(desc.vb_count as usize).min(abi::MAX_VERTEX_BINDINGS)];
-    if !used
+    if !vbs
         .iter()
         .all(|vb| end(vb).is_some_and(|end| end <= vb.end))
     {
@@ -944,6 +1010,7 @@ fn mesh_like(
     st: &mut SessionState,
     base: &Base,
     desc: &abi::DrawDesc,
+    vbs: &[abi::BoundVb],
     step: &abi::Step,
 ) -> io::Result<Option<Arc<GeneralMesh>>> {
     let kind = base.mesh.index_type();
@@ -956,7 +1023,7 @@ fn mesh_like(
         let bytes = InlineBuf::read_from(buffer, at, len, st)?;
         Ok(index_range(kind, bytes.as_slice()))
     };
-    let Some(part) = part_of(desc, step, base.vertex, kind, size, range)? else {
+    let Some(part) = part_of(desc, vbs, step, base.vertex, kind, size, range)? else {
         return Ok(None);
     };
     let Part {

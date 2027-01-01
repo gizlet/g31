@@ -726,6 +726,23 @@ impl ResolvedPass {
             let kept = abi::LOAD_OP_DONT_CARE;
             color_attachment(image, kept, [0; 4])
         });
+        // All buffers of the states, if one of these has more than its description.
+        let buffers: Vec<Vec<abi::BoundVb>> = match self.states.iter().any(ResolvedEntry::overflows)
+        {
+            true => self.states.iter().map(ResolvedEntry::buffers).collect(),
+            false => Vec::new(),
+        };
+        let vertices: Vec<_> = (buffers.iter().zip(self.states.iter()))
+            .map(|(vbs, entry)| {
+                let attrs = entry.attributes();
+                abi::VertexLists {
+                    vbs: start(vbs),
+                    attrs: start(attrs),
+                    vb_count: vbs.len() as u32,
+                    attr_count: attrs.len() as u32,
+                }
+            })
+            .collect();
         let pass = abi::PassDesc {
             submit_id,
             width: self.size[0],
@@ -754,6 +771,7 @@ impl ResolvedPass {
             clears: start(clears),
             colors: start(words.as_slice()),
             resolve: resolve.as_ref().map_or(ptr::null(), ptr::from_ref),
+            vertices: start(&vertices),
         })
     }
 }
@@ -833,13 +851,55 @@ impl InlineClear {
     }
 }
 
+impl ResolvedEntry {
+    /// Whether its vertices have more buffers or attributes than a description.
+    fn overflows(&self) -> bool {
+        let Self::Draws(state) = self else {
+            return false;
+        };
+        state.vbs.len() > abi::MAX_VERTEX_BINDINGS
+            || self.attributes().len() > abi::MAX_VERTEX_ATTRS
+    }
+
+    fn buffers(&self) -> Vec<abi::BoundVb> {
+        match self {
+            Self::Draws(state) => state.buffers().collect(),
+            Self::Clear(_) => Vec::new(),
+        }
+    }
+
+    fn attributes(&self) -> &[abi::VertexAttr] {
+        match self {
+            Self::Draws(state) => &state.pipeline.attrs,
+            Self::Clear(_) => &[],
+        }
+    }
+}
+
 impl ResolvedState {
+    fn buffers(&self) -> impl Iterator<Item = abi::BoundVb> + '_ {
+        let describe =
+            |(binding, memory, offset, end): &(BindingInfo, Arc<memory::Allocation>, u64, u64)| {
+                abi::BoundVb {
+                    binding: binding.binding,
+                    stride: binding.stride,
+                    rate: binding.rate,
+                    divisor: binding.divisor,
+                    bo: memory.bo,
+                    offset: *offset,
+                    end: *end,
+                }
+            };
+        self.vbs.iter().map(describe)
+    }
+
     fn describe(&self) -> abi::DrawDesc {
         let p = &self.pipeline;
+        let attrs = &p.attrs[..p.attrs.len().min(abi::MAX_VERTEX_ATTRS)];
         let mut desc = abi::DrawDesc {
             program: p.program.raw,
-            vb_count: self.vbs.len() as u32,
-            attr_count: p.attrs.len() as u32,
+            vb_count: self.vbs.len().min(abi::MAX_VERTEX_BINDINGS) as u32,
+            attr_count: attrs.len() as u32,
             topology: p.topology,
             primitive_restart: u32::from(p.primitive_restart),
             viewport: self.viewport.0,
@@ -859,18 +919,10 @@ impl ResolvedState {
             blend_constants: self.blend_constants,
             ..abi::DrawDesc::default()
         };
-        for (to, (binding, memory, offset, end)) in desc.vbs.iter_mut().zip(self.vbs.iter()) {
-            *to = abi::BoundVb {
-                binding: binding.binding,
-                stride: binding.stride,
-                rate: binding.rate,
-                divisor: binding.divisor,
-                bo: memory.bo,
-                offset: *offset,
-                end: *end,
-            };
+        for (to, buffer) in desc.vbs.iter_mut().zip(self.buffers()) {
+            *to = buffer;
         }
-        desc.attrs[..p.attrs.len()].copy_from_slice(&p.attrs);
+        desc.attrs[..attrs.len()].copy_from_slice(attrs);
         desc.blends[..p.blends.len()].copy_from_slice(&p.blends);
         if let Some((memory, start, end, width)) = &self.index {
             desc.ib_bo = memory.bo;

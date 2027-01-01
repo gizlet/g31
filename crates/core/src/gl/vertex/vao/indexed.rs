@@ -237,11 +237,12 @@ pub(super) struct CachedMesh {
     mesh: Arc<IndexedMesh>,
 }
 
-/// The first locations as one number.
+/// The first locations as one number, which has room for all of them.
 #[inline]
 fn used(locations: &Locations, count: u8) -> u128 {
-    let unused = 128 - 8 * u32::from(count);
-    u128::from_le_bytes(*locations) << unused >> unused
+    const { assert!(7 * MAX_INPUTS <= 128 && VERTEX_NUMBER < 128) };
+    let used = locations[..usize::from(count)].iter();
+    used.fold(0, |all, &location| all << 7 | u128::from(location))
 }
 
 /// A shader that reads the number of the vertex needs it for each vertex.

@@ -1596,7 +1596,7 @@ pub struct GeneralMesh {
     vertices: usize,
     instances: usize,
     attrs: u8,
-    inst_mask: u16,
+    inst_mask: u32,
     indices_len: usize,
     primitives: usize,
     input_bytes: usize,
@@ -1712,7 +1712,7 @@ impl GeneralMesh {
         indices_len: usize,
         instances: usize,
         attrs: u8,
-        inst_mask: u16,
+        inst_mask: u32,
     ) -> io::Result<GeneralMeshLayout> {
         let index_type = if indices_len > 0 {
             IndexType::U16
@@ -1740,7 +1740,7 @@ impl GeneralMesh {
         indices_len: usize,
         instances: usize,
         attrs: u8,
-        inst_mask: u16,
+        inst_mask: u32,
     ) -> io::Result<(usize, usize, usize, usize, usize)> {
         let layout = Self::shape(
             primitive,
@@ -1786,7 +1786,7 @@ impl GeneralMesh {
         vertices: usize,
         instances: usize,
         attrs: u8,
-        inst_mask: u16,
+        inst_mask: u32,
         indices_len: usize,
         staged: Vec<u8>,
         first: Corners,
@@ -2399,7 +2399,7 @@ impl GeneralMesh {
         self.instances
     }
 
-    pub fn inst_mask(&self) -> u16 {
+    pub fn inst_mask(&self) -> u32 {
         self.inst_mask
     }
 

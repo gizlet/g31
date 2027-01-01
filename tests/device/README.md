@@ -38,9 +38,7 @@ The results say nothing about conformance and do not count as evidence for
 
 ## Known gaps
 
-| Checks | What is missing |
-| --- | --- |
-| `limit-*` | Limits below what Vulkan 1.0 requires, because the features are missing |
+There are none at the moment: no check fails that this driver could pass.
 
 ## Changing the shaders of vkcheck
 

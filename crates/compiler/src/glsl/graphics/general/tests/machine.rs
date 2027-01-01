@@ -252,6 +252,7 @@ fn written(op: Op) -> std::ops::Range<u8> {
         | Op::FragCoordInto { dst, .. } => dst..dst + 1,
         Op::AttributeInto { dst_base, .. }
         | Op::AttributeIntoTyped { dst_base, .. }
+        | Op::AttributeOf { dst_base, .. }
         | Op::InterpolateInto { dst_base, .. }
         | Op::Texc { dst_base, .. }
         | Op::Sample2DInto { dst_base, .. } => dst_base..dst_base + 4,
@@ -376,19 +377,29 @@ impl<'a> Run<'a> {
                 let [a, b, c] = inputs.map(|r| f(m.get(r)));
                 m.set(dst, (-a).mul_add(b, c).to_bits());
             }
-            Op::AttributeInto { index, dst_base }
-            | Op::AttributeIntoTyped {
-                index, dst_base, ..
-            } => {
+            Op::AttributeInto { dst_base, .. }
+            | Op::AttributeIntoTyped { dst_base, .. }
+            | Op::AttributeOf { dst_base, .. } => {
+                let index = match op {
+                    Op::AttributeInto { index, .. } | Op::AttributeIntoTyped { index, .. } => {
+                        u32::from(index)
+                    }
+                    Op::AttributeOf { reg, .. } => m.get(reg),
+                    _ => unreachable!(),
+                };
                 // Anything else would be converted.
                 let Integers { signed, unsigned } = start.integers;
                 let bits = [signed, unsigned].map(|mask| mask >> index & 1 != 0);
                 let wanted = match op {
-                    Op::AttributeIntoTyped { signed, .. } => [signed, !signed],
+                    Op::AttributeIntoTyped { signed, .. }
+                    | Op::AttributeOf {
+                        signed: Some(signed),
+                        ..
+                    } => [signed, !signed],
                     _ => [false; 2],
                 };
                 assert_eq!(bits, wanted, "format of attribute {index}");
-                for (lane, value) in (0..).zip(start.attributes[usize::from(index)]) {
+                for (lane, value) in (0..).zip(start.attributes[index as usize]) {
                     m.set(dst_base + lane, value.to_bits());
                 }
             }
@@ -701,6 +712,7 @@ impl Run<'_> {
                 Op::Sample2DInto { dst_base, .. }
                 | Op::Texc { dst_base, .. }
                 | Op::AttributeInto { dst_base, .. }
+                | Op::AttributeOf { dst_base, .. }
                 | Op::InterpolateInto { dst_base, .. } => {
                     let data: Vec<_> = (dst_base..dst_base + 4).map(|r| f(word(r))).collect();
                     format!("{data:?}")

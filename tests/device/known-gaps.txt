@@ -2,7 +2,3 @@
 # or wrong is described in README.md. Remove a name once its check passes.
 
 # vkcheck
-limit-maxVertexInputAttributes
-limit-maxVertexInputBindings
-limit-maxVertexOutputComponents
-limit-maxFragmentInputComponents

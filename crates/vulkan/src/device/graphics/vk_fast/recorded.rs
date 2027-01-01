@@ -41,7 +41,7 @@ pub(super) struct RecordedVb {
 #[derive(Clone)]
 pub(super) struct RecordedState {
     pub pipeline: Weak<VkPipeline>,
-    pub vbs: [Option<RecordedVb>; abi::MAX_VERTEX_BINDINGS],
+    pub vbs: [Option<RecordedVb>; abi::MAX_VERTEX_INPUTS],
     pub index: Option<(Weak<memory::Backing>, u64, u64, u32)>,
     pub viewport: ([f32; 4], [f32; 2]),
     pub scissor: [i32; 4],
@@ -110,7 +110,7 @@ struct Last {
 /// What a draw takes from the state of its command buffer.
 struct Captured<'a> {
     pipeline: &'a Arc<VkPipeline>,
-    vbs: [Option<&'a Input>; abi::MAX_VERTEX_BINDINGS],
+    vbs: [Option<&'a Input>; abi::MAX_VERTEX_INPUTS],
     index: Option<&'a (Input, u32)>,
     viewport: ([f32; 4], [f32; 2]),
     scissor: [i32; 4],
@@ -770,10 +770,10 @@ fn capture<'a>(
     } else {
         None
     };
-    let mut vbs = [None; abi::MAX_VERTEX_BINDINGS];
+    let mut vbs = [None; abi::MAX_VERTEX_INPUTS];
     for bi in &p.bindings {
         let slot = bi.binding as usize;
-        if slot < abi::MAX_VERTEX_BINDINGS {
+        if slot < abi::MAX_VERTEX_INPUTS {
             vbs[slot] = state.inputs[slot].as_ref();
         }
     }
