@@ -15,12 +15,13 @@ mod indirect;
 pub(super) mod packed;
 pub use fast_pass::PreparedFastSubmit;
 pub use packed::{
-    Corners, DirectBuf, DrawState, GeneralMesh, IndexType, IndexedMesh, Integers, ListDraw,
-    ListSubmitOpts, MAX_ATTRIBUTES, MAX_DIRECT_BUFFERS, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS,
-    MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, MeshPart, PartIndices, PreparedLists,
-    RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf, TriangleArrays, clear_quad_program,
-    color_preload_program, decode_raw_attr_bits, depth_only_restore_program, depth_restore_program,
-    f16_to_f32, is_packable_draw, is_packable_draw_state, is_packable_program,
+    Corners, DirectBuf, DrawPlace, DrawState, GeneralMesh, IndexType, IndexedMesh, Integers,
+    ListDraw, ListSubmitOpts, MAX_ATTRIBUTES, MAX_DIRECT_BUFFERS, MAX_MESH_PASS_TRIANGLES,
+    MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, MeshPart, PartIndices,
+    PreparedLists, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf, TriangleArrays,
+    clear_quad_program, color_preload_program, decode_raw_attr_bits, depth_only_restore_program,
+    depth_restore_program, f16_to_f32, is_packable_draw, is_packable_draw_state,
+    is_packable_program,
 };
 mod pool;
 pub(crate) use pool::retire_heap;

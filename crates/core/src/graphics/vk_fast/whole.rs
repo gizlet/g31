@@ -78,22 +78,19 @@ pub(super) fn cover<'a>(
     })
 }
 
-/// The draws of a pass, all of which have a mesh. A state that is the same
-/// as the one before is the one before: the encoder looks at it once then.
+/// The draws of a pass, all of which have a mesh. Only this encoder takes the
+/// places `apart` from the states.
 pub(super) fn meshes<'a>(
     prepared: &'a [PreparedDraw<'_>],
+    apart: bool,
 ) -> impl Iterator<Item = Option<ListDraw<'a>>> {
-    let mut last: Option<&RasterState> = None;
     prepared.iter().map(move |p| {
-        let same = |&old: &&RasterState| std::ptr::eq(old, p.state) || old == p.state;
-        let state = last.filter(same).unwrap_or(p.state);
-        last = Some(state);
         Some(ListDraw::GeneralMesh {
             mesh: p.mesh?,
             program: p.shader,
             uniforms: p.uniforms,
             texture: p.texture,
-            state: state.into(),
+            state: p.state(apart),
         })
     })
 }

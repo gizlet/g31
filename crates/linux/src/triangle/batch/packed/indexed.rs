@@ -144,6 +144,14 @@ impl<'a> ListDraw<'a> {
     pub fn arrays(draw: TriangleArrays<'a>) -> Self {
         Self::Arrays(Box::new(draw))
     }
+
+    /// Its place, if the state does not have it.
+    pub(in crate::triangle::batch) fn place(&self) -> Option<&DrawPlace> {
+        match self {
+            Self::Arrays(a) => a.state.place(),
+            Self::Indexed { state, .. } | Self::GeneralMesh { state, .. } => state.place(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -187,7 +195,10 @@ impl<'a> PreparedLists<'a> {
         draws: &[ListDraw<'a>],
         depth: bool,
     ) -> io::Result<Option<Self>> {
-        if draws.is_empty() || draws.len() > max_packed_draws() {
+        if draws.is_empty()
+            || draws.len() > max_packed_draws()
+            || draws.iter().any(|draw| draw.place().is_some())
+        {
             return Ok(None);
         }
         const STACK_DRAWS: usize = 128;

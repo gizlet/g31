@@ -18,13 +18,6 @@ struct ResolvedState {
     pipeline: Arc<VkPipeline>,
     vbs: SmallList<(BindingInfo, Arc<memory::Allocation>, u64, u64), 2>,
     index: Option<(Arc<memory::Allocation>, u64, u64, u32)>,
-    viewport: ([f32; 4], [f32; 2]),
-    scissor: [i32; 4],
-    depth_bias: Option<[f32; 3]>,
-    line_width: f32,
-    blend_constants: [f32; 4],
-    stencil: abi::StencilDesc,
-    stencil_back: abi::StencilDesc,
     counter: Option<Arc<Counter>>,
 }
 
@@ -86,13 +79,6 @@ impl RecordedState {
             pipeline,
             vbs,
             index,
-            viewport: self.viewport,
-            scissor: self.scissor,
-            depth_bias: self.depth_bias,
-            line_width: self.line_width,
-            blend_constants: self.blend_constants,
-            stencil: self.stencil,
-            stencil_back: self.stencil_back,
             counter,
         })
     }
@@ -346,19 +332,18 @@ impl ResolvedPass {
         all.steps.iter().map(parts).collect()
     }
 
+    /// For each draw the number of what commands can change.
     #[cfg(test)]
-    fn draws(&self) -> impl Iterator<Item = &ResolvedState> {
-        self.states.iter().filter_map(|entry| match entry {
-            ResolvedEntry::Draws(state) => Some(&**state),
-            ResolvedEntry::Clear(_) => None,
-        })
+    pub(in crate::device) fn numbers(&self) -> Vec<u32> {
+        let all = self.steps(memory::Allocation::read).unwrap();
+        all.steps.iter().map(|step| step.dynamic).collect()
     }
 
+    /// The viewports and scissors of the draws, those that follow each other once.
     #[cfg(test)]
     pub(in crate::device) fn draw_rectangles(&self) -> Vec<([f32; 4], [i32; 4])> {
-        self.draws()
-            .map(|state| (state.viewport.0, state.scissor))
-            .collect()
+        let numbers = self.drawn.numbers.iter();
+        numbers.map(|of| (of.viewport, of.scissor)).collect()
     }
 
     /// Where the images start that the draws read.
@@ -591,6 +576,10 @@ impl ResolvedPass {
                 let state = states[step.state as usize];
                 let own = lists.get(step.lists as usize);
                 let own = own.filter(|_| !state.program.is_null());
+                let state = match own {
+                    Some(_) => with_numbers(state, &self.drawn.numbers[step.dynamic as usize]),
+                    None => state,
+                };
                 abi::DrawDesc {
                     ubos: own.map_or(ptr::null(), |l| l.ubos),
                     ubo_count: own.map_or(0, |l| l.ubo_count),
@@ -745,8 +734,6 @@ impl ResolvedPass {
                 }
             })
             .collect();
-        let more: Vec<abi::StateMore> = self.states.iter().map(ResolvedEntry::more).collect();
-        let plain = more.iter().all(|more| *more == abi::StateMore::default());
         let pass = abi::PassDesc {
             submit_id,
             width: self.size[0],
@@ -776,7 +763,8 @@ impl ResolvedPass {
             colors: start(words.as_slice()),
             resolve: resolve.as_ref().map_or(ptr::null(), ptr::from_ref),
             vertices: start(&vertices),
-            more: if plain { ptr::null() } else { more.as_ptr() },
+            dynamics: start(&self.drawn.numbers),
+            dynamic_count: self.drawn.numbers.len() as u32,
         })
     }
 }
@@ -879,16 +867,6 @@ impl ResolvedEntry {
             Self::Clear(_) => &[],
         }
     }
-
-    fn more(&self) -> abi::StateMore {
-        match self {
-            Self::Draws(state) => abi::StateMore {
-                line_width: state.line_width,
-                depth_bias_clamp: state.depth_bias.map_or(0., |[_, _, clamp]| clamp),
-            },
-            Self::Clear(_) => abi::StateMore::default(),
-        }
-    }
 }
 
 impl ResolvedState {
@@ -917,23 +895,16 @@ impl ResolvedState {
             attr_count: attrs.len() as u32,
             topology: p.topology,
             primitive_restart: u32::from(p.primitive_restart),
-            viewport: self.viewport.0,
-            depth_range: self.viewport.1,
-            scissor: self.scissor,
             cull_mode: p.cull_mode,
             front_face: p.front_face,
             depth_test: u32::from(p.depth_test),
             depth_write: u32::from(p.depth_write),
             depth_compare: p.depth_compare,
-            depth_bias_enable: u32::from(self.depth_bias.is_some()),
-            depth_bias: self
-                .depth_bias
-                .map_or([0.; 2], |[constant, slope, _]| [constant, slope]),
+            depth_bias_enable: u32::from(!matches!(p.depth_bias, Bias::None)),
             stencil_test: u32::from(p.stencil_test),
-            stencil: self.stencil,
-            stencil_back: self.stencil_back,
+            stencil: p.stencil,
+            stencil_back: p.stencil_back,
             blend_count: p.blends.len() as u32,
-            blend_constants: self.blend_constants,
             ..abi::DrawDesc::default()
         };
         for (to, buffer) in desc.vbs.iter_mut().zip(self.buffers()) {
@@ -946,5 +917,27 @@ impl ResolvedState {
             (desc.ib_offset, desc.ib_end, desc.index_width) = (*start, *end, *width);
         }
         desc
+    }
+}
+
+/// The description of a draw that has the numbers as well.
+#[cfg(test)]
+fn with_numbers(state: abi::DrawDesc, of: &abi::Dynamic) -> abi::DrawDesc {
+    let stencil = |desc: abi::StencilDesc, of: abi::StencilNumbers| abi::StencilDesc {
+        compare_mask: of.compare_mask,
+        write_mask: of.write_mask,
+        reference: of.reference,
+        ..desc
+    };
+    let [constant, slope, _] = of.depth_bias;
+    abi::DrawDesc {
+        viewport: of.viewport,
+        depth_range: of.depth_range,
+        scissor: of.scissor,
+        depth_bias: [constant, slope],
+        blend_constants: of.blend_constants,
+        stencil: stencil(state.stencil, of.stencil[0]),
+        stencil_back: stencil(state.stencil_back, of.stencil[1]),
+        ..state
     }
 }

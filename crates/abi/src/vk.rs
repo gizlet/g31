@@ -556,6 +556,8 @@ pub struct PassDesc {
 pub struct Step {
     /// The number of its state: a description without numbers and lists.
     pub state: u32,
+    /// The number of what commands can change between draws with such a state.
+    pub dynamic: u32,
     /// The number of its buffers and textures.
     pub lists: u32,
     /// Where its push constants start, in bytes.
@@ -589,26 +591,77 @@ pub struct VertexLists {
     pub attr_count: u32,
 }
 
-/// What [`StateMore`] and the shaders can ask for. Both start at one pixel.
+/// What [`Dynamic`] and the shaders can ask for. Both start at one pixel.
 pub const MAX_POINT_SIZE: f32 = 4094.;
 pub const MAX_LINE_WIDTH: f32 = 4095.;
 
-/// What a state has beside its description.
+/// The numbers of a side of the triangles for the stencil test.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct StateMore {
-    /// How wide lines are, in pixels.
-    pub line_width: f32,
-    /// The largest offset of depths, or the smallest one if it is negative. Zero if there
-    /// is no limit.
-    pub depth_bias_clamp: f32,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StencilNumbers {
+    pub compare_mask: u8,
+    pub write_mask: u8,
+    pub reference: u8,
+    pub reserved: u8,
 }
 
-impl Default for StateMore {
+impl From<StencilDesc> for StencilNumbers {
+    fn from(of: StencilDesc) -> Self {
+        Self {
+            compare_mask: of.compare_mask,
+            write_mask: of.write_mask,
+            reference: of.reference,
+            reserved: 0,
+        }
+    }
+}
+
+/// What commands can change between draws with the same state. The numbers of a pipeline
+/// that no command can change are here as well. Those in the description of the state mean
+/// nothing, unless it is for a clear.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dynamic {
+    pub viewport: [f32; 4],
+    pub depth_range: [f32; 2],
+    pub scissor: [i32; 4],
+    /// The constant factor, the slope factor and the limit: the largest offset of depths, or
+    /// the smallest one if it is negative. Zero if there is no limit.
+    pub depth_bias: [f32; 3],
+    /// How wide lines are, in pixels.
+    pub line_width: f32,
+    pub blend_constants: [f32; 4],
+    /// For the front and for the back.
+    pub stencil: [StencilNumbers; 2],
+}
+
+impl Default for Dynamic {
+    /// A place without any pixel.
     fn default() -> Self {
         Self {
+            viewport: [0.; 4],
+            depth_range: [0., 1.],
+            scissor: [0; 4],
+            depth_bias: [0.; 3],
             line_width: 1.,
-            depth_bias_clamp: 0.,
+            blend_constants: [0.; 4],
+            stencil: [StencilNumbers::default(); 2],
+        }
+    }
+}
+
+impl From<&DrawDesc> for Dynamic {
+    /// The numbers of a whole description.
+    fn from(of: &DrawDesc) -> Self {
+        let [constant, slope] = of.depth_bias;
+        Self {
+            viewport: of.viewport,
+            depth_range: of.depth_range,
+            scissor: of.scissor,
+            depth_bias: [constant, slope, 0.],
+            line_width: 1.,
+            blend_constants: of.blend_constants,
+            stencil: [of.stencil.into(), of.stencil_back.into()],
         }
     }
 }
@@ -640,8 +693,8 @@ pub struct Steps {
     pub resolve: *const ColorAttachment,
     /// One for each state, or null if the descriptions have room for all.
     pub vertices: *const VertexLists,
-    /// One for each state, or null if all are as by default.
-    pub more: *const StateMore,
+    pub dynamics: *const Dynamic,
+    pub dynamic_count: u32,
 }
 
 impl Default for Steps {

@@ -1194,6 +1194,7 @@ impl<'a> FastPlan<'a> {
             || device.1.trace.is_some()
             || dst.size != size
             || dst.stride != stride
+            || draws.iter().any(|draw| draw.place().is_some())
         {
             return Ok(None);
         }

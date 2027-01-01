@@ -10,12 +10,12 @@ use g31_linux::ClearColor;
 use g31_linux::{
     Arithmetic, BatchDraw, BatchPool, BlendMode, Buffer, Channel, ColorAttachment, ColorLoad,
     ColorState, Compare, DepthBias, DepthFormat, DepthLoad, DepthStencil, DepthTest, Device,
-    DrawState, DrawTarget, DrawTargets, Equation, Factor, Fence, Filter, GeneralMesh, ImageWrite,
-    IndexType, Layers, ListDraw, ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS,
-    MemoryKind, MrtColor, MrtOp, Occlusion, PassOp, PreparedLists, Primitive, RasterDraw,
-    RasterState, RectClear, RenderOp, SampledImage, Sampler, SamplerParams, Status, StencilOp,
-    StencilTest, StorageLayout, Texels, TextureCharge, TextureFormat, Triangle, TriangleArrays,
-    Wrap, afbc_tiled_layout, clear_quad_program, color_preload_program, report,
+    DrawPlace, DrawState, DrawTarget, DrawTargets, Equation, Factor, Fence, Filter, GeneralMesh,
+    ImageWrite, IndexType, Layers, ListDraw, ListSubmitOpts, MAX_MESH_PASS_TRIANGLES,
+    MAX_PACKED_DRAWS, MemoryKind, MrtColor, MrtOp, Occlusion, PassOp, PreparedLists, Primitive,
+    RasterDraw, RasterState, RectClear, RenderOp, SampledImage, Sampler, SamplerParams, Status,
+    StencilOp, StencilTest, StorageLayout, Texels, TextureCharge, TextureFormat, Triangle,
+    TriangleArrays, Wrap, afbc_tiled_layout, clear_quad_program, color_preload_program, report,
     utiled_texture_bytes,
 };
 use std::{
@@ -3019,24 +3019,25 @@ fn try_promote_clear(first: &PreparedDraw<'_>, size: [u32; 2], color_count: usiz
     {
         return false;
     }
-    if first.state.primitive != Primitive::Triangles
-        || first.state.depth.is_some()
-        || first.state.stencil.is_some()
-        || first.state.cull_front
-        || first.state.cull_back
-        || first.state.alpha_to_coverage
+    let state = first.whole_state();
+    if state.primitive != Primitive::Triangles
+        || state.depth.is_some()
+        || state.stencil.is_some()
+        || state.cull_front
+        || state.cull_back
+        || state.alpha_to_coverage
     {
         return false;
     }
+    let draws::Variant { blends, masks, .. } = first.variant;
     for i in 0..color_count {
-        if first.blends[i] != BlendMode::Replace || (first.masks[i] & 0xf) != 0xf {
+        if blends[i] != BlendMode::Replace || (masks[i] & 0xf) != 0xf {
             return false;
         }
     }
     let full = [0, 0, size[0] as i32, size[1] as i32];
-    if first.state.viewport.is_some_and(|v| v != full)
-        || first
-            .state
+    if state.viewport.is_some_and(|v| v != full)
+        || state
             .scissor
             .is_some_and(|s| s[0] > 0 || s[1] > 0 || s[2] < full[2] || s[3] < full[3])
     {
@@ -3170,7 +3171,7 @@ fn try_fast_packed_draws(
             opts,
         )
     };
-    match list_of(prepared, prior) {
+    match list_of(prepared, prior, false) {
         Some(draws) => submit(&draws),
         None => Ok(None),
     }
@@ -3182,6 +3183,7 @@ fn try_fast_packed_draws(
 fn list_of<'a>(
     prepared: &'a [PreparedDraw<'_>],
     prior: Option<&'a SampledImage>,
+    places_apart: bool,
 ) -> Option<Vec<ListDraw<'a>>> {
     if prepared.is_empty() {
         return None;
@@ -3192,7 +3194,7 @@ fn list_of<'a>(
         let state = RasterState::default();
         draws.push(whole::cover(program, &[], Some(view), state));
     }
-    for draw in whole::meshes(prepared) {
+    for draw in whole::meshes(prepared, places_apart) {
         draws.push(draw?);
     }
     Some(draws)
@@ -3217,14 +3219,14 @@ fn ops_of<'a>(
         .peekable();
     let mut ops = Vec::with_capacity(prepared.len() + 1);
     ops.extend(before.map(|c| clear(None, c)));
-    for (p, draw) in prepared.iter().zip(whole::meshes(prepared)) {
+    for (p, draw) in prepared.iter().zip(whole::meshes(prepared, true)) {
         while let Some(&(_, slot, c)) = clears.next_if(|c| c.0 <= p.ordinal) {
             ops.push(clear(slot, c));
         }
         ops.push(PassOp::Draw {
             draw: draw?,
-            blend: &p.blends,
-            masks: p.masks,
+            blend: &p.variant.blends,
+            masks: p.variant.masks,
         });
     }
     ops.extend(clears.map(|&(_, slot, c)| clear(slot, c)));
@@ -3244,7 +3246,7 @@ fn packed_draws<'a>(
     {
         return None;
     }
-    let list_draws = list_of(prepared, prior)?;
+    let list_draws = list_of(prepared, prior, false)?;
     PreparedLists::prepare_draws(size, stride, clear, &list_draws, depth)
         .ok()
         .flatten()
@@ -3853,7 +3855,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                 }
                 if submitted.is_none()
                     && !msaa
-                    && let Some(draws) = list_of(&prepared, None)
+                    && let Some(draws) = list_of(&prepared, None, true)
                 {
                     let target = DrawTarget {
                         color: target,
@@ -3928,7 +3930,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                     Err(e) => submitted = Some(Err(e)),
                 }
                 if submitted.is_none()
-                    && let Some(draws) = list_of(&prepared, Some(&prior))
+                    && let Some(draws) = list_of(&prepared, Some(&prior), true)
                 {
                     let target = DrawTarget {
                         color: target,
@@ -4094,7 +4096,8 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                                 whole::cover(clear_prog.unwrap(), color, None, state)
                             };
                             let chunk = &prepared[chunk_start..chunk_end];
-                            for (p, draw) in chunk.iter().zip(whole::meshes(chunk)) {
+                            let draws = whole::meshes(chunk, in_one_piece);
+                            for (p, draw) in chunk.iter().zip(draws) {
                                 while local_ic < clear_ops.len()
                                     && clear_ops[local_ic].0 <= p.ordinal
                                 {
@@ -4264,6 +4267,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                         }
                         let pos_c = p.shader.position_components();
                         let has_extra = p.shader.general_attributes().len() > 1;
+                        let state = p.whole_state();
                         for ti in 0..ex.points.len() {
                             ops.push(RenderOp::Draw(RasterDraw {
                                 extra: has_extra.then(|| &ex.extra[ti]),
@@ -4283,7 +4287,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                                     position_z: (pos_c >= 3).then_some(ex.z[ti]),
                                     position_w: (pos_c == 4).then_some(ex.w[ti]),
                                     instance_id: ex.instance(p, ti),
-                                    ..*p.state
+                                    ..state
                                 },
                                 texture: p.texture,
                             }));
@@ -4389,6 +4393,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                 }
                 let pos_c = p.shader.position_components();
                 let has_extra = p.shader.general_attributes().len() > 1;
+                let state = p.whole_state();
                 for ti in 0..ex.points.len() {
                     ops.push(MrtOp::Draw {
                         draw: RasterDraw {
@@ -4409,12 +4414,12 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                                 position_z: (pos_c >= 3).then_some(ex.z[ti]),
                                 position_w: (pos_c == 4).then_some(ex.w[ti]),
                                 instance_id: ex.instance(p, ti),
-                                ..*p.state
+                                ..state
                             },
                             texture: p.texture,
                         },
-                        blend: &p.blends,
-                        masks: p.masks,
+                        blend: &p.variant.blends,
+                        masks: p.variant.masks,
                     });
                 }
             }
