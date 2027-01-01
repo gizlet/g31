@@ -547,6 +547,7 @@ struct SessionState {
     tex_base_cache: FastMap<TexImageKey, SampledImage>,
     multi_tex_cache: Vec<CachedMultiTex>,
     multi_view_cache: Vec<CachedMultiView>,
+    settling: textures::Settling,
     rt_view_cache: FastMap<RtViewKey, CachedRtView>,
     direct_mesh_cache: Recent<CachedDirectMesh>,
     mesh_cache: Recent<CachedMesh>,
@@ -3368,6 +3369,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
     }
 
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.settling.next_pass();
     if !st.pending_copies.is_empty() || !st.pending_mips.is_empty() {
         let mut pass_handles = [0u32; 48];
         let mut ph_len = 0usize;
@@ -5285,6 +5287,7 @@ pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
             tex_base_cache: FastMap::with_capacity_and_hasher(TEX_CACHE_CAP, Default::default()),
             multi_tex_cache: Vec::new(),
             multi_view_cache: Vec::with_capacity(64),
+            settling: textures::Settling::default(),
             rt_view_cache: FastMap::with_capacity_and_hasher(RT_VIEW_CACHE_CAP, Default::default()),
             direct_mesh_cache: Recent::new(DIRECT_MESH_CACHE_CAP),
             mesh_cache: Recent::new(MESH_CACHE_CAP),

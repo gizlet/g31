@@ -551,7 +551,11 @@ unsafe fn image_copy<const RESOLVE: bool>(
                 }
                 let sub = r.dst_subresource;
                 // Regions of different aspects can have the same place.
-                let place = (sub.mip_level, sub.base_array_layer, sub.aspect_mask.as_raw());
+                let place = (
+                    sub.mip_level,
+                    sub.base_array_layer,
+                    sub.aspect_mask.as_raw(),
+                );
                 rects.push((place, region));
                 places.push((from, to, kept(a, r.src_subresource.aspect_mask)));
                 if !RESOLVE && !use_afbc_blit {

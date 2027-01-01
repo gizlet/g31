@@ -465,12 +465,60 @@ fn in_place(
     Ok(view)
 }
 
-/// Whether the texels of an image are worth a copy in tiles, which the GPU reads
-/// faster from most directions: nothing has changed them since they came there.
-fn wants_tiles(tex: &abi::BoundTexture) -> bool {
+/// Images that commands have written more than once, and for how many passes each of
+/// them has been the same. Many applications fill every level with a command of its
+/// own, and never change the image again.
+#[derive(Default)]
+pub(super) struct Settling {
+    pass: u64,
+    images: FastMap<u64, Settled>,
+}
+
+struct Settled {
+    generation: u64,
+    /// The last pass that has read the image.
+    pass: u64,
+    passes: u32,
+}
+
+impl Settling {
+    /// An image that stays the same for so many passes seems to be complete.
+    const PASSES: u32 = 4;
+    const MOST: usize = 1024;
+
+    pub fn next_pass(&mut self) {
+        self.pass += 1;
+    }
+
+    /// Whether nothing seems to change the texels any more.
+    fn is_complete(&mut self, tex: &abi::BoundTexture) -> bool {
+        if tex.image_gen <= 1 {
+            return true;
+        }
+        if self.images.len() >= Self::MOST && !self.images.contains_key(&tex.image_uid) {
+            self.images.clear();
+        }
+        let start = Settled {
+            generation: tex.image_gen,
+            pass: self.pass,
+            passes: 1,
+        };
+        let image = self.images.entry(tex.image_uid).or_insert(start);
+        if image.generation != tex.image_gen {
+            (image.generation, image.passes) = (tex.image_gen, 1);
+        } else if image.pass != self.pass {
+            image.passes = image.passes.saturating_add(1);
+        }
+        image.pass = self.pass;
+        image.passes >= Self::PASSES
+    }
+}
+
+/// Whether the texels of an image can have a copy in tiles that is worth it. The GPU
+/// reads tiles faster from most directions.
+fn fits_tiles(tex: &abi::BoundTexture) -> bool {
     let size = [tex.width, tex.height];
     tex.is_render_target == 0
-        && tex.image_gen <= 1
         && !matches!(tex.view_type, abi::VIEW_TYPE_3D | abi::VIEW_TYPE_BUFFER)
         && tile_source(tex.format).is_some()
         && size.iter().all(|&n| n >= 32)
@@ -562,7 +610,7 @@ fn resolve_single_texture(
     let bo = unsafe { &*tex.bo.cast::<Buffer>() };
     let (sampler, params, skey) = map_sampler(tex)?;
     let key = tex_key(tex, skey);
-    if wants_tiles(tex) {
+    if fits_tiles(tex) && st.settling.is_complete(tex) {
         let tick = st.next_tick();
         if let Some(known) = st.tex_cache.get_mut(&key) {
             known.last_used = tick;
@@ -705,7 +753,7 @@ pub(super) fn resolve_draw_texture(
         let mut keys_buf = [std::mem::MaybeUninit::<TexKey>::uninit(); 8];
         if textures
             .iter()
-            .all(|t| t.is_render_target == 0 && t.image_gen <= 1)
+            .all(|t| t.is_render_target == 0 && st.settling.is_complete(t))
         {
             let mut keys_ok = true;
             for (idx, t) in textures.iter().enumerate() {
@@ -899,10 +947,9 @@ mod tests {
             image_gen: 1,
             ..Default::default()
         };
-        assert!(wants_tiles(&still));
+        assert!(fits_tiles(&still));
         type Change = fn(&mut abi::BoundTexture);
-        let changes: [Change; 7] = [
-            |t| t.image_gen = 2,
+        let changes: [Change; 6] = [
             |t| t.is_render_target = 1,
             |t| t.width = 31,
             |t| t.mip_count = 3,
@@ -913,11 +960,32 @@ mod tests {
         for change in changes {
             let mut other = still;
             change(&mut other);
-            assert!(!wants_tiles(&other));
+            assert!(!fits_tiles(&other));
         }
         let mut one = still;
         one.mip_count = 1;
-        assert!(wants_tiles(&one));
+        assert!(fits_tiles(&one));
+
+        // One write is enough to know. After several the image has to stay the same
+        // for some passes, however often each of them reads it.
+        let mut settling = Settling::default();
+        assert!(settling.is_complete(&still));
+        let mut filled = abi::BoundTexture {
+            image_uid: 5,
+            image_gen: 7,
+            ..still
+        };
+        let passes = |settling: &mut Settling, filled: &abi::BoundTexture| {
+            (0..8).position(|_| {
+                settling.next_pass();
+                settling.is_complete(filled);
+                settling.is_complete(filled)
+            })
+        };
+        assert_eq!(passes(&mut settling, &filled), Some(3));
+        assert_eq!(passes(&mut settling, &filled), Some(0));
+        filled.image_gen = 8;
+        assert_eq!(passes(&mut settling, &filled), Some(3));
     }
 
     #[test]
