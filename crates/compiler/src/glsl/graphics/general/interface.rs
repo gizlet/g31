@@ -53,7 +53,7 @@ pub(super) fn sampler(ty: &str, language: Language) -> Option<Class> {
         "sampler2DShadow" if floats => SamplerKind::Tex2DShadow,
         "sampler2DArrayShadow" if floats => SamplerKind::Tex2DArrayShadow,
         "samplerCubeShadow" if floats => SamplerKind::CubeShadow,
-        "samplerBuffer" if matches!(language, Language::Es(320..)) => SamplerKind::Buffer,
+        "samplerBuffer" => SamplerKind::Buffer,
         _ => return None,
     };
     Some(Class::Sampler(kind, texels))

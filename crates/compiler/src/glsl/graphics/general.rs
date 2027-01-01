@@ -444,13 +444,7 @@ pub(super) struct CtrlFlow {
 
 /// Compile a vertex or fragment shader with the general GLSL frontend.
 pub fn compile_general_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
-    let shader = compile_tokens(stage, lex(source)?, false)?;
-    // Only Vulkan has something to give to them.
-    let buffer = |s: &GeneralSampler<'_>| s.kind == SamplerKind::Buffer;
-    if shader.general_samplers.iter().any(buffer) {
-        return Err(error(1, "a texture in a buffer"));
-    }
-    Ok(shader)
+    compile_tokens(stage, lex(source)?, false)
 }
 
 /// The same for the text that the translator of SPIR-V writes. It has a name
@@ -574,7 +568,10 @@ impl<'a> Reader<'a> {
         if let Some((class, width, columns)) = parse_type_spec(ty) {
             return Some(Ty::plain(class, width, columns));
         }
-        if let Some(class) = interface::sampler(ty, self.language) {
+        if let Some(class) = interface::sampler(ty, self.language)
+            && (self.has_texture_buffers()
+                || !matches!(class, Class::Sampler(SamplerKind::Buffer, _)))
+        {
             return Some(Ty::plain(class, 1, 1));
         }
         if ty == "atomic_uint" && self.stage == Stage::Compute {

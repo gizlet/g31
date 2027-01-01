@@ -107,7 +107,7 @@ pub(super) extern "C" fn image(target: u32, samples: i32, format: u32, w: i32, h
 /// `glTexParameter` for such a texture, which has no use for a sampler.
 pub(super) fn takes_parameter(p: u32, value: Value) -> Result<()> {
     match p {
-        BASE_LEVEL if !matches!(value, Value::Integer(0)) => Err(INVALID_OPERATION),
+        BASE_LEVEL if value.integer()? != 0 => Err(INVALID_OPERATION),
         // Levels, the order of the channels, and depth or stencil.
         BASE_LEVEL | MAX_LEVEL | 0x8e42..=0x8e46 | 0x90ea => Ok(()),
         _ => Err(INVALID_ENUM),

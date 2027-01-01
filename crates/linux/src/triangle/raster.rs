@@ -1765,7 +1765,7 @@ mod tests {
                     ..sampler
                 },
                 SamplerParams {
-                    border: [0.25, 0.5, 0.75, 1.],
+                    border: g31_bifrost::texture::Border::Float([0.25, 0.5, 0.75, 1.]),
                     ..Default::default()
                 },
             );

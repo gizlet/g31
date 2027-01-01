@@ -7772,6 +7772,7 @@ static void drawn_in_parts(int arg) {
 #include "depths_gl.h"
 #include "samples_gl.h"
 #include "programs_gl.h"
+#include "extensions_gl.h"
 
 // ---------------------------------------------------------------------- main
 
@@ -7980,6 +7981,7 @@ int main(int argc, char **argv) {
     add_depths();
     add_raw_samples();
     add_programs();
+    add_extensions();
     add(facing, 0, "sides");
     add(facing, 1, "sides-clockwise");
     add(facing, 2, "sides-point");

@@ -1,7 +1,8 @@
 //! What the shaders of Vulkan sample: images and samplers of the application, as
 //! descriptors for the GPU.
 use super::*;
-use g31_linux::{LinearMip, Placement};
+use crate::graphics::sampling::border;
+use g31_linux::{Border, LinearMip, Placement};
 
 /// Whether samplers can compare the texels.
 fn has_depth(fmt: u32) -> bool {
@@ -68,12 +69,7 @@ pub(super) fn map_sampler(
         3 => Ok(Wrap::Border),
         _ => Err(refused!()),
     };
-    let border = match s.border_color {
-        0 => [0.0; 4],
-        2 => [0.0, 0.0, 0.0, 1.0],
-        4 => [1.0; 4],
-        _ => [0.0; 4],
-    };
+    let border = border(s.border_color).unwrap_or_default();
     let wrap_r = if tex.view_type == abi::VIEW_TYPE_3D {
         wrap(u32::from(s.address_w))?
     } else {
@@ -96,7 +92,7 @@ pub(super) fn map_sampler(
     let border = if wrap.contains(&Wrap::Border) || wrap_r == Wrap::Border {
         border
     } else {
-        [0.0; 4]
+        Border::default()
     };
     let params = SamplerParams {
         // They also say which of the filters a texture with one level gets.

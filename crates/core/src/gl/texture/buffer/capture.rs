@@ -120,6 +120,7 @@ pub(in crate::gl) fn capture_texels(c: &Binding, unit: i32, class: TexelClass) -
         level,
         utiled: false,
         texels: Some(texels),
+        row: false,
         chain: None,
         stack: None,
         stencil: false,

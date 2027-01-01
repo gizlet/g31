@@ -5,7 +5,7 @@ use crate::gl::{framebuffer, vertex};
 use std::sync::OnceLock;
 mod load;
 mod texels;
-pub(in crate::gl) use texels::{Texels, find, share};
+pub(in crate::gl) use texels::{Texels, find, in_buffer, share};
 
 pub(in crate::gl) const LIMIT: u32 = 8;
 const READ_ONLY: u32 = 0x88b8;

@@ -685,6 +685,13 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    fn has_texture_buffers(&self) -> bool {
+        matches!(
+            self.language,
+            Language::Es(320) | Language::Desktop(140..) | Language::Spirv
+        ) || self.extensions.has(Feature::TextureBuffers)
+    }
+
     /// Whether `layout(blend_support_...) out;` is allowed.
     fn has_blend_equations(&self) -> bool {
         self.stage == Stage::Fragment

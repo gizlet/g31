@@ -2,8 +2,9 @@
 //! buffers where the GPU has them, and change them in place.
 use super::super::handoff::jobs;
 use super::*;
-use crate::gl::texture::image::{Texels, find};
-use g31_compiler::graphics::{DriverWord, Image, ImageWord};
+use crate::gl::texture::MAX_TEXELS;
+use crate::gl::texture::image::{Texels, find, in_buffer};
+use g31_compiler::graphics::{DriverWord, Image, ImageShape, ImageWord};
 use g31_linux::BufferTransfer;
 
 /// A shader can read so many bytes from the start of any block, also if there
@@ -213,7 +214,7 @@ fn place<'a>(c: &mut Binding, device: &Device, need: &'a Need) -> Result<Used<'a
     })
 }
 
-/// What a shader finds in its image units.
+/// What a shader finds in its image units, but for the texels of buffers.
 pub(in crate::gl) fn find_images(c: &mut Binding, images: &[Image]) -> Result<Vec<Option<Texels>>> {
     let mut found: Vec<_> = images.iter().map(|_| None).collect();
     if !images.iter().any(|image| image.used) {
@@ -223,7 +224,7 @@ pub(in crate::gl) fn find_images(c: &mut Binding, images: &[Image]) -> Result<Ve
     // Only those that the shader changes can still move to other memory.
     for changed in [true, false] {
         for (place, image) in found.iter_mut().zip(images) {
-            if image.used && image.changed == changed {
+            if image.used && image.changed == changed && image.shape != ImageShape::Line {
                 *place = find(c, &device, image)?;
             }
         }
@@ -299,28 +300,40 @@ fn submit(
     let buffers = buffers.map(|b| (storage.slots.get(b.binding as usize), b.changed));
     let counters = kernel.counters.iter();
     let counters = counters.map(|b| (storage.counters.get(b.binding as usize), b.changed));
-    let mut needs: Vec<Need> = Vec::new();
-    let mut blocks = Vec::with_capacity(kernel.buffers.len() + kernel.counters.len());
-    for (slot, changed) in buffers.chain(counters) {
+    let blocks = buffers.chain(counters).map(|(slot, changed)| {
         let bound = slot.and_then(Option::as_ref);
-        if let Some(bound) = bound {
-            let start = bound.span.as_ref().map_or(0, |span| span.start);
-            let known = needs
-                .iter_mut()
-                .find(|need| Arc::ptr_eq(&need.store, &bound.store));
-            match known {
-                Some(need) => {
-                    need.changes |= changed;
-                    need.start = need.start.max(start);
-                }
-                None => needs.push(Need {
-                    store: bound.store.clone(),
-                    changes: changed,
-                    start,
-                }),
+        let part = bound.map(|bound| (bound.store.clone(), bound.span.clone()));
+        (part, changed)
+    });
+    // The images with the texels of buffers come behind them.
+    let lines = kernel.images.iter().map(|image| {
+        let part = (image.used && image.shape == ImageShape::Line)
+            .then(|| in_buffer(c, image))
+            .flatten();
+        (part.map(|(store, span)| (store.0, span)), image.changed)
+    });
+    let first_image = kernel.buffers.len() + kernel.counters.len();
+    let blocks: Vec<_> = blocks.chain(lines).collect();
+    let mut needs: Vec<Need> = Vec::new();
+    for (part, changed) in &blocks {
+        let Some((store, span)) = part else {
+            continue;
+        };
+        let start = span.as_ref().map_or(0, |span| span.start);
+        let known = needs
+            .iter_mut()
+            .find(|need| Arc::ptr_eq(&need.store, store));
+        match known {
+            Some(need) => {
+                need.changes |= changed;
+                need.start = need.start.max(start);
             }
+            None => needs.push(Need {
+                store: store.clone(),
+                changes: *changed,
+                start,
+            }),
         }
-        blocks.push(bound.map(|bound| (bound.store.clone(), bound.span.clone())));
     }
     needs.sort_unstable_by_key(|need| Arc::as_ptr(&need.store));
     let mut used = Vec::with_capacity(needs.len());
@@ -342,7 +355,7 @@ fn submit(
         }
         Ok(nothing.as_ref().map_or(0, Buffer::gpu_va))
     };
-    for block in blocks {
+    for (k, (block, _)) in blocks.into_iter().enumerate() {
         let found = block.and_then(|(store, span)| {
             let of = used.iter().find(|u| Arc::ptr_eq(u.store, &store))?;
             let len = of.bytes.data.len();
@@ -352,6 +365,8 @@ fn submit(
         });
         let (address, bytes) = match found {
             Some(found) => found,
+            // Most images are somewhere else.
+            None if k >= first_image => (0, 0),
             None => (missing()?, 0),
         };
         parts.push((u32::try_from(address).map_err(|_| OUT_OF_MEMORY)?, bytes));
@@ -366,11 +381,18 @@ fn submit(
             // No access goes over the end of the last whole word.
             DriverWord::Last(k, bytes) => (part(k).1 & !3).saturating_sub(bytes.into()),
             DriverWord::Groups(axis) => groups[usize::from(axis)],
-            DriverWord::Image(k, word) => match (&images[usize::from(k)], word) {
-                (Some(texels), word) => texels.word(word),
-                (None, ImageWord::Address) => missing()? as u32,
-                (None, _) => 0,
-            },
+            DriverWord::Image(k, word) => {
+                let k = usize::from(k);
+                let (address, bytes) = parts[first_image + k];
+                let texels = bytes / kernel.images[k].format.bytes();
+                match (&images[k], word) {
+                    (Some(texels), word) => texels.word(word),
+                    (None, ImageWord::Address) if address == 0 => missing()? as u32,
+                    (None, ImageWord::Address) => address,
+                    (None, ImageWord::Width) => texels.min(MAX_TEXELS as u32),
+                    (None, _) => 0,
+                }
+            }
         };
         values[usize::from(word)] = f32::from_bits(number);
     }

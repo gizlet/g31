@@ -51,6 +51,8 @@ impl ImageWord {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageShape {
+    /// The texels of a buffer.
+    Line,
     Flat,
     Array,
     Volume,
@@ -158,6 +160,7 @@ fn image_type(ty: &str) -> Option<(TexelClass, ImageShape)> {
         _ => (TexelClass::Float, ty),
     };
     let shape = match name {
+        "imageBuffer" => ImageShape::Line,
         "image2D" => ImageShape::Flat,
         "image2DArray" => ImageShape::Array,
         "image3D" => ImageShape::Volume,
@@ -219,6 +222,9 @@ impl<'a> Reader<'a> {
         let ty = self.p.take()?;
         let line = ty.line;
         let (class, shape) = image_type(ty.text).ok_or(error(line, "expected an image"))?;
+        if shape == ImageShape::Line && !self.has_texture_buffers() {
+            return Err(error(line, "unsupported declaration type"));
+        }
         let format = q.format.ok_or(error(line, "an image without a format"))?;
         if format.class != class {
             return Err(error(line, "the format of an image has other numbers"));
@@ -300,9 +306,12 @@ impl<'a> Reader<'a> {
     fn texel_place(&mut self, image: usize, at: Value, line: usize) -> Result<(usize, usize)> {
         let Image { shape, format, .. } = self.compute.images[image];
         let bytes = self.word(format.bytes(), line)?;
-        let row = self.image_word(image, ImageWord::Row, line)?;
-        let mut axes = vec![(ImageWord::Width, bytes), (ImageWord::Height, row)];
-        if shape != ImageShape::Flat {
+        let mut axes = vec![(ImageWord::Width, bytes)];
+        if shape != ImageShape::Line {
+            let row = self.image_word(image, ImageWord::Row, line)?;
+            axes.push((ImageWord::Height, row));
+        }
+        if !matches!(shape, ImageShape::Line | ImageShape::Flat) {
             let layer = self.image_word(image, ImageWord::Layer, line)?;
             axes.push((ImageWord::Layers, layer));
         }
@@ -358,7 +367,10 @@ impl<'a> Reader<'a> {
         let class = Class::from(format.class);
         if let Call::Size = call {
             self.p.expect(")")?;
-            let mut axes = vec![ImageWord::Width, ImageWord::Height];
+            let mut axes = vec![ImageWord::Width];
+            if shape != ImageShape::Line {
+                axes.push(ImageWord::Height);
+            }
             if matches!(shape, ImageShape::Array | ImageShape::Volume) {
                 axes.push(ImageWord::Layers);
             }
@@ -371,7 +383,11 @@ impl<'a> Reader<'a> {
         }
         self.p.expect(",")?;
         let at = self.general_expr(0, depth + 1)?;
-        let axes = if shape == ImageShape::Flat { 2 } else { 3 };
+        let axes = match shape {
+            ImageShape::Line => 1,
+            ImageShape::Flat => 2,
+            _ => 3,
+        };
         if at.class != Class::Sint || at.len != axes || at.columns != 1 || at.is_array() {
             return Err(error(line, "wrong coordinates of an image"));
         }

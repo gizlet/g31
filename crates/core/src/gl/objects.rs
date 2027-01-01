@@ -2705,6 +2705,15 @@ impl Binding {
         use super::vertex::handoff;
         let kind = program.sampler_kind(sampler);
         let texels = program.sampler_texels(sampler);
+        if kind == g31_compiler::graphics::SamplerKind::Buffer {
+            // Lookups without a buffer find nothing, but are no errors.
+            return match super::texture::capture_texels(self, unit, texels) {
+                Err(INVALID_OPERATION) if self.client == Client::Es => {
+                    self.textures.missing(kind, texels, None)
+                }
+                sample => Ok(sample?.in_a_row()),
+            };
+        }
         let sample = if kind == g31_compiler::graphics::SamplerKind::Tex2D {
             let pending = handoff::pending(self);
             match self.textures.capture_tex2d_or_sync(unit, texels, pending)? {

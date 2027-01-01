@@ -370,6 +370,41 @@ If the program of the vertex stage has captured outputs, the pair has them too.
 Such a program can also run without any fragment stage. Transform feedback then
 captures the vertices, and nothing is drawn.
 
+## Extensions of OpenGL ES
+
+Many programs look at the names of the extensions and take a slower or poorer
+path without one, or do not start. Most extensions brought something to an old
+version that every later one has. So a context names all those whose functions,
+formats and rules are there:
+
+- [The names](../crates/core/src/gl/extensions.rs) for ES and for desktop
+  contexts. Formats that the GPU may lack depend on the device.
+- [Second names of commands](../crates/abi/src/commands.rs). `glDrawArraysInstancedEXT`
+  is `glDrawArraysInstanced`, and `eglGetProcAddress` finds both.
+- [Names in shaders](../crates/compiler/src/glsl/graphics/extensions.rs). Each has
+  a macro, because shaders of ES 2.0 ask with
+  `#ifdef GL_OES_standard_derivatives`. What changes the language is only there
+  for shaders that ask for it: implicit conversions, atomic functions on images,
+  textures of buffers, a second color, and declarations for advanced blending.
+  `#extension` with `require` refuses a name that is not in the list.
+
+`glcheck extension-*` uses the functions, formats and macros.
+
+### Messages and labels
+
+With `GL_KHR_debug`, a context can [tell of each error](../crates/core/src/gl/debug.rs)
+with the name of the command, and of what the application itself says. Messages
+go to the callback of the application, on the thread and before the end of the
+command that caused them, or to a log with room for 64 of them. Filters, groups
+and labels work as the extension describes. In a context without the debug flag
+nothing of this happens until the application enables `GL_DEBUG_OUTPUT`. Only a
+command that fails looks at it, so it costs nothing in a draw.
+
+Lookups and accesses to buffers never leave their memory in any context.
+`GL_KHR_robustness` adds [the queries](../crates/core/src/gl/robust.rs) that know
+how much room they have, and `glGetGraphicsResetStatus`, which says that a context
+is lost if the application has asked for that when it made the context.
+
 ## Four vertex attributes and long fragment shaders
 
 The [four-input path](../crates/compiler/tests/four_attributes.rs)
@@ -1318,6 +1353,11 @@ not apply. Floating-point samplers support the following inputs.
 | Desktop GL | R, RG, RGBA | 16-bit normalized |
 | ES 3.2 | RGB | 32-bit floating point |
 
+[General shaders](#general-shaders) have such samplers in every stage, with any
+index, and `imageBuffer` in compute shaders. In ES 3.1 `GL_EXT_texture_buffer`
+brings them. The texture unit reads the buffer as a picture with a single row,
+and a compute shader as memory. `glcheck texels-*` covers both.
+
 The [integer path](../crates/compiler/src/glsl/graphics/buffer.rs)
 uses `isamplerBuffer` for signed data and `usamplerBuffer` for unsigned
 data. The desktop and ES profiles accept R, RG and RGBA with 8, 16
@@ -1492,6 +1532,12 @@ unit chooses between the filters for magnification and minification by the
 LOD that the limits of the sampler leave. These limits end at the last level,
 because a filter would take the time for two behind it, but at 1/256 at least.
 Otherwise a texture with one level would always be magnified.
+
+The sampler has [the words of the border](../crates/bifrost/src/texture/format.rs)
+in the form of the texels: whole numbers for textures of integers, and floats for
+all others, limited to what the format can have. So a border with infinite
+numbers stays one in a texture of floats. `GL_TEXTURE_SRGB_DECODE_EXT` chooses
+between two descriptors of the same texels.
 
 Both linear and tiled sampling use the v7 renderer's Shader contains
 barrier bit for implicit LOD. It enables helper lanes so the GPU can
@@ -1862,10 +1908,9 @@ checks `image-copy-*` of `glcheck` copy between all kinds in several formats.
 The [GL level store](../crates/core/src/gl/texture/blocks.rs) retains
 the exact input blocks through display-list playback, sampler changes
 and device-specific materialization. GLES accepts the ten ETC2/EAC formats
-and 14 ASTC LDR footprints in both linear and sRGB encodings. Desktop
-core and compatibility contexts accept the four signed and unsigned RGTC
-formats. S3TC is surveyed independently and has no advertised extension
-in this build.
+and 14 ASTC LDR footprints in both linear and sRGB encodings, and as
+extensions S3TC, RGTC and, if the GPU has it, BPTC. Desktop core and
+compatibility contexts accept the four signed and unsigned RGTC formats.
 
 Each mip is a full rectangle of blocks, rounded up separately in X and Y.
 A subimage must start on a block boundary and may end on a partial block

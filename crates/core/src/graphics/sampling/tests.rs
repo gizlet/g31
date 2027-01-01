@@ -215,7 +215,7 @@ fn formats_and_layouts_use_absolute_offsets_and_preserve_distinct_sampler_fields
         assert_eq!(v.sampler.mag, Filter::Nearest);
         assert_eq!(v.sampler.wrap, [Wrap::Border, Wrap::Mirrored]);
         assert_eq!(v.sampler.mip, Some(Filter::Linear));
-        assert_eq!(v.params.border, [0., 0., 0., 1.]);
+        assert_eq!(v.params.border, Border::Float([0., 0., 0., 1.]));
         assert_eq!(v.params.bias, -0.5);
         // Lookups can read behind the last row of some blocks.
         let end = 2432 + if v.format.reads_behind() { 64 } else { 0 };
@@ -268,7 +268,7 @@ fn formats_and_layouts_use_absolute_offsets_and_preserve_distinct_sampler_fields
         },
         GraphicsSampling { mag_filter: 2, ..d },
         GraphicsSampling {
-            border_color: 3,
+            border_color: 6,
             ..d
         },
         GraphicsSampling { max_lod: -1., ..d },

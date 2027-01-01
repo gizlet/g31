@@ -2,9 +2,12 @@
 //! Recordings copy the parameter values, so they never follow later edits.
 use super::parameter::{
     BORDER, BORDER_COLOR, COMPARE_FUNC, COMPARE_MODE, Color, LOD_BIAS, MAX_ANISOTROPY, MAX_LOD,
-    MIN_LOD, Value, WRAP_R,
+    MIN_LOD, MIRRORED_ONCE, SRGB_DECODE, Value, WRAP_R,
 };
 use super::*;
+
+const DECODE: i32 = 0x8a49;
+const SKIP_DECODE: i32 = 0x8a4a;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Sampling {
@@ -18,6 +21,8 @@ pub(super) struct Sampling {
     function: i32,
     border: Color,
     max_anisotropy: f32,
+    /// Lookups find the numbers of an sRGB format as they are.
+    encoded: bool,
 }
 impl Default for Sampling {
     fn default() -> Self {
@@ -32,6 +37,7 @@ impl Default for Sampling {
             function: 0x0203,
             border: Color::Float([0.; 4]),
             max_anisotropy: 1.0,
+            encoded: false,
         }
     }
 }
@@ -48,6 +54,7 @@ impl Sampling {
             && self.function == other.function
             && self.border.same_key(other.border)
             && self.max_anisotropy.to_bits() == other.max_anisotropy.to_bits()
+            && self.encoded == other.encoded
     }
     /// Whether these filters go together with a format. Those that make a
     /// texel of several ones have no use for integers.
@@ -69,13 +76,15 @@ impl Sampling {
                     WRAP_T => 1,
                     _ => 2,
                 };
-                self.wrap[i] = checked(|v| matches!(v, REPEAT | CLAMP | MIRRORED | BORDER))?;
+                self.wrap[i] =
+                    checked(|v| matches!(v, REPEAT | CLAMP | MIRRORED | BORDER | MIRRORED_ONCE))?;
             }
             MIN_LOD => self.min_lod = value.float()?,
             MAX_LOD => self.max_lod = value.float()?,
             LOD_BIAS if client == Client::Desktop => self.bias = value.float()?,
             COMPARE_MODE => self.compare = checked(|v| matches!(v, 0 | 0x884e))?,
             COMPARE_FUNC => self.function = checked(|v| matches!(v, 0x0200..=0x0207))?,
+            SRGB_DECODE => self.encoded = checked(|v| matches!(v, DECODE | SKIP_DECODE))? != DECODE,
             BORDER_COLOR => self.border = value.color()?,
             MAX_ANISOTROPY => {
                 let v = value.float()?;
@@ -97,6 +106,8 @@ impl Sampling {
             WRAP_R => self.wrap[2],
             COMPARE_MODE => self.compare,
             COMPARE_FUNC => self.function,
+            SRGB_DECODE if self.encoded => SKIP_DECODE,
+            SRGB_DECODE => DECODE,
             MIN_LOD => return Ok(Value::Float(self.min_lod)),
             MAX_LOD => return Ok(Value::Float(self.max_lod)),
             LOD_BIAS if client == Client::Desktop => return Ok(Value::Float(self.bias)),
@@ -110,6 +121,7 @@ impl Sampling {
             CLAMP => Wrap::Clamp,
             MIRRORED => Wrap::Mirrored,
             BORDER => Wrap::Border,
+            MIRRORED_ONCE => Wrap::MirroredOnce,
             _ => Wrap::Repeat,
         }
     }
@@ -146,12 +158,26 @@ impl Sampling {
     }
     pub fn params(self) -> Result<SamplerParams> {
         // A lookup that does not compare finds the depth itself, whatever the
-        // sampler says. Limits in the wrong order change places, as in Mesa.
+        // sampler says. Limits in the wrong order change places, as in Mesa. No
+        // texture has levels that are as far away as these.
+        let finite = |v: f32| {
+            if v.is_nan() {
+                0.
+            } else {
+                v.clamp(-1000., 1000.)
+            }
+        };
+        let [min_lod, max_lod] = [self.min_lod, self.max_lod].map(finite);
         Ok(SamplerParams {
-            min_lod: self.min_lod.min(self.max_lod),
-            max_lod: self.max_lod.max(self.min_lod),
-            bias: self.bias,
-            border: self.border.normalized(),
+            min_lod: min_lod.min(max_lod),
+            max_lod: max_lod.max(min_lod),
+            bias: finite(self.bias),
+            border: match self.border {
+                Color::Float(v) => Border::Float(v),
+                Color::Integer(v) => Border::Integer(v.map(|v| v as u32)),
+                Color::Unsigned(v) => Border::Integer(v),
+            },
+            encoded: self.encoded,
             swizzle: [0, 1, 2, 3],
             max_anisotropy: self.max_anisotropy.clamp(1.0, 16.0).round() as u8,
             ..SamplerParams::default()

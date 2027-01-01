@@ -2,7 +2,8 @@
 //! the vendors. Inspect the immutable captures without submitting to a GPU.
 use super::*;
 use parameter::{
-    BORDER, BORDER_COLOR, COMPARE_FUNC, COMPARE_MODE, LOD_BIAS, MAX_LOD, MIN_LOD, WRAP_R,
+    BORDER, BORDER_COLOR, COMPARE_FUNC, COMPARE_MODE, LOD_BIAS, MAX_LOD, MIN_LOD, MIRRORED_ONCE,
+    SRGB_DECODE, WRAP_R,
 };
 
 const ES: u32 = 0x30a0;
@@ -270,13 +271,34 @@ fn query_defaults_and_invalid_updates_are_transactional() {
     assert_eq!(gl.value(gl.get_i, s, MAX_LEVEL), 31);
     gl.expect(INVALID_ENUM);
     (gl.set_f)(s, MIN_LOD, -3.75);
-    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        (gl.set_f)(s, MIN_LOD, bad);
-        gl.expect(INVALID_VALUE);
-        assert_eq!(gl.value(gl.get_f, s, MIN_LOD), (-3.75f32).to_bits() as i32);
-    }
     assert_eq!(gl.value(gl.get_i, s, MIN_LOD), -4);
+    for (name, mode, first) in [
+        (WRAP_T, MIRRORED_ONCE, REPEAT),
+        (SRGB_DECODE, 0x8a4a, 0x8a49),
+    ] {
+        assert_eq!(gl.value(gl.get_i, s, name), first);
+        (gl.set_i)(s, name, mode);
+        assert_eq!(gl.value(gl.get_i, s, name), mode);
+        (gl.set_i)(s, name, 0x8a4b);
+        gl.expect(INVALID_ENUM);
+    }
     gl.expect(0);
+}
+
+#[test]
+fn limits_without_an_end_go_to_the_hardware_as_finite_ones() {
+    let mut state = sampler::Sampling::default();
+    for (min, max, expected) in [
+        (f32::NEG_INFINITY, f32::INFINITY, [-1000., 1000.]),
+        (f32::NAN, 2.5, [0., 2.5]),
+        (3., 1., [1., 3.]),
+    ] {
+        state.set(Client::Es, MIN_LOD, Value::Float(min)).unwrap();
+        state.set(Client::Es, MAX_LOD, Value::Float(max)).unwrap();
+        let params = state.params().unwrap();
+        assert_eq!([params.min_lod, params.max_lod], expected);
+        params.validate().unwrap();
+    }
 }
 
 #[test]
@@ -298,11 +320,12 @@ fn border_queries_copy_four_components_and_preserve_raw_integer_bits() {
         let mut rgba = [0.25f32, 0.75, 0.5, 1.];
         let expected = rgba.map(f32::to_bits);
         (gl.set_fv)(s, BORDER_COLOR, rgba.as_ptr().cast());
-        rgba.fill(f32::NAN);
+        rgba.fill(f32::INFINITY);
         assert_eq!(color(gl.get_f), expected);
+        // Depths are often compared with what is as far away as possible.
         (gl.set_fv)(s, BORDER_COLOR, rgba.as_ptr().cast());
-        gl.expect(INVALID_VALUE);
-        assert_eq!(color(gl.get_f), expected);
+        gl.expect(0);
+        assert_eq!(color(gl.get_f), rgba.map(f32::to_bits));
         let normalized = [i32::MAX, 0, -i32::MAX, i32::MAX];
         (gl.set_iv)(s, BORDER_COLOR, normalized.as_ptr().cast());
         assert_eq!(color(gl.get_f), [1f32, 0., -1., 1.].map(f32::to_bits));
@@ -341,7 +364,7 @@ fn shared_border_is_expanded_for_each_logical_base_format() {
             (gl.image)(TARGET, 0, internal as i32, 1, 1, 0, format, U8, null());
             (gl.get_f)(s, BORDER_COLOR, queried.as_mut_ptr().cast());
         }
-        assert_eq!(checked_capture().params.border, want);
+        assert_eq!(checked_capture().params.border, Border::Float(want));
         assert_eq!(queried, color);
         gl.expect(0);
     }
@@ -500,7 +523,7 @@ fn recorded_draws_choose_the_uniform_unit_and_keep_the_original_sampler() {
     assert_eq!(a.sampler.wrap, [Wrap::Clamp, Wrap::Repeat]);
     assert_eq!(b.sampler.min, Filter::Linear);
     assert_eq!(b.sampler.wrap, [Wrap::Repeat, Wrap::Border]);
-    assert_eq!(b.params.border, border);
+    assert_eq!(b.params.border, Border::Float(border));
     assert_eq!((b.params.min_lod, b.params.max_lod), (-0.25, 2.75));
     assert_eq!(c.params.min_lod, 0.25);
     assert_eq!(c.sampler.wrap, [Wrap::Repeat; 2]);

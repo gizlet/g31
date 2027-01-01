@@ -418,6 +418,8 @@ pub(super) struct Playback<'a> {
     session: &'a Arc<Session>,
     state: Option<*mut State>,
     apply: g31_abi::copy::Apply,
+    /// Whether the program wants to hear of an error.
+    waiting: bool,
 }
 
 impl Drop for Playback<'_> {
@@ -437,10 +439,7 @@ impl Playback<'_> {
     fn record(&mut self, error: u32) {
         if let Some(ptr) = self.state {
             // SAFETY: `state` holds exclusive access while `CURRENT_STATE` is null.
-            let state = unsafe { &mut *ptr };
-            if state.error == 0 {
-                state.error = error;
-            }
+            self.waiting |= failed(unsafe { &mut *ptr }, error, || "record_error");
         }
     }
 
@@ -497,12 +496,19 @@ pub(super) fn playback(
         session: &session,
         state: Some(ptr),
         apply,
+        waiting: false,
     };
-    if super::vertex::lost(scope.binding()) {
-        return scope.record(0x507);
-    }
-    if let Err(e) = f(&mut scope) {
+    let done = match super::vertex::lost(scope.binding()) {
+        true => Err(0x507),
+        false => f(&mut scope),
+    };
+    if let Err(e) = done {
         scope.record(e);
+    }
+    let waiting = scope.waiting;
+    drop(scope);
+    if waiting {
+        super::debug::deliver();
     }
 }
 

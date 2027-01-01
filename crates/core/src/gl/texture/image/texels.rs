@@ -241,6 +241,14 @@ pub(in crate::gl) fn share(c: &Binding, texture: &Slot) -> Result<()> {
     }
 }
 
+/// The part of a buffer whose texels a shader has as an image. None if there is nothing
+/// that it can use.
+pub(in crate::gl) fn in_buffer(c: &Binding, image: &Image) -> Option<buffer::Part> {
+    let unit = c.textures.image(image.binding).ok()?;
+    let texture = lock(unit.slot.as_ref()?);
+    texture.buffer.as_ref()?.part(image.format.bytes() as usize)
+}
+
 /// What a shader finds in the unit of an image, before a dispatch that does not
 /// run beside a recorded pass. None if there is nothing that it can use.
 pub(in crate::gl) fn find(

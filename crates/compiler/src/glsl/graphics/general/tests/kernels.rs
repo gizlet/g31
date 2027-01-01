@@ -1135,6 +1135,72 @@ fn an_image_has_nothing_beside_its_texels() {
 }
 
 #[test]
+fn the_texels_of_a_buffer_are_in_one_row() {
+    let source = "#extension GL_EXT_texture_buffer : require
+        #extension GL_OES_shader_image_atomic : require
+        precision highp imageBuffer; precision highp iimageBuffer;
+        layout(local_size_x = 8) in;
+        layout(r32i, binding = 0) uniform iimageBuffer a;
+        layout(rgba32f, binding = 1) readonly uniform imageBuffer b;
+        layout(rgba32f, binding = 2) writeonly uniform imageBuffer c;
+        layout(std430, binding = 3) buffer Out { ivec4 found[9]; };
+        void main() {
+            int p = int(gl_LocalInvocationID.x) - 2;
+            int old = imageAtomicAdd(a, p, 100);
+            vec4 texel = imageLoad(b, p);
+            imageStore(c, p + 1, texel + vec4(0.0, 1.0, 2.0, 3.0));
+            found[gl_LocalInvocationID.x] = ivec4(old, ivec3(texel.xyw));
+            if (p == 0) found[8] = ivec4(imageSize(a), imageSize(b), imageSize(c), 0);
+        }";
+    let all = floats([5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
+    let mut scene = rows(vec![vec![1, 2, 3, 4], all, vec![9; 16], vec![0; 36]], 1);
+    scene.blocks = vec![3];
+    scene.images[1].size[0] = 2;
+    scene.images[2].size[0] = 3;
+    // Nothing looks at the other sizes.
+    for image in &mut scene.images {
+        image.size[1..].fill(0);
+        image.steps.fill(0);
+    }
+    let found = dispatched(source, &scene);
+    assert_eq!(found[0], [101, 102, 103, 104]);
+    let near = floats([0.0, 1.0, 2.0, 3.0]);
+    let moved = floats([5.0, 7.0, 9.0, 11.0, 9.0, 11.0, 13.0, 15.0]);
+    assert_eq!(found[2], [near, moved, vec![9; 4]].concat());
+    let mut expected = vec![0i32; 36];
+    for (x, of) in expected.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let texel = match x {
+            2 => [5, 6, 8],
+            3 => [9, 10, 12],
+            _ => [0; 3],
+        };
+        let old = if (2..6).contains(&x) { x as i32 - 1 } else { 0 };
+        of.copy_from_slice(&[old, texel[0], texel[1], texel[2]]);
+    }
+    expected[32..].copy_from_slice(&[4, 2, 3, 0]);
+    let found: Vec<i32> = found[3].iter().map(|&v| v as i32).collect();
+    assert_eq!(found, expected);
+
+    for (version, extension, compiles) in [
+        ("320 es", "", true),
+        ("310 es", "", false),
+        (
+            "310 es",
+            "#extension GL_OES_texture_buffer : enable\n",
+            true,
+        ),
+    ] {
+        let source = format!(
+            "#version {version}\n{extension}layout(local_size_x = 1) in;
+            layout(r32f) uniform highp imageBuffer i;
+            void main() {{ imageStore(i, 0, vec4(1.0)); }}"
+        );
+        let shader = compile_general_shader(Stage::Compute, &source);
+        assert_eq!(shader.is_ok(), compiles, "{source}");
+    }
+}
+
+#[test]
 fn elements_of_an_array_are_images_of_their_own() {
     let source = "#version 320 es
         layout(local_size_x = 1) in;

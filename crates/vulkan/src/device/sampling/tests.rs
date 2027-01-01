@@ -528,7 +528,7 @@ fn invalid_layouts_sampler_parameters_and_cross_device_handles_never_resolve() {
             base.mipmap_mode(Mip::from_raw(4)),
             base.address_mode_w(Wrap::from_raw(-1)),
             base.address_mode_v(Wrap::MIRROR_CLAMP_TO_EDGE),
-            base.border_color(vk::BorderColor::INT_OPAQUE_WHITE),
+            base.border_color(vk::BorderColor::from_raw(6)),
             base.anisotropy_enable(true),
             base.compare_enable(true),
             base.unnormalized_coordinates(true),

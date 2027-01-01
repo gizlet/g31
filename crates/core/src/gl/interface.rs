@@ -220,6 +220,7 @@ fn image_type(image: &Image) -> u32 {
         ImageShape::Flat => 0x904d,
         ImageShape::Volume => 0x904e,
         ImageShape::Cube => 0x9050,
+        ImageShape::Line => 0x9051,
         ImageShape::Array => 0x9053,
     };
     // Those of floats, of integers with a sign and of others are 11 apart.

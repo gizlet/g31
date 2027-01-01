@@ -130,6 +130,22 @@ fn outputs_can_say_how_they_are_blended_and_how_they_change_the_depth() {
 }
 
 #[test]
+fn the_texels_of_buffers_can_be_read() {
+    let code = "precision highp float; precision highp int; uniform int n;
+        uniform highp samplerBuffer a; uniform highp isamplerBuffer b; uniform highp usamplerBuffer c;
+        out vec4 color; void main() {
+            color = texelFetch(a, n) + vec4(texelFetch(b, textureSize(a) - 1)) + vec4(texelFetch(c, 3));
+        }";
+    for name in ["GL_EXT_texture_buffer", "GL_OES_texture_buffer"] {
+        fragment(&enabled("310 es", name, code)).unwrap();
+    }
+    fragment(&format!("#version 320 es\n{code}")).unwrap();
+    for version in ["300 es", "310 es"] {
+        assert!(fragment(&format!("#version {version}\n{code}")).is_err());
+    }
+}
+
+#[test]
 fn old_shaders_get_what_newer_ones_have() {
     let vertex = enabled(
         "100",
