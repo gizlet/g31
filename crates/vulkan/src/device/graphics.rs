@@ -345,13 +345,14 @@ pub(super) fn resolve_fits_mip(
     if read.samples != Samples::TYPE_4
         || target.samples != Samples::TYPE_1
         || read.format != target.format
-        || read.afbc
-        || (target.afbc && region.is_some_and(|r| r.extent != read.size || r.extent != level.size))
+        || read.afbc()
+        || (target.afbc()
+            && region.is_some_and(|r| r.extent != read.size || r.extent != level.size))
     {
         return false;
     }
     if Arc::ptr_eq(&read.backing.memory, &target.backing.memory) {
-        if target.afbc {
+        if target.afbc() {
             // AFBC storage layout belongs to the whole underlying BO.
             return false;
         }
@@ -387,23 +388,23 @@ impl Recorded {
     pub(super) fn attachment_clear(
         scope: &rendering::Scope,
         clear: g31_abi::AttachmentClear,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        Ok(Self {
             region: Some(Region::Clear(clear)),
-            ..Self::finish(scope)
-        }
+            ..Self::finish(scope)?
+        })
     }
 
-    pub(super) fn finish(scope: &rendering::Scope) -> Self {
-        Self {
+    pub(super) fn finish(scope: &rendering::Scope) -> Result<Self> {
+        Ok(Self {
             texture: None,
             target_mip: 0,
-            target: Reference::Attachment(scope.capture()),
+            target: Reference::Attachment(scope.capture()?),
             resolve_src: None,
             region: None,
             clear: scope.clear,
             vertices: None,
-        }
+        })
     }
     pub(super) fn resolve_color(
         source: rendering::Target,
@@ -459,7 +460,7 @@ impl Recorded {
                 Some(Region::Resolve(r)) => Some(r),
                 Some(Region::AttachmentResolve(r))
                     if self.target_mip == 0
-                        && !target.afbc
+                        && !target.afbc()
                         && r.src == r.dst
                         && g31_abi::rect_fits(
                             [r.src[0], r.src[1], r.extent[0], r.extent[1]],
@@ -671,7 +672,7 @@ impl Invocation {
             });
         let b = &self.target.backing;
         let written = match self.region {
-            _ if self.target.afbc => self.target.range(),
+            _ if self.target.afbc() => self.target.range(),
             Some(Region::Resolve(r) | Region::AttachmentResolve(r)) => {
                 let start = b.offset
                     + self.level.offset

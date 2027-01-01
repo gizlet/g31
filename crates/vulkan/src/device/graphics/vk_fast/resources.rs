@@ -23,6 +23,11 @@ pub(in crate::device) fn used_sets(
     })
 }
 
+/// Whether this is an image of the pass.
+pub(in crate::device) fn is_input(s: &abi::SamplerBinding) -> bool {
+    matches!(s.kind, abi::KIND_INPUT_ATTACHMENT | abi::KIND_INPUT_SAMPLES)
+}
+
 /// The sets of a command. They are locked, so that what they hold belongs
 /// together.
 pub(in crate::device) struct Sets<'a> {
@@ -125,9 +130,9 @@ impl<'a> Sets<'a> {
             return Ok(Texture::Buffer(texels));
         }
         let view = set.image_view(s.img_binding).map_err(stale)?;
-        let image = match s.kind {
-            abi::KIND_INPUT_ATTACHMENT => input(&view)?,
-            _ => view.sample_vk(self.device).map_err(stale)?,
+        let image = match is_input(s) {
+            true => input(&view)?,
+            false => view.sample_vk(self.device).map_err(stale)?,
         };
         let sampler = match self.last {
             _ if s.has_sampler == 0 => None,
@@ -157,13 +162,13 @@ impl<'a> Sets<'a> {
             4 => (vk::ImageViewType::TYPE_2D, true),
             6 => (vk::ImageViewType::TYPE_2D_ARRAY, true),
             7 => (vk::ImageViewType::CUBE, true),
-            abi::KIND_SAMPLES => (vk::ImageViewType::TYPE_2D, false),
+            abi::KIND_SAMPLES | abi::KIND_INPUT_SAMPLES => (vk::ImageViewType::TYPE_2D, false),
             _ => return Err(Error::InvalidRange),
         };
         let samples = image.samples != vk::SampleCountFlags::TYPE_1;
         if shape != expected
-            || samples != (s.kind == abi::KIND_SAMPLES)
-            || (compares && !view.is_depth)
+            || samples != matches!(s.kind, abi::KIND_SAMPLES | abi::KIND_INPUT_SAMPLES)
+            || (compares && (!view.is_depth || view.is_stencil()))
             || compares != sampler.is_some_and(|s| s.compare.is_some())
         {
             return Err(Error::InvalidRange);
@@ -282,6 +287,19 @@ impl Texture {
             ),
             None => (0u32, abi::SamplerDesc::default()),
         };
+        // The stencil is the last byte of a pixel.
+        let (format, swizzle) = match view.is_stencil() {
+            true => (
+                vk::Format::R8G8B8A8_UINT,
+                view.swizzle.map(|lane| match lane {
+                    0 => 3,
+                    1 | 2 => 4,
+                    3 => 5,
+                    constant => constant,
+                }),
+            ),
+            false => (image.format, view.swizzle),
+        };
         Ok(abi::BoundTexture {
             bo: image.backing.memory.bo,
             base_offset: mip_offsets[0],
@@ -295,7 +313,7 @@ impl Texture {
                 Some(_) => base_lvl.depth,
                 None => view.layer_count * samples,
             },
-            format: image.format.as_raw() as u32,
+            format: format.as_raw() as u32,
             view_type: match view.view_type {
                 vk::ImageViewType::TYPE_1D => abi::VIEW_TYPE_2D,
                 vk::ImageViewType::TYPE_1D_ARRAY => abi::VIEW_TYPE_2D_ARRAY,
@@ -303,7 +321,7 @@ impl Texture {
                 other => other.as_raw() as u32,
             },
             is_render_target: u32::from(image.sample_in_place()),
-            swizzle: view.swizzle,
+            swizzle,
             has_sampler,
             layer_stride: match image.volume_depth {
                 Some(_) => base_lvl.bytes,

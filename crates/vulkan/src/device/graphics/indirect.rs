@@ -302,7 +302,7 @@ unsafe fn schedule<const INDEXED: bool>(
                 return Err(UNSUPPORTED);
             };
             let (p, vertex_stride, rect) = state.draw_state(scope)?;
-            let [w, h] = scope.target.size;
+            let [w, h] = scope.size;
             if p.sampled.is_some() || rect != [0, 0, w, h] {
                 return Err(UNSUPPORTED);
             }
@@ -403,7 +403,7 @@ unsafe fn schedule<const INDEXED: bool>(
                             .graphics(Recorded {
                                 texture: None,
                                 target_mip: 0,
-                                target: Reference::Attachment(scope.capture()),
+                                target: Reference::Attachment(scope.capture()?),
                                 resolve_src: None,
                                 region: None,
                                 clear: scope.clear.take(),

@@ -190,10 +190,7 @@ impl<'a> Shared<'a> {
         counter: Option<&'a Occlusion>,
         raster: u32,
     ) -> io::Result<(Self, RasterState)> {
-        if desc.program.is_null()
-            || !desc.program.cast::<VkProgram>().is_aligned()
-            || targets.depth_only && desc.blend_count != 0
-        {
+        if desc.program.is_null() || !desc.program.cast::<VkProgram>().is_aligned() {
             return Err(refused!());
         }
         // SAFETY: the caller keeps its programs for the time of the call.
@@ -217,8 +214,11 @@ impl<'a> Shared<'a> {
         let mut blends = [BlendMode::Replace; 8];
         let mut masks = [if targets.depth_only { 0 } else { 0xf }; 8];
         for i in 0..(desc.blend_count as usize).min(8) {
-            let format = targets.colors.get(i);
-            let format = format.map_or(VK_FMT_R8G8B8A8_UNORM, |c| c.format);
+            let target = targets.colors.get(i).filter(|c| !c.bo.is_null());
+            let Some(format) = target.filter(|_| !targets.depth_only).map(|c| c.format) else {
+                masks[i] = 0;
+                continue;
+            };
             let state = color_state(desc.blends[i], desc.blend_constants, format);
             (blends[i], masks[i]) = (state.blend, state.mask);
             // The blend unit has one constant for all targets.

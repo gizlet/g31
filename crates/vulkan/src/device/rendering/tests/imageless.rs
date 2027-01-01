@@ -251,86 +251,15 @@ fn commands_keep_their_own_selected_views_and_reject_reused_handles() {
             assert!(queue::inspect_graphics(&stream).is_err());
             assert_eq!(spans(), [64..448, 512..896, 64..448]);
             assert!(selected(&app, fb, &[app.view]).is_ok());
-            let saved = selected(&app, fb, &[replacement]).unwrap().capture();
+            let saved = selected(&app, fb, &[replacement])
+                .unwrap()
+                .capture()
+                .unwrap();
             api.destroy_framebuffer(fb, None);
             assert!(saved.resolve().is_err());
             api.destroy_image_view(replacement, None);
             api.destroy_image(second, None);
         }
-    }
-}
-
-#[test]
-fn external_dependency_compatibility_is_checked_across_both_pass_apis() {
-    let app = App::configured(RGBA, false, true);
-    let api = &app.api;
-    unsafe {
-        let stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
-        let access = vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
-        let src = vk::PipelineStageFlags::TOP_OF_PIPE;
-        let dependencies = [vk::SubpassDependency::default()
-            .src_subpass(vk::SUBPASS_EXTERNAL)
-            .src_stage_mask(src)
-            .dst_stage_mask(stage)
-            .dst_access_mask(access)];
-        let color = [vk::AttachmentReference::default().layout(L::COLOR_ATTACHMENT_OPTIMAL)];
-        let sub = [vk::SubpassDescription::default().color_attachments(&color)];
-        let original = api
-            .create_render_pass(
-                &vk::RenderPassCreateInfo::default()
-                    .attachments(&[attachment(RGBA)])
-                    .subpasses(&sub)
-                    .dependencies(&dependencies),
-                None,
-            )
-            .unwrap();
-        let fb = create(api, original, &[spec(&[RGBA])]).unwrap();
-        api.destroy_render_pass(original, None);
-        // Missing dependency with otherwise identical attachments.
-        assert!(selected(&app, fb, &[app.view]).is_err());
-        let color = [vk::AttachmentReference2::default().layout(L::GENERAL)];
-        let sub = [vk::SubpassDescription2::default().color_attachments(&color)];
-        let a = [vk::AttachmentDescription2::default()
-            .samples(Samples::TYPE_1)
-            .format(RGBA)
-            .load_op(Load::CLEAR)
-            .store_op(Store::STORE)
-            .final_layout(L::GENERAL)];
-        for (flags, compatible) in [
-            (vk::DependencyFlags::empty(), true),
-            (vk::DependencyFlags::BY_REGION, false),
-        ] {
-            let dep = [vk::SubpassDependency2::default()
-                .src_subpass(vk::SUBPASS_EXTERNAL)
-                .src_stage_mask(src)
-                .dst_stage_mask(stage)
-                .dst_access_mask(access)
-                .dependency_flags(flags)];
-            let pass = api
-                .create_render_pass2(
-                    &vk::RenderPassCreateInfo2::default()
-                        .attachments(&a)
-                        .subpasses(&sub)
-                        .dependencies(&dep),
-                    None,
-                )
-                .unwrap();
-            let slots = [app.view];
-            let mut selection = Selection::default().attachments(&slots);
-            let begin = app
-                .begin()
-                .framebuffer(fb)
-                .render_pass(pass)
-                .clear_values(&[COLOR])
-                .push_next(&mut selection);
-            let result = app.record(|| {
-                api.cmd_begin_render_pass(app.cmd, &begin, vk::SubpassContents::INLINE);
-                api.cmd_end_render_pass(app.cmd);
-            });
-            assert_eq!(result.is_ok(), compatible);
-            api.destroy_render_pass(pass, None);
-        }
-        api.destroy_framebuffer(fb, None);
     }
 }
 

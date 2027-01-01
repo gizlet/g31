@@ -3072,10 +3072,12 @@ fn valid_msaa4(
     depth: Option<&abi::DepthAttachment>,
     coverage: &[abi::Coverage4],
 ) -> bool {
-    let [c] = colors else { return false };
-    [c.width, c.height] == size
-        && matches!(c.format, VK_FMT_R8G8B8A8_UNORM | VK_FMT_B8G8R8A8_UNORM)
-        && c.load_op <= abi::LOAD_OP_DONT_CARE
+    let fits = |c: &abi::ColorAttachment| {
+        // A slot can be empty.
+        c.bo.is_null()
+            || c.width >= size[0] && c.height >= size[1] && c.load_op <= abi::LOAD_OP_DONT_CARE
+    };
+    colors.iter().all(fits)
         && depth.is_none_or(|d| depth_format(d, true).is_ok())
         && coverage
             .iter()
@@ -3327,14 +3329,20 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
         resolve,
         ..
     } = all;
-    let depth_only = pass.color_count == 0;
-    if pass.color_count as usize > abi::MAX_COLOR_ATTACHMENTS
-        || (!depth_only && (pass.colors.is_null() || !pass.colors.is_aligned()))
-        || (depth_only && (pass.depth.is_null() || coverage.is_some()))
+    let slots = pass.color_count as usize;
+    if slots > abi::MAX_COLOR_ATTACHMENTS
+        || (slots != 0 && (pass.colors.is_null() || !pass.colors.is_aligned()))
         || !pass.depth.is_aligned()
     {
         return Err(refused!());
     }
+    let slots = match slots {
+        0 => &[],
+        // SAFETY: the caller lends the attachments for this call.
+        _ => unsafe { std::slice::from_raw_parts(pass.colors, slots) },
+    };
+    // A slot without a buffer takes no color. Nobody sees one if there is nothing else.
+    let depth_only = slots.iter().all(|c| c.bo.is_null());
     // SAFETY: the caller borrows every non-null attachment for this call.
     let depth = unsafe { pass.depth.as_ref() };
     let format = depth
@@ -3378,11 +3386,8 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                 }
             }
         };
-        if !depth_only {
-            let cs = unsafe { std::slice::from_raw_parts(pass.colors, pass.color_count as usize) };
-            for c in cs {
-                push_h(c.bo);
-            }
+        for c in slots {
+            push_h(c.bo);
         }
         if let Some(d) = depth {
             push_h(d.bo);
@@ -3416,7 +3421,10 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
     let private;
     let masked;
     let colors = if depth_only {
-        let (bo, stride) = st.depth_only_target(&session.device, size)?;
+        // Each sample has a plane of its own.
+        let planes = if msaa { 4 } else { 1 };
+        let extent = [size[0], size[1].saturating_mul(planes)];
+        let (bo, stride) = st.depth_only_target(&session.device, extent)?;
         private = bo;
         masked = abi::ColorAttachment {
             bo: std::ptr::from_ref(&private).cast_mut().cast(),
@@ -3431,8 +3439,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
         };
         std::slice::from_ref(&masked)
     } else {
-        // SAFETY: validated non-null, non-empty attachment array.
-        unsafe { std::slice::from_raw_parts(pass.colors, pass.color_count as usize) }
+        slots
     };
     let color_count = colors.len();
     let clear_colors = all.colors.unwrap_or_else(|| {
@@ -3464,18 +3471,22 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
     with_depth_clears(&mut inline_clears, clears);
 
     // Collect color & depth buffers and acquire/reuse `ImageWrite` leases.
-    let mut color_bos: Vec<&Buffer> = Vec::with_capacity(color_count);
+    let mut color_bos: Vec<Option<&Buffer>> = Vec::with_capacity(color_count);
     let mut write_res: Vec<u64> = Vec::with_capacity(color_count + 2);
     for c in colors {
-        if c.bo.is_null() || !c.bo.cast::<Buffer>().is_aligned() {
-            return Err(refused!());
+        if c.bo.is_null() {
+            color_bos.push(None);
+            continue;
         }
+        let format = targets::format(c.format).filter(|_| c.bo.cast::<Buffer>().is_aligned());
+        let format = format.ok_or_else(|| refused!())?;
+        // SAFETY: the caller keeps the buffer for this call.
         let bo = unsafe { &*c.bo.cast::<Buffer>() };
         if msaa && bo.storage_layout() != StorageLayout::Linear {
             return Err(refused!());
         }
-        bo.set_target_format(vk_target_format(c.format));
-        color_bos.push(bo);
+        bo.set_target_format(format);
+        color_bos.push(Some(bo));
         write_res.push(bo.mapping().reservation);
     }
     let depth_offset = u32::try_from(depth.map_or(0, |d| d.offset)).map_err(|_| refused!())?;
@@ -3487,7 +3498,8 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
         let own = bo.mapping().reservation;
         // Only the encoder for whole passes looks at what an image covers.
         let shared = || {
-            color_bos.iter().any(|c| c.mapping().reservation == own)
+            let mut colors = color_bos.iter().flatten();
+            colors.any(|c| c.mapping().reservation == own)
                 || sampled_rt_res.iter().any(|(res, _)| *res == own)
         };
         if (msaa && bo.storage_layout() != StorageLayout::Linear)
@@ -3565,7 +3577,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
         clear
             .filter(|_| {
                 !restore_depth
-                    && !bo.shares_image(color_bos[0])
+                    && color_bos[0].is_some_and(|color| !bo.shares_image(color))
                     && depth_bo.is_none_or(|z| !bo.shares_image(z))
                     && !sampled_rt_res
                         .iter()
@@ -3585,7 +3597,8 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
         write_res.push(bo.mapping().reservation);
     }
     let old_writes = st.active_writes.len();
-    for &bo in color_bos.iter().chain(tile.iter().map(|(_, bo, _)| bo)) {
+    let resolved_to = tile.iter().map(|&(_, bo, _)| bo);
+    for bo in color_bos.iter().flatten().copied().chain(resolved_to) {
         if let Err(e) = st.ensure_write(bo, true) {
             st.rollback_new_writes(old_writes);
             return Err(e);
@@ -3688,11 +3701,18 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
         });
 
     let fence_res = 'pass: {
-        // The ways that only a single image can go do not count samples.
-        if color_count == 1 && targets::is_simple(colors[0].format) && (msaa || !counted) {
+        // The ways that only a single image can go do not count samples, and those for
+        // several samples know few formats.
+        let simple = match colors[0].format {
+            VK_FMT_R8G8B8A8_UNORM | VK_FMT_B8G8R8A8_UNORM => msaa || !counted,
+            format => targets::is_simple(format) && !msaa && !counted,
+        };
+        if let [Some(buffer)] = color_bos[..]
+            && simple
+        {
             let c = &colors[0];
             let target = ColorAttachment {
-                buffer: color_bos[0],
+                buffer,
                 size,
                 stride: c.stride,
                 bgra: targets::blue_first(c.format),
@@ -4229,6 +4249,9 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
             // MRT (or single RG16F target) path.
             let mut targets: [Option<MrtColor<'_>>; 8] = [None; 8];
             for (i, (c, &bo)) in colors.iter().zip(&color_bos).enumerate() {
+                let Some(buffer) = bo else {
+                    continue;
+                };
                 let load = match c.load_op {
                     abi::LOAD_OP_CLEAR => ColorLoad::Clear(clear_colors[i]),
                     abi::LOAD_OP_DONT_CARE => ColorLoad::Clear(ClearColor::default()),
@@ -4236,7 +4259,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                 };
                 targets[i] = Some(MrtColor {
                     target: ColorAttachment {
-                        buffer: bo,
+                        buffer,
                         size,
                         stride: c.stride,
                         bgra: targets::blue_first(c.format),
@@ -4251,7 +4274,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                 colors: &targets[..color_count],
                 depth: ds,
                 restore: restore_depth,
-                samples: 0,
+                samples: if msaa { 4 } else { 0 },
             };
             if whole_passes
                 && let Some(ops) = ops_of(&prepared, half_clear, &inline_clears)
@@ -4261,7 +4284,8 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
             }
             let expanded = expand_draws(&prepared, owned_writes);
             let total_tris: usize = expanded.iter().map(|e| e.points.len()).sum();
-            let stride0 = colors[0].stride;
+            let stride0 = targets.iter().flatten().next();
+            let stride0 = stride0.map_or(0, |c| c.target.stride);
             let mut ops: Vec<MrtOp<'_>> = Vec::with_capacity(total_tris + inline_clears.len());
             let depth_only_clear = |clear| MrtOp::Clear {
                 clear,
@@ -4325,11 +4349,11 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                 ic_idx += 1;
             }
             pooled.render_pass_streamed_mrt_ordered_chained(
-                &targets[..color_count],
+                whole_targets.colors,
                 &ops,
                 ds,
                 restore_depth,
-                0,
+                whole_targets.samples,
                 &[],
                 &[],
                 wait_refs,
@@ -5222,6 +5246,7 @@ pub(super) unsafe extern "C" fn destroy_vk_program(program: Handle) {
 
 fn sampler_binding(s: &SpirvSampler) -> abi::SamplerBinding {
     let kind = match s.kind {
+        SamplerKind::Tex2DMS if s.input_attachment.is_some() => abi::KIND_INPUT_SAMPLES,
         _ if s.input_attachment.is_some() => abi::KIND_INPUT_ATTACHMENT,
         SamplerKind::Tex2D => 0,
         SamplerKind::Tex2DArray => 1,
@@ -5401,6 +5426,16 @@ pub(super) unsafe extern "C" fn mark_image_afbc(
     } else {
         StorageLayout::AfbcColor
     });
+    0
+}
+
+pub(super) unsafe extern "C" fn mark_image_rows(bo: Handle) -> i32 {
+    if bo.is_null() || !bo.cast::<Buffer>().is_aligned() {
+        return -1;
+    }
+    // SAFETY: the caller keeps the buffer for this call.
+    let buffer = unsafe { &*bo.cast::<Buffer>() };
+    buffer.set_storage_layout(StorageLayout::Linear);
     0
 }
 
@@ -5805,9 +5840,9 @@ mod msaa_tests {
     }
 
     #[test]
-    fn four_sample_descriptors_reject_wrong_format_dimensions_and_coverage() {
+    fn passes_with_four_samples_need_room_and_valid_masks() {
         let color = abi::ColorAttachment {
-            bo: null_mut(),
+            bo: std::ptr::dangling_mut::<u64>().cast(),
             offset: 64,
             width: 31,
             height: 9,
@@ -5837,20 +5872,18 @@ mod msaa_tests {
                 valid_msaa4([31, 9], colors, Some(&z), &[s])
             };
         assert!(valid(&[color], depth, state));
-        assert!(!valid(&[color, color], depth, state));
-        assert!(!valid(
-            &[abi::ColorAttachment { width: 30, ..color }],
-            depth,
-            state
-        ));
-        assert!(!valid(
-            &[abi::ColorAttachment {
-                format: VK_FMT_R16G16_SFLOAT,
-                ..color
-            }],
-            depth,
-            state
-        ));
+        let narrow = abi::ColorAttachment { width: 30, ..color };
+        let large = abi::ColorAttachment { width: 64, ..color };
+        let empty = abi::ColorAttachment {
+            bo: null_mut(),
+            ..narrow
+        };
+        let halves = abi::ColorAttachment {
+            format: VK_FMT_R16G16_SFLOAT,
+            ..color
+        };
+        assert!(valid(&[empty, halves, large], depth, state));
+        assert!(!valid(&[color, narrow], depth, state));
         assert!(!valid(
             &[color],
             abi::DepthAttachment {

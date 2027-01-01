@@ -320,12 +320,19 @@ fn classic_and_dynamic_copy_the_same_logical_clear_and_partial_area() {
             assert_eq!(clear_word(colors[0].clear_value), 0);
             assert_eq!(dynamic.clear, Some(u32::from_le_bytes([255, 128, 0, 255])));
             assert_eq!(scope.clear, dynamic.clear);
-            assert!(Arc::ptr_eq(&dynamic.target, &scope.target));
+            assert!(Arc::ptr_eq(
+                dynamic.image().unwrap(),
+                scope.image().unwrap()
+            ));
             assert_eq!(
-                (scope.target.backing.offset, scope.target.stride),
+                (
+                    scope.image().unwrap().backing.offset,
+                    scope.image().unwrap().stride
+                ),
                 (64, 128)
             );
-            assert!(scope.capture().resolve().is_ok() && dynamic.capture().resolve().is_ok());
+            let resolves = |scope: &Scope| scope.capture().unwrap().resolve().is_ok();
+            assert!(resolves(&scope) && resolves(&dynamic));
             for invalid in [
                 app.dynamic().load_op(Load::from_raw(-1)),
                 app.dynamic().store_op(Store::from_raw(-1)),
@@ -374,7 +381,7 @@ fn render_pass_two_accepts_a_compatible_framebuffer_and_loads_without_clear_valu
                 .cmd_end_render_pass2(app.cmd, &vk::SubpassEndInfo::default());
         })
         .unwrap();
-        let target = scope.capture();
+        let target = scope.capture().unwrap();
         app.api.destroy_render_pass(pass, None);
         assert!(target.resolve().is_err());
     }
@@ -469,7 +476,8 @@ fn feature_flags_pairing_and_ended_object_lifetimes_are_enforced() {
         );
         let target = pass::scope(api.handle(), &classic, vk::SubpassContents::INLINE)
             .unwrap()
-            .capture();
+            .capture()
+            .unwrap();
         api.destroy_framebuffer(app.fb, None);
         app.fb = vk::Framebuffer::null();
         assert!(target.resolve().is_err());
@@ -488,7 +496,7 @@ fn feature_flags_pairing_and_ended_object_lifetimes_are_enforced() {
             app.api.cmd_end_rendering(app.cmd);
         })
         .unwrap();
-        let target = scope.capture();
+        let target = scope.capture().unwrap();
         app.api.destroy_image_view(app.view, None);
         app.view = vk::ImageView::null();
         assert!(target.resolve().is_err());

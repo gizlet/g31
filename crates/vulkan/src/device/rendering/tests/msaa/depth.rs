@@ -301,7 +301,7 @@ fn both_pass_apis_capture_depth_blend_and_coverage_then_resolve_the_full_image()
                 .vk
                 .take()
                 .unwrap()
-                .finish()
+                .finish_one()
                 .attachment_accesses()
                 .unwrap();
             assert_eq!(accesses.len(), 2);
@@ -463,8 +463,8 @@ fn only_discarded_full_transient_draws_can_consume_their_matching_resolve() {
                     // Even with the same image identities, a regional resolve
                     // must preserve the surrounding pixels.
                     let partial = graphics::Recorded::resolve_color(
-                        scope.capture(),
-                        scope.resolve.clone().unwrap(),
+                        scope.capture().unwrap(),
+                        scope.resolves[0][1].clone(),
                         Some([0, 0, 8, 2]),
                     )
                     .resolve()

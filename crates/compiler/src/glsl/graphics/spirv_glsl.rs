@@ -122,7 +122,10 @@ enum Ty {
         ms: bool,
     },
     Storage(images::Storage),
-    Subpass,
+    /// An input attachment, with several samples or without.
+    Subpass {
+        ms: bool,
+    },
     Sampler,
     SampledImage(u32),
     Array {
@@ -499,13 +502,23 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
             }
             // SubpassData is an opaque input attachment, never a general sampled image.
             25 if a.len() >= 8 && a[2] == 6 => {
+                let number = m.types.get(&a[1]);
+                let number = matches!(
+                    number,
+                    Some(Ty::Scalar(ScalarTy::Float(32) | ScalarTy::Int(32, _)))
+                );
+                // Whether it is a depth says the view.
+                let [_, arrayed, ms, sampled, format] = a[3..8] else {
+                    unreachable!("the length is checked")
+                };
                 if m.stage != Stage::Fragment
-                    || !matches!(m.types.get(&a[1]), Some(Ty::Scalar(ScalarTy::Float(32))))
-                    || a[3..] != [0, 0, 0, 2, 0]
+                    || !number
+                    || [arrayed, sampled, format] != [0, 2, 0]
+                    || ms > 1
                 {
                     return Err(error(i, "unsupported SPIR-V input attachment type"));
                 }
-                m.types.insert(a[0], Ty::Subpass);
+                m.types.insert(a[0], Ty::Subpass { ms: ms != 0 });
             }
             25 if a.len() >= 8 => {
                 let storage = images::Storage::parse(m.texels(a[1]), &a[2..])?;
@@ -1225,6 +1238,7 @@ struct InputAttachment {
     set: u32,
     binding: u32,
     index: u32,
+    ms: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1832,7 +1846,8 @@ impl<'a> Emitter<'a> {
             let d = self.m.dec(g.id).cloned().unwrap_or_default();
             return Ok(Val::Addr(match g.sc {
                 0 => match self.m.types.get(&g.pointee) {
-                    Some(Ty::Subpass) => Addr::Input(InputAttachment {
+                    Some(&Ty::Subpass { ms }) => Addr::Input(InputAttachment {
+                        ms,
                         set: d.set.ok_or(error(1, "missing input attachment set"))?,
                         binding: d
                             .binding
@@ -2698,8 +2713,8 @@ impl<'a> Emitter<'a> {
                 60 if w.len() == 5 => self.texel_pointer(ins, ctx)?,
                 99 if w.len() >= 3 => self.emit_image_write(ins, ctx, indent)?,
                 98 if w.len() >= 4 => {
-                    // OpImageRead on a single-sample SubpassData image uses the
-                    // current framebuffer pixel plus a mandatory zero coordinate.
+                    // OpImageRead on a SubpassData image uses the current
+                    // framebuffer pixel plus a mandatory zero coordinate.
                     let input = match self.resolve_val(w[2], &ctx.env)? {
                         Val::Storage(image) => {
                             self.emit_image_read(image, ins, ctx, indent)?;
@@ -2708,9 +2723,12 @@ impl<'a> Emitter<'a> {
                         Val::Input(input) => input,
                         _ => return Err(error(1, "unsupported OpImageRead source")),
                     };
+                    let mut operands = ImageOperands::new(&w[4..]);
+                    let sample = operands.one(SAMPLE)?;
+                    operands.end("OpImageRead")?;
                     if !self.m.subpass_coord(w[3])
-                        || !matches!(w[4..], [] | [0])
-                        || self.m.glsl_type(w[0], &mut self.structs)? != "vec4"
+                        || sample.is_some() != input.ms
+                        || self.m.vec_len(w[0]) != 4
                     {
                         return Err(error(1, "unsupported subpass read operands"));
                     }
@@ -2718,13 +2736,21 @@ impl<'a> Emitter<'a> {
                         input.set,
                         input.binding,
                         SampleSource::Input(input.index),
-                        SamplerKind::Tex2D,
-                        TexelClass::Float,
+                        match input.ms {
+                            true => SamplerKind::Tex2DMS,
+                            false => SamplerKind::Tex2D,
+                        },
+                        self.m.texels(w[0]),
                     );
+                    let sample = match sample {
+                        Some(id) => self.val_expr(id, &ctx.env)?.0,
+                        None => "0".into(),
+                    };
+                    let ty = self.m.glsl_type(w[0], &mut self.structs)?;
                     let t = self.fresh_tmp("tx");
                     let _ = writeln!(
                         self.body,
-                        "{indent}vec4 {t} = texelFetch({sampler}, ivec2(gl_FragCoord.xy), 0);"
+                        "{indent}{ty} {t} = texelFetch({sampler}, ivec2(gl_FragCoord.xy), {sample});"
                     );
                     ctx.env.insert(w[1], Val::Expr(t, w[0]));
                 }

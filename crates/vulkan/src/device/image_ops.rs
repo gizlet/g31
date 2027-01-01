@@ -490,7 +490,7 @@ unsafe fn image_copy<const RESOLVE: bool>(
                 return Err(INVALID);
             }
             let use_afbc_blit = !RESOLVE
-                && (a.afbc || b.afbc || (a.vk_fast && b.vk_fast && a.format == b.format))
+                && (a.afbc() || b.afbc() || (a.vk_fast && b.vk_fast && a.format == b.format))
                 && a.samples == Samples::TYPE_1
                 && (colors(a) && colors(b) || packed(a));
             if !RESOLVE && use_afbc_blit && regions.len() == 1 {

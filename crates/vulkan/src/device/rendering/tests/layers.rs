@@ -161,12 +161,10 @@ fn a_pass_draws_into_the_level_and_the_layer_of_its_view() {
             api.destroy_image_view(view, None);
             assert!(queue::inspect_vk_passes(&a.stream()).is_err());
         }
-        // A pass has one level and one layer.
-        for (levels, layers) in [(0..2, 0..1), (0..1, 1..3)] {
-            let view = of(levels, layers);
-            assert!(frame(view, TEXELS[0]).is_err());
-            api.destroy_image_view(view, None);
-        }
+        // A pass has one level.
+        let view = of(0..2, 0..1);
+        assert!(frame(view, TEXELS[0]).is_err());
+        api.destroy_image_view(view, None);
     }
 }
 

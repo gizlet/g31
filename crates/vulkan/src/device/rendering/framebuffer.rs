@@ -2,7 +2,7 @@
 //! captures its own view references, even across concurrent recordings.
 use super::*;
 
-pub(super) type Views = [Weak<View>; MAX_ATTACHMENTS];
+pub(super) type Views = Arc<[Weak<View>]>;
 
 pub(super) enum Attachments {
     Fixed(Views),
@@ -69,14 +69,9 @@ unsafe fn node<'a, T: vk::TaggedStructure>(link: *const c_void) -> Result<Option
 }
 
 unsafe fn views(p: *const vk::ImageView, count: u32) -> Result<Views> {
-    let mut selected = std::array::from_fn(|_| Weak::new());
-    if !(1..=MAX_ATTACHMENTS as u32).contains(&count) {
-        return Err(INVALID);
-    }
-    for (slot, view) in selected.iter_mut().zip(unsafe { items(p, count)? }) {
-        *slot = Arc::downgrade(unsafe { view.get()? });
-    }
-    Ok(selected)
+    let views = unsafe { items(p, count)? };
+    let view = |view: &vk::ImageView| Ok(Arc::downgrade(unsafe { view.get()? }));
+    views.iter().map(view).collect()
 }
 
 impl Framebuffer {
@@ -99,22 +94,21 @@ impl Framebuffer {
         }
     }
 
-    pub(super) fn binding_kind(
+    /// The image of an attachment that a subpass uses, with the first layer.
+    pub(super) fn image(
         &self,
         selected: &Views,
         index: usize,
         role: U,
     ) -> Result<Arc<image::Binding>> {
         let view = selected.get(index).and_then(Weak::upgrade).ok_or(INVALID)?;
-        let image = if role == U::INPUT_ATTACHMENT {
-            view.input_attachment(self.device)?
-        } else if role == U::DEPTH_STENCIL_ATTACHMENT {
-            view.binding_depth(self.device)?
-        } else {
-            view.binding(self.device)?
-        };
-        if image.size != self.size {
+        let image = view.attachment(self.device, role, 0)?;
+        if view.layer_count < self.layers || (0..2).any(|i| image.size[i] < self.size[i]) {
             return Err(INVALID);
+        }
+        // SAFETY: the framebuffer belongs to a device that is there.
+        if image.size != self.size && !unsafe { self.device.get()? }.vk_fast {
+            return Err(UNSUPPORTED);
         }
         if let Attachments::Imageless(specs) = &self.attachments {
             let slot = specs.get(index).ok_or(INVALID)?;
@@ -153,7 +147,7 @@ pub(super) unsafe extern "system" fn create_framebuffer(
         }
         let flag = vk::FramebufferCreateFlags::IMAGELESS;
         if !flag.contains(info.flags)
-            || info.layers != 1
+            || info.layers > MAX_LAYERS
             || info.width > 16384
             || info.height > 16384
         {
@@ -170,10 +164,6 @@ pub(super) unsafe extern "system" fn create_framebuffer(
                 return Err(UNSUPPORTED);
             }
             let spec = extra.ok_or(INVALID)?;
-            // Both supported pass shapes have actual color attachments.
-            if spec.attachment_image_info_count == 0 {
-                return Err(UNSUPPORTED);
-            }
             if spec.attachment_image_info_count != info.attachment_count {
                 return Err(INVALID);
             }
@@ -194,11 +184,17 @@ pub(super) unsafe extern "system" fn create_framebuffer(
         let fb = Framebuffer {
             device: d,
             size,
+            layers: info.layers,
             compatible: pass.compatible.clone(),
             attachments,
         };
         if let Attachments::Fixed(bound) = &fb.attachments {
             pass.validate_framebuffer(&fb, bound)?;
+            for image in pass.images(&fb, bound) {
+                if image.size != fb.size {
+                    image.keep_in_rows()?;
+                }
+            }
         }
         create(out, alloc, Arc::new(fb))
     })

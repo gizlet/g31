@@ -16,6 +16,8 @@ pub const KIND_TEXEL_BUFFER: u32 = 8;
 /// An image with four samples, one layer for each in the order of the samples. The
 /// shader reads single ones.
 pub const KIND_SAMPLES: u32 = 9;
+/// An input attachment like that.
+pub const KIND_INPUT_SAMPLES: u32 = 10;
 pub const MAX_MIPS: usize = 15;
 
 /// The set of the push constants in `UboBinding` and `BoundUbo`, with the

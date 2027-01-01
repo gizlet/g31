@@ -1,34 +1,51 @@
-//! Split inline render passes on subpass boundaries. An attachment is loaded
-//! once and stored between jobs.
+//! The subpasses of a render pass. Each becomes a job of its own, so an attachment is
+//! loaded by the first one that uses it and keeps what it has from there on.
 use super::*;
 
 pub(in crate::device::rendering) struct Subpass {
-    pub(in crate::device::rendering) colors: Vec<Attachment>,
-    pub(super) resolve: Option<Attachment>,
+    /// Slots can be empty. What a shader gives them is lost.
+    pub(in crate::device::rendering) colors: Vec<Option<Attachment>>,
+    /// Where the samples of each color go at the end, if anywhere.
+    pub(super) resolves: Vec<Option<Attachment>>,
     pub(in crate::device::rendering) depth: Option<Attachment>,
     pub(super) inputs: Vec<Option<Attachment>>,
-    preserve: Vec<u32>,
+    pub(in crate::device::rendering) samples: Samples,
     pub(super) vk_fast: bool,
 }
 
+/// What has to be the same so that pipelines and framebuffers fit to another render pass.
+/// None at the end of a list means no more than the end of it.
 #[derive(PartialEq, Eq)]
 pub(super) struct References {
-    colors: Vec<usize>,
-    inputs: Vec<Option<usize>>,
-    resolve: Option<usize>,
-    depth: Option<usize>,
-    preserve: Vec<u32>,
+    colors: Vec<Option<(F, Samples)>>,
+    inputs: Vec<Option<(F, Samples)>>,
+    depth: Option<(F, Samples)>,
+}
+
+fn kinds(attachments: &[Option<Attachment>]) -> Vec<Option<(F, Samples)>> {
+    let used = attachments.iter().rposition(Option::is_some);
+    let used = &attachments[..used.map_or(0, |last| last + 1)];
+    used.iter()
+        .map(|a| a.as_ref().map(Attachment::kind))
+        .collect()
 }
 
 /// Own the compatibility key independently of the render-pass handle used at
 /// pipeline creation. Vulkan allows that handle to be destroyed before a draw.
-#[derive(PartialEq, Eq)]
+#[derive(Clone)]
 pub(in crate::device) struct Slot {
     compatible: Arc<Compatibility>,
     index: usize,
 }
 
+impl PartialEq for Slot {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index && self.compatible.fits(&other.compatible)
+    }
+}
+
 impl Slot {
+    /// Whether shaders can read the input attachment with this number.
     pub(in crate::device) fn accepts(&self, index: u32) -> bool {
         self.compatible.subpasses[self.index]
             .inputs
@@ -36,197 +53,139 @@ impl Slot {
             .is_some_and(Option::is_some)
     }
 
+    /// Whether shaders can read any input attachment.
+    pub(in crate::device) fn reads(&self) -> bool {
+        let inputs = &self.compatible.subpasses[self.index].inputs;
+        inputs.iter().any(Option::is_some)
+    }
+
+    /// Whether there is more than a single pass with colors or depths.
     pub(in crate::device) fn split(&self) -> bool {
         self.compatible.subpasses.len() > 1
             || !self.compatible.subpasses[self.index].inputs.is_empty()
     }
+}
 
-    /// Native fragment jobs already wait on the last read/write fence for each
-    /// directly bound render target, including input reads. Stronger stage
-    /// scopes and dependencies without a shared BO require queue-wide ordering.
-    pub(in crate::device) fn waits(&self, read_mask: u32) -> (bool, bool) {
-        let dst = &self.compatible.subpasses[self.index];
-        // A depth-only producer may be surrounded by external shader reads.
-        // Honor their declared ordering even when there is only one subpass.
-        if !self.split() && !dst.colors.is_empty() {
-            return (false, false);
-        }
-        let stages = vk::PipelineStageFlags::FRAGMENT_SHADER
-            | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-            | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
-        let here = self.index as u32;
-        let mut before = false;
-        let mut after = false;
-        for &[src, dest, _, dst_stages, ..] in &self.compatible.dependencies {
-            if src == here && dest == vk::SUBPASS_EXTERNAL {
-                after = true;
-            }
-            if dest != here {
-                continue;
-            }
-            if src == vk::SUBPASS_EXTERNAL
-                || !stages.contains(vk::PipelineStageFlags::from_raw(dst_stages))
-            {
-                before = true;
-                continue;
-            }
-            let src = &self.compatible.subpasses[src as usize];
-            let shared = src.colors.iter().any(|color| {
-                dst.colors.contains(color)
-                    || dst
-                        .inputs
-                        .iter()
-                        .enumerate()
-                        .any(|(i, input)| read_mask & (1 << i) != 0 && *input == Some(*color))
-            });
-            before |= !shared;
-        }
-        (before, after)
-    }
+/// The references of a subpass in the order of `vk::SubpassDescription`.
+pub(super) struct Given<'a> {
+    pub colors: &'a [vk::AttachmentReference],
+    /// Empty, or as many as colors.
+    pub resolves: &'a [vk::AttachmentReference],
+    pub depth: Option<vk::AttachmentReference>,
+    pub inputs: &'a [vk::AttachmentReference],
+    pub preserve: &'a [u32],
 }
 
 impl Subpass {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         logical: &Logical,
         descriptions: &[vk::AttachmentDescription],
-        color_refs: &[vk::AttachmentReference],
-        resolves: &[vk::AttachmentReference],
-        depth_ref: Option<vk::AttachmentReference>,
-        input_refs: &[vk::AttachmentReference],
-        preserve: &[u32],
+        given: &Given<'_>,
     ) -> Result<Self> {
         let vk_fast = logical.vk_fast;
         let msaa = logical.msaa_support();
-        let mut used = 0u32;
-        let mut output = |role, r| {
-            let att = Attachment::new(logical, role, descriptions, r)?;
-            let bit = 1u32 << att.index;
+        let attachment = |role, reference: &vk::AttachmentReference| {
+            if reference.attachment == vk::ATTACHMENT_UNUSED {
+                return Ok(None);
+            }
+            Attachment::new(logical, role, descriptions, *reference).map(Some)
+        };
+        let all = |role, references: &[vk::AttachmentReference]| {
+            let found = references.iter().map(|r| attachment(role, r));
+            found.collect::<Result<Vec<_>>>()
+        };
+        let colors = all(U::COLOR_ATTACHMENT, given.colors)?;
+        let resolves = all(U::COLOR_ATTACHMENT, given.resolves)?;
+        let depth = match &given.depth {
+            Some(reference) => attachment(U::DEPTH_STENCIL_ATTACHMENT, reference)?,
+            None => None,
+        };
+        let inputs = all(U::INPUT_ATTACHMENT, given.inputs)?;
+        // One image is no two outputs, but shaders can read what the pass draws to. A
+        // barrier tells when they want to see it.
+        let mut used = 0u64;
+        for a in colors.iter().chain(&resolves).flatten().chain(&depth) {
+            let bit = 1u64 << a.index;
             if used & bit != 0 {
                 return Err(INVALID);
             }
             used |= bit;
-            Ok(att)
-        };
-        let colors = color_refs
-            .iter()
-            .map(|&r| output(U::COLOR_ATTACHMENT, r))
-            .collect::<Result<Vec<_>>>()?;
-        let depth = depth_ref
-            .filter(|r| r.attachment != vk::ATTACHMENT_UNUSED)
-            .map(|r| {
-                if !vk_fast {
-                    return Err(UNSUPPORTED);
-                }
-                output(U::DEPTH_STENCIL_ATTACHMENT, r)
-            })
-            .transpose()?;
-        let primary = colors.first().or(depth.as_ref()).ok_or(UNSUPPORTED)?;
-        if colors
-            .iter()
-            .chain(&depth)
-            .any(|a| a.description.samples != primary.description.samples)
-            || (colors.len() > 1 && primary.description.samples != Samples::TYPE_1)
-        {
+        }
+        let drawn = || colors.iter().flatten().chain(&depth);
+        let samples = drawn().next().map_or(Samples::TYPE_1, Attachment::samples);
+        if drawn().any(|a| a.samples() != samples) {
             return Err(UNSUPPORTED);
         }
-        let four = primary.description.samples == Samples::TYPE_4;
-        if four && (colors.is_empty() || (depth.is_some() && !msaa)) {
-            return Err(UNSUPPORTED);
-        }
-        if colors.is_empty() {
-            // D24S8 restore reloads both aspects together. Mixing LOAD and
-            // CLEAR would expose the wrong data on the cleared aspect.
-            let a = primary.description;
-            if matches!(
-                (a.load_op, a.stencil_load_op),
-                (Load::LOAD, Load::CLEAR) | (Load::CLEAR, Load::LOAD)
-            ) {
-                return Err(UNSUPPORTED);
+        for (color, resolve) in colors.iter().zip(&resolves) {
+            let Some(resolve) = resolve else {
+                continue;
+            };
+            let color = color.as_ref().ok_or(INVALID)?;
+            if samples != Samples::TYPE_4
+                || resolve.samples() != Samples::TYPE_1
+                || resolve.description.format != color.description.format
+            {
+                return Err(INVALID);
             }
         }
-        if resolves
-            .iter()
-            .skip(1)
-            .any(|r| r.attachment != vk::ATTACHMENT_UNUSED)
-        {
-            return Err(UNSUPPORTED);
-        }
-        let resolve = resolves
-            .first()
-            .copied()
-            .filter(|r| r.attachment != vk::ATTACHMENT_UNUSED)
-            .map(|r| output(U::COLOR_ATTACHMENT, r))
-            .transpose()?;
-        if let Some(r) = &resolve
-            && (colors.len() != 1
-                || !four
-                || r.description.samples != Samples::TYPE_1
-                || primary.description.format != r.description.format)
-        {
+        let preserved = |&index: &u32| index != vk::ATTACHMENT_UNUSED;
+        let known = |&index: &u32| (index as usize) < descriptions.len();
+        if !given.preserve.iter().filter(|i| preserved(i)).all(known) {
             return Err(INVALID);
         }
-        let mut inputs = Vec::with_capacity(input_refs.len());
-        for &r in input_refs {
-            if r.attachment == vk::ATTACHMENT_UNUSED {
-                inputs.push(None);
-                continue;
-            }
-            let att = Attachment::new(logical, U::INPUT_ATTACHMENT, descriptions, r)?;
-            let bit = 1u32 << att.index;
-            // The split-job path needs a stable read-only source. A feedback
-            // loop within one subpass would require a different implementation.
-            if used & bit != 0 {
-                return Err(UNSUPPORTED);
-            }
-            used |= bit;
-            inputs.push(Some(att));
-        }
-        for &index in preserve {
-            if index as usize >= descriptions.len() || used & (1 << index) != 0 {
-                return Err(INVALID);
-            }
-            used |= 1 << index;
+        let four = samples == Samples::TYPE_4;
+        // An older core takes a single color, with four samples or without.
+        if !(vk_fast && (msaa || !four))
+            && (!matches!(colors[..], [Some(_)]) || depth.is_some() || !inputs.is_empty())
+        {
+            return Err(UNSUPPORTED);
         }
         Ok(Self {
             colors,
-            resolve,
+            resolves,
             depth,
             inputs,
-            preserve: preserve.to_vec(),
+            samples,
             vk_fast: vk_fast && (!four || msaa),
         })
     }
 
     /// What draws in it have to know.
-    pub(super) fn inside(&self, slot: Slot) -> Result<Inside> {
-        let samples = self.primary()?.description.samples;
+    pub(super) fn inside(&self, slot: Slot) -> Inside {
         let depth = self.depth.as_ref().map(|z| z.description.format);
-        Ok(Inside::new(slot, samples, self.colors.len(), depth))
+        let nothing = self
+            .colors
+            .iter()
+            .flatten()
+            .chain(&self.depth)
+            .next()
+            .is_none();
+        // Without any image the pipelines say how many samples there are.
+        let samples = (!nothing).then_some(self.samples);
+        Inside::new(slot, samples, self.colors.len(), depth)
     }
 
-    pub(in crate::device::rendering) fn primary(&self) -> Result<&Attachment> {
-        self.colors
-            .first()
-            .or(self.depth.as_ref())
-            .ok_or(UNSUPPORTED)
+    /// The color that the older paths know of.
+    pub(in crate::device::rendering) fn first(&self) -> Option<&Attachment> {
+        self.colors.first().and_then(Option::as_ref)
     }
 
     pub(super) fn attachments(&self) -> impl Iterator<Item = &Attachment> {
-        self.colors
-            .iter()
-            .chain(&self.resolve)
-            .chain(&self.depth)
-            .chain(self.inputs.iter().flatten())
+        let drawn = self.colors.iter().chain(&self.resolves).flatten();
+        drawn.chain(&self.depth).chain(self.inputs.iter().flatten())
     }
 
     fn attachments_mut(&mut self) -> impl Iterator<Item = &mut Attachment> {
-        self.colors
-            .iter_mut()
-            .chain(&mut self.resolve)
-            .chain(&mut self.depth)
-            .chain(self.inputs.iter_mut().flatten())
+        // An input that the subpass draws to as well comes after that.
+        let drawn = self.colors.iter_mut().chain(&mut self.resolves);
+        let read = self.inputs.iter_mut().flatten();
+        drawn.flatten().chain(&mut self.depth).chain(read)
+    }
+}
+
+impl Compatibility {
+    pub(super) fn fits(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || self.subpasses == other.subpasses
     }
 }
 
@@ -243,50 +202,31 @@ impl Pass {
         device: vk::Device,
         descriptions: &[vk::AttachmentDescription],
         mut subpasses: Vec<Subpass>,
-        dependencies: Vec<[u32; 7]>,
     ) -> Result<Arc<Self>> {
-        let split = subpasses.len() > 1 || subpasses.iter().any(|s| !s.inputs.is_empty());
         let mut used = [false; MAX_ATTACHMENTS];
-        let mut refs = Vec::with_capacity(subpasses.len());
+        let mut references = Vec::with_capacity(subpasses.len());
         for s in &mut subpasses {
-            if split
-                && (!s.vk_fast
-                    || s.primary()?.description.samples != Samples::TYPE_1
-                    || s.resolve.is_some())
-            {
-                return Err(UNSUPPORTED);
-            }
-            refs.push(References {
-                colors: s.colors.iter().map(|a| a.index).collect(),
-                inputs: s.inputs.iter().map(|a| a.map(|i| i.index)).collect(),
-                resolve: s.resolve.map(|a| a.index),
-                depth: s.depth.map(|a| a.index),
-                preserve: std::mem::take(&mut s.preserve),
+            references.push(References {
+                colors: kinds(&s.colors),
+                inputs: kinds(&s.inputs),
+                depth: s.depth.as_ref().map(Attachment::kind),
             });
             for a in s.attachments_mut() {
                 if std::mem::replace(&mut used[a.index], true) {
                     a.description.load_op = Load::LOAD;
-                    if a.role == U::DEPTH_STENCIL_ATTACHMENT
-                        && a.description.format == F::D24_UNORM_S8_UINT
-                    {
-                        a.description.stencil_load_op = Load::LOAD;
-                    }
+                    a.description.stencil_load_op = Load::LOAD;
                 } else if a.role == U::INPUT_ATTACHMENT && a.description.load_op == Load::CLEAR {
                     // An input-only first use cannot perform a load-op clear.
                     return Err(INVALID);
                 }
             }
         }
-        if used[..descriptions.len()].contains(&false) {
-            return Err(UNSUPPORTED);
-        }
         Ok(Arc::new(Self {
             device,
             subpasses,
             compatible: Arc::new(Compatibility {
                 attachments: descriptions.iter().map(|a| (a.format, a.samples)).collect(),
-                subpasses: refs,
-                dependencies,
+                subpasses: references,
             }),
         }))
     }

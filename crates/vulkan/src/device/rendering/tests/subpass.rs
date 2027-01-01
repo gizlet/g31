@@ -359,9 +359,6 @@ fn reads_previous_output_at_fragment_coordinates_and_loads_each_attachment_once(
                 && scope.remaining[0].clear.is_some()
                 && scope.remaining[1].clear.is_none()
         );
-        let slot = &scope.remaining[0].vk.as_ref().unwrap().inside.slot;
-        assert_eq!(slot.waits(1 << 1), (false, false));
-        assert_eq!(slot.waits(0), (true, false));
         drop(scope);
         assert!(
             app.record(|| {

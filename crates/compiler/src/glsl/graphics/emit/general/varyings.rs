@@ -62,12 +62,16 @@ impl Packed {
             let Some(output) = outputs.find(same) else {
                 return Err(error(decl.line, "fragment varying has no vertex producer"));
             };
-            if output.decl.width != decl.width
-                || output.class != input.class
-                || !decl
-                    .interpolation
-                    .matches(output.decl.interpolation, vertex.language)
-            {
+            // In SPIR-V a vector can have components that the other stage does not read,
+            // and only that one says how to interpolate.
+            let fits = if fragment.translated {
+                output.decl.width >= decl.width
+            } else {
+                let other = output.decl.interpolation;
+                output.decl.width == decl.width
+                    && decl.interpolation.matches(other, vertex.language)
+            };
+            if !fits || output.class != input.class {
                 return Err(error(decl.line, "varying type or interpolation mismatch"));
             }
             let value = output

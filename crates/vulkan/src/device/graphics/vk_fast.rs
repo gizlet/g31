@@ -20,7 +20,7 @@ pub(crate) use recorded::RecordedPass;
 pub(super) use recorded::record_draw;
 pub(in crate::device) use recorded::{Changes, ColorTarget, DepthTarget, Inside, ScopeData};
 pub(crate) use resolved::ResolvedPass;
-pub(in crate::device) use resources::{Sets, Stored, Texture, used_sets};
+pub(in crate::device) use resources::{Sets, Stored, Texture, is_input, used_sets};
 
 pub(crate) struct Session {
     render: Arc<Render>,
@@ -383,18 +383,12 @@ pub(super) unsafe fn try_compile(
     if info.render_pass == vk::RenderPass::null() || request.rendering.is_some() {
         return Err(UNSUPPORTED);
     }
-    let (color_formats, depth_format, rp_samples, slot) =
-        unsafe { rendering::pass_vk_info(device, info.render_pass, info.subpass)? };
-    if color_formats.is_empty() && depth_format.is_none() {
-        return Err(INVALID);
-    }
-    if rp_samples != vk::SampleCountFlags::TYPE_1
-        && !(rp_samples == vk::SampleCountFlags::TYPE_4
-            && color_formats.len() == 1
-            && msaa_support(render))
-    {
-        return Err(UNSUPPORTED);
-    }
+    let rendering::PassInfo {
+        colors: color_formats,
+        depth: depth_format,
+        samples,
+        slot,
+    } = unsafe { rendering::pass_vk_info(device, info.render_pass, info.subpass)? };
     let layout = unsafe { info.layout.get()? };
     if layout.device != device {
         return Err(INVALID);
@@ -478,7 +472,8 @@ pub(super) unsafe fn try_compile(
         // The states behind the rasterizer can be anything then.
         let discards = rs.rasterizer_discard_enable != 0;
         let no_samples = vk::PipelineMultisampleStateCreateInfo::default();
-        let no_samples = no_samples.rasterization_samples(rp_samples);
+        let one = vk::SampleCountFlags::TYPE_1;
+        let no_samples = no_samples.rasterization_samples(samples.unwrap_or(one));
         let no_attachments =
             [vk::PipelineColorBlendAttachmentState::default(); abi::MAX_COLOR_ATTACHMENTS];
         let no_attachments = no_attachments.get(..color_formats.len()).ok_or(INVALID)?;
@@ -502,12 +497,20 @@ pub(super) unsafe fn try_compile(
         };
         if ms.s_type != Ty::PIPELINE_MULTISAMPLE_STATE_CREATE_INFO
             || !ms.flags.is_empty()
-            || ms.rasterization_samples != rp_samples
             || ms.sample_shading_enable != 0
             || ms.alpha_to_coverage_enable > 1
-            || (rp_samples == vk::SampleCountFlags::TYPE_1 && ms.alpha_to_coverage_enable != 0)
             || ms.alpha_to_one_enable != 0
         {
+            return Err(UNSUPPORTED);
+        }
+        // Without any image the pipeline says how many samples there are.
+        let rp_samples = samples.unwrap_or(ms.rasterization_samples);
+        let known = match rp_samples {
+            vk::SampleCountFlags::TYPE_1 => ms.alpha_to_coverage_enable == 0,
+            vk::SampleCountFlags::TYPE_4 => msaa_support(render),
+            _ => false,
+        };
+        if ms.rasterization_samples != rp_samples || !known {
             return Err(UNSUPPORTED);
         }
         let mask = if ms.p_sample_mask.is_null() {
@@ -702,7 +705,7 @@ pub(super) unsafe fn try_compile(
                 .sets
                 .get(binding.img_set as usize)
                 .and_then(|s| s.descriptor(binding.img_binding));
-            if binding.kind == abi::KIND_INPUT_ATTACHMENT {
+            if is_input(binding) {
                 if !request.logical.input_attachments
                     || binding.has_sampler != 0
                     || !slot.accepts(binding.smp_binding)

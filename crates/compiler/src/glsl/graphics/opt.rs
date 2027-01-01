@@ -3029,6 +3029,7 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
     let mut out = Shader {
         stage: shader.stage,
         language: shader.language,
+        translated: shader.translated,
         uniforms: shader.uniforms.clone(),
         blocks: shader.blocks.clone(),
         block_nodes: Vec::new(),

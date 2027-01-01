@@ -1,6 +1,6 @@
 //! A pass of a submission. It holds all objects that its draws name, and
 //! describes the pass to the core.
-use super::recorded::{Drawn, Entry, RecordedPass, RecordedState};
+use super::recorded::{Drawn, Entry, RecordedPass, RecordedState, Split};
 use super::*;
 
 type Resolve<T> = std::result::Result<T, Error>;
@@ -37,12 +37,22 @@ struct ResolvedLists {
     textures: SmallList<Texture, 2>,
 }
 
+/// An image, what becomes of it at the start, and the color for that.
+type ResolvedColor = (Arc<image::Binding>, u32, [u32; 4]);
+
+/// The draws and clears of a pass with their final numbers.
+struct Numbered<'a> {
+    steps: Cow<'a, [abi::Step]>,
+    clears: Cow<'a, [abi::DepthClear]>,
+    splits: Cow<'a, [Split]>,
+}
+
 pub(crate) struct ResolvedPass {
-    waits: (bool, bool),
     tile_resolve: Option<u64>,
     size: [u32; 2],
     samples: vk::SampleCountFlags,
-    colors: SmallList<(Arc<image::Binding>, u32, [u32; 4]), 1>,
+    /// None for an empty slot.
+    colors: SmallList<Option<ResolvedColor>, 1>,
     depth: Option<(Arc<image::Binding>, u32, u32, f32, u8)>,
     depth_clears: Vec<abi::DepthClear>,
     drawn: Arc<Drawn>,
@@ -106,7 +116,7 @@ impl RecordedPass {
                 owner: Some(0),
             });
         };
-        for c in &self.colors {
+        for c in self.colors.iter().flatten() {
             add(
                 c.target.resolve()?,
                 Stage::ColorOutput,
@@ -115,7 +125,7 @@ impl RecordedPass {
         }
         if let Some(d) = &self.depth {
             add(
-                d.target.resolve_depth()?,
+                d.target.resolve()?,
                 Stage::DepthStencil,
                 d.load_op == abi::LOAD_OP_LOAD || d.stencil_load_op == abi::LOAD_OP_LOAD,
             );
@@ -127,11 +137,14 @@ impl RecordedPass {
     pub(crate) fn resolve(&self, mut uses: Option<&mut Uses>) -> Resolve<ResolvedPass> {
         let mut colors = SmallList::with_capacity(self.colors.len());
         for c in &self.colors {
-            colors.push((c.target.resolve()?, c.load_op, c.clear));
+            colors.push(match c {
+                Some(c) => Some((c.target.resolve()?, c.load_op, c.clear)),
+                None => None,
+            });
         }
         let depth = if let Some(d) = &self.depth {
             Some((
-                d.target.resolve_depth()?,
+                d.target.resolve()?,
                 d.load_op,
                 d.stencil_load_op,
                 d.clear_depth,
@@ -140,19 +153,20 @@ impl RecordedPass {
         } else {
             None
         };
-        if colors
-            .iter()
-            .any(|(c, ..)| c.samples != self.samples || c.size != self.size)
-            || depth
-                .as_ref()
-                .is_some_and(|(z, ..)| z.samples != self.samples || z.size != self.size)
+        // The images can be larger than the pass.
+        let samples = self.samples.unwrap_or(vk::SampleCountFlags::TYPE_1);
+        let fits = |image: &image::Binding| {
+            image.samples == samples && (0..2).all(|i| image.size[i] >= self.size[i])
+        };
+        if !colors.iter().flatten().all(|(c, ..)| fits(c))
+            || !depth.as_ref().is_none_or(|(z, ..)| fits(z))
         {
             return Err(Error::InvalidRange);
         }
         let inputs = self
             .inputs
             .iter()
-            .map(|entry| entry.as_ref().map(|t| t.resolve_input()).transpose())
+            .map(|entry| entry.as_ref().map(rendering::Target::resolve).transpose())
             .collect::<Resolve<Vec<_>>>()?;
         let drawn = &self.drawn;
         let mut states = SmallList::with_capacity(drawn.states.len());
@@ -165,30 +179,15 @@ impl RecordedPass {
                         _ => None,
                     };
                     let state = state.resolve(counter)?;
-                    if state.pipeline.samples != self.samples {
+                    if state.pipeline.samples != samples {
                         return Err(Error::InvalidRange);
                     }
                     ResolvedEntry::Draws(Box::new(state))
                 }
             });
         }
-        // Only a draw that may have fragments has to wait for what it reads.
-        let mut draws = Vec::new();
-        if !inputs.is_empty() {
-            draws.resize(drawn.lists.len(), false);
-            let direct = drawn
-                .steps
-                .iter()
-                .filter(|s| s.count != 0 && s.instances != 0);
-            let indirect = drawn.indirect.iter();
-            let indirect = indirect.map(|(step, _)| &drawn.steps[*step as usize]);
-            for step in direct.chain(indirect) {
-                draws[step.lists as usize] = true;
-            }
-        }
-        let mut read_mask = 0;
         let mut lists = SmallList::with_capacity(drawn.lists.len());
-        for (number, of) in drawn.lists.iter().enumerate() {
+        for of in &drawn.lists {
             let Some(ResolvedEntry::Draws(state)) = states.get(of.state as usize) else {
                 // A secondary command buffer had these for draws outside of the
                 // pass.
@@ -224,14 +223,10 @@ impl RecordedPass {
                         .get(s.smp_binding as usize)
                         .and_then(Option::as_ref)
                         .ok_or(Error::StaleObject)?;
-                    let image = view
-                        .input_attachment(p.device)
-                        .map_err(|_| Error::StaleObject)?;
+                    let image = view.input_attachment(p.device);
+                    let image = image.map_err(|_| Error::StaleObject)?;
                     if !Arc::ptr_eq(&image, target) {
                         return Err(Error::InvalidRange);
-                    }
-                    if draws[number] {
-                        read_mask |= 1 << s.smp_binding;
                     }
                     Ok(image)
                 })?);
@@ -252,10 +247,9 @@ impl RecordedPass {
             }
         }
         Ok(ResolvedPass {
-            waits: self.slot.waits(read_mask),
-            tile_resolve: self.colors.first().and_then(|c| c.tile_resolve),
+            tile_resolve: self.tile_resolve,
             size: self.size,
-            samples: self.samples,
+            samples,
             colors,
             depth,
             depth_clears: self.depth_clears.clone(),
@@ -278,29 +272,33 @@ impl ResolvedPass {
         !self.indirect.is_empty()
     }
 
-    /// The draws and clears of the pass, and the clears of its depth. Those of
-    /// indirect draws are read here.
-    #[allow(clippy::type_complexity)]
+    /// The draws and clears of the pass. The numbers of indirect draws are read here.
     fn steps(
         &self,
         read: impl Fn(&memory::Allocation, u64, &mut [u8]) -> Resolve<()>,
-    ) -> Resolve<(Cow<'_, [abi::Step]>, Cow<'_, [abi::DepthClear]>)> {
+    ) -> Resolve<Numbered<'_>> {
         let recorded = &self.drawn.steps;
         if self.indirect.is_empty() {
-            return Ok((
-                Cow::Borrowed(recorded),
-                Cow::Borrowed(self.depth_clears.as_slice()),
-            ));
+            return Ok(Numbered {
+                steps: Cow::Borrowed(recorded),
+                clears: Cow::Borrowed(&self.depth_clears),
+                splits: Cow::Borrowed(&self.drawn.splits),
+            });
         }
         let mut steps = Vec::with_capacity(self.draw_count());
         // The clears refer to what has been recorded. An indirect draw can stand
         // for any number of draws.
         let mut clears = self.depth_clears.clone();
+        let mut splits = self.drawn.splits.clone();
         let mut next = clears.iter_mut().peekable();
+        let mut parts = splits.iter_mut().peekable();
         let mut indirect = self.indirect.iter().peekable();
         for (place, step) in (0..).zip(recorded) {
             while let Some(clear) = next.next_if(|c| c.before_draw <= place) {
                 clear.before_draw = steps.len() as u32;
+            }
+            while let Some(split) = parts.next_if(|s| s.step <= place) {
+                split.step = steps.len() as u32;
             }
             match indirect.next_if(|(step, _)| *step == place) {
                 Some((_, place)) => place.numbers(&read, |n| steps.push(n.of(*step)))?,
@@ -310,7 +308,14 @@ impl ResolvedPass {
         for clear in next {
             clear.before_draw = steps.len() as u32;
         }
-        Ok((Cow::Owned(steps), Cow::Owned(clears)))
+        for split in parts {
+            split.step = steps.len() as u32;
+        }
+        Ok(Numbered {
+            steps: Cow::Owned(steps),
+            clears: Cow::Owned(clears),
+            splits: Cow::Owned(splits),
+        })
     }
 
     #[cfg(test)]
@@ -321,16 +326,16 @@ impl ResolvedPass {
     /// Where the colors go, and their size.
     #[cfg(test)]
     pub(in crate::device) fn targets(&self) -> Vec<(u64, [u32; 2])> {
-        let target = |(image, ..): &(Arc<image::Binding>, _, _)| (image.backing.offset, image.size);
-        self.colors.iter().map(target).collect()
+        let target = |(image, ..): &ResolvedColor| (image.backing.offset, image.size);
+        self.colors.iter().flatten().map(target).collect()
     }
 
     /// The numbers of the state, the lists and the push constants of each draw.
     #[cfg(test)]
     pub(in crate::device) fn parts(&self) -> Vec<[u32; 3]> {
-        let (steps, _) = self.steps(memory::Allocation::read).unwrap();
+        let all = self.steps(memory::Allocation::read).unwrap();
         let parts = |step: &abi::Step| [step.state, step.lists, step.push];
-        steps.iter().map(parts).collect()
+        all.steps.iter().map(parts).collect()
     }
 
     #[cfg(test)]
@@ -418,7 +423,8 @@ impl ResolvedPass {
         };
         match clear.to {
             ClearTo::Color(format, words) => {
-                let own = self.colors.iter_mut().find(|(image, ..)| same(image));
+                let mut colors = self.colors.iter_mut().flatten();
+                let own = colors.find(|(image, ..)| same(image));
                 let Some((_, load, value)) = own.filter(|(image, ..)| image.format == format)
                 else {
                     return false;
@@ -452,7 +458,8 @@ impl ResolvedPass {
     pub(crate) fn belongs_to(&self, render: &Arc<Render>) -> bool {
         let ok =
             |m: &Arc<memory::Allocation>| m.render.as_ref().is_some_and(|r| Arc::ptr_eq(r, render));
-        self.colors.iter().all(|(c, _, _)| ok(&c.backing.memory))
+        let mut colors = self.colors.iter().flatten();
+        colors.all(|(c, ..)| ok(&c.backing.memory))
             && self
                 .depth
                 .as_ref()
@@ -468,7 +475,7 @@ impl ResolvedPass {
         if self.colors.len() != 1 {
             return None;
         }
-        let (src, ..) = self.colors.first()?;
+        let (src, ..) = self.colors.first()?.as_ref()?;
         let dst = &next.target;
         let aliases = |memory: &Arc<memory::Allocation>| Arc::ptr_eq(memory, &dst.backing.memory);
         // The core has to know that there is something to resolve.
@@ -477,6 +484,7 @@ impl ResolvedPass {
             ResolvedEntry::Clear(_) => false,
         };
         if self.drawn.steps.is_empty()
+            || !self.drawn.splits.is_empty()
             || self.is_indirect()
             || !self.states.iter().all(plain)
             || next.region.is_some()
@@ -503,22 +511,39 @@ impl ResolvedPass {
         next: Option<&Invocation>,
     ) -> Resolve<bool> {
         let dst = next.and_then(|r| self.tile_destination(r));
-        if self.waits.0 {
-            session.wait()?;
+        let all = self.steps(|memory, at, out| session.read(memory, at, out))?;
+        let mut resolved = false;
+        let end = Split {
+            step: all.steps.len() as u32,
+            clear: all.clears.len() as u32,
+        };
+        let mut from = Split { step: 0, clear: 0 };
+        for (part, &to) in all.splits.iter().chain([&end]).enumerate() {
+            let steps = &all.steps[from.step as usize..to.step as usize];
+            let clears = &all.clears[from.clear as usize..to.clear as usize];
+            let moved: Vec<_>;
+            let clears = match from.step {
+                0 => clears,
+                start => {
+                    let clears = clears.iter().map(|c| abi::DepthClear {
+                        before_draw: c.before_draw - start,
+                        ..*c
+                    });
+                    moved = clears.collect();
+                    &moved
+                }
+            };
+            let submit = |pass: &abi::Steps| session.submit(pass);
+            resolved = self.describe(steps, clears, part != 0, submit_id, dst, submit)?;
+            from = to;
         }
-        let (steps, clears) = self.steps(|memory, at, out| session.read(memory, at, out))?;
-        let resolved =
-            self.describe(&steps, &clears, submit_id, dst, |pass| session.submit(pass))?;
         for query in &self.queries {
             query.run()?;
-        }
-        if self.waits.1 {
-            session.wait()?;
         }
         if let Some((img, ..)) = &self.depth {
             img.written();
         }
-        for (img, _, _) in &self.colors {
+        for (img, ..) in self.colors.iter().flatten() {
             img.written();
         }
         if resolved {
@@ -534,8 +559,8 @@ impl ResolvedPass {
         submit_id: u64,
         submit: impl FnOnce(&abi::PassDesc, Option<&[abi::Coverage4]>) -> Resolve<T>,
     ) -> Resolve<T> {
-        let (steps, clears) = self.steps(memory::Allocation::read)?;
-        self.describe(&steps, &clears, submit_id, None, |pass| {
+        let Numbered { steps, clears, .. } = self.steps(memory::Allocation::read)?;
+        self.describe(&steps, &clears, false, submit_id, None, |pass| {
             // SAFETY: the arrays that `describe` has made for this call.
             let (desc, states, lists) = unsafe {
                 let desc = *pass.pass;
@@ -576,20 +601,29 @@ impl ResolvedPass {
         })
     }
 
-    /// All arrays live until `submit` returns.
+    /// All arrays live until `submit` returns. The pass goes on with what is in the images
+    /// if it is `resumed`.
     fn describe<T>(
         &self,
         steps: &[abi::Step],
         clears: &[abi::DepthClear],
+        resumed: bool,
         submit_id: u64,
         resolve: Option<&image::Binding>,
         submit: impl FnOnce(&abi::Steps) -> Resolve<T>,
     ) -> Resolve<T> {
         let mut colors: InlineVec<abi::ColorAttachment, 2> = InlineVec::with_cap(self.colors.len());
         let mut words: InlineVec<[u32; 4], 2> = InlineVec::with_cap(self.colors.len());
-        for (img, load_op, clear) in self.colors.iter() {
-            colors.push(color_attachment(img, *load_op, *clear));
-            words.push(*clear);
+        for color in self.colors.iter() {
+            let (color, clear) = match color {
+                Some((img, op, clear)) => {
+                    let op = self::load(resumed, *op);
+                    (color_attachment(img, op, *clear), *clear)
+                }
+                None => (NO_COLOR, [0; 4]),
+            };
+            colors.push(color);
+            words.push(clear);
         }
         let depth = match &self.depth {
             Some((image, load, stencil_load, clear, stencil)) => {
@@ -597,11 +631,15 @@ impl ResolvedPass {
                 // no stencil aspect, including when a later subpass resumes it.
                 let (format, stencil_load_op, clear_stencil) = match image.format {
                     vk::Format::D16_UNORM
-                        if image.samples == vk::SampleCountFlags::TYPE_1 && !image.afbc =>
+                        if image.samples == vk::SampleCountFlags::TYPE_1 && !image.afbc() =>
                     {
                         (abi::DEPTH_D16, abi::LOAD_OP_DONT_CARE, 0)
                     }
-                    vk::Format::D24_UNORM_S8_UINT => (abi::DEPTH_D24S8, *stencil_load, *stencil),
+                    vk::Format::D24_UNORM_S8_UINT => (
+                        abi::DEPTH_D24S8,
+                        self::load(resumed, *stencil_load),
+                        *stencil,
+                    ),
                     vk::Format::X8_D24_UNORM_PACK32 => {
                         (abi::DEPTH_D24S8, abi::LOAD_OP_DONT_CARE, 0)
                     }
@@ -611,7 +649,7 @@ impl ResolvedPass {
                     bo: image.backing.memory.bo,
                     offset: image.backing.offset,
                     stride: image.stride as u32,
-                    load_op: *load,
+                    load_op: self::load(resumed, *load),
                     stencil_load_op,
                     clear_depth: *clear,
                     clear_stencil,
@@ -727,6 +765,24 @@ fn start<T>(items: &[T]) -> *const T {
         false => items.as_ptr(),
     }
 }
+
+/// What a part of a pass does with an image at its start.
+fn load(resumed: bool, op: u32) -> u32 {
+    if resumed { abi::LOAD_OP_LOAD } else { op }
+}
+
+/// For a slot that is empty.
+const NO_COLOR: abi::ColorAttachment = abi::ColorAttachment {
+    bo: ptr::null_mut(),
+    offset: 0,
+    width: 0,
+    height: 0,
+    stride: 0,
+    format: 0,
+    load_op: abi::LOAD_OP_DONT_CARE,
+    clear_rgba: [0; 4],
+    image_uid: 0,
+};
 
 fn color_attachment(image: &image::Binding, load_op: u32, clear: [u32; 4]) -> abi::ColorAttachment {
     abi::ColorAttachment {

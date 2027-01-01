@@ -381,6 +381,8 @@ pub type TrigTable = std::sync::Arc<[[u32; 2]; 64]>;
 pub struct Shader<'a> {
     stage: Stage,
     language: Language,
+    /// The text comes from SPIR-V, whose stages match in another way.
+    translated: bool,
     uniforms: Vec<Decl<'a>>,
     blocks: blocks::Declarations,
     block_nodes: Vec<usize>,
@@ -1786,6 +1788,7 @@ impl<'a> Reader<'a> {
         let mut shader = Shader {
             stage: self.stage,
             language: self.language,
+            translated: false,
             uniforms: self.uniforms,
             blocks: self.blocks,
             block_nodes: self.block_nodes,
