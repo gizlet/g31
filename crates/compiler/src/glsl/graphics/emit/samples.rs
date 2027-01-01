@@ -50,6 +50,14 @@ fn fp16_exact_enough(v: f32) -> bool {
     (back - v).abs() <= 1e-3 * v.abs().max(1.0)
 }
 
+/// Whether a texel times this weight plus the bias is the same in half floats, for a color
+/// from 0 to 1. A smaller weight has fewer bits there, and texels that are larger than any
+/// half float only matter if even the largest one does not leave that range.
+pub(super) fn fp16_weighs(weight: f32, bias: f32) -> bool {
+    let (size, largest) = (weight.abs(), 65504.0);
+    size == 0.0 || size >= 1.0 / 16384.0 && size * largest - bias.abs() >= 1.0
+}
+
 /// Collect a pure additive sum of distinct lookup outputs at `lane`.
 /// Returns `Some(bitmask_of_lookups)` when `id` is a sum of distinct lookup lanes.
 fn collect_lookup_sum(
@@ -234,7 +242,8 @@ impl Emitter<'_> {
             else {
                 return Ok(false);
             };
-            if (m != 0 && m != full_mask) || !fp16_exact_enough(sc) || !fp16_exact_enough(bi) {
+            let exact = fp16_exact_enough(sc) && fp16_exact_enough(bi) && fp16_weighs(sc, bi);
+            if (m != 0 && m != full_mask) || !exact {
                 return Ok(false);
             }
             scale[lane] = sc;

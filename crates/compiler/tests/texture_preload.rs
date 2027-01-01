@@ -1,7 +1,8 @@
 use g31_bifrost::raster::FragmentConfig;
 use g31_bifrost::triangle::{FS, GEOMETRY_BYTES};
 use g31_compiler::graphics::{
-    Program, Stage, compile_general_shader, compile_sampled_fragment, compile_uv_vertex, link,
+    Program, Shader, Stage, compile_general_shader, compile_sampled_fragment, compile_uv_vertex,
+    link,
 };
 
 fn tint(texture: &str, interpolation: &str) -> Program {
@@ -225,4 +226,49 @@ fn four_sample_two_unit_waves_hoist_next_coords_before_wait() {
     assert!(!fp16.fragment_config().fs_wide_regs);
     assert_eq!(count_clauses(&fp16), 6);
     assert!(fp16.fragment_tuples() <= 20);
+}
+
+#[test]
+fn half_floats_take_no_tiny_weights_and_no_texels_beyond_their_range() {
+    let vertex = "#version 300 es
+        in vec4 place; out vec2 uv; void main() { uv = place.xy; gl_Position = place; }";
+    let fragment = |color: &str| {
+        format!(
+            "#version 300 es
+            precision highp float;
+            in vec2 uv; uniform sampler2D a; uniform sampler2D b; out vec4 color;
+            void main() {{ vec4 c = {color}; color = vec4(c.rgb, 1.0); }}"
+        )
+    };
+    let halves = |mut vs: Shader, mut fs: Shader| {
+        vs.enable_fast_opt();
+        fs.enable_fast_opt();
+        let program = link(&vs, &fs).unwrap();
+        program.fragment_config().fp16_blend
+    };
+    for (weight, half) in [
+        ("0.5", true),
+        ("0.001", true),
+        ("0.00006", false),
+        ("5e-6", false),
+    ] {
+        let source = fragment(&format!("texture(a, uv) * {weight} + vec4(0.5)"));
+        let vs = compile_general_shader(Stage::Vertex, vertex).unwrap();
+        let fs = compile_general_shader(Stage::Fragment, &source).unwrap();
+        assert_eq!(halves(vs, fs), half, "{weight}");
+    }
+    // The largest half float gives 65.504 with this weight.
+    let two = "(texture(a, uv) + texture(b, uv))";
+    for (weight, bias, half) in [
+        ("0.5", "0.5", true),
+        ("0.001", "0.5", true),
+        ("0.001", "-64.0", true),
+        ("0.001", "-65.0", false),
+        ("0.00006", "0.5", false),
+    ] {
+        let source = fragment(&format!("{two} * {weight} + vec4({bias})"));
+        let vs = compile_uv_vertex(vertex).unwrap();
+        let fs = compile_sampled_fragment(&source).unwrap();
+        assert_eq!(halves(vs, fs), half, "{weight} {bias}");
+    }
 }
