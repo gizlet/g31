@@ -664,13 +664,11 @@ fn gpu_blit_destinations_bypass_staging_without_reclassifying_static_uploads() {
     let images = [64, 1024].map(|at| client.image(ONE, RGBA, [17, 5], usage, Some(at)));
     // Two identical descriptions share a BO but live at different offsets.
     // Only the image actually written by a GPU blit changes its sample path.
-    let [copy, upload] = images.map(|im| unsafe {
-        im.get()
-            .unwrap()
-            .binding(client.api.handle(), usage)
-            .unwrap()
-            .clone()
-    });
+    let binding = |image: vk::Image| unsafe {
+        let image = image.get().unwrap();
+        image.binding(client.api.handle(), usage).unwrap().clone()
+    };
+    let [copy, upload] = images.map(binding);
     assert!(!copy.sample_in_place() && !upload.sample_in_place());
     for generation in 1..=3 {
         copy.blit_submitted();
@@ -681,5 +679,33 @@ fn gpu_blit_destinations_bypass_staging_without_reclassifying_static_uploads() {
             (copy.backing.offset, copy.level(0).unwrap().stride),
             (64, 128)
         );
+    }
+}
+
+#[test]
+fn nobody_keeps_a_copy_of_texels_that_the_program_can_write() {
+    let client = Client::new();
+    let usage = U::TRANSFER_DST | U::SAMPLED;
+    let desc = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(RGBA)
+        .extent(extent(17, 5))
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(ONE)
+        .usage(usage);
+    for (tiling, mapped) in [
+        (vk::ImageTiling::LINEAR, true),
+        (vk::ImageTiling::OPTIMAL, false),
+    ] {
+        // SAFETY: the images end before their memory.
+        unsafe {
+            let image = client.api.create_image(&desc.tiling(tiling), None).unwrap();
+            let memory = client.allocation;
+            client.api.bind_image_memory(image, memory, 64).unwrap();
+            let binding = image.get().unwrap().binding(client.api.handle(), usage);
+            assert_eq!(binding.unwrap().sample_in_place(), mapped);
+            client.api.destroy_image(image, None);
+        }
     }
 }

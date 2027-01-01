@@ -2958,6 +2958,61 @@ static void parted(int arg) {
     }
 }
 
+// An image whose texels the program writes itself between two submissions, as emulators do with
+// each of their pictures. No command says that they are new.
+static void host_texels(int format) {
+    const struct format *f = &formats[format];
+    VkFormatProperties able;
+    vkGetPhysicalDeviceFormatProperties(gpu, f->f, &able);
+    if (!(able.linearTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) skip("no linear images in %s", f->name);
+    PFN_vkGetImageSubresourceLayout vkGetImageSubresourceLayout;
+    NEED(vkGetImageSubresourceLayout)
+    VkImageCreateInfo c = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f->f, .extent = {W, H, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = 1,
+        .tiling = VK_IMAGE_TILING_LINEAR, .usage = VK_IMAGE_USAGE_SAMPLED_BIT, .initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED};
+    VkImage i;
+    must(vkCreateImage(dev, &c, 0, &i), "vkCreateImage");
+    VkMemoryRequirements q;
+    vkGetImageMemoryRequirements(dev, i, &q);
+    VkDeviceSize at;
+    VkDeviceMemory m = back(&q, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &at);
+    must(vkBindImageMemory(dev, i, m, at), "vkBindImageMemory");
+    char *map = arena.map + at;
+    if (m != arena.m) must(vkMapMemory(dev, m, 0, VK_WHOLE_SIZE, 0, (void **)&map), "vkMapMemory");
+    VkSubresourceLayout place;
+    vkGetImageSubresourceLayout(dev, i, &(VkImageSubresource){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0}, &place);
+    VkImageViewCreateInfo vc = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = i, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = f->f, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkImageView v;
+    must(vkCreateImageView(dev, &vc, 0, &v), "vkCreateImageView");
+    struct part_tools t = part_tools();
+    VkDescriptorSet set = part_set(&t, v, t.nearest);
+    struct image *out = target(&formats[RGBA8]);
+    struct pass pass = make_pass(out, 0, 0, 0);
+    VkPipeline p = build(&t.copy, &pass);
+    for (int round = 0; round < 3; round++) {
+        for (int n = 0; n < W * H; n++) {
+            uint8_t *to = (uint8_t *)map + place.offset + (VkDeviceSize)(n / W) * place.rowPitch + n % W * 4;
+            const uint8_t rgb[3] = {(uint8_t)(n % W * 4), (uint8_t)(n / W * 4), (uint8_t)(round * 90)};
+            for (int k = 0; k < 3; k++) to[f->f == VK_FORMAT_B8G8R8A8_UNORM ? 2 - k : k] = rgb[k];
+            to[3] = 255;
+        }
+        VkImageMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .oldLayout = round ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_PREINITIALIZED, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = i, .subresourceRange = vc.subresourceRange};
+        begin();
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, 0, 0, 0, 1, &b);
+        enter(&pass);
+        whole_target(p, t.copy.layout, set, &t.vb);
+        leave();
+        b.srcAccessMask = 0, b.dstAccessMask = VK_ACCESS_HOST_WRITE_BIT, b.oldLayout = b.newLayout, b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, 0, 0, 0, 1, &b);
+        run();
+        for (int n = 0; n < W * H; n++) memcpy(out->want[n / W][n % W], (color){n % W * 4 / 255.f, n / W * 4 / 255.f, round * 90 / 255.f, 1}, sizeof(color));
+        char what[20];
+        snprintf(what, sizeof what, "picture %d", round + 1);
+        compare(out, what);
+    }
+}
+
 // Draws that read the depth buffer they are tested against, as soft particles do.
 static void own_depth(int arg) {
     const struct format *f = &depth_formats[arg % DEPTHS];
@@ -3587,6 +3642,7 @@ int main(int argc, char **argv) {
     add(stage_textures, 1, "stages-vertex");
     add(stage_textures, 2, "stages-each");
     for (int i = 0; i < P_WAYS; i++) add(parted, i, "parts-%s", part_ways[i]);
+    for (int i = 0; i < 2; i++) add(host_texels, i, "host-texels-%s", formats[i].name);
     for (int i = 1; i < FORMATS; i++) add(parted, i * P_WAYS + P_DRAWN, "parts-%s", formats[i].name);
     for (int i = 1; i < FORMATS; i++) add(parted, i * P_WAYS + P_COPIES, "parts-copies-%s", formats[i].name);
     for (int i = 0; i < 4; i++) add(flow, i, "flow%s%s", i & 1 ? "-small" : "", i & 2 ? "-smallvertex" : "");
