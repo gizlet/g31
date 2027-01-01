@@ -644,6 +644,14 @@ pub struct GraphicsVkSteps {
     /// to the end of the jobs that it submits, when it waits for the session. Others that wait
     /// for them have to be patient until the second call.
     pub own_vk_jobs: extern "C" fn(begin: bool),
+    /// Whether there is memory that the CPU reads through its caches.
+    pub has_cached_memory: unsafe extern "C" fn(device: Handle) -> bool,
+    /// Like `Api::create`, with such memory.
+    pub create_cached: unsafe extern "C" fn(device: Handle, bytes: u32) -> Handle,
+    /// Bring what the CPU has written through its mapping into the memory. With `again` it also
+    /// forgets what it has read there.
+    pub sync_cached:
+        unsafe extern "C" fn(memory: Handle, offset: u64, bytes: u64, again: bool) -> i32,
 }
 
 impl Api {

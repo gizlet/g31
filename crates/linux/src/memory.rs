@@ -395,8 +395,13 @@ impl Device {
         Some(f(&mut table))
     }
 
+    /// Whether there is `MemoryKind::Cached`.
+    pub fn has_cached_memory(&self) -> bool {
+        self.info().drm_version[1] >= 6
+    }
+
     pub fn allocate(&self, bytes: u32, kind: MemoryKind) -> io::Result<Buffer> {
-        if kind == MemoryKind::Cached && self.info().drm_version[1] < 6 {
+        if kind == MemoryKind::Cached && !self.has_cached_memory() {
             return Err(unsupported("WB cache management needs Panfrost 1.6"));
         }
         let (size, flags) = kind.layout(bytes, self.0.info.page_size)?;
@@ -981,20 +986,21 @@ impl Buffer {
     }
 
     /// Expose only native data memory. The explicit mapping API never
-    /// bypasses dma-buf acquire/release or native WB maintenance.
+    /// bypasses dma-buf acquire/release. With write-back memory the caller
+    /// says with `sync_client` when the caches have to agree with it.
     ///
     /// # Safety
     /// The caller keeps this BO alive, synchronizes host and device writes,
     /// and stops all pointer use before unmap_client or final release.
     pub unsafe fn map_client(&self, offset: u64, bytes: usize) -> io::Result<*mut u8> {
-        if self.0.flags != NOEXEC
+        if self.0.flags & !WB != NOEXEC
             || self.is_imported()
             || bytes == 0
             || offset
                 .checked_add(bytes as u64)
                 .is_none_or(|end| end > self.size())
         {
-            return Err(invalid("invalid native WC map range"));
+            return Err(invalid("invalid native map range"));
         }
         let mut guard = self
             .0
@@ -1019,6 +1025,17 @@ impl Buffer {
         let mut map = self.0.client_map.lock().unwrap_or_else(|p| p.into_inner());
         map.take();
         self.0.image.set_client_mapped(false);
+    }
+
+    /// Bring what the CPU has written through `map_client` into the memory. With `again` the
+    /// CPU also forgets what it has read there.
+    pub fn sync_client(&self, offset: u64, bytes: u64, again: bool) -> io::Result<()> {
+        let end = offset.checked_add(bytes).filter(|&end| end <= self.size());
+        let (Some(_), Ok(offset), Ok(bytes)) = (end, offset.try_into(), bytes.try_into()) else {
+            return Err(invalid("invalid range of a mapping"));
+        };
+        memory_barrier();
+        self.sync_native(offset, bytes, again)
     }
 
     pub fn export(&self) -> io::Result<OwnedFd> {

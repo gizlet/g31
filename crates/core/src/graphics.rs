@@ -4,7 +4,7 @@ use g31_abi::{Graphics, GraphicsDraw, GraphicsRegion, GraphicsTarget, Handle, al
 use g31_compiler::graphics::{
     DrawParameters, Program, link_spirv, link_spirv_with_draw_parameters,
 };
-use g31_linux::{Buffer, ColorAttachment, Device, ResolveRegion, VertexBatch};
+use g31_linux::{Buffer, ColorAttachment, Device, MemoryKind, ResolveRegion, VertexBatch};
 use std::{
     ffi::{CStr, c_char},
     ptr::null_mut,
@@ -109,10 +109,36 @@ static VK_STEPS: g31_abi::GraphicsVkSteps = g31_abi::GraphicsVkSteps {
     vk_program_buffers: vk_fast::vk_program_buffers,
     mix_vk_image: vk_fast::mix_vk_image,
     own_vk_jobs,
+    has_cached_memory,
+    create_cached,
+    sync_cached,
 };
 
 extern "C" fn own_vk_jobs(begin: bool) {
     g31_linux::OwnJobs::set(begin);
+}
+
+unsafe extern "C" fn has_cached_memory(device: Handle) -> bool {
+    // SAFETY: the caller lends its device.
+    unsafe { device.cast::<Device>().as_ref() }.is_some_and(Device::has_cached_memory)
+}
+
+unsafe extern "C" fn create_cached(device: Handle, bytes: u32) -> Handle {
+    // SAFETY: the caller lends its device.
+    let Some(device) = (unsafe { device.cast::<Device>().as_ref() }) else {
+        return null_mut();
+    };
+    let memory = device.allocate(bytes, MemoryKind::Cached);
+    memory.map_or(null_mut(), |bo| allocate(bo).cast())
+}
+
+unsafe extern "C" fn sync_cached(memory: Handle, offset: u64, bytes: u64, again: bool) -> i32 {
+    // SAFETY: the caller lends a buffer.
+    let memory = unsafe { memory.cast::<Buffer>().as_ref() };
+    match memory.map(|bo| bo.sync_client(offset, bytes, again)) {
+        Some(Ok(())) => 0,
+        _ => -1,
+    }
 }
 
 pub extern "C" fn table() -> *const Graphics {

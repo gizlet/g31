@@ -172,6 +172,18 @@ impl Plane {
     }
 }
 
+/// The first block and the number of blocks that have some texels of a row or a column.
+fn blocks(start: i32, texels: u32, size: u32, unit: u32) -> Result<[u32; 2]> {
+    let start = u32::try_from(start).map_err(|_| INVALID)?;
+    let [first, count] = [start / unit, texels.div_ceil(unit)];
+    // The last block can have texels behind the edge.
+    let end = first.checked_add(count).ok_or(INVALID)?;
+    if count == 0 || !start.is_multiple_of(unit) || end > size.div_ceil(unit) {
+        return Err(INVALID);
+    }
+    Ok([first, count])
+}
+
 unsafe fn buffer_copy<const UPLOAD: bool>(
     cmd: vk::CommandBuffer,
     b: vk::Buffer,
@@ -205,7 +217,7 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                 },
             )?;
             let block = block(i)?;
-            if i.vk_fast && block.width == 1 && block.height == 1 {
+            if i.vk_fast {
                 let mut ops = Vec::with_capacity(regions.len());
                 for r in regions {
                     let r = r?;
@@ -252,21 +264,13 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                         return Err(INVALID);
                     }
                     let buf = Plane::buffer(binding.offset, buffer.size, &r, buf_block)?;
-                    let x = u32::try_from(r.image_offset.x).map_err(|_| INVALID)?;
-                    let y = u32::try_from(r.image_offset.y).map_err(|_| INVALID)?;
-                    if x.checked_add(r.image_extent.width)
-                        .is_none_or(|e| e > level.size[0])
-                        || y.checked_add(r.image_extent.height)
-                            .is_none_or(|e| e > level.size[1])
-                    {
-                        return Err(INVALID);
-                    }
-                    let img_h = if r.buffer_image_height == 0 {
-                        r.image_extent.height
-                    } else {
-                        r.buffer_image_height
-                    };
-                    let buf_layer_bytes = buf.pitch * u64::from(img_h);
+                    let extent = r.image_extent;
+                    let [x, width] =
+                        blocks(r.image_offset.x, extent.width, level.size[0], block.width)?;
+                    let [y, height] =
+                        blocks(r.image_offset.y, extent.height, level.size[1], block.height)?;
+                    let rows = r.buffer_image_height.max(extent.height);
+                    let buf_layer_bytes = buf.pitch * u64::from(rows.div_ceil(block.height));
                     let (first, count) = if i.volume_depth.is_some() {
                         (r.image_offset.z as u32, r.image_extent.depth)
                     } else {
@@ -285,11 +289,14 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                             image: Arc::downgrade(i),
                             image_offset: i.backing.offset + i.offset_of(level, first + li),
                             image_row_pitch: level.stride as u32,
-                            image_size: level.size,
+                            image_size: [
+                                level.size[0].div_ceil(block.width),
+                                level.size[1].div_ceil(block.height),
+                            ],
                             x,
                             y,
-                            width: r.image_extent.width,
-                            height: r.image_extent.height,
+                            width,
+                            height,
                             format: i.format.as_raw() as u32,
                         });
                     }

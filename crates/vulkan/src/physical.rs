@@ -474,7 +474,7 @@ unsafe extern "system" fn properties(
         general_limits(l);
     }
     l.min_memory_map_alignment = 4096;
-    l.non_coherent_atom_size = 1;
+    l.non_coherent_atom_size = 64;
 }
 
 /// What compute shaders of the general compiler can have, and the sets that
@@ -585,9 +585,12 @@ unsafe extern "system" fn memory_properties(
     out.memory_heap_count = 1;
     out.memory_heaps[0].size = device.heap_size;
     out.memory_heaps[0].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
-    out.memory_types[0].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL
-        | vk::MemoryPropertyFlags::HOST_VISIBLE
-        | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let all = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE;
+    out.memory_types[0].property_flags = all | vk::MemoryPropertyFlags::HOST_COHERENT;
+    if crate::device::graphics::cached_memory(&device.render).is_some() {
+        out.memory_type_count = 2;
+        out.memory_types[1].property_flags = all | vk::MemoryPropertyFlags::HOST_CACHED;
+    }
 }
 
 unsafe extern "system" fn image_properties(

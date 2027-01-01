@@ -196,11 +196,10 @@ overtaking the GPU:
 
 | Access | Rule |
 | --- | --- |
-| Upload to an image | The GPU copies from 4 KiB on, and any amount that is a multiple of 4 bytes while passes in flight use the image. Otherwise the CPU copies, after the last command on that image. |
 | Copy of a texture in tiles | The CPU makes it after the last command on the image. If the upload belongs to the same submission, it reads the staging buffer, which the program must leave alone until the submission ends. |
 | Buffer that a dispatch or a transfer uses | The session keeps the last ones of each buffer. It waits for them before the CPU reads vertices, uniforms or the numbers of an indirect command there. |
 | Block-compressed texture | The GPU samples it in place. Passes record the image as read, so an update waits for them. |
-| Copy from an image to a buffer | Waits for the whole session, because vertex fetches in place leave no record of the buffer. |
+| Copy between an image and a buffer | The GPU makes it [like a copy between buffers](#copies-between-images-and-buffers). Only stencils alone, and depths of compressed images, go through the CPU after everything that is in flight. |
 
 `vkcheck overlap- fences many` tests this on a board.
 
@@ -419,6 +418,36 @@ have whole words, after everything that is in flight.
 
 `vkcheck transfer- changed overlap-` tests this on a board. `transfer-*` puts
 random transfers between passes that draw from the same buffers.
+
+### Copies between images and buffers
+
+An image is a buffer with its texels in rows, so a copy between the two is one of
+[several rows](../crates/core/src/graphics/vk_fast/transfers.rs) with a distance
+of their own on each side. Offsets, pitches, layers, slices and blocks of
+compressed formats make no difference.
+
+Two kinds of images have no such rows: compressed ones, and those with depths and
+stencils in one word, of which an upload changes only one. The GPU draws these
+texels where they belong. The buffer serves as an image for that if its offset
+and its pitch are multiples of 64 bytes. A pass writes whole rows, so a buffer
+that receives texels also has to have nothing between them. In all other cases
+there is a plane in between.
+
+`vkcheck copy-parts-` tests random copies in both directions on a board, with
+13 formats, and with passes that draw to the same image.
+
+## Memory for the CPU
+
+The CPU can map all memory, and the GPU is as fast with one type as with the
+other. Writes to the first type go straight to the memory. Reads from there are
+slow, at about 100 MB per second. The second one is for what the CPU reads
+(`HOST_CACHED`). It is about ten times as fast, but not coherent:
+`vkFlushMappedMemoryRanges` and `vkInvalidateMappedMemoryRanges`
+[have the kernel](../crates/linux/src/memory.rs) bring caches and memory together.
+This needs Panfrost 1.6, and older kernels have only the first type. All buffers
+and images with linear tiling can use both.
+
+`vkcheck copy-parts-*-cached` tests this on a board.
 
 ## Clears of images
 

@@ -236,6 +236,8 @@ struct Logical {
     pub(super) vk_fast: bool,
     /// General compute shaders, if the core has them.
     pub(super) kernels: Option<&'static g31_abi::GraphicsVkKernels>,
+    /// Memory that the CPU reads through its caches, if the core has it.
+    pub(super) cached: Option<&'static g31_abi::GraphicsVkSteps>,
     pub(super) input_attachments: bool,
     dual_src_blend: bool,
     timeline: bool,
@@ -367,6 +369,11 @@ impl Logical {
                 .as_ref()
                 .filter(|_| vk_fast)
                 .and_then(|r| graphics::kernels(r)),
+            cached: backend
+                .render
+                .as_ref()
+                .filter(|_| vk_fast)
+                .and_then(|r| graphics::cached_memory(r)),
             input_attachments: vk_fast
                 && backend
                     .render

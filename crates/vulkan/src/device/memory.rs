@@ -13,6 +13,16 @@ pub(crate) struct Allocation {
     pub(super) size: u64,
     pub(super) address: u64,
     mapped: AtomicBool,
+    /// Whether the CPU reads it through its caches, which the application looks after.
+    cached: bool,
+}
+
+/// The type of such memory.
+const CACHED: u32 = 1;
+
+/// The types of memory for everything that the CPU may look at, a bit for each of them.
+pub(super) fn types(device: &Logical) -> u32 {
+    1 | u32::from(device.cached.is_some()) << CACHED
 }
 
 // SAFETY: the core owns every BO. Mutable client accesses require Vulkan
@@ -37,6 +47,7 @@ impl Allocation {
             size,
             address: 0,
             mapped: AtomicBool::new(false),
+            cached: false,
         })
     }
     pub(crate) fn live(&self) -> bool {
@@ -135,6 +146,7 @@ pub(super) struct Buffer {
     pub(super) usage: vk::BufferUsageFlags,
     /// Where its memory can start.
     alignment: u64,
+    types: u32,
     binding: OnceLock<Arc<Backing>>,
 }
 impl Buffer {
@@ -269,8 +281,7 @@ unsafe extern "system" fn allocate(
         out.write(vk::DeviceMemory::null());
         let logical = device.get()?;
         let address = address::allocation_flags(logical, info)?;
-        if info.memory_type_index != 0
-            || !(1..=u64::from(u32::MAX)).contains(&info.allocation_size)
+        if !(1..=u64::from(u32::MAX)).contains(&info.allocation_size)
             || info.allocation_size > device.get()?.max_buffer_size
         {
             return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
@@ -283,7 +294,15 @@ unsafe extern "system" fn allocate(
             .as_ref()
             .ok_or(LOST)?
             .clone();
-        let bo = (render.api.create)(render.device, info.allocation_size as u32);
+        let bytes = info.allocation_size as u32;
+        let cached = info.memory_type_index == CACHED;
+        let bo = if cached {
+            (logical.cached.ok_or(INVALID)?.create_cached)(render.device, bytes)
+        } else if info.memory_type_index == 0 {
+            (render.api.create)(render.device, bytes)
+        } else {
+            return Err(INVALID);
+        };
         if bo.is_null() {
             return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
         }
@@ -295,6 +314,7 @@ unsafe extern "system" fn allocate(
             size: info.allocation_size,
             mapped: AtomicBool::new(false),
             address: 0,
+            cached,
         });
         if address {
             logical
@@ -342,7 +362,7 @@ impl Buffer {
         vk::MemoryRequirements {
             size: self.size,
             alignment: self.alignment,
-            memory_type_bits: 1,
+            memory_type_bits: self.types,
         }
     }
 }
@@ -460,6 +480,7 @@ impl Buffer {
             device,
             usage: info.usage,
             alignment,
+            types: types(logical),
             size: info.size,
             binding: OnceLock::new(),
         })
@@ -626,13 +647,32 @@ unsafe extern "system" fn commitment(
     }
 }
 
-unsafe extern "system" fn coherent(
+unsafe extern "system" fn flush(
     device: vk::Device,
     n: u32,
     ranges: *const vk::MappedMemoryRange<'_>,
 ) -> vk::Result {
+    unsafe { agree(device, n, ranges, false) }
+}
+
+unsafe extern "system" fn invalidate(
+    device: vk::Device,
+    n: u32,
+    ranges: *const vk::MappedMemoryRange<'_>,
+) -> vk::Result {
+    unsafe { agree(device, n, ranges, true) }
+}
+
+/// Have the caches of the CPU agree with the memory. `again` is for what it reads next.
+unsafe fn agree(
+    device: vk::Device,
+    n: u32,
+    ranges: *const vk::MappedMemoryRange<'_>,
+    again: bool,
+) -> vk::Result {
     status(|| unsafe {
-        for range in items(ranges, n)? {
+        let ranges = items(ranges, n)?;
+        for range in ranges {
             let mem = range.memory.get()?;
             if (!mem.device.is_null() && mem.device != device)
                 || !mem.mapped.load(Ordering::Acquire)
@@ -643,8 +683,17 @@ unsafe extern "system" fn coherent(
                 return Err(INVALID);
             }
         }
-        // Only coherent WC buffers can be created on this path. GPU execution
-        // ordering is enforced separately by the queue and its completion.
+        for range in ranges {
+            let memory = range.memory.get()?;
+            if memory.cached {
+                let ops = device.get()?.cached.ok_or(LOST)?;
+                let bytes = range.size.min(memory.size - range.offset);
+                if (ops.sync_cached)(memory.bo, range.offset, bytes, again) != 0 {
+                    return Err(OOM);
+                }
+            }
+        }
+        // All other memory has nothing in the caches. The queue puts the GPU in order.
         std::sync::atomic::fence(Ordering::SeqCst);
         Ok(())
     })
@@ -671,6 +720,7 @@ pub(super) fn fixture_of(
             size,
             address: 0,
             mapped: AtomicBool::new(false),
+            cached: false,
         }),
         Allocator::default(),
         vk::SystemAllocationScope::OBJECT,
@@ -697,9 +747,9 @@ pub(super) fn lookup(cmd: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkMapMemory" => entry!(map, vk::PFN_vkMapMemory),
         b"vkUnmapMemory" => entry!(unmap, vk::PFN_vkUnmapMemory),
         b"vkGetDeviceMemoryCommitment" => entry!(commitment, vk::PFN_vkGetDeviceMemoryCommitment),
-        b"vkFlushMappedMemoryRanges" => entry!(coherent, vk::PFN_vkFlushMappedMemoryRanges),
+        b"vkFlushMappedMemoryRanges" => entry!(flush, vk::PFN_vkFlushMappedMemoryRanges),
         b"vkInvalidateMappedMemoryRanges" => {
-            entry!(coherent, vk::PFN_vkInvalidateMappedMemoryRanges)
+            entry!(invalidate, vk::PFN_vkInvalidateMappedMemoryRanges)
         }
         _ => None,
     }
