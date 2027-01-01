@@ -47,6 +47,18 @@ pub(super) fn indices(link: &Link, index: usize) -> Result<Range<usize>> {
 
 pub(super) fn property(link: &Link, var: &Variable<'_>, pname: u32) -> Result<i32> {
     let member = link.member(var.index);
+    if let Some((_, counter)) = interface::counter_at(link, var) {
+        return Ok(match pname {
+            0x8a37 => var.ty as i32,
+            0x8a38 => counter.array.unwrap_or(1) as i32,
+            0x8a39 => var.name.len() as i32 + 1,
+            0x8a3a => -1,
+            0x8a3b => counter.offset as i32,
+            0x8a3c => counter.array.map_or(0, |_| 4),
+            0x8a3d | 0x8a3e => 0,
+            _ => return Err(INVALID_ENUM),
+        });
+    }
     Ok(match pname {
         0x8a37 => var.ty as i32,
         0x8a38 => match member {

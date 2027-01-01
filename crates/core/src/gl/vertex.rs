@@ -705,6 +705,7 @@ impl Inputs {
             0x8c2a => Ok(&mut self.texture_buffer),
             storage::uniform::TARGET => Ok(&mut self.uniform.generic),
             storage::SHADER if client == Client::Es => Ok(&mut self.storage.generic),
+            storage::COUNTERS if client == Client::Es => Ok(&mut self.storage.counter),
             storage::INDIRECT if client == Client::Es => Ok(&mut self.storage.indirect),
             storage::DRAW if client == Client::Es => Ok(&mut self.storage.draw),
             _ => Err(INVALID_ENUM),

@@ -4730,7 +4730,7 @@ fn scalar_of(class: super::super::Class, line: usize) -> Result<blocks::Scalar> 
         Class::Sint => blocks::Scalar::Int,
         Class::Uint => blocks::Scalar::Uint,
         Class::Bool => blocks::Scalar::Bool,
-        Class::Sampler(..) => return Err(error(line, "sampler in place of a number")),
+        _ => return Err(error(line, "sampler in place of a number")),
     })
 }
 

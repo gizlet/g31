@@ -219,6 +219,20 @@ pub(super) enum Part<'n> {
     Value(Shape, bool),
 }
 impl Place {
+    /// An unsigned integer.
+    pub fn word(block: usize, offset: u32) -> Self {
+        let shape = Shape {
+            scalar: Scalar::Uint,
+            columns: 1,
+            rows: 1,
+        };
+        let [node, ..] = shape.values(None);
+        Self {
+            block,
+            offset,
+            node,
+        }
+    }
     pub fn part(&self) -> Part<'_> {
         match &self.node.kind {
             Kind::Record(name, _) => Part::Record(name),

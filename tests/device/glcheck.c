@@ -7674,6 +7674,7 @@ static void drawn_in_parts(int arg) {
 #include "blocks_gl.h"
 #include "colors_gl.h"
 #include "vertices_gl.h"
+#include "counters_gl.h"
 
 // ---------------------------------------------------------------------- main
 
@@ -7874,6 +7875,7 @@ int main(int argc, char **argv) {
     add_blocks();
     add_colors();
     add_vertices();
+    add_counters();
     add(facing, 0, "sides");
     add(facing, 1, "sides-clockwise");
     add(facing, 2, "sides-point");

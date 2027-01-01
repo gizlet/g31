@@ -31,6 +31,7 @@ pub(in crate::glsl::graphics) struct Compute<'a> {
     /// Bytes that the threads of a workgroup share.
     pub shared_bytes: u32,
     shared: Vec<Shared<'a>>,
+    pub counters: counters::Counters,
     pub(super) images: Vec<images::Image>,
     pub(super) declared_images: Vec<images::Images<'a>>,
 }
@@ -57,7 +58,26 @@ pub(super) struct Reference {
 }
 
 impl Reference {
-    fn home(&self) -> (Memory, usize) {
+    /// An unsigned integer in a buffer with counters. `moving` is a part of the
+    /// offset that only the running shader knows.
+    pub(super) fn counter(block: usize, offset: u32, moving: Option<usize>) -> Self {
+        Self {
+            memory: Memory::Global,
+            place: Place::word(block, offset),
+            moving,
+            vector: Some(Vector {
+                scalar: blocks::Scalar::Uint,
+                columns: 1,
+                rows: 1,
+                to_column: 0,
+                to_row: 4,
+            }),
+            reads: true,
+            writes: true,
+        }
+    }
+
+    pub(super) fn home(&self) -> (Memory, usize) {
         (self.memory, self.place.block)
     }
 }
@@ -523,13 +543,18 @@ impl<'a> Reader<'a> {
         } else {
             node
         };
-        let stride = self.word(stride, line)?;
-        let bytes = self.p.push(Expr::IMul(node, stride), line)?;
+        let bytes = self.steps(node, stride, line)?;
         reference.moving = Some(match reference.moving {
             Some(before) => self.p.push(Expr::IAdd(before, bytes), line)?,
             None => bytes,
         });
         Ok(())
+    }
+
+    /// The bytes in front of an element.
+    pub(super) fn steps(&mut self, node: usize, stride: u32, line: usize) -> Result<usize> {
+        let stride = self.word(stride, line)?;
+        self.p.push(Expr::IMul(node, stride), line)
     }
 
     fn as_unsigned(&mut self, node: usize, line: usize) -> Result<usize> {
@@ -612,7 +637,7 @@ impl<'a> Reader<'a> {
 
     /// The address of `bytes` in the part that `reference` leads to, `at` bytes
     /// behind its start. It never leads out of the buffer.
-    fn address(
+    pub(super) fn address(
         &mut self,
         reference: &Reference,
         at: u32,
@@ -891,6 +916,17 @@ pub(super) fn limit(name: &str) -> Option<&'static [i32]> {
         "gl_MaxImageUnits" | "gl_MaxComputeImageUniforms" | "gl_MaxCombinedImageUniforms" => &[8],
         "gl_MaxVertexImageUniforms" | "gl_MaxFragmentImageUniforms" => &[0],
         "gl_MaxCombinedShaderOutputResources" => &[32],
+        "gl_MaxAtomicCounterBindings"
+        | "gl_MaxComputeAtomicCounterBuffers"
+        | "gl_MaxCombinedAtomicCounterBuffers" => &[counters::COUNTER_BUFFERS as i32],
+        "gl_MaxAtomicCounterBufferSize" => &[counters::COUNTER_BYTES as i32],
+        "gl_MaxComputeAtomicCounters" | "gl_MaxCombinedAtomicCounters" => {
+            &[counters::MAX_COUNTERS as i32]
+        }
+        "gl_MaxVertexAtomicCounterBuffers"
+        | "gl_MaxFragmentAtomicCounterBuffers"
+        | "gl_MaxVertexAtomicCounters"
+        | "gl_MaxFragmentAtomicCounters" => &[0],
         _ => return None,
     })
 }

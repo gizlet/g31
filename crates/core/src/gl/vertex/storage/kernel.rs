@@ -294,10 +294,14 @@ fn submit(
     let kernel = program.kernel().ok_or(INVALID_OPERATION)?;
 
     // Each buffer object once, in an order that all contexts have.
+    let storage = &c.inputs.storage;
+    let buffers = kernel.buffers.iter();
+    let buffers = buffers.map(|b| (storage.slots.get(b.binding as usize), b.changed));
+    let counters = kernel.counters.iter();
+    let counters = counters.map(|b| (storage.counters.get(b.binding as usize), b.changed));
     let mut needs: Vec<Need> = Vec::new();
-    let mut blocks = Vec::with_capacity(kernel.buffers.len());
-    for block in &kernel.buffers {
-        let slot = c.inputs.storage.slots.get(block.binding as usize);
+    let mut blocks = Vec::with_capacity(kernel.buffers.len() + kernel.counters.len());
+    for (slot, changed) in buffers.chain(counters) {
         let bound = slot.and_then(Option::as_ref);
         if let Some(bound) = bound {
             let start = bound.span.as_ref().map_or(0, |span| span.start);
@@ -306,12 +310,12 @@ fn submit(
                 .find(|need| Arc::ptr_eq(&need.store, &bound.store));
             match known {
                 Some(need) => {
-                    need.changes |= block.changed;
+                    need.changes |= changed;
                     need.start = need.start.max(start);
                 }
                 None => needs.push(Need {
                     store: bound.store.clone(),
-                    changes: block.changed,
+                    changes: changed,
                     start,
                 }),
             }

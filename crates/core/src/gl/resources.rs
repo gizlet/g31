@@ -9,7 +9,7 @@ use super::{
     objects::*,
 };
 use g31_compiler::graphics::{
-    Stage,
+    CounterBuffer, Stage,
     blocks::{Buffer, BufferVariable},
 };
 use std::{
@@ -51,6 +51,10 @@ impl<'a> Interface<'a> {
     fn buffers(&self) -> &'a [Buffer] {
         self.link.kernel().map_or(&[], |kernel| &kernel.buffers)
     }
+    /// The buffers with atomic counters.
+    fn counters(&self) -> &'a [CounterBuffer] {
+        self.link.kernel().map_or(&[], |kernel| &kernel.counters)
+    }
     /// The parts of these buffers. An array of blocks has only one set.
     fn parts(&self) -> impl Iterator<Item = &'a BufferVariable> {
         self.buffers()
@@ -77,6 +81,13 @@ impl<'a> Interface<'a> {
         let buffers = buffers.into_iter().flatten();
         let buffers = buffers.enumerate().map(|(index, buffer)| Variable {
             name: (&buffer.name).into(),
+            ty: 0,
+            index,
+        });
+        let counters = (self.kind == ATOMIC).then_some(self.counters());
+        let counters = counters.into_iter().flatten().enumerate();
+        let counters = counters.map(|(index, _)| Variable {
+            name: "".into(),
             ty: 0,
             index,
         });
@@ -156,6 +167,7 @@ impl<'a> Interface<'a> {
             .chain(output)
             .chain(storage)
             .chain(buffers)
+            .chain(counters)
             .chain(parts)
             .chain(feedback)
     }
@@ -184,6 +196,7 @@ impl<'a> Interface<'a> {
                 .attribute(var.name.as_bytes())?
                 .ok_or(INVALID_OPERATION),
             UNIFORM if self.link.member(var.index).is_some() => Ok(-1),
+            UNIFORM if interface::counter_at(self.link, var).is_some() => Ok(-1),
             UNIFORM => Ok(self.link.public_location(var.index as i32)),
             OUTPUT => Ok(var.index as i32),
             _ => Err(INVALID_OPERATION),
@@ -207,7 +220,10 @@ impl<'a> Interface<'a> {
                     .map(|b| b.members.len() as i32)
                     .max()
                     .unwrap_or(0)),
-                ATOMIC => Ok(0),
+                ATOMIC => {
+                    let counts = self.counters().iter().map(|b| b.counters.len());
+                    Ok(counts.max().unwrap_or(0) as i32)
+                }
                 _ => Err(INVALID_OPERATION),
             },
             _ => Err(INVALID_ENUM),
@@ -215,6 +231,15 @@ impl<'a> Interface<'a> {
     }
     /// What a shader says about one of its buffers, or a part of one.
     fn storage_property(&self, index: usize, key: u32) -> Option<i32> {
+        if self.kind == ATOMIC {
+            let buffer = self.counters().get(index)?;
+            return Some(match key {
+                0x9302 => buffer.binding as i32,
+                0x9303 => buffer.size as i32,
+                0x9304 => buffer.counters.len() as i32,
+                _ => return None,
+            });
+        }
         if self.kind == BLOCK {
             let buffer = self.buffers().get(index)?;
             return Some(match key {
@@ -255,6 +280,7 @@ impl<'a> Interface<'a> {
         };
         let array = kind == MEMBER && compute.and_then(|p| p.storage()).is_some_and(|p| p.indexed);
         let value = match key {
+            0x92f9..=0x92fb if kind == ATOMIC => return Err(INVALID_OPERATION),
             0x92f9 => var.name.len() as i32 + 1,
             0x92fa if !matches!(kind, BLOCK | UNIFORM_BLOCK) => var.ty as i32,
             0x92fb if kind == UNIFORM => uniform::property(self.link, var, 0x8a38)?,
@@ -267,7 +293,9 @@ impl<'a> Interface<'a> {
             0x92fe..=0x9300 if kind == UNIFORM => {
                 uniform::property(self.link, var, 0x8a3c + key - 0x92fe)?
             }
-            0x9301 if kind == UNIFORM => -1,
+            0x9301 if kind == UNIFORM => {
+                interface::counter_at(self.link, var).map_or(-1, |(buffer, _)| buffer as i32)
+            }
             0x92fc | 0x92fd | 0x92ff if kind == MEMBER => 0,
             0x92fe if kind == MEMBER => {
                 if array {
@@ -420,6 +448,7 @@ unsafe extern "C" fn resource_iv(
             let parts = match kind {
                 UNIFORM_BLOCK => Some(uniform::indices(list.link, var.index)?),
                 BLOCK if !list.buffers().is_empty() => Some(list.parts_of(var.index)),
+                ATOMIC => Some(interface::counters_of(list.link, var.index)),
                 _ => None,
             };
             if let Some(ids) = parts.filter(|_| key == 0x9305) {
@@ -590,6 +619,65 @@ mod tests {
                 [0x8b52, 0, 1]
             );
         });
+    }
+
+    #[test]
+    fn atomic_counters_are_uniforms_in_buffers_of_their_own() {
+        bound(|| {
+            let shader = "#version 310 es
+                layout(local_size_x = 1) in;
+                uniform uint step;
+                layout(std140, binding = 2) uniform Block { uint inside; };
+                layout(std430, binding = 0) buffer Out { uint result; };
+                layout(binding = 5, offset = 4) uniform atomic_uint list[3], single;
+                layout(binding = 1) uniform atomic_uint other;
+                void main() {
+                    result = atomicCounterIncrement(list[step]) + atomicCounter(single) + inside
+                        + atomicCounterDecrement(other);
+                }";
+            let p = program(&[(ShaderKind::Compute, shader)]);
+            // Type, elements, offset, block, bytes between elements, buffer.
+            let keys = [
+                0x92fa, 0x92fb, 0x92fc, 0x92fd, 0x92fe, 0x9301, 0x930b, 0x930e,
+            ];
+            let find = |name: &CStr| {
+                // SAFETY: a terminated name.
+                let index = unsafe { resource_index(p, UNIFORM, name.as_ptr()) };
+                (index, values(p, UNIFORM, index, keys))
+            };
+            let (first, list) = find(c"list");
+            assert_eq!(list, [0x92db, 3, 4, -1, 4, 1, 1, -1]);
+            assert_eq!(find(c"list[0]").0, first);
+            let (single, properties) = find(c"single");
+            assert_eq!(properties, [0x92db, 1, 16, -1, 0, 1, 1, -1]);
+            let (other, properties) = find(c"other");
+            assert_eq!(properties, [0x92db, 1, 0, -1, 0, 0, 1, -1]);
+            assert_eq!(find(c"step").1[5], -1);
+            assert_eq!(find(c"inside").1[..5], [0x1405, 1, 0, 0, 0]);
+
+            // SAFETY: one writable integer for each query, or room for all.
+            unsafe {
+                let mut n = -1;
+                for (kind, key, expected) in [
+                    (ATOMIC, 0x92f5, 2),
+                    (ATOMIC, 0x92f7, 2),
+                    (BLOCK, 0x92f5, 1),
+                    (UNIFORM, 0x92f5, 5),
+                ] {
+                    interface_iv(p, kind, key, &mut n);
+                    assert_eq!(n, expected, "{kind:#x} {key:#x}");
+                }
+                let buffer = [0x9302, 0x9303, 0x9304, 0x930b];
+                assert_eq!(values(p, ATOMIC, 0, buffer), [1, 4, 1, 1]);
+                assert_eq!(values(p, ATOMIC, 1, buffer), [5, 20, 2, 1]);
+                let active = 0x9305;
+                let mut found = [-1; 3];
+                resource_iv(p, ATOMIC, 1, 1, &active, 3, &mut n, found.as_mut_ptr());
+                assert_eq!((n, found), (2, [first as i32, single as i32, -1]));
+                resource_iv(p, ATOMIC, 0, 1, &active, 3, &mut n, found.as_mut_ptr());
+                assert_eq!((n, found[0]), (1, other as i32));
+            }
+        })
     }
 
     #[test]

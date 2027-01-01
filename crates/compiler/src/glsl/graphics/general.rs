@@ -16,6 +16,7 @@ use std::borrow::Cow;
 mod acts;
 mod builtins;
 mod constructors;
+mod counters;
 mod exports;
 mod images;
 mod integers;
@@ -28,6 +29,8 @@ mod places;
 mod qualifiers;
 mod textures;
 pub(super) use acts::{Act, Deed, GENERAL_ACT_BASE};
+pub(super) use counters::FIRST as FIRST_COUNTERS;
+pub use counters::{COUNTER_BUFFERS, COUNTER_BYTES, Counter, CounterBuffer, MAX_COUNTERS};
 pub(super) use exports::Exports;
 pub use images::{IMAGE, Image, ImageFormat, ImageShape, ImageWord, MAX_IMAGES};
 pub(super) use loops::Tried;
@@ -331,7 +334,7 @@ impl Attribute<'_> {
             _ if matches!(self.decl.name, VERTEX_ID | NO_ATTRIBUTE) => None,
             Class::Sint => Some(true),
             Class::Uint => Some(false),
-            Class::Float | Class::Bool | Class::Sampler(..) => None,
+            Class::Float | Class::Bool | Class::Sampler(..) | Class::Counter => None,
         }
     }
 }
@@ -569,6 +572,9 @@ impl<'a> Reader<'a> {
         }
         if let Some(class) = interface::sampler(ty, self.language) {
             return Some(Ty::plain(class, 1, 1));
+        }
+        if ty == "atomic_uint" && self.stage == Stage::Compute {
+            return Some(Ty::plain(Class::Counter, 2, 1));
         }
         let id = self.structs.iter().rposition(|s| s.name == ty)?;
         Some(Ty {
@@ -1006,6 +1012,10 @@ impl<'a> Reader<'a> {
         let mut iterations = loops::MAX_COPIES;
         self.general_block(&mut iterations, &mut None, 0)?;
         self.close_scope(self.globals);
+
+        // A counter that only its declaration names is of no use.
+        let named = |name: &str| self.p.tokens.iter().filter(|t| t.text == name).count() > 1;
+        self.compute.counters.keep(named);
 
         let finished = self.finish_outputs(tail.line)?;
         if fragment && self.outputs.values().next().is_none() {
@@ -2029,6 +2039,9 @@ impl<'a> Reader<'a> {
                 return Ok(value);
             }
             if let Some(value) = self.memory_call(depth)? {
+                return Ok(value);
+            }
+            if let Some(value) = self.counter_call(depth)? {
                 return Ok(value);
             }
             if let Some(value) = self.image_call(depth)? {

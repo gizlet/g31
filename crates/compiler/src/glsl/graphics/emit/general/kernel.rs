@@ -1,10 +1,12 @@
 //! Programs of one compute shader.
 use super::*;
-use crate::glsl::graphics::general::{Deed, Image, ImageWord, STORAGE, WORKGROUPS};
+use crate::glsl::graphics::general::{
+    CounterBuffer, Deed, FIRST_COUNTERS, Image, ImageWord, STORAGE, WORKGROUPS,
+};
 
 /// What the driver has to put into a word of the uniforms for each dispatch.
-/// Buffers have the numbers that they have in `Kernel::buffers`, and images those
-/// in `Kernel::images`.
+/// Buffers have the numbers that they have in `Kernel::buffers`, followed by those
+/// in `Kernel::counters`, and images those in `Kernel::images`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverWord {
     /// Where a buffer starts. The upper half of the address has to be zero.
@@ -32,6 +34,21 @@ impl DriverWord {
             _ => Self::Last(buffer, what.strip_prefix("last.")?.parse().ok()?),
         })
     }
+
+    /// Give the buffers of counters numbers behind the `buffers` others.
+    fn numbered(self, buffers: usize, counters: &[CounterBuffer]) -> Self {
+        let number = |k: u8| {
+            let binding = usize::from(k).checked_sub(FIRST_COUNTERS);
+            let at = |b: usize| counters.iter().position(|c| c.binding as usize == b);
+            binding.and_then(at).map_or(k, |i| (buffers + i) as u8)
+        };
+        match self {
+            Self::Address(k) => Self::Address(number(k)),
+            Self::Size(k) => Self::Size(number(k)),
+            Self::Last(k, bytes) => Self::Last(number(k), bytes),
+            other => other,
+        }
+    }
 }
 
 /// What only programs of a compute shader have.
@@ -52,6 +69,8 @@ pub struct Kernel {
     /// Words of the uniforms that belong to the driver.
     pub driver: Vec<(u16, DriverWord)>,
     pub buffers: Vec<blocks::Buffer>,
+    /// Buffers of atomic counters.
+    pub counters: Vec<CounterBuffer>,
     pub images: Vec<Image>,
 }
 
@@ -79,12 +98,15 @@ pub fn link_compute(shader: &Shader<'_>) -> Result<Program> {
     let mut blocks = blocks::Interface::alone(&shader.blocks)?;
     let [slices] = place_blocks(&mut blocks, [(shader, &live)], &mut words)?;
 
+    let buffers = shader.blocks.buffers(|k| shader.changes_buffer(k));
+    let counters = &shader.compute.counters;
+    let counters = counters.buffers(|k| shader.changes_buffer(k));
     let mut driver = Vec::new();
     for uniform in &uniforms {
         if uniform.name == WORKGROUPS {
             driver.extend((uniform.word..).zip((0..3).map(DriverWord::Groups)));
         } else if let Some(word) = DriverWord::parse(&uniform.name) {
-            driver.push((uniform.word, word));
+            driver.push((uniform.word, word.numbered(buffers.len(), &counters)));
         }
     }
     let images = shader.images(driver.iter().filter_map(|&(_, what)| match what {
@@ -134,7 +156,8 @@ pub fn link_compute(shader: &Shader<'_>) -> Result<Program> {
             barrier: shader.compute.acts.iter().any(barrier),
             thread_words,
             driver,
-            buffers: shader.blocks.buffers(|k| shader.changes_buffer(k)),
+            buffers,
+            counters,
             images,
         })),
         id: next_program_id(),

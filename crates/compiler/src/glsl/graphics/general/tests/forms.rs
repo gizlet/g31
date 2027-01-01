@@ -673,7 +673,7 @@ fn shaders_name_the_places_of_uniforms_and_the_units_of_samplers() {
             "layout(binding = 1) uniform vec4 both",
             "binding",
         ),
-        ("location = 100", "offset = 100", "unsupported layout"),
+        ("location = 100", "offset = 100", "only atomic counters"),
     ] {
         let error = change(from, to);
         assert!(error.contains(why), "{to}: {error}");
