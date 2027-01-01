@@ -3,7 +3,7 @@
 //! draw with two stages links them. Each program keeps uniforms of its own, from
 //! which the next draw takes what has changed.
 use super::*;
-use crate::gl::dispatch::{current, string_output};
+use crate::gl::dispatch::{current, string_output, within};
 use std::ffi::{c_char, c_void};
 
 #[cfg(test)]
@@ -33,11 +33,21 @@ struct Part {
     binary: Installed,
 }
 
+impl Part {
+    fn same(&self, other: &Self) -> bool {
+        self.name == other.name && self.binary.same(&other.binary)
+    }
+}
+
 #[derive(Default)]
 struct Pipeline {
     stages: [Option<Part>; STAGES.len()],
     /// Commands without the name of a program set the uniforms of this one.
     active: Option<Part>,
+    /// What the stages draw with, once a draw has asked for it.
+    linked: Option<Arc<Executable>>,
+    /// The programs are those of this time.
+    epoch: u64,
     validated: bool,
     log: String,
 }
@@ -55,6 +65,14 @@ pub(in crate::gl) struct Pipelines {
 }
 
 impl Installed {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Linked(one), Self::Linked(other)) => Arc::ptr_eq(one, other),
+            (Self::Special(one), Self::Special(other)) => Arc::ptr_eq(one, other),
+            _ => false,
+        }
+    }
+
     /// Whether the program has this stage.
     fn has(&self, stage: usize) -> bool {
         match self {
@@ -169,24 +187,41 @@ impl Binding {
             && matches!(&self.bound, Some((_, Installed::Linked(bin))) if captures(bin))
     }
 
-    fn install_pipeline(&mut self) -> Result<bool> {
+    /// Take the stages of the bound pipeline for the program in use. False if there
+    /// are not enough of them for draws.
+    pub(super) fn install_pipeline(&mut self) -> Result<bool> {
         let pipeline = self.pipelines.bound().ok_or(INVALID_OPERATION)?;
-        if pipeline.problem().is_some() {
-            return Err(INVALID_OPERATION);
-        }
-        let bin = match (pipeline.stage(VERTEX), pipeline.stage(FRAGMENT)) {
-            (Some(vertex), Some(fragment)) if Arc::ptr_eq(vertex, fragment) => vertex.clone(),
-            (Some(vertex), Some(fragment)) => {
-                let (vertex, fragment) = (vertex.clone(), fragment.clone());
-                let linked = self.pair(vertex, fragment);
-                linked.map_err(|_| INVALID_OPERATION)?
+        let bin = match &pipeline.linked {
+            Some(bin) => bin.clone(),
+            None => {
+                let Some(bin) = self.link_pipeline()? else {
+                    return Ok(false);
+                };
+                let bound = self.pipelines.bound;
+                self.pipelines.used(bound)?.linked = Some(bin.clone());
+                bin
             }
-            (Some(vertex), None) if vertex.program.feedback().is_some() => vertex.clone(),
-            _ => return Ok(false),
         };
         self.bound = Some((0, Installed::Linked(bin)));
         self.pipelines.stale = false;
         Ok(true)
+    }
+
+    fn link_pipeline(&mut self) -> Result<Option<Arc<Executable>>> {
+        let pipeline = self.pipelines.bound().ok_or(INVALID_OPERATION)?;
+        if pipeline.problem().is_some() {
+            return Err(INVALID_OPERATION);
+        }
+        Ok(match (pipeline.stage(VERTEX), pipeline.stage(FRAGMENT)) {
+            (Some(vertex), Some(fragment)) if Arc::ptr_eq(vertex, fragment) => Some(vertex.clone()),
+            (Some(vertex), Some(fragment)) => {
+                let (vertex, fragment) = (vertex.clone(), fragment.clone());
+                let linked = self.pair(vertex, fragment);
+                Some(linked.map_err(|_| INVALID_OPERATION)?)
+            }
+            (Some(vertex), None) if vertex.program.feedback().is_some() => Some(vertex.clone()),
+            _ => None,
+        })
     }
 
     /// The compute stage of the bound pipeline.
@@ -264,6 +299,7 @@ impl Binding {
             let parts = pipeline.stages.iter_mut().chain([&mut pipeline.active]);
             for part in parts.flatten().filter(|part| part.name == name) {
                 part.binary = binary.clone();
+                pipeline.linked = None;
                 any = true;
             }
         }
@@ -382,12 +418,19 @@ impl Binding {
 }
 
 fn command<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>) -> T {
-    current(|c| {
-        if c.legacy.in_begin() {
-            return Err(INVALID_OPERATION);
-        }
-        call(c)
-    })
+    current(|c| outside(c, call))
+}
+
+/// The same for commands that give draws another program and nothing else.
+fn exchange<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>) -> T {
+    within(|c| outside(c, call))
+}
+
+fn outside<T>(c: &mut Binding, call: impl FnOnce(&mut Binding) -> Result<T>) -> Result<T> {
+    if c.legacy.in_begin() {
+        return Err(INVALID_OPERATION);
+    }
+    call(c)
 }
 
 unsafe extern "C" fn generate(count: i32, names: *mut u32) {
@@ -439,85 +482,102 @@ extern "C" fn is_pipeline(name: u32) -> u8 {
 }
 
 extern "C" fn bind(name: u32) {
-    command(|c| {
+    exchange(|c| {
         if c.inputs.feedback_running() {
             return Err(INVALID_OPERATION);
         }
         if name != 0 {
             let pipeline = c.pipelines.used(name)?;
-            // Another context can have linked the programs again.
-            let table = lock(&c.objects);
-            let parts = pipeline.stages.iter_mut().chain([&mut pipeline.active]);
-            for part in parts.flatten() {
-                let link = table.programs.get(&part.name);
-                if let Some(binary) = link.and_then(|link| link.executable.as_ref()) {
-                    part.binary = binary.clone();
+            let now = PROGRAM_EPOCH.load(Ordering::Acquire);
+            if pipeline.epoch != now {
+                // Another context can have linked the programs again.
+                let table = lock(&c.objects);
+                let parts = pipeline.stages.iter_mut().chain([&mut pipeline.active]);
+                for part in parts.flatten() {
+                    let link = table.programs.get(&part.name);
+                    let binary = link.and_then(|link| link.executable.as_ref());
+                    if let Some(new) = binary.filter(|new| !new.same(&part.binary)) {
+                        part.binary = new.clone();
+                        pipeline.linked = None;
+                    }
                 }
+                pipeline.epoch = now;
             }
         }
-        c.pipelines.bound = name;
-        c.restart_pipeline();
-        Ok(())
-    })
-}
-
-/// A program that is ready to be used, and what becomes of its name.
-fn part(c: &Binding, name: u32) -> Result<Option<Part>> {
-    if name == 0 {
-        return Ok(None);
-    }
-    let mut table = lock(&c.objects);
-    let link = table.program_mut(name)?;
-    let binary = link.executable.clone().ok_or(INVALID_OPERATION)?;
-    Ok(Some(Part { name, binary }))
-}
-
-fn install(c: &Binding, part: &Option<Part>) {
-    if let Some(part) = part
-        && let Some(link) = lock(&c.objects).programs.get_mut(&part.name)
-    {
-        link.installed += 1;
-    }
-}
-
-extern "C" fn use_stages(name: u32, stages: u32, program: u32) {
-    command(|c| {
-        if c.pipelines.bound == name && c.inputs.feedback_running() {
-            return Err(INVALID_OPERATION);
-        }
-        c.pipelines.used(name)?;
-        let known = STAGES.iter().fold(0, |all, (bit, _)| all | bit);
-        if stages != u32::MAX && stages & !known != 0 {
-            return Err(INVALID_VALUE);
-        }
-        let part = part(c, program)?;
-        if program != 0 && !lock(&c.objects).program(program)?.separable {
-            return Err(INVALID_OPERATION);
-        }
-        for (stage, (bit, _)) in STAGES.iter().enumerate() {
-            if stages & bit == 0 {
-                continue;
-            }
-            let new = part.clone().filter(|part| part.binary.has(stage));
-            install(c, &new);
-            let old = std::mem::replace(&mut c.pipelines.used(name)?.stages[stage], new);
-            release(&mut lock(&c.objects), [old]);
-        }
-        c.pipelines.used(name)?.validated = false;
-        if c.pipelines.bound == name {
+        if name != c.pipelines.bound || c.pipelines.stale {
+            c.pipelines.bound = name;
             c.restart_pipeline();
         }
         Ok(())
     })
 }
 
+/// A program that is ready to be used.
+fn part(table: &mut Objects, name: u32) -> Result<Option<Part>> {
+    if name == 0 {
+        return Ok(None);
+    }
+    let link = table.program_mut(name)?;
+    let binary = link.executable.clone().ok_or(INVALID_OPERATION)?;
+    Ok(Some(Part { name, binary }))
+}
+
+/// Give a pipeline another program in one place. False if it is the same.
+fn replace(table: &mut Objects, place: &mut Option<Part>, new: Option<&Part>) -> bool {
+    let same = match (&*place, new) {
+        (None, None) => true,
+        (Some(old), Some(new)) => old.same(new),
+        _ => false,
+    };
+    if !same {
+        if let Some(link) = new.and_then(|new| table.programs.get_mut(&new.name)) {
+            link.installed += 1;
+        }
+        release(table, [std::mem::replace(place, new.cloned())]);
+    }
+    !same
+}
+
+extern "C" fn use_stages(name: u32, stages: u32, program: u32) {
+    exchange(|c| {
+        if c.pipelines.bound == name && c.inputs.feedback_running() {
+            return Err(INVALID_OPERATION);
+        }
+        let pipeline = c.pipelines.used(name)?;
+        let known = STAGES.iter().fold(0, |all, (bit, _)| all | bit);
+        if stages != u32::MAX && stages & !known != 0 {
+            return Err(INVALID_VALUE);
+        }
+        let mut table = lock(&c.objects);
+        let part = part(&mut table, program)?;
+        if program != 0 && !table.program(program)?.separable {
+            return Err(INVALID_OPERATION);
+        }
+        pipeline.validated = false;
+        let mut changed = false;
+        for (stage, (bit, _)) in STAGES.iter().enumerate() {
+            if stages & bit != 0 {
+                let new = part.as_ref().filter(|part| part.binary.has(stage));
+                changed |= replace(&mut table, &mut pipeline.stages[stage], new);
+            }
+        }
+        drop(table);
+        if changed {
+            pipeline.linked = None;
+            if c.pipelines.bound == name {
+                c.restart_pipeline();
+            }
+        }
+        Ok(())
+    })
+}
+
 extern "C" fn activate(name: u32, program: u32) {
-    command(|c| {
-        let part = part(c, program)?;
-        c.pipelines.used(name)?;
-        install(c, &part);
-        let old = std::mem::replace(&mut c.pipelines.used(name)?.active, part);
-        release(&mut lock(&c.objects), [old]);
+    exchange(|c| {
+        let mut table = lock(&c.objects);
+        let part = part(&mut table, program)?;
+        let pipeline = c.pipelines.used(name)?;
+        replace(&mut table, &mut pipeline.active, part.as_ref());
         Ok(())
     })
 }

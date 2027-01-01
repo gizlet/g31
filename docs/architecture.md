@@ -110,8 +110,9 @@ better:
 - A draw that differs from the one before only in vertices, uniforms and textures
   [takes everything else over](../crates/core/src/gl/objects/repeat.rs). It also
   knows the textures of a few draws before, since programs go back and forth
-  between them. A sample query may begin or end in between. Other draws
-  [share their state](../crates/core/src/gl/vertex/recent.rs) with an earlier
+  between them. Shader programs that take turns each find their own last draw, as
+  long as nothing else changes. A sample query may begin or end in between. Other
+  draws [share their state](../crates/core/src/gl/vertex/recent.rs) with an earlier
   draw of the pass. Later steps then know from the address alone that they have
   seen a state, a program or an image.
 - What only few draws do, such as a logic operation or a sample query, is
@@ -350,7 +351,8 @@ application could with `glShaderSource`. Without `XDG_CACHE_HOME`, or with
 The stages of a draw can come from different programs. The GPU needs them in
 one, because the place of a varying depends on both. The first draw with two
 stages [links them](../crates/core/src/gl/objects/pipelines.rs) from their
-sources, and a context remembers the last 64 pairs. In such a pair the names of
+sources, and a context remembers the last 64 pairs. A pipeline knows its own pair
+until one of its stages changes. In such a pair the names of
 uniforms, samplers and blocks belong to one stage, so that both can use the same
 name for something else.
 

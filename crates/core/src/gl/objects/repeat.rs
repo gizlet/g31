@@ -5,14 +5,20 @@
 //! over from the last one instead of capturing them again, and the textures if
 //! they are the same. Any command that can change something else makes the
 //! context forget the last draw first: all of `dispatch::current`, but not those
-//! of `dispatch::within`.
+//! of `dispatch::within`. Programs that take turns find their own last draws.
 use super::*;
 use crate::gl::raster::Captured;
 use g31_linux::Primitive;
 
+/// Programs whose last draws a context remembers.
+const PROGRAMS: usize = 64;
+
 #[derive(Default)]
 pub(in crate::gl) struct Repeat {
     last: Option<Box<Last>>,
+    /// The last draws of other programs, with the addresses of those. Nothing but
+    /// what a draw may find different has changed since.
+    others: Vec<(usize, Box<Last>)>,
     /// Draws in a row that were different from the ones before.
     changes: u8,
 }
@@ -23,6 +29,8 @@ type Seen = [(usize, u64); MAX_SAMPLERS];
 type Pair = [(usize, u64); 2];
 
 pub(in crate::gl) struct Last {
+    /// Nothing else can get its address as long as this is here.
+    executable: Arc<Executable>,
     pub source: Arc<Source>,
     /// The state for points, lines and triangles, as far as there were some.
     rasters: [Option<Arc<Captured>>; 3],
@@ -61,8 +69,9 @@ impl Last {
 impl Repeat {
     #[inline]
     pub fn forget(&mut self) {
-        if self.last.is_some() {
+        if self.is_some() {
             self.last = None;
+            self.others.clear();
         }
     }
     /// A sampler gets another texture.
@@ -74,12 +83,33 @@ impl Repeat {
     }
     #[inline]
     pub fn is_some(&self) -> bool {
-        self.last.is_some()
+        self.last.is_some() || !self.others.is_empty()
     }
-    /// The caller gives it back with `keep`.
+    /// The last draw of `program`. The caller gives it back with `keep`.
     #[inline]
-    pub fn take(&mut self) -> Option<Box<Last>> {
-        self.last.take()
+    fn take(&mut self, program: &Arc<Executable>) -> Option<Box<Last>> {
+        match self.last.take() {
+            Some(last) if Arc::ptr_eq(&last.executable, program) => Some(last),
+            last => self.exchange(last, program),
+        }
+    }
+    /// Put the last draw of another program aside.
+    fn exchange(
+        &mut self,
+        last: Option<Box<Last>>,
+        program: &Arc<Executable>,
+    ) -> Option<Box<Last>> {
+        let wanted = Arc::as_ptr(program) as usize;
+        let at = self.others.iter().position(|other| other.0 == wanted);
+        let found = at.map(|at| self.others.swap_remove(at).1);
+        if let Some(last) = last {
+            if self.others.len() == PROGRAMS {
+                self.others.clear();
+            }
+            let address = Arc::as_ptr(&last.executable) as usize;
+            self.others.push((address, last));
+        }
+        found
     }
     #[inline]
     pub fn keep(&mut self, last: Box<Last>) {
@@ -94,6 +124,18 @@ const fn place(primitive: Primitive) -> usize {
 }
 
 impl Binding {
+    /// The last draw of the program in use, if the next one can be like it.
+    pub(in crate::gl) fn last_of_program(&mut self) -> Option<Box<Last>> {
+        // Draws without all of their stages end elsewhere.
+        if self.pipelines.stale && !matches!(self.install_pipeline(), Ok(true)) {
+            return None;
+        }
+        match &self.bound {
+            Some((_, Installed::Linked(bin))) => self.repeat.take(bin),
+            _ => None,
+        }
+    }
+
     /// Remember a draw that has been recorded, if another one can do without
     /// a capture of its own.
     pub(in crate::gl) fn remember(
@@ -105,7 +147,7 @@ impl Binding {
         // Do not spend time on it while a program changes something for every
         // draw, but find out when that ends.
         let changes = self.repeat.changes;
-        self.repeat.changes = changes.wrapping_add(1).max(8);
+        self.repeat.changes = changes.checked_add(1).unwrap_or(8);
         if changes < 8 || changes.is_multiple_of(8) {
             self.repeat.last = self.last_draw(source, raster, attributes);
         }
@@ -121,7 +163,9 @@ impl Binding {
         if self.compatibility || source.texel_extent.is_some() || self.raster.polygon_mode() {
             return None;
         }
-        let bin = self.bound.as_ref()?.1.graphics().ok()?;
+        let Some((_, Installed::Linked(bin))) = &self.bound else {
+            return None;
+        };
         let program = &source.program;
         let count = bin.program.sampler_count();
         if program.buffer_sampler() || bin.builtin_mvp.is_some() {
@@ -152,7 +196,9 @@ impl Binding {
             variant.is_none() && source.textures().count() == count && bin.texture_sizes.is_empty();
         let mut rasters = [const { None }; 3];
         rasters[place(primitive)] = Some(raster.clone());
+        drop(src);
         Some(Box::new(Last {
+            executable: bin.clone(),
             source: source.clone(),
             rasters,
             attributes,
@@ -264,5 +310,123 @@ impl Binding {
         }
         last.textures = seen;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gl::dispatch::{current, within};
+
+    const VERTEX: &str = "#version 300 es
+        in vec4 at; uniform vec4 by; void main() { gl_Position = at + by; }";
+
+    /// A program with one color for everything.
+    fn program(c: &mut Binding, color: usize) -> u32 {
+        let fragment = format!(
+            "#version 300 es
+            precision mediump float; out vec4 o; void main() {{ o = vec4({color}.0 / 9.0); }}"
+        );
+        let mut table = lock(&c.objects);
+        let name = table.new_program().unwrap();
+        for (stage, text) in [(Stage::Vertex, VERTEX), (Stage::Fragment, &*fragment)] {
+            let id = table.new_shader(stage).unwrap();
+            let shader = table.shaders.get_mut(&id).unwrap();
+            shader.source = text.into();
+            shader.compile(Client::Es);
+            table.attach(name, id, Client::Es).unwrap();
+        }
+        drop(table);
+        c.link(name).unwrap();
+        assert!(lock(&c.objects).programs[&name].linked());
+        name
+    }
+
+    /// The draw that the next one of the program in use is compared with.
+    fn draw(c: &mut Binding) -> Arc<Source> {
+        if let Some(mut last) = c.last_of_program() {
+            let again = c.repeat(&mut last).unwrap().unwrap();
+            c.repeat.keep(last);
+            return again.source.clone();
+        }
+        let source = c.capture(false).unwrap().source.clone();
+        let primitive = Primitive::Triangles;
+        let state = c.raster.for_mesh(c.client, primitive, &source.program, 1);
+        c.remember(&source, (primitive, &state.captured()), 1);
+        source
+    }
+
+    #[test]
+    fn programs_that_take_turns_go_on_with_their_own_last_draws() {
+        // SAFETY: a context of this thread without a device.
+        unsafe {
+            let api = &*crate::gl::table();
+            let context = (api.create)(0x30a0, std::ptr::null_mut());
+            assert!(!context.is_null() && (api.bind)(context));
+            let all: Vec<_> = (0..3).map(|i| current(|c| Ok(program(c, i)))).collect();
+            let turn = |name| {
+                let mut source = None;
+                within(|c| {
+                    c.use_program(name)?;
+                    source = Some(draw(c));
+                    Ok(())
+                });
+                source.unwrap()
+            };
+            let first: Vec<_> = all.iter().map(|&name| turn(name)).collect();
+            for (source, other) in first.iter().zip(&first[1..]) {
+                assert!(!Arc::ptr_eq(&source.program, &other.program));
+            }
+            for at in [0, 2, 2, 1, 0] {
+                assert!(Arc::ptr_eq(&turn(all[at]), &first[at]));
+            }
+            within(|c| {
+                assert_eq!(c.repeat.others.len(), 2);
+                Ok(())
+            });
+            // Anything else makes the context forget all of them.
+            current(|_| Ok(()));
+            within(|c| {
+                assert!(!c.repeat.is_some());
+                Ok(())
+            });
+            for at in 0..3 {
+                let now = turn(all[at]);
+                assert!(!Arc::ptr_eq(&now, &first[at]));
+                assert!(Arc::ptr_eq(&now.program, &first[at].program));
+            }
+            assert!((api.unbind)(context));
+            (api.destroy)(context);
+        }
+    }
+
+    #[test]
+    fn a_context_remembers_only_so_many_programs() {
+        let mut repeat = Repeat::default();
+        // SAFETY: as above.
+        unsafe {
+            let api = &*crate::gl::table();
+            let context = (api.create)(0x30a0, std::ptr::null_mut());
+            assert!(!context.is_null() && (api.bind)(context));
+            current(|c| {
+                let name = program(c, 1);
+                for _ in 0..PROGRAMS + 2 {
+                    // Each time it is linked it becomes another one.
+                    c.link(name)?;
+                    c.use_program(name)?;
+                    c.repeat.changes = 0;
+                    draw(c);
+                    let last = c.repeat.last.take().unwrap();
+                    assert!(repeat.take(&last.executable).is_none());
+                    assert!(repeat.others.len() <= PROGRAMS);
+                    repeat.keep(last);
+                }
+                assert_eq!(repeat.others.len(), 1);
+                c.use_program(0)
+            });
+            drop(repeat);
+            assert!((api.unbind)(context));
+            (api.destroy)(context);
+        }
     }
 }
