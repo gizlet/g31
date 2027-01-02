@@ -1308,6 +1308,10 @@ impl Pending {
         let draw = self.leases.draw.take();
         let leases = std::mem::take(&mut self.leases);
         leases.release(result == Status::Success && self.fence.status() == Status::Active);
+        if result == Status::Success {
+            let job = self.fence.0.id;
+            self.buffers.iter().for_each(|bo| bo.mark_ended(job));
+        }
         // Drop this job's BO pins before publishing completion as well. A
         // following draw may immediately need the same texture budget.
         // Other active jobs retain their own Arc for any shared storage.
@@ -2703,7 +2707,7 @@ impl Device {
         pending.leases = ImageUse::Transfer(dst, src).reserve_after(inputs)?;
         pending.leases.tag(&fence);
         for bo in &pending.buffers {
-            bo.mark_submitted();
+            bo.mark_submitted(&fence);
         }
         memory::memory_barrier();
         if let Err(error) = issue(&self.0, &mut req) {
@@ -3051,7 +3055,7 @@ impl Device {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
         for bo in &buffers {
-            bo.mark_submitted();
+            bo.mark_submitted(&fence);
         }
         memory::memory_barrier();
         let gate_dep = self.0.slot_gate.acquire_pair();
@@ -3303,7 +3307,7 @@ impl Device {
         pending.leases.tag(&fence);
         pending.leases.check = check;
         for bo in &pending.buffers {
-            bo.mark_submitted();
+            bo.mark_submitted(&fence);
         }
         memory::memory_barrier();
         let mut gate_guard = if trace.is_none() {
@@ -3683,6 +3687,29 @@ pub(crate) mod faults {
         let fence = pending(device, vec![]).fence;
         fence.finish(status);
         fence
+    }
+
+    #[test]
+    fn the_end_of_its_last_job_frees_a_buffer() {
+        let device = fixture();
+        let uses = |statuses: [Status; 2]| {
+            let buffer = Buffer::retirement_fixture(&device);
+            let jobs = statuses.map(|status| {
+                let mut job = pending(&device, vec![]);
+                job.buffers = vec![buffer.clone()];
+                buffer.mark_submitted(&job.fence);
+                (job, status)
+            });
+            assert!(buffer.has_user());
+            jobs.map(|(mut job, status)| {
+                assert!(job.advance_with(export, |_| Ok(status), ready));
+                buffer.has_user()
+            })
+        };
+        let failed = Status::Failed(libc::EINVAL);
+        assert_eq!(uses([Status::Success; 2]), [true, false]);
+        assert_eq!(uses([Status::Success, failed]), [true, true]);
+        assert_eq!(uses([failed, Status::Success]), [true, false]);
     }
 
     // Inject only acceptance and the observed kernel result. The normal

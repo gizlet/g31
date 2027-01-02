@@ -7,8 +7,13 @@
 use super::*;
 use crate::memory::Later;
 use crate::triangle::batch::retire_heap;
-use g31_bifrost::chain::{JOB_NUMBERS, NEXT_JOB, encode_texture_flush, fragment_numbers};
-use std::sync::{MutexGuard, atomic::AtomicU64};
+use g31_bifrost::chain::{
+    JOB_NUMBERS, NEXT_JOB, encode_end, encode_texture_flush, fragment_numbers,
+};
+use std::sync::{
+    MutexGuard,
+    atomic::{AtomicU32, AtomicU64},
+};
 
 /// Passes of one chain.
 const MOST: usize = 16;
@@ -20,6 +25,8 @@ const WAITS: usize = 8;
 const WORK: u64 = 32 << 20;
 /// Numbers that a small pass has for its jobs.
 pub(crate) const JOBS: usize = 8;
+/// Room for the jobs that write a word at the end of a chain, and for the word.
+pub(crate) const END_BYTES: usize = g31_bifrost::chain::END_BYTES + 64;
 
 /// The passes of a render file that wait for others to join them.
 #[derive(Debug, Default)]
@@ -41,12 +48,14 @@ pub(crate) struct Place<'a> {
     pub fragment: Later,
     /// Memory for another job.
     pub flush: Later,
+    /// And for those at the end, if the thread is going to wait for that.
+    pub end: Option<Later>,
     /// The number before those of its jobs.
     pub first: u16,
     /// The images that the pass draws to.
     pub written: &'a [&'a Buffer],
-    /// The heap of the tiler, and the end of the part that the pass uses.
-    pub heap: Option<(Buffer, u32)>,
+    /// The heap of the tiler that the pass has a part of.
+    pub heap: Option<Arc<SharedHeap>>,
     /// The tuples that its fragment shaders run.
     pub work: u64,
 }
@@ -61,6 +70,60 @@ pub(crate) struct Jobs {
     pub(crate) samples: SampleReads,
 }
 
+/// A heap for the tiler that several passes have parts of, also if they are in different chains.
+/// Others get it once all of these passes are with the kernel.
+pub(crate) struct SharedHeap {
+    device: Device,
+    buffer: Buffer,
+    /// Where the next part starts.
+    free: AtomicU32,
+    /// The last chain that uses it.
+    last: Mutex<Option<Fence>>,
+}
+
+impl SharedHeap {
+    /// The first pass has the `used` bytes at the start.
+    pub fn new(device: &Device, buffer: Buffer, used: u32) -> Arc<Self> {
+        Arc::new(Self {
+            device: device.clone(),
+            buffer,
+            free: AtomicU32::new(used),
+            last: Mutex::new(None),
+        })
+    }
+
+    pub fn buffer(&self) -> &Buffer {
+        &self.buffer
+    }
+
+    /// Where the next `bytes` are, if so many are left.
+    fn take(&self, bytes: u32) -> Option<u32> {
+        let size = self.buffer.size();
+        let end = |free: u32| {
+            free.checked_add(bytes)
+                .filter(|&end| u64::from(end) <= size)
+        };
+        let free = self
+            .free
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, end);
+        free.ok()
+    }
+
+    /// Jobs with this fence use it, behind all that did before.
+    pub fn used_by(&self, fence: &Fence) {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(fence.clone());
+    }
+}
+
+impl Drop for SharedHeap {
+    fn drop(&mut self) {
+        let last = self.last.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(fence) = last.take() {
+            retire_heap(&self.device, self.buffer.clone(), &fence);
+        }
+    }
+}
+
 struct Chain {
     device: Device,
     fence: Fence,
@@ -70,13 +133,14 @@ struct Chain {
     last_vertex: Option<Later>,
     /// The last fragment job and its number.
     last_fragment: (Later, u16),
+    end: Option<Later>,
     written: Vec<u32>,
     vertex_waits: Vec<Fence>,
     fragment_waits: Vec<Fence>,
-    /// The heap whose rest the next pass can have, and where that starts.
-    heap: Option<(Buffer, u32)>,
-    /// Heaps that are full.
-    full: Vec<Buffer>,
+    /// The heap whose rest the next pass can have.
+    heap: Option<Arc<SharedHeap>>,
+    /// Those of the passes before.
+    full: Vec<Arc<SharedHeap>>,
     passes: usize,
     work: u64,
 }
@@ -97,10 +161,11 @@ impl Chains {
 
     /// Give the passes that wait to the kernel.
     pub(super) fn submit(&self) -> io::Result<()> {
-        if self.waiting.load(Ordering::Acquire) == 0 {
+        // See `join_chain` for the order of the two numbers.
+        if self.waiting.load(Ordering::SeqCst) == 0 {
             return Ok(());
         }
-        self.submit_waiting(&mut self.lock(), None)
+        self.submit_waiting(&mut self.lock())
     }
 
     /// The same before a wait for `fence`. Nothing that the kernel has already needs the passes
@@ -120,13 +185,12 @@ impl Chains {
         let mut chain = self.lock();
         let uses = |chain: &Chain| chain.jobs.buffers.iter().any(|b| b.handle() == buffer);
         match chain.as_deref().is_some_and(uses) {
-            true => self.submit_waiting(&mut chain, None),
+            true => self.submit_waiting(&mut chain),
             false => Ok(()),
         }
     }
 
-    /// The heap with the handle `kept` has another pass already.
-    fn submit_waiting(&self, chain: &mut Option<Box<Chain>>, kept: Option<u32>) -> io::Result<()> {
+    fn submit_waiting(&self, chain: &mut Option<Box<Chain>>) -> io::Result<()> {
         let Some(all) = chain.take() else {
             return Ok(());
         };
@@ -139,8 +203,12 @@ impl Chains {
             fragment_waits,
             heap,
             full,
+            last_fragment: (last, number),
+            end,
             ..
         } = *all;
+        // SAFETY: the buffers of the jobs keep the memory, and the GPU does not have them yet.
+        let end = end.and_then(|end| unsafe { write_end(last, number, end) });
         // Each of them gets locked, in the same order as everywhere else.
         jobs.buffers.sort_unstable_by_key(Buffer::handle);
         jobs.buffers.dedup_by_key(|buffer| buffer.handle());
@@ -150,10 +218,12 @@ impl Chains {
         self.waiting.store(0, Ordering::Release);
         match result {
             Ok(_) => {
-                let heaps = full.into_iter().chain(heap.map(|(heap, _)| heap));
-                for heap in heaps.filter(|heap| Some(heap.handle()) != kept) {
-                    retire_heap(&device, heap, &fence);
+                if let Some(end) = end {
+                    OwnJobs::ends_with(&fence, end);
                 }
+                full.iter()
+                    .chain(&heap)
+                    .for_each(|heap| heap.used_by(&fence));
                 Ok(())
             }
             Err(e) => {
@@ -183,12 +253,12 @@ impl Render {
 impl Device {
     /// From here to the matching `submit_collected`, small passes wait for others.
     pub fn collect_passes(&self) {
-        self.0.chains.open.fetch_add(1, Ordering::AcqRel);
+        self.0.chains.open.fetch_add(1, Ordering::SeqCst);
     }
 
     /// The end of `collect_passes`.
     pub fn submit_collected(&self) -> io::Result<()> {
-        self.0.chains.open.fetch_sub(1, Ordering::AcqRel);
+        self.0.chains.open.fetch_sub(1, Ordering::SeqCst);
         self.submit_chain()
     }
 
@@ -214,15 +284,11 @@ impl Device {
     }
 
     /// So much of the heap of the passes that wait, and where it starts.
-    pub(crate) fn part_of_heap(&self, bytes: u32) -> Option<(Buffer, u32)> {
-        let mut guard = self.0.chains.lock();
-        let chain = guard.as_mut().filter(|chain| chain.passes < MOST)?;
-        let (heap, free) = chain.heap.as_mut()?;
-        let (start, end) = (*free, free.checked_add(bytes)?);
-        (u64::from(end) <= heap.size()).then(|| {
-            *free = end;
-            (heap.clone(), start)
-        })
+    pub(crate) fn part_of_heap(&self, bytes: u32) -> Option<(Arc<SharedHeap>, u32)> {
+        let guard = self.0.chains.lock();
+        let chain = guard.as_ref().filter(|chain| chain.passes < MOST)?;
+        let heap = chain.heap.as_ref()?;
+        heap.take(bytes).map(|start| (heap.clone(), start))
     }
 
     /// Let a small pass wait for others.
@@ -234,10 +300,11 @@ impl Device {
         fragment_waits: &[&Fence],
     ) -> io::Result<Fence> {
         // The kernel does not know of it yet.
-        jobs.buffers.iter().for_each(Buffer::mark_submitted);
+        let mark = |jobs: &Jobs, chain: &Fence| {
+            jobs.buffers.iter().for_each(|b| b.mark_submitted(chain));
+        };
         let chains = &self.0.chains;
         let mut guard = chains.lock();
-        let mut heap = place.heap.clone();
         if let Some(chain) = &*guard {
             // Vertex shaders run before all fragment shaders of their chain.
             let own = |f: &&Fence| f.id() == chain.fence.id();
@@ -248,17 +315,11 @@ impl Device {
                 || chain.vertex_waits.len() + vertex_waits.len() > WAITS
                 || chain.fragment_waits.len() + fragment_waits.len() > WAITS
             {
-                // The rest of a heap that the last pass there has a part of stays here.
-                if let (Some((own, end)), Some((last, free))) = (&mut heap, &chain.heap)
-                    && own.handle() == last.handle()
-                {
-                    *end = *free;
-                }
-                let kept = heap.as_ref().map(|(heap, _)| heap.handle());
-                chains.submit_waiting(&mut guard, kept)?;
+                chains.submit_waiting(&mut guard)?;
             }
         }
         if let Some(chain) = &mut *guard {
+            mark(&jobs, &chain.fence);
             chain.link(&place, &jobs);
             chain.add(place, jobs, [vertex_waits, fragment_waits]);
         } else {
@@ -268,29 +329,33 @@ impl Device {
             number_fragment(place.fragment, number, 0);
             let fence = Fence::create(self, false)?;
             let id = fence.id();
+            mark(&jobs, &fence);
             *guard = Some(Box::new(Chain {
                 device: self.clone(),
                 fence,
                 permit,
                 last_vertex: place.link,
                 last_fragment: (place.fragment, number),
+                end: place.end,
                 written: place.written.iter().map(|b| b.handle()).collect(),
                 vertex_waits: cloned(vertex_waits),
                 fragment_waits: cloned(fragment_waits),
-                heap,
+                heap: place.heap,
                 full: Vec::new(),
                 jobs,
                 passes: 1,
                 work: place.work,
             }));
-            chains.waiting.store(id, Ordering::Release);
+            chains.waiting.store(id, Ordering::SeqCst);
         }
         let chain = guard
             .as_ref()
             .ok_or_else(|| invalid("no chain of passes"))?;
         let (fence, work) = (chain.fence.clone(), chain.work);
-        if work > WORK {
-            chains.submit_waiting(&mut guard, None)?;
+        // The last thread that collects passes can have gone since this one has asked. Either it
+        // sees the chain, or this one sees that nobody else is going to submit it.
+        if work > WORK || chains.open.load(Ordering::SeqCst) == 0 {
+            chains.submit_waiting(&mut guard)?;
         }
         Ok(fence)
     }
@@ -318,6 +383,7 @@ impl Chain {
         }
         number_fragment(place.fragment, flush + 1, flush);
         self.last_fragment = (place.fragment, flush + 1);
+        self.end = place.end;
     }
 
     fn add(&mut self, place: Place<'_>, jobs: Jobs, [vertex, fragment]: [&[&Fence]; 2]) {
@@ -345,22 +411,33 @@ impl Chain {
                 }
             }
         }
-        if let Some(heap) = place.heap {
-            let own = heap.0.handle();
-            match self.heap.replace(heap) {
-                Some((old, _)) if old.handle() != own => self.full.push(old),
-                // What others have taken since stays theirs.
-                Some((_, free)) => {
-                    if let Some((_, end)) = &mut self.heap {
-                        *end = free.max(*end);
-                    }
-                }
-                None => (),
-            }
+        if let Some(heap) = place.heap
+            && let Some(old) = self.heap.replace(heap.clone())
+            && !Arc::ptr_eq(&old, &heap)
+        {
+            self.full.push(old);
         }
         self.passes += 1;
         self.work += place.work;
     }
+}
+
+/// Have a word written behind the `last` job of a chain, which has this number. Returns where
+/// the CPU finds it.
+///
+/// # Safety
+/// The memory of the jobs is still there, and the GPU has none of them yet.
+pub(crate) unsafe fn write_end(last: Later, number: u16, end: Later) -> Option<Later> {
+    let word = end.from(END_BYTES - 64, 4);
+    let jobs = encode_end(number, end.gpu, word.gpu).ok()?;
+    // SAFETY: as the caller promises.
+    unsafe {
+        end.write(&jobs);
+        word.write(&[0; 4]);
+        last.from(NEXT_JOB, 8).write(&end.gpu.to_le_bytes());
+    }
+    crate::memory::memory_barrier();
+    Some(word)
 }
 
 /// Write the number of a fragment job, and that of the one which has to end before it.

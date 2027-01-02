@@ -20,7 +20,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -253,9 +253,10 @@ pub(super) struct Storage {
     // The final owner may be an accepted/unknown GPU job. Storage::drop
     // closes GEM before Rust drops this field. Buffer clones stay one Arc.
     texture_charge: OnceLock<Arc<TextureCharge>>,
-    // Tracks whether this private BO may have been submitted to the GPU since
-    // allocation or proven fence completion, avoiding redundant WAIT_BO ioctls.
-    submitted: AtomicBool,
+    // The last job that may still use this BO, by the number of its fence, or 0 if there is none.
+    // Jobs that name a BO run one after the other, so the others have ended with it. Saves a
+    // WAIT_BO ioctl. Imported memory has users that nobody knows.
+    user: AtomicU64,
     // Set for client memory whose host and device access the client API
     // orders explicitly (Vulkan fences and barriers). GPU reads of it in
     // place never make internal CPU accesses wait for or refuse it.
@@ -303,7 +304,7 @@ impl Storage {
             size: a.size,
             va: a.va,
             flags: a.flags,
-            submitted: AtomicBool::new(a.dma_buf.is_some()),
+            user: AtomicU64::new(if a.dma_buf.is_some() { u64::MAX } else { 0 }),
             dma_buf: a.dma_buf,
             map: Mutex::new(map),
             client_map: Mutex::new(None),
@@ -665,9 +666,28 @@ impl Buffer {
         let storage = Storage::new(device.0.clone(), a, generation, None, Arc::default());
         Self(Arc::new(storage))
     }
-    pub(crate) fn mark_submitted(&self) {
+    /// The job with this fence is going to use it.
+    pub(crate) fn mark_submitted(&self, job: &crate::Fence) {
         if !self.0.client_ordered.load(Ordering::Acquire) {
-            self.0.submitted.store(true, Ordering::Release);
+            self.0.user.store(job.id(), Ordering::Release);
+        }
+    }
+    /// Whether a job may still use it, as far as this process knows.
+    #[cfg(test)]
+    pub(crate) fn has_user(&self) -> bool {
+        self.0.user.load(Ordering::Acquire) != 0
+    }
+    /// The job with this number has ended, as all those that used it before.
+    pub(crate) fn mark_ended(&self, job: u64) {
+        if self.0.user.load(Ordering::Relaxed) == job {
+            self.forget_user(job);
+        }
+    }
+    fn forget_user(&self, job: u64) {
+        let user = &self.0.user;
+        if self.0.dma_buf.is_none() {
+            // Another job may have got it meanwhile.
+            let _ = user.compare_exchange(job, 0, Ordering::AcqRel, Ordering::Relaxed);
         }
     }
     /// Data that never change.
@@ -718,7 +738,7 @@ impl Buffer {
     /// hands over others meanwhile. So nobody has to ask the kernel.
     pub fn mark_retired(&self) {
         if self.0.dma_buf.is_none() {
-            self.0.submitted.store(false, Ordering::Release);
+            self.0.user.store(0, Ordering::Release);
         }
     }
     pub fn handle(&self) -> u32 {
@@ -1216,7 +1236,8 @@ impl Buffer {
         if Arc::strong_count(&self.0) > handles || self.is_imported() {
             return false;
         }
-        if self.0.submitted.load(Ordering::Acquire) {
+        let user = self.0.user.load(Ordering::Acquire);
+        if user != 0 {
             if self.0.device.submit_users(self.handle()).is_err() {
                 return false;
             }
@@ -1227,7 +1248,7 @@ impl Buffer {
             if drm::WAIT_BO.call(&self.0.device.fd, &mut wait).is_err() {
                 return false;
             }
-            self.0.submitted.store(false, Ordering::Release);
+            self.forget_user(user);
         }
         true
     }
@@ -1299,7 +1320,7 @@ impl Buffer {
             return Ok(());
         }
         let asks = self.0.dma_buf.is_some()
-            || (self.0.submitted.load(Ordering::Acquire)
+            || (self.0.user.load(Ordering::Acquire) != 0
                 && !self.0.client_ordered.load(Ordering::Acquire));
         if asks {
             self.0.device.submit_users(self.handle())?;
@@ -1310,10 +1331,10 @@ impl Buffer {
                 handle: self.handle(),
                 ..Default::default()
             };
+            // No job can get it as long as the lock is held.
+            let user = self.0.user.load(Ordering::Acquire);
             drm::WAIT_BO.call(&self.0.device.fd, &mut wait)?;
-            if self.0.dma_buf.is_none() {
-                self.0.submitted.store(false, Ordering::Release);
-            }
+            self.forget_user(user);
         }
         let map = match &*guard {
             Some(map) => map,
@@ -1528,7 +1549,7 @@ unsafe fn read_uncached(src: *const u8, dst: &mut [u8]) {
     unsafe { std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len()) }
 }
 
-pub(super) fn memory_barrier() {
+pub(crate) fn memory_barrier() {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: dmb osh orders mapped CPU and DMA accesses across outer-shareable devices.
     unsafe {

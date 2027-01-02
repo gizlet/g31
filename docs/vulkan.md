@@ -229,7 +229,8 @@ The passes of a chain share the heap of the tiler, which would be 2 MiB for each
 them otherwise. Each pass has [a part](../crates/linux/src/triangle/batch/packed/heap.rs)
 for its size and its triangles. The tiler wants about 146 KiB to be left at any time.
 
-Passes that record their checksums go alone, and so do all passes in debug builds.
+Passes that record their checksums go alone. So do those with images that other
+processes know, and all passes in debug builds.
 
 `vkcheck chain-` tests this on a board with random passes, blits, copies and clears
 that read each other's pictures.

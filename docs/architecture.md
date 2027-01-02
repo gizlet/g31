@@ -3121,6 +3121,18 @@ The fences of OpenGL ES 3.0 are the
 `glFenceSync` goes to the kernel with the fence. `glWaitSync` makes later work
 of a context wait, not the CPU. GLX has no fences yet.
 
+## Waiting for the GPU
+
+A [thread](../crates/linux/src/submit.rs) of the driver waits for all jobs, gives
+back what they have used and wakes those who wait for them. If the thread that has
+submitted a job waits for it right away, as with `glFinish`, `glReadPixels` or
+`vkWaitForFences`, that takes two changes of threads more than necessary. Such a
+thread [keeps its job](../crates/linux/src/submit/own.rs) and does all this itself.
+
+The last job of a small pass writes a word to memory when everything before it is
+there. The thread looks at it for up to 400 µs before it sleeps, unless the last
+wait has taken longer. To be woken by the kernel takes about 100 µs.
+
 ## Offscreen submission timeline
 
 The [render-node probe](../tools/probe/src/timeline.rs) accepts

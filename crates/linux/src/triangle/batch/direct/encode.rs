@@ -1,6 +1,7 @@
 //! Write a draw.
 use super::*;
 use crate::memory::Later;
+use crate::submit::chain;
 use draw::{
     DEPENDENCIES, Draw, INDEXED_JOB_BYTES, Invocation, JOB_PAIR_BYTES, NEXT, VERTEX_JOB_BYTES,
 };
@@ -13,7 +14,8 @@ pub(super) const STORAGE_BYTES: usize = 64;
 pub(super) const VECTOR: usize = 16;
 
 /// Room for what is in front of the draws.
-pub(super) const FIXED: usize = CONTEXT_BYTES + STORAGE_BYTES + frame::MAX_BYTES + FLUSH_BYTES;
+pub(super) const FIXED: usize =
+    CONTEXT_BYTES + STORAGE_BYTES + frame::MAX_BYTES + FLUSH_BYTES + chain::END_BYTES;
 const FLUSH_BYTES: usize = 64;
 /// Jobs of a draw.
 pub(super) const JOBS: usize = 2;
@@ -33,6 +35,8 @@ pub(super) struct Start {
     pub frame: Later,
     /// Room for a job behind that of the frame.
     pub flush: Later,
+    /// And for those that say that all of it has ended, if the thread is going to wait for that.
+    pub end: Option<Later>,
 }
 
 impl Start {
@@ -42,6 +46,7 @@ impl Start {
             storage: memory.leave(STORAGE_BYTES, 64),
             frame: memory.leave(frame, 64),
             flush: memory.leave(FLUSH_BYTES, 64),
+            end: crate::OwnJobs::kept_here().then(|| memory.leave(chain::END_BYTES, 64)),
         }
     }
 }
