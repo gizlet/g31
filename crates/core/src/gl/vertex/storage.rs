@@ -277,11 +277,17 @@ impl Drop for Heir {
 impl Write {
     /// Bytes from `from` on, of the target.
     fn read(&self, from: u64, dst: &mut [u8]) -> Result<()> {
-        let copy = match &self.projection {
-            Some(projection) => projection.read(&self.buffer, dst),
-            None => self.buffer.read(from, dst),
-        };
-        copy.map_err(|err| {
+        match &self.projection {
+            Some(projection) => self.taken(projection.read(&self.buffer, dst)),
+            None => self.read_memory(from, dst),
+        }
+    }
+    /// Bytes of the memory that the job has written to. The caller has waited for it.
+    fn read_memory(&self, from: u64, dst: &mut [u8]) -> Result<()> {
+        self.taken(self.buffer.read_ended(from, dst))
+    }
+    fn taken(&self, read: std::io::Result<()>) -> Result<()> {
+        read.map_err(|err| {
             if err.kind() == std::io::ErrorKind::OutOfMemory {
                 return OUT_OF_MEMORY;
             }
