@@ -25,7 +25,7 @@ pub use packed::{
 };
 mod pool;
 pub(crate) use pool::retire_heap;
-pub use pool::{BatchPool, MeshFrame, PackedClearOp};
+pub use pool::{BatchPool, MeshFrame, PackedClearOp, PassViews};
 mod tiles;
 mod tls;
 pub(super) use tiles::OpaqueBands;

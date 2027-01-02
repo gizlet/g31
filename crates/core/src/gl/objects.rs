@@ -1722,6 +1722,8 @@ pub struct Binding {
     pub(super) compatibility: bool,
     pub(super) batch_encoder: Option<g31_linux::BatchEncoder>,
     pub(super) batch_pool: Option<g31_linux::BatchPool>,
+    /// How its own passes use the device.
+    pub(super) pass_views: g31_linux::PassViews,
     pub(super) fbo_worker_pools: [Option<g31_linux::BatchPool>; 4],
     pub(super) fbo_large_lane: u8,
     pub(super) clear_pool: bool,
@@ -2186,6 +2188,7 @@ impl Binding {
             compatibility: false,
             batch_encoder: None,
             batch_pool: None,
+            pass_views: Default::default(),
             fbo_worker_pools: [None, None, None, None],
             fbo_large_lane: 0,
             clear_pool: false,

@@ -12,6 +12,19 @@ pub(in crate::gl::vertex) struct Rasters {
 impl Rasters {
     pub fn new(layout: &Layout, packets: &[Packet], height: u32, samples: u32) -> Result<Self> {
         let mut all = Self::default();
+        all.fill(layout, packets, height, samples)?;
+        Ok(all)
+    }
+    /// The same in a list that had others before, whose memory is enough for most passes.
+    pub fn fill(
+        &mut self,
+        layout: &Layout,
+        packets: &[Packet],
+        height: u32,
+        samples: u32,
+    ) -> Result<()> {
+        let all = self;
+        all.clear();
         all.of
             .try_reserve_exact(packets.len())
             .map_err(|_| OUT_OF_MEMORY)?;
@@ -34,7 +47,7 @@ impl Rasters {
             }
             last = Some(packet);
         }
-        Ok(all)
+        Ok(())
     }
     #[cfg(test)]
     pub fn one(state: g31_linux::RasterState) -> Self {

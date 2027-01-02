@@ -70,7 +70,7 @@ pub use triangle::batch::{
     DrawState, DrawTargets, GeneralMesh, HostBatch, IndexType, IndexedMesh, IndirectBatch,
     Integers, ListDraw, ListSubmitOpts, MAX_ATTRIBUTES, MAX_DIRECT_BUFFERS,
     MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES,
-    MeshFrame, MeshPart, OpaqueBudget, PackedClearOp, PartIndices, PassClear, PassWaits,
+    MeshFrame, MeshPart, OpaqueBudget, PackedClearOp, PartIndices, PassClear, PassViews, PassWaits,
     PreparedLists, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, ReadBuffer, RoutedDraw, SharedBuf,
     TriangleArrays, clear_quad_program, color_preload_program, decode_raw_attr_bits,
     depth_only_restore_program, depth_restore_program, f16_to_f32, is_packable_draw,

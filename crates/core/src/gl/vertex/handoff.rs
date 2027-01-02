@@ -651,6 +651,13 @@ pub(super) struct PreparedReads {
 }
 
 impl PreparedReads {
+    /// Draws that sample nothing.
+    pub(super) fn none(draws: usize) -> Self {
+        Self {
+            draws,
+            ..Self::default()
+        }
+    }
     pub(super) fn new(
         device: &Device,
         pending: &[Packet],
@@ -658,10 +665,7 @@ impl PreparedReads {
         skip_ids: &[u64],
         others: Others,
     ) -> io::Result<Self> {
-        let mut all = Self {
-            draws: pending.len(),
-            ..Self::default()
-        };
+        let mut all = Self::none(pending.len());
         if pending.iter().all(|p| p.state.source.texture.is_none()) {
             return Ok(all);
         }
@@ -714,10 +718,6 @@ impl PreparedReads {
             true => stream::ImageList::None(self.draws),
             false => stream::ImageList::Unique(&self.items, &self.of),
         }
-    }
-    /// Whether no draw samples any.
-    pub(super) fn is_empty(&self) -> bool {
-        self.items.is_empty()
     }
 }
 
