@@ -305,7 +305,7 @@ fn disabled_formats_and_guarded_resamples_fail_before_allocation() {
         .unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::Unsupported);
     let bo = Buffer::retirement_fixture(&d);
-    let mut view = SampledImage {
+    let mut view = SampledImage::new(ImageView {
         second: None,
         info: TextureInfo {
             size: [4, 4],
@@ -315,7 +315,7 @@ fn disabled_formats_and_guarded_resamples_fail_before_allocation() {
         buffer: bo,
         source: None,
         attachment_load: false,
-    };
+    });
     assert!(view.validate(&d).is_err());
     assert!(
         d.resample(&view, view.info.sampler, view.info.params)

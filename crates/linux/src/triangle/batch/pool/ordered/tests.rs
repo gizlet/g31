@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     Occlusion, RectClear, SampledImage, Status,
     submit::faults::{batch_retirement, fixture, test_fence},
-    triangle::{INPUT, pass, ptr},
+    triangle::{INPUT, pass, ptr, raster::ImageView},
 };
 use g31_compiler::graphics::{compile_sampled_fragment, compile_uv_vertex, link};
 use std::collections::VecDeque;
@@ -16,13 +16,13 @@ fn program() -> Program {
 }
 fn texture(d: &Device, id: u32) -> SampledImage {
     let buffer = Buffer::batch_fixture(d, id, MemoryKind::Data, 4096);
-    SampledImage {
+    SampledImage::new(ImageView {
         info: TextureInfo::probe(buffer.mapping()),
         buffer,
         source: None,
         attachment_load: false,
         second: None,
-    }
+    })
 }
 fn attachment(buffer: &Buffer) -> ColorAttachment<'_> {
     ColorAttachment {

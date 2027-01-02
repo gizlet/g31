@@ -35,7 +35,12 @@ impl<'m> Memory<'m> {
     pub fn link(&mut self, at: usize, address: u64) {
         put_address(self.bytes, at, address);
     }
-    fn take(&mut self, bytes: usize, align: usize) -> (usize, u64) {
+    /// What is there from this place on.
+    pub fn behind(&mut self, at: usize) -> &mut [u8] {
+        &mut self.bytes[at..]
+    }
+    /// The place and the address of the next bytes.
+    pub fn take(&mut self, bytes: usize, align: usize) -> (usize, u64) {
         let at = self.at.next_multiple_of(align);
         self.at = at + bytes;
         (at, self.gpu + at as u64)
@@ -94,33 +99,6 @@ struct State<'a> {
 }
 
 impl DirectPass<'_> {
-    /// Addresses of the textures and of the samplers of each table.
-    fn place_textures(&self, memory: &mut Memory<'_>) -> io::Result<Vec<[u64; 2]>> {
-        let mut placed = Vec::with_capacity(self.textures.len());
-        for image in &self.textures {
-            if image.view_count() == 1 {
-                // An image comes with descriptors of its own.
-                let pair = image.info.plane().is_some_and(|p| p.depth_pair);
-                let program = self.programs.iter().find(|p| pair && p.restores_depth());
-                let table = crate::triangle::TextureTable::new(pair, program.copied());
-                placed.push(table.addresses(image.info.mapping.gpu_va));
-                continue;
-            }
-            let views: Vec<_> = image.views().map(|v| v.info).collect();
-            let descriptors = pair::multi_descriptors(&views, self.texture_features)?;
-            let bytes = TEXTURE * descriptors.len();
-            let (at, gpu) = memory.take(2 * bytes, 32);
-            for (i, d) in descriptors.iter().enumerate() {
-                let at = at + TEXTURE * i;
-                memory.bytes[at..at + TEXTURE].copy_from_slice(&d[..TEXTURE]);
-                let at = at + bytes;
-                memory.bytes[at..at + TEXTURE].copy_from_slice(&d[TEXTURE..2 * TEXTURE]);
-            }
-            placed.push([gpu, gpu + bytes as u64]);
-        }
-        Ok(placed)
-    }
-
     /// Fill the memory of the pass. Returns the address of its first job.
     /// `meshes` has the addresses of vertices that are in other buffers, and
     /// `pieces` those of the memory for outputs.
@@ -159,7 +137,12 @@ impl DirectPass<'_> {
         for s in &self.shaders {
             shaders.push(s.place(self, &mut memory, addresses.code)?);
         }
-        let textures = self.place_textures(&mut memory)?;
+        // There is one image with depth and stencil at most.
+        let restores = self.programs.iter().find(|p| p.restores_depth());
+        let mut tables = Vec::with_capacity(self.textures.len());
+        for image in &self.textures {
+            tables.push(textures::place(image, restores.copied(), &mut memory)?);
+        }
 
         let mut streams = Vec::with_capacity(self.streams.len());
         for (stream, &mesh) in self.streams.iter().zip(meshes) {
@@ -184,7 +167,7 @@ impl DirectPass<'_> {
             };
             let place = Places {
                 shaders: shaders[usize::from(item.shaders)],
-                textures: item.textures.map_or([0; 2], |t| textures[usize::from(t)]),
+                textures: item.textures.map_or([0; 2], |t| tables[usize::from(t)]),
                 stream: streams[item.stream as usize],
                 outputs: pieces.get(item.outputs.0 as usize).unwrap_or(&gpu)
                     + item.outputs.1 as u64,

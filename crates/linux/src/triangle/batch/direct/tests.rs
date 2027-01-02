@@ -3,7 +3,7 @@
 use super::*;
 use crate::submit::faults;
 use crate::triangle::mrt;
-use crate::triangle::raster::{Plane, TextureSource};
+use crate::triangle::raster::{ImageView, Plane, TextureSource};
 use crate::{DepthFormat, LogicOp, Sampler, SamplerParams, StorageLayout};
 use g31_bifrost::raster::{BlendMode, Compare, DepthBias, DepthTest, StencilOp, StencilTest};
 use g31_bifrost::texture::{Filter, Format};
@@ -316,10 +316,15 @@ impl Reader<'_> {
         assert_eq!(count >> 16, count & 0xffff);
         let [textures, samplers] = [32, 40].map(|at| m.address(fragment + at));
         for i in 0..u64::from(count >> 16) {
-            for table in [textures, samplers] {
-                let descriptor = m.bytes(table + 32 * i, 32);
-                seen.textures.push(Contents::new(descriptor));
-            }
+            // The table of its surfaces can be anywhere.
+            let texture = textures + 32 * i;
+            let mut descriptor = m.bytes(texture, 32).to_vec();
+            descriptor[16..24].fill(0);
+            let levels = 1 + usize::from(descriptor[10] & 0x1f);
+            descriptor.extend_from_slice(m.bytes(m.address(texture + 16), 16 * levels));
+            seen.textures.push(Contents::new(&descriptor));
+            let sampler = m.bytes(samplers + 32 * i, 32);
+            seen.textures.push(Contents::new(sampler));
         }
         seen.viewport = m.words(m.address(fragment + 96), 8);
         // A shader that keeps everything in registers may have any storage.
@@ -874,13 +879,13 @@ fn textures(device: &Device, memory: &mut Memory) -> Vec<SampledImage> {
                 gpu: table.gpu_va(),
                 bytes: descriptor[0].to_vec(),
             });
-            SampledImage {
+            SampledImage::new(ImageView {
                 second: None,
                 source: Some(pixels.clone()),
                 buffer: table,
                 attachment_load: false,
                 info,
-            }
+            })
         })
         .collect()
 }

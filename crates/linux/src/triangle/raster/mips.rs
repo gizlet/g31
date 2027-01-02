@@ -184,12 +184,12 @@ impl Device {
             0,
             &info.descriptor_with_features(self.info().texture_features)?,
         )?;
-        Ok(SampledImage {
+        Ok(SampledImage::new(ImageView {
             second: None,
             buffer,
             source: Some(source.clone()),
             info,
             attachment_load: false,
-        })
+        }))
     }
 }

@@ -20,17 +20,17 @@ mod retirement {
     const PAGE: u32 = 4096;
     fn base(d: &Device, handle: u32) -> SampledImage {
         let buffer = Buffer::retirement_fixture_at(d, handle);
-        SampledImage {
+        SampledImage::new(ImageView {
             second: None,
             info: TextureInfo::probe(buffer.mapping()),
             buffer,
             source: None,
             attachment_load: false,
-        }
+        })
     }
     fn rebound(d: &Device, handle: u32, previous: &SampledImage) -> SampledImage {
         let buffer = Buffer::retirement_fixture_at(d, handle);
-        SampledImage {
+        SampledImage::new(ImageView {
             second: None,
             info: previous.info.rebound(
                 buffer.mapping(),
@@ -43,7 +43,7 @@ mod retirement {
             buffer,
             source: Some(previous.source.as_ref().unwrap_or(&previous.buffer).clone()),
             attachment_load: false,
-        }
+        })
     }
 
     #[test]

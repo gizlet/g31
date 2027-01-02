@@ -28,6 +28,7 @@ mod ops;
 mod shaders;
 #[cfg(test)]
 mod tests;
+mod textures;
 #[cfg(test)]
 pub(super) use tests::LIKE_BEFORE;
 mod vertices;
@@ -38,7 +39,6 @@ pub use dispatch::Dispatch;
 pub use ops::{DrawTargets, PassOp};
 
 pub(super) const MAX_DRAWS: usize = 4096;
-const TEXTURE: usize = 32;
 /// References to images that a pass remembers.
 const SEEN: usize = 64;
 /// States that a draw is compared with first.
@@ -155,7 +155,6 @@ pub(super) struct DirectPass<'a> {
     seen: [(usize, u16); SEEN],
     forward_pixels: bool,
     features: u64,
-    texture_features: [u64; 4],
     items: Vec<Item<'a>>,
     streams: Vec<Stream<'a>>,
     shaders: Vec<Shaders<'a>>,
@@ -285,7 +284,7 @@ impl<'a> Seen<'a> {
 
 /// Tells images apart. Zero if there is none.
 fn address(texture: Option<&SampledImage>) -> usize {
-    texture.map_or(0, |t| std::ptr::from_ref(t) as usize)
+    texture.map_or(0, SampledImage::address)
 }
 
 /// Program, uniforms, textures and state.
@@ -417,7 +416,6 @@ impl<'a> DirectPass<'a> {
             // A draw must not hide what another one counts.
             forward_pixels: device.1.forward_pixels && queries.is_empty(),
             features: info.tiler_features,
-            texture_features: info.texture_features,
             items: Vec::with_capacity(draws.len()),
             streams: Vec::new(),
             shaders: Vec::new(),
@@ -648,11 +646,8 @@ impl<'a> DirectPass<'a> {
             *seen = (address, slot as u16);
             return Ok((slot as u16, counts));
         }
-        image.validate(device)?;
+        self.bytes += textures::room(device, image)?;
         self.textures.push(image);
-        if views > 1 {
-            self.bytes += 2 * TEXTURE * views + 32;
-        }
         let slot = u16::try_from(self.textures.len() - 1).map_err(io::Error::other)?;
         *seen = (address, slot);
         Ok((slot, counts))
@@ -740,6 +735,34 @@ impl<'a> DirectPass<'a> {
             .map(|bytes| tls::Layout::new(device.info(), bytes, self.bytes, false))
             .transpose()?;
         Ok(())
+    }
+
+    /// The buffers of all textures, and the images that passes can write. The
+    /// write lease of the pass covers what it samples from its own images, such
+    /// as another level of its target.
+    fn images(&self, written: &[&Buffer]) -> io::Result<(Vec<Buffer>, Vec<&Buffer>)> {
+        let mut buffers = Vec::with_capacity(2 * self.textures.len());
+        let mut sources = Vec::with_capacity(self.textures.len());
+        for view in self.textures.iter().flat_map(|t| t.views()) {
+            if !view.known_tables()?.can_move() {
+                buffers.push(view.buffer.clone());
+            }
+            if let Some(source) = &view.source {
+                let shared = view.sampled_plane().is_some();
+                sources.push((source.handle(), !shared, source));
+            }
+        }
+        sources.sort_unstable_by_key(|&(handle, own, _)| (handle, own));
+        sources.dedup_by_key(|&mut (handle, ..)| handle);
+        let mut planes: Vec<&Buffer> = Vec::with_capacity(sources.len());
+        for &(_, own, source) in &sources {
+            buffers.push(source.clone());
+            let mut known = planes.iter().chain(written);
+            if !own && !known.any(|old| old.shares_image(source)) {
+                planes.push(source);
+            }
+        }
+        Ok((buffers, planes))
     }
 
     fn write_code(&self, code: &Buffer) -> io::Result<()> {
@@ -893,24 +916,9 @@ impl Device {
             }
         }
         vertex.extend(pieces.iter().chain(&others).map(Buffer::handle));
-        let count = 8 + pieces.len() + 2 * pass.textures.len();
-        let mut buffers: Vec<Buffer> = Vec::with_capacity(count);
-        let mut planes: Vec<&Buffer> = Vec::new();
+        let (mut buffers, planes) = pass.images(written)?;
+        buffers.reserve(8 + pieces.len());
         let vertices_sample = pass.programs.iter().any(|p| p.samples_in_vertices());
-        for view in pass.textures.iter().flat_map(|t| t.views()) {
-            buffers.push(view.buffer.clone());
-            buffers.extend(view.source.clone());
-            // The write lease of the pass covers what it samples from its own
-            // images, such as another level of its target.
-            if let Some(plane) = view.sampled_plane()
-                && !planes
-                    .iter()
-                    .chain(written)
-                    .any(|old| old.shares_image(plane))
-            {
-                planes.push(plane);
-            }
-        }
         if vertices_sample {
             let images = unique(buffers.clone());
             let new = images.iter().map(Buffer::handle);

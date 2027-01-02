@@ -538,7 +538,7 @@ fn encode_multi_tex(
             .ok_or_else(|| invalid("sampler table address overflow"))?;
         g31_bifrost::texture::pair::bind_multi_table(rec, table_va, descs.len())
             .map_err(io::Error::other)
-    } else if let Some(second) = tex.second.as_deref() {
+    } else if let Some(second) = &tex.second {
         let views =
             super::super::raster::pair::descriptors(tex.info, second.info, texture_features)?;
         g31_bifrost::texture::pair::bind(rec, geometry, &views).map_err(io::Error::other)
@@ -2221,7 +2221,7 @@ mod tests {
     use crate::{
         ColorAttachment, DepthFormat, DepthStencil, Sampler, SamplerParams,
         submit::faults,
-        triangle::raster::{Plane, SampledImage, TextureSource},
+        triangle::raster::{ImageView, Plane, SampledImage, TextureSource},
     };
     use g31_bifrost::texture::Format;
 
@@ -2326,7 +2326,7 @@ mod tests {
         let depth_bo = Buffer::batch_fixture(&device, 11, MemoryKind::Data, 64 * 64 * 4);
         let source = Buffer::retirement_fixture(&device);
         let desc_a = Buffer::retirement_fixture_at(&device, 2);
-        let tex_a = SampledImage {
+        let tex_a = SampledImage::new(ImageView {
             second: None,
             source: Some(source.clone()),
             buffer: desc_a.clone(),
@@ -2342,7 +2342,7 @@ mod tests {
                 }),
                 ..TextureInfo::probe(desc_a.mapping())
             },
-        };
+        });
         let mut tex_b = tex_a.clone();
         tex_b.buffer = Buffer::retirement_fixture_at(&device, 3);
         tex_b.info = tex_a.info.rebound(
@@ -2605,7 +2605,7 @@ mod tests {
         let fs_pair = g31_compiler::graphics::compile_sampled_fragment(fs_pair_src).unwrap();
         let p_pair = g31_compiler::graphics::link(&vs, &fs_pair).unwrap();
         let mut tex_pair = tex_a.clone();
-        tex_pair.second = Some(std::sync::Arc::new(tex_b.clone()));
+        tex_pair.second = Some(tex_b.clone());
         let d_pair = [packed::ListDraw::arrays(packed::TriangleArrays {
             program: &p_pair,
             uniforms: &[],
@@ -3263,7 +3263,7 @@ mod tests {
                     format: Format::Rgba8,
                 });
             }
-            next = Some(std::sync::Arc::new(SampledImage {
+            next = Some(SampledImage::new(ImageView {
                 second: next.take(),
                 source,
                 info,
@@ -3271,7 +3271,7 @@ mod tests {
                 attachment_load: false,
             }));
         }
-        std::sync::Arc::unwrap_or_clone(next.unwrap())
+        next.unwrap()
     }
 
     /// A mesh read straight from `buffers`: indices, then one per attribute.

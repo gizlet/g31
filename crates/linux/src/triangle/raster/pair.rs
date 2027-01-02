@@ -1,7 +1,6 @@
 //! Two normalized 2D inputs share the geometry record's spare tables.
 //! Keep the original mip arrays and all pixel storage read-only.
-use super::{Device, SampledImage, TextureInfo, invalid, io};
-use std::sync::Arc;
+use super::{Device, ImageView, SampledImage, TextureInfo, invalid, io};
 impl Device {
     /// Bind in linked sampler order. Pixel addresses, mips and filtering
     /// come from two frozen views. The views can share read-only storage.
@@ -16,10 +15,10 @@ impl Device {
             }
             view.validate(self)?;
         }
-        Ok(SampledImage {
-            second: Some(Arc::new(second.clone())),
-            ..first.clone()
-        })
+        Ok(SampledImage::new(ImageView {
+            second: Some(second.clone()),
+            ..ImageView::clone(first)
+        }))
     }
 
     /// Bind ordinary sampled images in linked sampler order.
@@ -39,10 +38,10 @@ impl Device {
         }
         let mut chain = views[views.len() - 1].clone();
         for &view in views[..views.len() - 1].iter().rev() {
-            chain = SampledImage {
-                second: Some(Arc::new(chain)),
-                ..view.clone()
-            };
+            chain = SampledImage::new(ImageView {
+                second: Some(chain),
+                ..ImageView::clone(view)
+            });
         }
         Ok(chain)
     }

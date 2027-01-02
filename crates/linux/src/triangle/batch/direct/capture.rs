@@ -26,35 +26,6 @@ fn put(out: &mut [u8], at: usize, value: u32) {
     out[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-/// Tables with the textures and with the samplers of an image and those behind
-/// it.
-pub(super) fn put_tables(
-    to: &mut Memory<'_>,
-    device: &Device,
-    image: Option<&SampledImage>,
-) -> io::Result<[u64; 2]> {
-    let Some(image) = image else {
-        return Ok([0; 2]);
-    };
-    image.validate(device)?;
-    let views: Vec<_> = image.views().map(|v| v.info).collect();
-    let tables = pair::multi_descriptors(&views, device.info().texture_features)?;
-    Ok([0, TEXTURE].map(|part| {
-        let table = tables.iter().flat_map(|d| d[part..][..TEXTURE].iter());
-        to.put(&table.copied().collect::<Vec<u8>>(), 32)
-    }))
-}
-
-/// All memory that lookups in these images read.
-pub(super) fn image_buffers<'a>(images: impl Iterator<Item = &'a SampledImage>) -> Vec<Buffer> {
-    let mut buffers: Vec<Buffer> = Vec::new();
-    for view in images.flat_map(SampledImage::views) {
-        buffers.push(view.buffer.clone());
-        buffers.extend(view.source.clone());
-    }
-    unique(buffers)
-}
-
 impl Device {
     pub(super) fn code_buffer(&self, bytes: &[u8]) -> io::Result<Buffer> {
         let code = self.allocate(bytes.len() as u32, MemoryKind::Code)?;
@@ -94,6 +65,7 @@ impl Device {
         let layout = mesh.draw_layout(inputs)?;
         let image = image.filter(|_| stage.samples);
         let views = image.map_or(0, SampledImage::view_count);
+        let tables = image.map_or(Ok(0), |image| textures::room(self, image))?;
         let bytes = layout.vertices as u64 * layout.instances as u64;
         let mut room = targets.iter().zip(form.strides());
         if !mesh.fits(program)
@@ -130,7 +102,7 @@ impl Device {
         } else {
             0
         };
-        let used = FIXED + 2 * TEXTURE * views + 4 * words + 3 * 64 + jobs * each;
+        let used = FIXED + tables + 4 * words + 3 * 64 + jobs * each;
         let used = used.next_multiple_of(64) + inline;
         let scratch = (stage.private_bytes != 0)
             .then(|| tls::Layout::new(self.info(), stage.private_bytes, used, false))
@@ -154,7 +126,10 @@ impl Device {
                 None => put(&mut storage, 4, 31),
             }
             let storage = to.put(&storage, 64);
-            let [textures, samplers] = put_tables(&mut to, self, image)?;
+            let [textures, samplers] = match image {
+                Some(image) => textures::place(image, None, &mut to)?,
+                None => [0; 2],
+            };
             let buffer = match words {
                 0 => 0,
                 // SAFETY: floats are words of the same size.
@@ -257,7 +232,7 @@ impl Device {
         let mut kept = vec![&memory, code];
         kept.extend(vertices.iter().map(|(buffer, _)| buffer));
         kept.extend(mesh.extra_gpu_bos().iter().flatten());
-        let images = image_buffers(image.into_iter());
+        let images = textures::buffers(image.into_iter())?;
         let images: Vec<&Buffer> = images.iter().collect();
         let readers = crate::submit::Readers {
             images: &images,
