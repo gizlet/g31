@@ -9,13 +9,11 @@ pub use direct::{
 };
 mod draw;
 pub use draw::IndirectBatch;
-mod fast_pass;
 pub(super) mod forward;
 mod host;
 pub use host::HostBatch;
 mod indirect;
 pub(super) mod packed;
-pub use fast_pass::PreparedFastSubmit;
 pub use packed::{
     Corners, DirectBuf, DrawPlace, DrawState, GeneralMesh, IndexType, IndexedMesh, Integers,
     ListDraw, ListSubmitOpts, MAX_ATTRIBUTES, MAX_DIRECT_BUFFERS, MAX_MESH_PASS_TRIANGLES,
