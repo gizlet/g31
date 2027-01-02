@@ -18,7 +18,7 @@ use frame::Frame;
 use g31_bifrost::draw;
 use g31_bifrost::raster::{ColorState, Window};
 use g31_bifrost::triangle::list::{GeneralMeshLayout, MAX_ATTRIBUTES, MAX_INPUT_BUFFERS_BYTES};
-use memory::{Memory, Shared, Supply};
+use memory::{Shared, Supply};
 use packed::{DrawPlace, Inputs, ListDraw};
 use shaders::Shaders;
 use std::ops::Range;
@@ -32,6 +32,8 @@ mod frame;
 mod memory;
 mod ops;
 mod shaders;
+pub(super) use memory::Memory;
+pub(super) use shaders::{Descriptors, Key, Mix, Placed};
 mod submit;
 #[cfg(test)]
 mod tests;
@@ -331,26 +333,23 @@ struct Pass<'a> {
 }
 
 impl<'a> Pass<'a> {
-    /// The first draws can have the rest of the memory that this takes.
+    /// `memory` has `encode::FIXED` bytes at least. The first draws can have the rest.
     fn new(
         device: &'a Device,
         frame: Frame<'a>,
-        queries: &[&'a crate::Occlusion],
-        supply: &mut impl Supply,
-    ) -> io::Result<(Self, Memory<'a>)> {
-        let mut memory = block(supply, encode::FIXED)?;
-        let start = encode::Start::take(&mut memory, frame.bytes());
-        let pass = Self {
-            queries: crate::triangle::occlusion::Batch::of(device, queries)?,
+        queries: crate::triangle::occlusion::Batch<'a>,
+        memory: &mut Memory<'_>,
+    ) -> Self {
+        Self {
             // A draw must not hide what another one counts.
             forward_pixels: device.1.forward_pixels && queries.is_empty(),
+            queries,
+            start: encode::Start::take(memory, frame.bytes()),
             frame,
             device,
-            start,
             waits: None,
             preload: None,
-        };
-        Ok((pass, memory))
+        }
     }
 }
 
@@ -362,7 +361,15 @@ fn block<'m>(supply: &mut impl Supply, bytes: usize) -> io::Result<Memory<'m>> {
     Ok(unsafe { Memory::block(bytes, gpu) })
 }
 
-/// Draws of a pass that follow each other, while a thread writes them.
+/// Shaders that draws of a pass have.
+struct Known<'a> {
+    shaders: Shaders<'a>,
+    key: Key,
+    placed: Placed,
+}
+
+/// Draws of a pass that follow each other, while a thread writes them. It is large, so that it
+/// should stay where it is.
 struct Encoder<'p, 'a, S> {
     pass: &'p Pass<'a>,
     /// What is free of the last block.
@@ -371,12 +378,10 @@ struct Encoder<'p, 'a, S> {
     /// Other memory for outputs, its size and what is in use.
     piece: (u64, usize, usize),
     programs: Vec<Facts<'a>>,
-    shaders: Vec<(Shaders<'a>, shaders::Placed)>,
+    shaders: Vec<Known<'a>>,
     /// The numbers of shaders by the hash of their program and state.
     recent: [u16; 32],
     textures: textures::Tables<'a>,
-    /// Identities of code and its addresses.
-    code: Vec<(u64, u64)>,
     /// Other buffers with vertices and indices.
     vertices: Vec<Buffer>,
     /// The tables of the last buffers with vertices that the GPU reads in place.
@@ -404,11 +409,10 @@ impl<'p, 'a, S: Supply> Encoder<'p, 'a, S> {
             memory,
             supply,
             piece: (0, 0, 0),
-            programs: Vec::with_capacity(4),
-            shaders: Vec::with_capacity(4),
+            programs: Vec::new(),
+            shaders: Vec::new(),
             recent: [0; 32],
             textures: textures::Tables::default(),
-            code: Vec::with_capacity(4),
             vertices: Vec::new(),
             streams: Vec::new(),
             last: None,
@@ -453,15 +457,10 @@ impl<'p, 'a, S: Supply> Encoder<'p, 'a, S> {
 
     /// The address of the code with this identity.
     fn code(&mut self, id: u64, code: &[u8]) -> io::Result<u64> {
-        if let Some(&(_, gpu)) = self.code.iter().find(|known| known.0 == id) {
-            return Ok(gpu);
-        }
         if !code.len().is_multiple_of(16) || code.len() > blends::LIMIT {
             return Err(invalid("shader code without alignment"));
         }
-        let gpu = self.supply.code(id, code)?;
-        self.code.push((id, gpu));
-        Ok(gpu)
+        self.supply.code(id, code)
     }
 
     /// What the encoder knows of a program. None if it cannot draw with it.
@@ -488,20 +487,17 @@ impl<'p, 'a, S: Supply> Encoder<'p, 'a, S> {
         let hash =
             std::ptr::from_ref(program) as usize >> 4 ^ std::ptr::from_ref(state) as usize >> 5;
         let recent = hash % self.recent.len();
-        let known = |s: &Shaders<'_>| {
-            std::ptr::eq(s.program, program)
-                && std::ptr::eq(s.state, state)
-                && s.textures == textures
-                && s.indexed == indexed
-                && s.attributes == attributes
-                && same_route(&s.route, &call.route)
+        let shaders = Shaders {
+            program,
+            state,
+            route: call.route,
+            indexed,
+            attributes,
+            textures,
         };
         let number = self.recent[recent];
-        if self
-            .shaders
-            .get(usize::from(number))
-            .is_some_and(|(s, _)| known(s))
-        {
+        let known = self.shaders.get(usize::from(number));
+        if known.is_some_and(|known| known.shaders.is(&shaders)) {
             return Ok(Some(number));
         }
         if !fits_state(program, state) {
@@ -515,54 +511,85 @@ impl<'p, 'a, S: Supply> Encoder<'p, 'a, S> {
         state
             .validate_raster(frame.size, frame.depth.is_some())
             .map_err(io::Error::other)?;
-        let key = Shaders {
-            attributes,
-            textures,
-            indexed,
-            ..Shaders::new(program, state, call.route)
-        };
+        let key = shaders.key(frame, self.pass.forward_pixels);
         let last = self.shaders.iter().enumerate().rev().take(32);
-        let number = match last.into_iter().find(|(_, (old, _))| old.same(&key)) {
-            Some((number, _)) => number as u16,
-            None => self.place_shaders(key)?,
+        let number = match last.into_iter().find(|(_, old)| old.key == key) {
+            Some((number, _)) => number,
+            None => {
+                let placed = match self.supply.shaders(&key) {
+                    Some(placed) => placed,
+                    None => self.describe(&shaders, &key)?,
+                };
+                self.shaders.push(Known {
+                    shaders,
+                    key,
+                    placed,
+                });
+                self.shaders.len() - 1
+            }
         };
+        let number = u16::try_from(number).map_err(|_| invalid("too many shader states"))?;
         self.recent[recent] = number;
         Ok(Some(number))
     }
 
-    /// Write the descriptors of new shaders.
-    fn place_shaders(&mut self, mut key: Shaders<'a>) -> io::Result<u16> {
+    /// Write the descriptors of shaders that no pass has had yet.
+    fn describe(&mut self, shaders: &Shaders<'a>, key: &Key) -> io::Result<Placed> {
         let pass = self.pass;
         let frame = &pass.frame;
-        let program = key.program;
-        let colors = frame.colors(&key);
+        let program = shaders.program;
+        let colors = frame.colors(shaders);
         let used = colors.iter().enumerate();
         let written = used.fold(0, |bits, (slot, color)| {
             bits | u8::from(color.is_some_and(|c| c.mask != 0)) << slot
         });
         blends::validate(program, &colors, written)?;
+        let mut code = vec![program.id()];
+        let mut blends = [None; 8];
         for (slot, color) in colors.iter().enumerate() {
             if let Some(color) = color.filter(|c| c.needs_shader()) {
                 let format = frame.format(slot);
-                let (id, code) = blends::compile(slot, color, format, key.state, frame.mode)?;
-                key.blends[slot] = Some(self.code(id, &code)?);
+                let (id, own) = blends::compile(slot, color, format, shaders.state, frame.mode)?;
+                blends[slot] = Some(self.code(id, &own)?);
+                code.push(id);
             }
         }
-        key.code = self.code(program.id(), program.code())?;
         // The state does not decide on the colors of a draw that says so for each target.
         let [color, ..] = colors;
         let state = RasterState {
             blend: color.map_or_else(Default::default, |c| c.blend),
             color_mask: color.map_or(0, |c| c.mask),
-            ..*key.state
+            ..*shaders.state
         };
-        key.policy = frame.policy(pass.forward_pixels, program, &state);
-        let targets = frame.targets(program);
-        self.reserve(shaders::bytes(program, targets) + 64)?;
+        let linked = shaders::Linked {
+            code: self.code(program.id(), program.code())?,
+            blends,
+            policy: frame.policy(pass.forward_pixels, program, &state),
+        };
         let features = pass.device.info().tiler_features;
-        let placed = key.write(&mut self.memory, frame, &state, &colors, features)?;
-        self.shaders.push((key, placed));
-        u16::try_from(self.shaders.len() - 1).map_err(|_| invalid("too many shader states"))
+        let new = shaders.encode(frame, &state, &colors, &linked, features)?;
+        self.supply.add_shaders(key, &new, &code)
+    }
+
+    /// Write the draws of a range.
+    fn write<C: Calls + ?Sized>(
+        &mut self,
+        calls: &'a C,
+        range: Range<usize>,
+    ) -> io::Result<Tried<()>> {
+        if let Some((program, image)) = self.pass.preload.filter(|_| range.start == 0) {
+            self.load_picture(program, image)?;
+        }
+        for call in calls.range(range) {
+            if !self.draw(&call)? {
+                return Ok(Tried::Refused);
+            }
+            if self.primitives > packed::MAX_MESH_PASS_TRIANGLES {
+                return Ok(Tried::TooLarge);
+            }
+        }
+        self.supply.end(self.memory.used());
+        Ok(Tried::Done(()))
     }
 }
 
@@ -613,44 +640,23 @@ enum Tried<T> {
     TooLarge,
 }
 
-/// Write all draws. `first` has the memory for the first ones.
+/// Write all draws with so many threads. `first` has the memory for the first ones.
 fn encode<'p, 'a, S: Supply + Send, C: Calls + ?Sized>(
     pass: &'p Pass<'a>,
     first: (Memory<'a>, S),
     more: impl Fn() -> S + Sync,
     calls: &'a C,
+    parts: usize,
 ) -> io::Result<Tried<Vec<Encoder<'p, 'a, S>>>> {
     let count = calls.count();
-    if count > MAX_DRAWS {
-        return Ok(Tried::TooLarge);
-    }
     let write = |(memory, supply): (_, S), range: Range<usize>| {
         let mut to = Encoder::new(pass, memory, supply, range.start);
-        if let Some((program, image)) = pass.preload.filter(|_| range.start == 0) {
-            to.load_picture(program, image)?;
-        }
-        for call in calls.range(range) {
-            if !to.draw(&call)? {
-                return Ok(Tried::Refused);
-            }
-            if to.primitives > packed::MAX_MESH_PASS_TRIANGLES {
-                return Ok(Tried::TooLarge);
-            }
-        }
-        to.supply.end(to.memory.used());
-        io::Result::Ok(Tried::Done(to))
-    };
-    let parts = match pass.device.1.helpers {
-        true => crew::parts(count, SHARE),
-        false => 1,
-    };
-    if parts == 1 {
-        return Ok(match write(first, 0..count)? {
-            Tried::Done(all) => Tried::Done(vec![all]),
+        io::Result::Ok(match to.write(calls, range)? {
+            Tried::Done(()) => Tried::Done(to),
             Tried::Refused => Tried::Refused,
             Tried::TooLarge => Tried::TooLarge,
-        });
-    }
+        })
+    };
     let first = Mutex::new(Some(first));
     let done: Vec<_> = (0..parts).map(|_| Mutex::new(None)).collect();
     crew::share(parts, &|part| {

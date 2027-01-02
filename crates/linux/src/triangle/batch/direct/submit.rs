@@ -176,7 +176,11 @@ impl Device {
         checksums: Option<Checksums>,
         waits: PassWaits<'a>,
     ) -> io::Result<Tried<Fence>> {
-        let small = calls.count() <= SMALL && checksums.is_none() && waits.queries.is_empty();
+        let count = calls.count();
+        if count > MAX_DRAWS {
+            return Ok(Tried::TooLarge);
+        }
+        let small = count <= SMALL && checksums.is_none() && waits.queries.is_empty();
         let number = match small && self.collects()? {
             true => Some(self.first_job()),
             false => {
@@ -185,12 +189,32 @@ impl Device {
                 None
             }
         };
+        let queries = crate::triangle::occlusion::Batch::of(self, waits.queries)?;
         let mut supply = Shared::new(self);
-        let (mut pass, memory) = Pass::new(self, frame, waits.queries, &mut supply)?;
+        let mut memory = block(&mut supply, encode::FIXED)?;
+        let mut pass = Pass::new(self, frame, queries, &mut memory);
         (pass.waits, pass.preload) = (number, preload);
-        let first = (memory, supply);
-        match encode(&pass, first, || Shared::new(self), calls)? {
-            Tried::Done(parts) => pass.submit(parts, checksums, waits).map(Tried::Done),
+        let parts = match self.1.helpers {
+            true => crew::parts(count, SHARE),
+            false => 1,
+        };
+        let (mut one, mut several);
+        let (tried, parts) = if parts == 1 {
+            one = Encoder::new(&pass, memory, supply, 0);
+            (one.write(calls, 0..count)?, std::slice::from_mut(&mut one))
+        } else {
+            let first = (memory, supply);
+            match encode(&pass, first, || Shared::new(self), calls, parts)? {
+                Tried::Done(all) => {
+                    several = all;
+                    (Tried::Done(()), &mut several[..])
+                }
+                Tried::Refused => (Tried::Refused, &mut [][..]),
+                Tried::TooLarge => (Tried::TooLarge, &mut [][..]),
+            }
+        };
+        match tried {
+            Tried::Done(()) => pass.submit(parts, checksums, waits).map(Tried::Done),
             Tried::Refused => Ok(Tried::Refused),
             Tried::TooLarge => Ok(Tried::TooLarge),
         }
@@ -200,22 +224,22 @@ impl Device {
 impl Pass<'_> {
     fn submit(
         &self,
-        mut parts: Vec<Encoder<'_, '_, Shared<'_>>>,
+        parts: &mut [Encoder<'_, '_, Shared<'_>>],
         checksums: Option<Checksums>,
         waits: PassWaits<'_>,
     ) -> io::Result<Fence> {
         let device = self.device;
-        let jobs = join(&parts);
+        let jobs = join(parts);
         let mut uses = Uses(Vec::with_capacity(16));
         let mut heap = None;
         let mut waiting = self.waits;
         if jobs.first != 0 {
-            let scratch = self.scratch(&parts)?;
+            let scratch = self.scratch(parts)?;
             if scratch.is_some() {
                 // There is memory for the threads of a few passes only.
                 waiting = None;
             }
-            let own = self.heap(&parts, waiting.is_some())?;
+            let own = self.heap(parts, waiting.is_some())?;
             let scratch = match scratch {
                 Some(layout) => {
                     let bytes = layout.tls_bytes();
@@ -249,7 +273,7 @@ impl Pass<'_> {
 
         let claims = self.queries.begin()?;
         let mut pieces = Vec::new();
-        for part in &mut parts {
+        for part in &mut *parts {
             uses.all(part.vertices.drain(..), VERTEX);
             // What only passes of this driver have does not need a name.
             uses.all(part.supply.kept.drain(..), 0);

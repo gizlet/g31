@@ -2,11 +2,12 @@
 //! that each byte should be written once and in order.
 use super::*;
 use crate::memory::Later;
+use shaders::{Descriptors, Key, Placed};
 use std::{marker::PhantomData, ptr::NonNull, sync::Arc};
-use store::Store;
+use store::{Store, keep};
 
 /// A piece of memory, which fills from the front.
-pub(super) struct Memory<'m> {
+pub(in crate::triangle::batch) struct Memory<'m> {
     start: NonNull<u8>,
     gpu: u64,
     at: usize,
@@ -159,6 +160,10 @@ pub(super) trait Supply {
     fn outputs(&mut self, bytes: usize) -> io::Result<u64>;
     /// The address of the code with this identity.
     fn code(&mut self, id: u64, code: &[u8]) -> io::Result<u64>;
+    /// The descriptors of shaders that are there already.
+    fn shaders(&mut self, key: &Key) -> Option<Placed>;
+    /// Write new ones, which refer to the code with these identities.
+    fn add_shaders(&mut self, key: &Key, new: &Descriptors, code: &[u64]) -> io::Result<Placed>;
     /// Nothing behind `used` is in use of the last block.
     fn end(&mut self, used: u64);
 }
@@ -190,23 +195,15 @@ impl<'d> Shared<'d> {
     /// Memory for the threads of a job without triangles.
     pub fn scratch(&mut self, bytes: u32) -> io::Result<Buffer> {
         let found = self.store.scratch(self.device, bytes)?;
-        self.keep(found.clone());
+        keep(&mut self.kept, &found);
         Ok(found)
-    }
-
-    fn keep(&mut self, buffer: Buffer) {
-        // The last one is nearly always the same.
-        let same = |known: &Buffer| known.handle() == buffer.handle();
-        if !self.kept.iter().rev().any(same) {
-            self.kept.push(buffer);
-        }
     }
 }
 
 impl Supply for Shared<'_> {
     fn block(&mut self, bytes: usize) -> io::Result<(NonNull<[u8]>, u64)> {
         let piece = self.store.take(self.device, bytes)?;
-        self.keep(piece.block);
+        keep(&mut self.kept, &piece.block);
         self.end = piece.gpu + piece.bytes.len() as u64;
         Ok((piece.bytes, piece.gpu))
     }
@@ -214,7 +211,7 @@ impl Supply for Shared<'_> {
     fn outputs(&mut self, bytes: usize) -> io::Result<u64> {
         if bytes < PIECE {
             let piece = self.store.take(self.device, bytes)?;
-            self.keep(piece.block);
+            keep(&mut self.kept, &piece.block);
             // The rest of the last block is no longer the end of the ring.
             self.end = 0;
             return Ok(piece.gpu);
@@ -226,9 +223,16 @@ impl Supply for Shared<'_> {
     }
 
     fn code(&mut self, id: u64, code: &[u8]) -> io::Result<u64> {
-        let (gpu, sheet) = self.store.code(self.device, id, code)?;
-        self.keep(sheet);
-        Ok(gpu)
+        self.store.code(self.device, id, code, &mut self.kept)
+    }
+
+    fn shaders(&mut self, key: &Key) -> Option<Placed> {
+        self.store.shaders(self.device, key, &mut self.kept)
+    }
+
+    fn add_shaders(&mut self, key: &Key, new: &Descriptors, code: &[u64]) -> io::Result<Placed> {
+        let kept = &mut self.kept;
+        self.store.add_shaders(self.device, key, new, code, kept)
     }
 
     fn end(&mut self, used: u64) {
