@@ -2,8 +2,12 @@
 //! common is there once: the state of a pipeline, the textures of a descriptor
 //! set, a mesh and the words of the uniforms. A draw refers to these by numbers,
 //! so that one after another with the same state costs little.
+//!
+//! Several threads collect the draws of a long pass, some each. What two of them
+//! have in common is there twice then.
 use super::*;
-use std::cell::Cell;
+use g31_linux::{Call, Calls, crew};
+use std::ops::Range;
 
 /// A pass as its caller describes it.
 pub(super) struct Pass<'a> {
@@ -28,6 +32,10 @@ pub(super) struct Pass<'a> {
     /// description, else none at all.
     pub vertices: &'a [abi::VertexLists],
 }
+
+// SAFETY: the pointers in the descriptions are to what the caller lends for the time of the
+// call. Nobody changes that, and every thread that reads it is done before the call returns.
+unsafe impl Sync for Pass<'_> {}
 
 /// What the draws go to.
 pub(super) struct Targets<'a> {
@@ -170,38 +178,39 @@ struct Listed {
     variant: u32,
     view: u32,
     mesh: u32,
+    /// `NONE` if its state has it.
+    place: u32,
     /// Where its uniforms are, and how many words.
     words: [u32; 2],
 }
 
-/// Stands for no mesh.
+/// Stands for no mesh, and for other things that are not there.
 const NONE: u32 = u32::MAX;
 
 /// Lists that are long for a pass with many draws.
 #[derive(Default)]
 struct Long {
     variants: Vec<Variant>,
-    /// One for each entry of the numbers that change, or none at all.
     places: Vec<DrawPlace>,
     words: Vec<f32>,
     listed: Vec<Listed>,
 }
 
-thread_local! {
-    /// The memory of the last pass, for the next one.
-    static LONG: Cell<Long> = Cell::default();
-}
+/// The memory of earlier passes, for the next ones.
+static LONG: Mutex<Vec<Long>> = Mutex::new(Vec::new());
 
 impl Long {
     fn take() -> Self {
-        LONG.take()
+        let mut kept = LONG.lock().unwrap_or_else(|e| e.into_inner());
+        kept.pop().unwrap_or_default()
     }
 }
 
-impl Drop for Draws<'_> {
+impl Drop for Stretch<'_> {
     fn drop(&mut self) {
-        /// Nobody keeps more than that.
+        /// Nobody keeps more than that, for so many threads.
         const MOST: usize = 1 << 20;
+        const THREADS: usize = 4;
         let mut long = std::mem::take(&mut self.long);
         if size_of_val(&long.words[..]) > MOST {
             return;
@@ -210,18 +219,22 @@ impl Drop for Draws<'_> {
         long.places.clear();
         long.words.clear();
         long.listed.clear();
-        LONG.set(long);
+        let mut kept = LONG.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.len() < THREADS {
+            kept.push(long);
+        }
     }
 }
 
-/// The draws of a pass while they are collected, and after that.
+/// The draws of a pass.
 pub(super) struct Draws<'a> {
-    pass: &'a Pass<'a>,
-    states: Vec<Entry<Shared<'a>>>,
-    tables: Vec<Entry<Table<'a>>>,
-    long: Long,
-    views: Vec<View<'a>>,
-    meshes: Vec<Mesh>,
+    parts: Vec<Stretch<'a>>,
+    pub uses: Uses,
+}
+
+/// What the draws of a pass do besides drawing to its images.
+#[derive(Default)]
+pub(super) struct Uses {
     /// The clears between the draws.
     pub clears: Vec<InlineClear>,
     /// The buffers that the shaders read, and whether those for vertices and for pixels do.
@@ -232,7 +245,55 @@ pub(super) struct Draws<'a> {
     pub read: Vec<u64>,
     pub tests_depth: bool,
     pub writes_depth: bool,
+    /// Whether some draw has no mesh, so that only its primitives can be drawn.
+    lacks_mesh: bool,
 }
+
+impl Uses {
+    fn reads(&mut self, buffer: &Buffer, stages: [bool; 2]) {
+        let handle = buffer.handle();
+        let mut known = self.buffers.iter_mut();
+        match known.find(|(b, _)| b.handle() == handle) {
+            Some((_, known)) => (0..2).for_each(|i| known[i] |= stages[i]),
+            None => {
+                self.read.push(buffer.mapping().reservation);
+                self.buffers.push((buffer.clone(), stages));
+            }
+        }
+    }
+
+    /// Add those of later draws.
+    fn append(&mut self, mut other: Self) {
+        self.clears.append(&mut other.clears);
+        for (buffer, stages) in &other.buffers {
+            self.reads(buffer, *stages);
+        }
+        self.sampled.append(&mut other.sampled);
+        self.sampled.sort_unstable();
+        self.sampled.dedup();
+        self.tests_depth |= other.tests_depth;
+        self.writes_depth |= other.writes_depth;
+        self.lacks_mesh |= other.lacks_mesh;
+    }
+}
+
+/// Draws that follow each other, which one thread collects.
+struct Stretch<'a> {
+    pass: &'a Pass<'a>,
+    states: Vec<Entry<Shared<'a>>>,
+    /// For each entry of the lists the number of its table, if a draw has asked for it.
+    tables: Vec<u32>,
+    found: Vec<Option<Table<'a>>>,
+    long: Long,
+    views: Vec<View<'a>>,
+    meshes: Vec<Mesh>,
+    uses: Uses,
+}
+
+// SAFETY: the same as for `Pass`. The handles here are some of those from there.
+unsafe impl Send for Stretch<'_> {}
+// SAFETY: the same.
+unsafe impl Sync for Stretch<'_> {}
 
 /// A draw with references to all that it needs.
 pub(super) struct PreparedDraw<'a> {
@@ -264,6 +325,23 @@ impl<'a> PreparedDraw<'a> {
     pub fn whole_state(&self) -> RasterState {
         let raster = &self.variant.raster;
         self.place.map_or(*raster, |place| place.with(raster))
+    }
+
+    /// The same draw for an encoder that takes one after the other, with what happens to the
+    /// colors of several targets or not. None if it has no mesh.
+    fn call(self, routed: bool) -> Option<Call<'a>> {
+        let Variant {
+            raster,
+            blends,
+            masks,
+            ..
+        } = self.variant;
+        let (image, place) = (self.texture, self.place);
+        let call = Call::mesh(self.mesh?, self.shader, self.uniforms, image, raster, place);
+        Some(match routed {
+            true => call.to(blends, *masks),
+            false => call,
+        })
     }
 
     pub fn primitive(&self) -> Primitive {
@@ -307,11 +385,6 @@ fn numbers(step: &abi::Step) -> [u32; 5] {
         base,
         step.first_instance,
     ]
-}
-
-/// The place of an entry, or an error for a number that names none.
-fn entry<T>(table: &mut [Entry<T>], number: u32) -> io::Result<&mut Entry<T>> {
-    table.get_mut(number as usize).ok_or_else(|| refused!())
 }
 
 /// The items that a caller lends.
@@ -503,17 +576,101 @@ fn push_into(copies: &[SpirvUniformCopy], push: &[u8], words: &mut [f32]) -> io:
     Ok(())
 }
 
-/// Who collects the draws, and for what.
-struct Collector<'a, 's> {
+/// The state of the session, for one thread or for several at once.
+enum Lent<'s> {
+    Whole(&'s mut SessionState),
+    Shared {
+        state: &'s Mutex<&'s mut SessionState>,
+        /// Whether no dispatch is on its way, which could write to the buffers of the draws.
+        quiet: bool,
+        /// What this thread has read last.
+        blocks: UniformBlocks,
+        scratch: Vec<u8>,
+    },
+}
+
+impl Lent<'_> {
+    fn with<T>(&mut self, f: impl FnOnce(&mut SessionState) -> T) -> T {
+        /// Somebody else has it only for a moment, less than it takes to sleep.
+        const TRIES: u32 = 2000;
+        match self {
+            Self::Whole(st) => f(st),
+            Self::Shared { state, .. } => {
+                for _ in 0..TRIES {
+                    if let Ok(mut st) = state.try_lock() {
+                        return f(&mut st);
+                    }
+                    std::hint::spin_loop();
+                }
+                f(&mut state.lock().unwrap_or_else(|e| e.into_inner()))
+            }
+        }
+    }
+
+    /// Read a buffer that the GPU no longer writes.
+    fn read(&mut self, bo: &Buffer, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        if let Self::Shared { quiet: true, .. } = self
+            && bo.read(offset, out).is_ok()
+        {
+            return Ok(());
+        }
+        self.with(|st| st.read_bo(bo, offset, out))
+    }
+
+    /// The same for uniforms, which draws often share.
+    fn read_uniforms(&mut self, bo: &Buffer, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        let mut blocks = match self {
+            Self::Whole(st) => return st.read_uniforms(bo, offset, out),
+            Self::Shared { blocks, .. } => std::mem::take(blocks),
+        };
+        let read = blocks.read(bo, offset, out, |out| self.read(bo, offset, out));
+        if let Self::Shared { blocks: place, .. } = self {
+            *place = blocks;
+        }
+        read
+    }
+
+    /// Memory for a moment, which `put_scratch` takes back.
+    fn take_scratch(&mut self) -> Vec<u8> {
+        std::mem::take(match self {
+            Self::Whole(st) => &mut st.scratch,
+            Self::Shared { scratch, .. } => scratch,
+        })
+    }
+
+    fn put_scratch(&mut self, memory: Vec<u8>) {
+        match self {
+            Self::Whole(st) => st.scratch = memory,
+            Self::Shared { scratch, .. } => *scratch = memory,
+        }
+    }
+}
+
+/// What all threads that collect the draws of a pass have in common.
+struct Job<'a, 's> {
     session: &'s VkSession,
-    st: &'s mut SessionState,
+    pass: &'a Pass<'a>,
     targets: Targets<'a>,
     /// Whether the encoder for whole passes is in use.
     whole: bool,
     /// Whether another encoder can take meshes, as far as the targets go.
     packs: bool,
-    out: Draws<'a>,
 }
+
+// SAFETY: the same as for `Pass`.
+unsafe impl Sync for Job<'_, '_> {}
+
+/// Who collects the draws of a part, and for what.
+struct Collector<'a, 's> {
+    job: &'s Job<'a, 's>,
+    st: Lent<'s>,
+    /// The first step of the part.
+    first: usize,
+    out: Stretch<'a>,
+}
+
+/// Draws that are worth another thread.
+const SHARE: usize = 64;
 
 /// Find all that the draws of a pass need. A draw that fails is left out,
 /// unless more memory can help: `again` marks the attempt after that.
@@ -532,45 +689,88 @@ pub(super) fn collect<'a>(
                 && targets.depth.is_none_or(|d| {
                     d.load_op != abi::LOAD_OP_LOAD && d.stencil_load_op != abi::LOAD_OP_LOAD
                 })));
-    let whole = Whole::enabled(&session.pooled_fpk);
-    let mut long = Long::take();
-    if pass.steps.len() > SHORT {
-        let place = |numbers| place_of(numbers, targets.size);
-        long.places.extend(pass.dynamics.iter().map(place));
-    }
-    long.listed.reserve(pass.steps.len());
-    let mut collector = Collector {
+    let job = Job {
         session,
-        st,
+        pass,
         targets,
-        whole,
+        whole: Whole::enabled(&session.pooled_fpk),
         packs,
-        out: Draws {
-            pass,
-            states: pass.states.iter().map(|_| Entry::New).collect(),
-            tables: pass.lists.iter().map(|_| Entry::New).collect(),
-            long,
-            views: Vec::with_capacity(pass.lists.len()),
-            meshes: Vec::new(),
-            clears: Vec::new(),
-            buffers: Vec::new(),
-            sampled: Vec::new(),
-            read: Vec::new(),
-            tests_depth: false,
-            writes_depth: false,
-        },
     };
-    for (index, step) in pass.steps.iter().enumerate() {
-        match collector.step(index as u32, step) {
-            Ok(()) => (),
-            Err(e) if !again && out_of_memory(&e) => return Err(e),
-            Err(e) => report(format_args!("a draw was left out: {e}")),
+    let count = pass.steps.len();
+    let parts = match job.whole && !again {
+        true => crew::parts(count, SHARE),
+        false => 1,
+    };
+    let parts = if parts == 1 {
+        vec![Collector::new(&job, Lent::Whole(st), 0..count).run(0..count, again)?]
+    } else {
+        let quiet = st.kernels.is_empty();
+        let state = Mutex::new(st);
+        let done: Vec<_> = (0..parts).map(|_| Mutex::new(None)).collect();
+        crew::share(parts, &|i| {
+            let range = count * i / parts..count * (i + 1) / parts;
+            let st = Lent::Shared {
+                state: &state,
+                quiet,
+                blocks: UniformBlocks::default(),
+                scratch: Vec::new(),
+            };
+            let part = Collector::new(&job, st, range.clone()).run(range, again);
+            *done[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(part);
+        });
+        let part = |done: Mutex<Option<_>>| {
+            let done = done.into_inner().unwrap_or_else(|e| e.into_inner());
+            done.unwrap_or_else(|| Err(refused!()))
+        };
+        done.into_iter().map(part).collect::<io::Result<_>>()?
+    };
+    let mut draws = Draws {
+        parts,
+        uses: Uses::default(),
+    };
+    for (i, part) in draws.parts.iter_mut().enumerate() {
+        let uses = std::mem::take(&mut part.uses);
+        match i {
+            0 => draws.uses = uses,
+            _ => draws.uses.append(uses),
         }
     }
-    Ok(collector.out)
+    Ok(draws)
 }
 
-impl<'a> Collector<'a, '_> {
+impl<'a, 's> Collector<'a, 's> {
+    fn new(job: &'s Job<'a, 's>, st: Lent<'s>, range: Range<usize>) -> Self {
+        let pass = job.pass;
+        let mut long = Long::take();
+        long.listed.reserve(range.len());
+        Self {
+            job,
+            st,
+            first: range.start,
+            out: Stretch {
+                pass,
+                states: pass.states.iter().map(|_| Entry::New).collect(),
+                tables: vec![NONE; pass.lists.len()],
+                found: Vec::with_capacity(pass.lists.len().min(range.len())),
+                long,
+                views: Vec::with_capacity(pass.lists.len().min(range.len())),
+                meshes: Vec::new(),
+                uses: Uses::default(),
+            },
+        }
+    }
+
+    fn run(mut self, range: Range<usize>, again: bool) -> io::Result<Stretch<'a>> {
+        for (ordinal, step) in range.clone().zip(&self.job.pass.steps[range]) {
+            match self.step(ordinal as u32, step) {
+                Ok(()) => (),
+                Err(e) if !again && out_of_memory(&e) => return Err(e),
+                Err(e) => report(format_args!("a draw was left out: {e}")),
+            }
+        }
+        Ok(self.out)
+    }
+
     fn step(&mut self, ordinal: u32, step: &'a abi::Step) -> io::Result<()> {
         let pass = self.out.pass;
         let desc = pass.states.get(step.state as usize);
@@ -603,7 +803,8 @@ impl<'a> Collector<'a, '_> {
                 None => return Ok(()),
             },
         };
-        let mesh = if self.whole || self.packs && desc.topology >= 3 && !self.starts_cleared() {
+        let &Job { whole, packs, .. } = self.job;
+        let mesh = if whole || packs && desc.topology >= 3 && !self.starts_cleared() {
             match like {
                 Some((last, old)) if numbers(old) == numbers(step) => last.mesh,
                 _ => self.mesh(step, desc)?,
@@ -615,14 +816,37 @@ impl<'a> Collector<'a, '_> {
         let reads = self.out.views[view as usize].shader.reads_instance_id();
         let first = if reads { step.first_instance } else { 0 };
         let variant = self.variant(like.map(|(last, _)| last.variant), step, desc, first)?;
+        let place = match before {
+            _ if !self.places_apart() => NONE,
+            Some((last, old)) if old.dynamic == step.dynamic => last.place,
+            _ => self.place(step)?,
+        };
+        self.out.uses.lacks_mesh |= mesh == NONE;
         self.out.long.listed.push(Listed {
             ordinal,
             variant,
             view,
             mesh,
+            place,
             words: [start, len],
         });
         Ok(())
+    }
+
+    /// Whether the places of the draws are not in their states.
+    fn places_apart(&self) -> bool {
+        self.job.pass.steps.len() > SHORT
+    }
+
+    /// The number of the place of a draw that is somewhere else than the one before.
+    fn place(&mut self, step: &abi::Step) -> io::Result<u32> {
+        let numbers = self.out.pass.dynamics.get(step.dynamic as usize);
+        let place = place_of(numbers.ok_or_else(|| refused!())?, self.job.targets.size);
+        let places = &mut self.out.long.places;
+        if places.last() != Some(&place) {
+            places.push(place);
+        }
+        Ok(places.len() as u32 - 1)
     }
 
     /// The number of the state of a draw with its numbers. `last` is that of the draw
@@ -637,7 +861,7 @@ impl<'a> Collector<'a, '_> {
         let dynamics = self.out.pass.dynamics;
         let numbers = dynamics.get(step.dynamic as usize);
         let numbers = numbers.ok_or_else(|| refused!())?;
-        let with_place = self.out.long.places.is_empty();
+        let with_place = !self.places_apart();
         let variants = &mut self.out.long.variants;
         let same = |v: &Variant| {
             v.state == step.state
@@ -656,14 +880,16 @@ impl<'a> Collector<'a, '_> {
             return Err(refused!());
         };
         let which = (step.state, step.dynamic);
-        let mut new = Variant::of(desc, shared, &self.targets, which, numbers);
+        let targets = &self.job.targets;
+        let mut new = Variant::of(desc, shared, targets, which, numbers);
         new.raster.instance_id = first_instance;
         if with_place {
-            new.raster = place_of(numbers, self.targets.size).with(&new.raster);
+            new.raster = place_of(numbers, targets.size).with(&new.raster);
         }
         let (depth, stencil) = (new.raster.depth, new.raster.stencil);
-        self.out.tests_depth |= depth.is_some() || stencil.is_some();
-        self.out.writes_depth |= depth.is_some_and(|depth| depth.write) || new.writes_stencil();
+        let uses = &mut self.out.uses;
+        uses.tests_depth |= depth.is_some() || stencil.is_some();
+        uses.writes_depth |= depth.is_some_and(|depth| depth.write) || new.writes_stencil();
         variants.push(new);
         Ok(variants.len() as u32 - 1)
     }
@@ -671,7 +897,7 @@ impl<'a> Collector<'a, '_> {
     /// Whether a pass with several samples has had a clear already, for which
     /// it needs another way.
     fn starts_cleared(&self) -> bool {
-        self.out.pass.coverage.is_some() && !self.out.clears.is_empty()
+        self.out.pass.coverage.is_some() && !self.out.uses.clears.is_empty()
     }
 
     fn clear(&mut self, ordinal: u32, desc: &abi::DrawDesc) {
@@ -688,10 +914,9 @@ impl<'a> Collector<'a, '_> {
         let depth = (desc.depth_write != 0).then_some(desc.depth_range[0].clamp(0.0, 1.0));
         let stencil =
             (desc.stencil_test != 0).then_some((desc.stencil.reference, desc.stencil.write_mask));
-        if depth.is_some() || stencil.is_some() {
-            self.out.tests_depth = true;
-            self.out.writes_depth = true;
-        }
+        let uses = &mut self.out.uses;
+        uses.tests_depth |= depth.is_some() || stencil.is_some();
+        uses.writes_depth |= depth.is_some() || stencil.is_some();
         let clear = RectClear {
             color,
             color_mask,
@@ -700,7 +925,7 @@ impl<'a> Collector<'a, '_> {
             stencil,
             ..Default::default()
         };
-        self.out.clears.push((ordinal, slot, clear));
+        uses.clears.push((ordinal, slot, clear));
     }
 
     /// Look at the state of a draw, if it is a new one. False if there is
@@ -736,18 +961,21 @@ impl<'a> Collector<'a, '_> {
     /// The number of the view and the words of a draw. None if its buffers or
     /// textures have failed before.
     fn uniforms(&mut self, prog: &'a VkProgram, step: &abi::Step) -> io::Result<Option<[u32; 3]>> {
-        let number = step.lists;
-        let known = match entry(&mut self.out.tables, number)? {
-            Entry::Known(table) => std::ptr::eq(table.prog, prog),
-            Entry::New => false,
-            Entry::Without => return Ok(None),
+        let lists = step.lists as usize;
+        let known = self.out.tables.get(lists).ok_or_else(|| refused!())?;
+        let found = match self.out.found.get(*known as usize) {
+            Some(Some(table)) if std::ptr::eq(table.prog, prog) => *known as usize,
+            // Draws with it are left out.
+            Some(None) => return Ok(None),
+            _ => {
+                let number = self.out.found.len();
+                self.out.tables[lists] = number as u32;
+                self.out.found.push(None);
+                self.out.found[number] = Some(self.table(prog, step.lists)?);
+                number
+            }
         };
-        if !known {
-            self.out.tables[number as usize] = Entry::Without;
-            let table = self.table(prog, number)?;
-            self.out.tables[number as usize] = Entry::Known(table);
-        }
-        let Entry::Known(table) = &mut self.out.tables[number as usize] else {
+        let Some(table) = &mut self.out.found[found] else {
             return Ok(None);
         };
         let from = table.words..table.words + prog.inner.program.uniform_words();
@@ -772,14 +1000,12 @@ impl<'a> Collector<'a, '_> {
         let view = match known {
             Some(view) => view,
             None => {
-                let texture = resolve_draw_texture(
-                    &self.session.device,
-                    &self.session.budget,
-                    self.st,
-                    table.textures,
-                    &mut self.out.sampled,
-                    map,
-                )?;
+                let session = self.job.session;
+                let sampled = &mut self.out.uses.sampled;
+                let texture = self.st.with(|st| {
+                    let (device, budget) = (&session.device, &session.budget);
+                    resolve_draw_texture(device, budget, st, table.textures, sampled, map)
+                })?;
                 views.push(View { shader, texture });
                 let view = views.len() as u32 - 1;
                 match table.view {
@@ -806,7 +1032,7 @@ impl<'a> Collector<'a, '_> {
         let count = prog.inner.program.uniform_words();
         self.out.long.words.resize(start + count, 0.0);
         let words = &mut self.out.long.words[start..];
-        build_uniforms(prog, ubos, self.st, words)?;
+        build_uniforms(prog, ubos, &mut self.st, words)?;
         let program = &prog.inner;
         put_sizes(&program.texture_sizes, &program.samplers, textures, words);
         self.blocks(prog, ubos, start)?;
@@ -842,22 +1068,11 @@ impl<'a> Collector<'a, '_> {
                 offset: part.offset,
                 range: part.range,
             };
+            let device = &self.job.session.device;
             // SAFETY: the caller keeps the buffers of the draws during the call.
-            let block = unsafe { self.st.block(&self.session.device, part)? };
+            let block = self.st.with(|st| unsafe { st.block(device, part) })?;
             let stages = [buffer.vertex, buffer.fragment];
-            let handle = block.buffer.handle();
-            match self
-                .out
-                .buffers
-                .iter_mut()
-                .find(|(b, _)| b.handle() == handle)
-            {
-                Some((_, known)) => (0..2).for_each(|i| known[i] |= stages[i]),
-                None => {
-                    self.out.read.push(block.buffer.mapping().reservation);
-                    self.out.buffers.push((block.buffer.clone(), stages));
-                }
-            }
+            self.out.uses.reads(&block.buffer, stages);
             blocks.push(block);
         }
         for &(word, what) in &prog.inner.buffer_words {
@@ -878,7 +1093,7 @@ impl<'a> Collector<'a, '_> {
             return Ok(mesh);
         }
         let near = match &shared.base {
-            Some(base) => mesh_like(self.st, base, desc, shared.sources.vbs, step)?,
+            Some(base) => mesh_like(&mut self.st, base, desc, shared.sources.vbs, step)?,
             None => None,
         };
         let mesh = if let Some(mesh) = near {
@@ -890,16 +1105,18 @@ impl<'a> Collector<'a, '_> {
             // The first draw may cover all of a picture that would be read back,
             // or tell which part of it is drawn at all. To find that out takes a
             // look at the vertices, which pays for a few of a flat drawing.
-            let covers = self.packs
+            let covers = self.job.packs
                 && self.out.pass.coverage.is_none()
                 && desc.topology >= 3
+                && self.first == 0
                 && self.out.long.listed.is_empty()
-                && self.targets.colors[0].load_op == abi::LOAD_OP_LOAD
+                && self.job.targets.colors[0].load_op == abi::LOAD_OP_LOAD
                 && step.count <= 96
                 && shared.prog.inner.program.affine_pos2d().is_some();
-            let (device, id) = (&self.session.device, self.out.pass.desc.submit_id);
+            let (device, id) = (&self.job.session.device, self.out.pass.desc.submit_id);
             let whole = Drawn::new(desc, step, shared.sources);
-            let found = build_or_get_mesh(self.st, device, id, shared.prog, &whole, covers)?;
+            let (st, prog) = (&mut self.st, shared.prog);
+            let found = st.with(|st| build_or_get_mesh(st, device, id, prog, &whole, covers))?;
             let Some((mesh, coverage)) = found else {
                 return Ok(NONE);
             };
@@ -922,36 +1139,121 @@ impl<'a> Collector<'a, '_> {
     }
 }
 
-impl Draws<'_> {
-    pub fn prepared(&self) -> Vec<PreparedDraw<'_>> {
-        let prepared = |draw: &Listed| {
-            let step = &self.pass.steps[draw.ordinal as usize];
-            let variant = &self.long.variants[draw.variant as usize];
-            let Entry::Known(shared) = &self.states[variant.state as usize] else {
-                unreachable!("a draw has its state");
-            };
-            let view = &self.views[draw.view as usize];
-            let mesh = self.meshes.get(draw.mesh as usize);
-            let [start, len] = draw.words.map(|n| n as usize);
-            PreparedDraw {
-                ordinal: draw.ordinal,
-                step,
-                desc: &self.pass.states[variant.state as usize],
-                shader: view.shader,
-                uniforms: &self.long.words[start..start + len],
-                texture: view.texture.as_ref(),
-                variant,
-                place: self.long.places.get(step.dynamic as usize),
-                mesh: mesh.map(|m| &*m.mesh),
-                coverage: mesh.and_then(|m| m.coverage.as_ref()),
-                shared,
-            }
+impl Stretch<'_> {
+    fn prepared(&self, draw: &Listed) -> PreparedDraw<'_> {
+        let step = &self.pass.steps[draw.ordinal as usize];
+        let variant = &self.long.variants[draw.variant as usize];
+        let Entry::Known(shared) = &self.states[variant.state as usize] else {
+            unreachable!("a draw has its state");
         };
-        self.long.listed.iter().map(prepared).collect()
+        let view = &self.views[draw.view as usize];
+        let mesh = self.meshes.get(draw.mesh as usize);
+        let [start, len] = draw.words.map(|n| n as usize);
+        PreparedDraw {
+            ordinal: draw.ordinal,
+            step,
+            desc: &self.pass.states[variant.state as usize],
+            shader: view.shader,
+            uniforms: &self.long.words[start..start + len],
+            texture: view.texture.as_ref(),
+            variant,
+            place: self.long.places.get(draw.place as usize),
+            mesh: mesh.map(|m| &*m.mesh),
+            coverage: mesh.and_then(|m| m.coverage.as_ref()),
+            shared,
+        }
     }
 }
 
-fn read_bound(bound: &abi::BoundUbo, out: &mut [u8], st: &mut SessionState) -> io::Result<()> {
+/// The draws of a pass for the encoder that takes one after the other.
+pub(super) struct Sequence<'d> {
+    parts: &'d [Stretch<'d>],
+    /// One in front of them that reads every pixel of the earlier picture, so that the store
+    /// keeps those that no draw touches.
+    first: Option<&'d ListDraw<'d>>,
+    /// Whether the pass has several targets or samples.
+    routed: bool,
+}
+
+impl Calls for Sequence<'_> {
+    fn count(&self) -> usize {
+        let draws = self.parts.iter().map(|part| part.long.listed.len());
+        usize::from(self.first.is_some()) + draws.sum::<usize>()
+    }
+
+    fn range(&self, range: Range<usize>) -> impl Iterator<Item = Call<'_>> {
+        let first = self.first.filter(|_| range.start == 0 && range.end != 0);
+        let behind = usize::from(self.first.is_some());
+        let [from, to] = [range.start, range.end].map(|n| n.saturating_sub(behind));
+        let mut before = 0;
+        let draws = self.parts.iter().flat_map(move |part| {
+            let all = &part.long.listed[..];
+            let [from, to] = [from, to].map(|n| n.saturating_sub(before).min(all.len()));
+            before += all.len();
+            all[from..to].iter().map(move |draw| part.prepared(draw))
+        });
+        let routed = self.routed;
+        let draws = draws.filter_map(move |draw| draw.call(routed));
+        first.map(Call::new).into_iter().chain(draws)
+    }
+}
+
+impl Draws<'_> {
+    pub fn len(&self) -> usize {
+        self.parts.iter().map(|part| part.long.listed.len()).sum()
+    }
+
+    /// The draws in front of the step with this number.
+    pub fn in_front(&self, ordinal: u32) -> usize {
+        let in_front = |part: &Stretch<'_>| {
+            let draws = &part.long.listed;
+            draws.partition_point(|draw| draw.ordinal < ordinal)
+        };
+        self.parts.iter().map(in_front).sum()
+    }
+
+    /// Where the samples of some draws are counted.
+    pub fn counters(&self) -> Vec<&Occlusion> {
+        let mut all: Vec<&Occlusion> = Vec::new();
+        for state in self.parts.iter().flat_map(|part| &part.states) {
+            if let Entry::Known(Shared {
+                counter: Some(counter),
+                ..
+            }) = state
+                && !all.iter().any(|known| known.address() == counter.address())
+            {
+                all.push(counter);
+            }
+        }
+        all
+    }
+
+    /// All of them in their order, behind `first`. None if some cannot be drawn so.
+    pub fn sequence<'d>(
+        &'d self,
+        first: Option<&'d ListDraw<'d>>,
+        routed: bool,
+    ) -> Option<Sequence<'d>> {
+        (!self.uses.lacks_mesh).then_some(Sequence {
+            parts: &self.parts,
+            first,
+            routed,
+        })
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = PreparedDraw<'_>> {
+        let parts = self.parts.iter();
+        parts.flat_map(|part| part.long.listed.iter().map(|draw| part.prepared(draw)))
+    }
+
+    pub fn prepared(&self) -> Vec<PreparedDraw<'_>> {
+        let mut all = Vec::with_capacity(self.len());
+        all.extend(self.iter());
+        all
+    }
+}
+
+fn read_bound(bound: &abi::BoundUbo, out: &mut [u8], st: &mut Lent<'_>) -> io::Result<()> {
     let len = out
         .len()
         .min(usize::try_from(bound.range).unwrap_or(usize::MAX));
@@ -972,7 +1274,7 @@ fn read_bound(bound: &abi::BoundUbo, out: &mut [u8], st: &mut SessionState) -> i
 fn build_uniforms(
     prog: &VkProgram,
     ubos: &[abi::BoundUbo],
-    st: &mut SessionState,
+    st: &mut Lent<'_>,
     words: &mut [f32],
 ) -> io::Result<()> {
     // Read each buffer once, up to the last byte that the program needs.
@@ -986,7 +1288,7 @@ fn build_uniforms(
     let bytes = if total <= small.len() {
         &mut small[..total]
     } else {
-        large = std::mem::take(&mut st.scratch);
+        large = st.take_scratch();
         large.clear();
         large.resize(total, 0);
         &mut large[..]
@@ -1032,7 +1334,7 @@ fn build_uniforms(
         }
     }
     if total > small.len() {
-        st.scratch = large;
+        st.put_scratch(large);
     }
     read
 }
@@ -1194,7 +1496,7 @@ fn part_of(
 /// The mesh of a draw that has the state of the draw of `base`. None if that
 /// takes a closer look.
 fn mesh_like(
-    st: &mut SessionState,
+    st: &mut Lent<'_>,
     base: &Base,
     desc: &abi::DrawDesc,
     vbs: &[abi::BoundVb],
@@ -1207,7 +1509,8 @@ fn mesh_like(
     let size = buffer.map_or(0, Buffer::size);
     let range = |at, len| {
         let buffer = buffer.ok_or_else(|| refused!())?;
-        let bytes = InlineBuf::read_from(buffer, at, len, st)?;
+        let read = &mut |bo: &Buffer, at, out: &mut [u8]| st.read(bo, at, out);
+        let bytes = InlineBuf::read_with(read, buffer, at, len)?;
         Ok(index_range(kind, bytes.as_slice()))
     };
     let Some(part) = part_of(desc, vbs, step, base.vertex, kind, size, range)? else {

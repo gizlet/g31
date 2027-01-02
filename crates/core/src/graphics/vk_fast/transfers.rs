@@ -100,8 +100,6 @@ struct Form {
 }
 
 const FORMS: usize = 8;
-/// The code of these shaders.
-pub(super) type Codes = [Option<Buffer>; FORMS];
 
 impl Form {
     fn number(self) -> usize {
@@ -334,7 +332,6 @@ impl Batch<'_> {
     fn transfer(
         &mut self,
         session: &VkSession,
-        st: &mut SessionState,
         transfer: &Transfer<'_>,
         rest: usize,
     ) -> io::Result<()> {
@@ -359,7 +356,7 @@ impl Batch<'_> {
                 wide: pieces.is_made_of(16),
                 rows: true,
             };
-            self.run(session, st, form, sides, &pieces, pattern)?;
+            self.run(form, sides, &pieces, pattern)?;
         } else {
             // Vectors as far as possible, and then words.
             while pieces.bytes != 0 {
@@ -373,7 +370,7 @@ impl Batch<'_> {
                 let most = form.local()[0] * MAX_GROUPS * element;
                 let bytes = (pieces.bytes / element * element).min(most);
                 let part = Pieces { bytes, ..pieces };
-                self.run(session, st, form, sides, &part, pattern)?;
+                self.run(form, sides, &part, pattern)?;
                 pieces.bytes -= bytes;
                 pieces.at[1] += bytes;
                 if !fills {
@@ -391,8 +388,6 @@ impl Batch<'_> {
 
     fn run(
         &mut self,
-        session: &VkSession,
-        st: &mut SessionState,
         form: Form,
         sides: [Option<&Buffer>; 2],
         pieces: &Pieces,
@@ -408,10 +403,6 @@ impl Batch<'_> {
         }
         let program = form.program()?;
         let what = program.kernel().ok_or_else(|| refused!())?;
-        let code = match &mut st.transfer_codes[form.number()] {
-            Some(code) => code.clone(),
-            empty => empty.insert(session.device.kernel_code(program)?).clone(),
-        };
         let [from_step, to_step] = pieces.step.map(|step| word(step / element));
         let middle = if form.fills {
             word(pieces.count)
@@ -446,7 +437,6 @@ impl Batch<'_> {
         }
         self.ready.push(Ready {
             program,
-            code,
             uniforms,
             image: None,
             groups: [groups[0] as u32, groups[1] as u32, 1],
@@ -480,7 +470,7 @@ fn transfer_all(session: &VkSession, all: &[Transfer<'_>]) -> io::Result<()> {
         st.depth_uniform.remove(&transfer.to.mapping().reservation);
         let quick = transfer.is_quick(st, &batch, &mut idle);
         if !(quick && transfer.by_cpu(st).is_ok()) {
-            let added = batch.transfer(session, st, transfer, rest);
+            let added = batch.transfer(session, transfer, rest);
             if added.is_err() {
                 // The CPU can do everything, as soon as nobody uses the buffers.
                 batch.submit(session, st)?;

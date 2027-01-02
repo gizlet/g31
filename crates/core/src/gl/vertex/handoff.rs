@@ -2325,7 +2325,7 @@ fn execute_mrt_work(work: &MrtWork) -> io::Result<(g31_linux::Fence, PreparedRea
         restore: work.restore,
         samples: dst.samples,
     };
-    let submit_res = if let Some(ops) = ops.filter(|ops| pooled.accepts_ops(&all, ops)) {
+    let submit_res = if let Some(ops) = ops.filter(|ops| pooled.accepts_ops(&all, &ops.draws)) {
         let _hook = SubmittedHookGuard::arm(&work.worker_slot);
         let waits = g31_linux::PassWaits {
             inputs: &server_refs,
@@ -2336,7 +2336,7 @@ fn execute_mrt_work(work: &MrtWork) -> io::Result<(g31_linux::Fence, PreparedRea
             queries: &[],
             buffers: &[],
         };
-        pooled.submit_ops(&all, &ops, waits)
+        pooled.submit_ops(&all, &ops.draws, &ops.clears, waits)
     } else {
         let expanded = polygon::Prepared::default();
         let stream::Commands { mrt, .. } = work

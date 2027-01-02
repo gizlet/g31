@@ -15,16 +15,31 @@ pub struct DrawTargets<'a> {
     pub samples: u32,
 }
 
-/// Something that a pass does, in order.
-pub enum PassOp<'a> {
-    Draw {
-        draw: ListDraw<'a>,
-        /// For each target. The state of the draw does not decide on them.
-        blend: &'a [BlendMode; 8],
-        masks: [u8; 8],
-    },
+/// A draw that says for each target what happens to the color. Its state does
+/// not decide on that.
+pub struct RoutedDraw<'a> {
+    pub draw: ListDraw<'a>,
+    pub blend: &'a [BlendMode; 8],
+    pub masks: [u8; 8],
+}
+
+impl Calls for [RoutedDraw<'_>] {
+    fn count(&self) -> usize {
+        self.len()
+    }
+    fn range(&self, range: Range<usize>) -> impl Iterator<Item = Call<'_>> {
+        let draws = self[range].iter();
+        draws.map(|draw| Call::new(&draw.draw).to(draw.blend, draw.masks))
+    }
+}
+
+/// A clear between the draws of a pass with several targets or samples.
+pub struct PassClear {
+    /// The number of draws in front of it.
+    pub behind: usize,
     /// Its own mask of colors has no meaning.
-    Clear { clear: RectClear, masks: [u8; 8] },
+    pub clear: RectClear,
+    pub masks: [u8; 8],
 }
 
 /// One triangle that covers the whole target.
@@ -185,7 +200,7 @@ struct Cover<'a> {
 }
 
 impl<'a> Cover<'a> {
-    fn call(&'a self) -> Call<'a> {
+    fn call(&self) -> Call<'_> {
         Call::new(&self.draw).to(self.blend, self.masks)
     }
 
@@ -225,34 +240,58 @@ impl<'a> Cover<'a> {
     }
 }
 
-impl Device {
-    /// Whether `submit_ops` can do `ops` with `targets`.
-    pub fn accepts_ops(&self, targets: &DrawTargets<'_>, ops: &[PassOp<'_>]) -> bool {
-        self.direct()
-            && targets.loads_directly()
-            && accepts(ops.iter().filter_map(|op| match op {
-                PassOp::Draw { draw, .. } => Some(Call::new(draw)),
-                PassOp::Clear { .. } => None,
-            }))
+/// All draws of a pass.
+struct All<'a, C: ?Sized> {
+    /// Those of the driver with their places among all.
+    covers: Vec<(usize, Cover<'a>)>,
+    draws: &'a C,
+}
+
+impl<C: Calls + ?Sized> Calls for All<'_, C> {
+    fn count(&self) -> usize {
+        self.covers.len() + self.draws.count()
     }
 
-    /// Do `ops`, which `accepts_ops` has seen, with `targets`.
+    fn range(&self, range: Range<usize>) -> impl Iterator<Item = Call<'_>> {
+        let in_front = |place| self.covers.partition_point(|(at, _)| *at < place);
+        let [from, to] = [range.start, range.end].map(in_front);
+        let mut covers = self.covers[from..to].iter().peekable();
+        let mut draws = self.draws.range(range.start - from..range.end - to);
+        range.filter_map(move |place| match covers.next_if(|(at, _)| *at == place) {
+            Some((_, cover)) => Some(cover.call()),
+            None => draws.next(),
+        })
+    }
+}
+
+impl Device {
+    /// Whether `submit_ops` can do these draws with `targets`.
+    pub fn accepts_ops(&self, targets: &DrawTargets<'_>, draws: &[RoutedDraw<'_>]) -> bool {
+        self.direct()
+            && targets.loads_directly()
+            && accepts(draws.iter().map(|draw| Call::new(&draw.draw)))
+    }
+
+    /// Do `draws`, which `accepts_ops` has seen, with `targets`. The `clears`
+    /// between them are in their order.
     pub fn submit_ops(
         &self,
         targets: &DrawTargets<'_>,
-        ops: &[PassOp<'_>],
+        draws: &[RoutedDraw<'_>],
+        clears: &[PassClear],
         waits: PassWaits<'_>,
     ) -> io::Result<Fence> {
-        let found = self.try_submit_ops(targets, ops, waits)?;
+        let found = self.try_submit_ops(targets, draws, clears, waits)?;
         found.ok_or_else(|| invalid("operations for another encoder"))
     }
 
     /// The same for some that nobody has looked at. None if they need another
     /// path.
-    pub fn try_submit_ops(
+    pub fn try_submit_ops<C: Calls + ?Sized>(
         &self,
         targets: &DrawTargets<'_>,
-        ops: &[PassOp<'_>],
+        draws: &C,
+        clears: &[PassClear],
         waits: PassWaits<'_>,
     ) -> io::Result<Option<Fence>> {
         if !self.direct() || !targets.loads_directly() {
@@ -268,66 +307,37 @@ impl Device {
         )?;
         let frame = Frame::several(&checked);
         let loads = loads(self, targets, &frame)?;
-        let colors: Vec<[f32; 4]> = ops
-            .iter()
-            .filter_map(|op| match op {
-                PassOp::Clear { clear, .. } => Some(clear.color.to_floats()),
-                PassOp::Draw { .. } => None,
-            })
-            .collect();
-        let mut start = Vec::with_capacity(loads.len());
+        let colors = clears.iter().map(|c| c.clear.color.to_floats());
+        let colors: Vec<[f32; 4]> = colors.collect();
+        let mut covers = Vec::with_capacity(loads.len() + clears.len());
         for load in &loads {
-            start.push(Cover {
+            covers.push(Cover {
                 draw: cover(load.program, &[], Some(&load.image), load.state),
                 blend: &REPLACE,
                 masks: load.masks,
             });
         }
-        // The draws of all clears, and how many each of them has.
-        let (mut clears, mut ends) = (Vec::new(), Vec::new());
-        let each = ops.iter().filter_map(|op| match op {
-            PassOp::Clear { clear, masks } => Some((clear, *masks)),
-            PassOp::Draw { .. } => None,
-        });
-        for ((clear, masks), color) in each.zip(&colors) {
-            Cover::clear(&frame, clear, masks, color, &mut clears)?;
-            ends.push(clears.len());
+        let mut places: Vec<usize> = (0..covers.len()).collect();
+        for (clear, color) in clears.iter().zip(&colors) {
+            let PassClear { behind, .. } = *clear;
+            Cover::clear(&frame, &clear.clear, clear.masks, color, &mut covers)?;
+            // All in front of them are covers, and so many draws.
+            places.extend(places.len() + behind..covers.len() + behind);
         }
-        let nothing = Cover {
-            draw: nothing()?,
-            blend: &REPLACE,
-            masks: [0; 8],
-        };
-        let all = || {
-            let mut from = 0;
-            let mut ends = ends.iter();
-            let (clears, start) = (&clears, &start);
-            let ops = ops.iter().flat_map(move |op| {
-                let (draw, of_clear) = match op {
-                    PassOp::Draw { draw, blend, masks } => {
-                        (Some(Call::new(draw).to(blend, *masks)), 0..0)
-                    }
-                    PassOp::Clear { .. } => {
-                        let end = ends.next().copied().unwrap_or(from);
-                        (None, std::mem::replace(&mut from, end)..end)
-                    }
-                };
-                let of_clear = clears[of_clear].iter().map(Cover::call);
-                draw.into_iter().chain(of_clear)
+        if covers.is_empty() && draws.count() == 0 {
+            places.push(0);
+            covers.push(Cover {
+                draw: nothing()?,
+                blend: &REPLACE,
+                masks: [0; 8],
             });
-            start.iter().map(Cover::call).chain(ops)
-        };
-        let empty = all().next().is_none();
-        let all = || all().chain(empty.then(|| nothing.call()));
-        let room = expected(all());
-        let mut pass = Encoder::new(self, frame, waits.queries, room, Pooled::new(self))?;
-        for call in all() {
-            if !pass.draw(&call)? {
-                return Ok(None);
-            }
         }
+        let all = All {
+            covers: places.into_iter().zip(covers).collect(),
+            draws,
+        };
         let colors = targets.colors.iter().flatten().map(|c| c.target.buffer);
         let written: Vec<&Buffer> = colors.chain(targets.depth.map(|z| z.buffer)).collect();
-        pass.submit(&written, None, waits).map(Some)
+        self.submit_calls(frame, &all, &written, None, waits)
     }
 }

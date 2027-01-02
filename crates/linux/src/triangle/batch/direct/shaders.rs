@@ -2,7 +2,6 @@
 use super::*;
 use g31_bifrost::blend::{BlendLink, Links};
 use g31_bifrost::raster::ForwardPixels;
-use memory::Later;
 
 const VERTEX_STATE: usize = 64;
 /// A state and what each color target does with the color.
@@ -23,8 +22,8 @@ pub(super) struct Shaders<'a> {
     /// Counts of the textures and the samplers of both shaders.
     pub textures: u32,
     pub policy: ForwardPixels,
+    /// The addresses of the code and of the blend shaders.
     pub code: u64,
-    /// First the identities of the blend shaders, then their places.
     pub blends: [Option<u64>; 8],
     /// Bytes that the vertex shader stores of each vertex: the position, all
     /// varyings and the size of a point.
@@ -33,24 +32,12 @@ pub(super) struct Shaders<'a> {
     pub varyings: u8,
 }
 
-/// Where the descriptors are. Their contents need the address of the code, which
-/// is known only when all shaders of a pass are.
+/// The addresses of the descriptors.
 #[derive(Clone, Copy)]
 pub(super) struct Placed {
-    pub vertex: Later,
-    pub fragment: Later,
-    pub varyings: Later,
-}
-
-impl Placed {
-    /// For a program that describes this many targets.
-    pub fn take(memory: &mut Memory<'_>, program: &Program, targets: usize) -> Self {
-        Self {
-            vertex: memory.leave(VERTEX_STATE, 64),
-            fragment: memory.leave(fragment_bytes(targets), 64),
-            varyings: memory.leave(8 * outputs(program), 64),
-        }
-    }
+    pub vertex: u64,
+    pub fragment: u64,
+    pub varyings: u64,
 }
 
 /// What the vertex shader stores: the position, varyings and the size of a point.
@@ -125,14 +112,18 @@ impl<'a> Shaders<'a> {
     }
 
     /// Both descriptors, built by the functions that encode whole records.
-    fn encode(&self, pass: &Whole<'_>) -> io::Result<([u8; VERTEX_STATE], [u8; FRAGMENT_STATE])> {
-        // Any address that the functions accept. Nothing here keeps it.
+    fn encode(
+        &self,
+        frame: &Frame,
+        features: u64,
+    ) -> io::Result<([u8; VERTEX_STATE], [u8; FRAGMENT_STATE])> {
+        // Any address and any heap that the functions accept. Nothing here keeps them.
         const GEOMETRY: u64 = 32 << 20;
+        const HEAP: u32 = 1 << 20;
         let Self { program, state, .. } = *self;
-        let &Whole { frame, code, .. } = pass;
         let mut record = [0u8; GEOMETRY_BYTES];
         let zeros = [0u32; 64];
-        let entry = code + self.code;
+        let entry = self.code;
         Triangle {
             size: frame.size,
             stride: 0,
@@ -149,7 +140,7 @@ impl<'a> Shaders<'a> {
                 heap: 0,
                 target: 0,
             },
-            pass.features,
+            features,
             triangle::Stages {
                 code: program.code(),
                 fragment_entry: program.fragment_entry(),
@@ -158,7 +149,7 @@ impl<'a> Shaders<'a> {
                 varying: false,
             },
             frame.mode,
-            pass.heap_bytes,
+            HEAP,
             true,
             false,
         )
@@ -175,7 +166,7 @@ impl<'a> Shaders<'a> {
             if let Some(blend) = blend {
                 let next = program.blend_return(slot) as u64;
                 links[slot] = Some(BlendLink {
-                    pc: code + blend,
+                    pc: *blend,
                     return_pc: if next == 0 { 0 } else { entry + next },
                 });
             }
@@ -258,14 +249,17 @@ impl<'a> Shaders<'a> {
         Ok(out)
     }
 
-    /// Write the descriptors to their place.
-    ///
-    /// # Safety
-    /// The memory is still there, and no job reads it yet.
-    pub unsafe fn write(&self, to: &Placed, pass: &Whole<'_>) -> io::Result<()> {
-        let (vertex, fragment) = self.encode(pass)?;
+    /// Write the descriptors for a pass with this frame. `memory` has the room
+    /// that `bytes` says.
+    pub fn write(
+        &self,
+        memory: &mut Memory<'_>,
+        frame: &Frame,
+        features: u64,
+    ) -> io::Result<Placed> {
+        let (vertex, fragment) = self.encode(frame, features)?;
         let count = self.program.interpolator_count();
-        let targets = pass.frame.targets(self.program);
+        let targets = frame.targets(self.program);
         // Positions, varyings of a vertex side by side, sizes of points.
         let mut outputs = [[0u32; 2]; 2 + MAX_VARYINGS];
         outputs[0][0] = SNAP4;
@@ -280,23 +274,12 @@ impl<'a> Shaders<'a> {
         for (out, byte) in bytes.iter_mut().zip(words) {
             *out = byte;
         }
-        // SAFETY: as the caller promises.
-        unsafe {
-            to.vertex.write(&vertex);
-            to.fragment.write(&fragment[..fragment_bytes(targets)]);
-            to.varyings.write(&bytes[..8 * outputs.len()]);
-        }
-        Ok(())
+        Ok(Placed {
+            vertex: memory.put(&vertex, 64),
+            fragment: memory.put(&fragment[..fragment_bytes(targets)], 64),
+            varyings: memory.put(&bytes[..8 * outputs.len()], 64),
+        })
     }
-}
-
-/// What the descriptors take from the pass.
-pub(super) struct Whole<'p> {
-    pub frame: &'p Frame,
-    pub features: u64,
-    pub heap_bytes: u32,
-    /// The address of all code.
-    pub code: u64,
 }
 
 const MAX_VARYINGS: usize = g31_compiler::graphics::MAX_VARYINGS;

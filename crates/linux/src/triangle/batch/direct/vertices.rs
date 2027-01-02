@@ -96,7 +96,7 @@ pub(super) struct Placed<'a> {
 /// Room for both tables, with what can be in front of each.
 const TABLES: usize = MAX_INPUT_BUFFERS_BYTES + 8 * MAX_ATTRIBUTES + 2 * 32;
 
-impl<'a, S: Supply> Encoder<'a, S> {
+impl<'a, S: Supply> Encoder<'_, 'a, S> {
     /// What the hardware has to know of the vertices of a draw. The shaders can
     /// read them, as `primitives` says.
     pub(super) fn stream(
@@ -127,7 +127,7 @@ impl<'a, S: Supply> Encoder<'a, S> {
         };
         let gpu = match call.vertices {
             Vertices::Mesh(mesh) if !mesh.is_inline() => {
-                let (buffer, offset) = mesh.gpu_slice(self.device)?;
+                let (buffer, offset) = mesh.gpu_slice(self.pass.device)?;
                 let gpu = buffer.gpu_va() + offset;
                 self.vertices.push(buffer);
                 gpu
@@ -179,7 +179,7 @@ impl<'a, S: Supply> Encoder<'a, S> {
             }
             _ => (*place.layout, 0),
         };
-        let (buffer, _) = mesh.gpu_slice(self.device)?;
+        let (buffer, _) = mesh.gpu_slice(self.pass.device)?;
         self.vertices.push(buffer);
         self.vertices
             .extend(mesh.extra_gpu_bos().iter().flatten().cloned());
@@ -244,28 +244,6 @@ impl Vertices<'_> {
             Self::Pairs(mesh) => (facts.inputs == Inputs::Four
                 && state.primitive == Primitive::Triangles)
                 .then(|| mesh.triangles()),
-        }
-    }
-
-    /// Vertices of all instances, without those between them.
-    pub fn count(self) -> usize {
-        match self {
-            Self::Mesh(mesh) => mesh.vertices() * mesh.instances(),
-            Self::Arrays(a) => a.points.len() * a.state.primitive.vertices(),
-            Self::Pairs(mesh) => {
-                let layout = GeneralMeshLayout::pairs(mesh.layout());
-                layout.stored_vertices()
-            }
-        }
-    }
-
-    /// About as many bytes of them go to the memory of the pass.
-    pub fn inline_bytes(self) -> usize {
-        match self {
-            Self::Mesh(mesh) if mesh.is_inline() => mesh.bytes() + 64,
-            Self::Mesh(_) => 0,
-            Self::Arrays(_) => 4 * encode::VECTOR * self.count() + 64,
-            Self::Pairs(mesh) => mesh.staged_ref().len() + 64,
         }
     }
 

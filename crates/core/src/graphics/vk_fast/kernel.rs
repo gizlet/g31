@@ -27,30 +27,13 @@ const LEAST: u32 = abi::KERNEL_ALIGNMENT as u32;
 
 struct VkKernel {
     inner: SpirvKernel,
-    /// Its code for the device with this number.
-    code: Mutex<Option<(u64, Buffer)>>,
     /// The end of the push constants that it reads.
     push_bytes: u32,
-}
-
-impl VkKernel {
-    fn code(&self, device: &Device) -> io::Result<Buffer> {
-        let mut known = self.code.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((id, code)) = &*known
-            && *id == device.id()
-        {
-            return Ok(code.clone());
-        }
-        let code = device.kernel_code(&self.inner.program)?;
-        *known = Some((device.id(), code.clone()));
-        Ok(code)
-    }
 }
 
 /// A dispatch with everything that its shader reads.
 pub(super) struct Ready<'a> {
     pub(super) program: &'a Program,
-    pub(super) code: Buffer,
     pub(super) uniforms: Vec<f32>,
     pub(super) image: Option<SampledImage>,
     pub(super) groups: [u32; 3],
@@ -300,7 +283,6 @@ unsafe fn prepare<'a>(
     let (device, budget) = (&session.device, &session.budget);
     let image = resolve_draw_texture(device, budget, st, textures, &mut targets, None)?;
     batch.images.extend(targets.iter().map(|(res, _)| *res));
-    let code = kernel.code(&session.device)?;
     for bo in used {
         if !batch.buffers.iter().any(|b| b.handle() == bo.handle()) {
             batch.buffers.push(bo);
@@ -308,7 +290,6 @@ unsafe fn prepare<'a>(
     }
     batch.ready.push(Ready {
         program,
-        code,
         uniforms,
         image,
         groups,
@@ -334,7 +315,6 @@ impl Batch<'_> {
                 program: ready.program,
                 uniforms: &ready.uniforms,
                 image: ready.image.as_ref(),
-                code: &ready.code,
                 groups: ready.groups,
             })
             .collect();
@@ -495,12 +475,7 @@ pub(crate) unsafe extern "C" fn compile_vk_kernel(
         .iter()
         .map(|c| 4 * (c.src_word + c.words));
     let push_bytes = ends.max().unwrap_or(0);
-    allocate(VkKernel {
-        inner,
-        code: Mutex::new(None),
-        push_bytes,
-    })
-    .cast()
+    allocate(VkKernel { inner, push_bytes }).cast()
 }
 
 pub(crate) unsafe extern "C" fn destroy_vk_kernel(kernel: Handle) {

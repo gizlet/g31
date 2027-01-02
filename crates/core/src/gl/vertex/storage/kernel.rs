@@ -403,17 +403,10 @@ fn submit(
         sample.prepare_draw_all(device, second, more, &[], &[], others)
     });
     let image = image.transpose().map_err(failed)?;
-    let code = c
-        .inputs
-        .storage
-        .codes
-        .get(device, program, Device::kernel_code);
-    let code = code.map_err(failed)?;
     let dispatch = g31_linux::Dispatch {
         program,
         uniforms: &values,
         image: image.as_ref().map(|prepared| &prepared.image),
-        code: &code,
         groups,
     };
     let buffers = used.iter().map(|u| &u.buffer).chain(&nothing);
@@ -422,8 +415,10 @@ fn submit(
         .dispatch(&[dispatch], &buffers, read, leases.all(), &leases.waits())
         .map_err(failed)?;
     let storage = &mut c.inputs.storage;
-    if used.iter().all(|u| u.write.is_none()) {
-        storage.track(Write::nowhere(storage, &code, fence.clone()), None);
+    if used.iter().all(|u| u.write.is_none())
+        && let Some(any) = buffers.first().or(read.first())
+    {
+        storage.track(Write::nowhere(storage, any, fence.clone()), None);
         storage.issued += 1;
     }
     for mut changed in used {

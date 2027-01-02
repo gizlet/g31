@@ -2727,13 +2727,13 @@ impl Device {
     /// BO handles, skips `begin_image_write` for any BO already held in
     /// `owned_writes`, chains `image_read_after(inputs)` for distinct read-only
     /// sources, and submits everything in a single JS1 ioctl without touching
-    /// `SlotGate`. `kept` has what the jobs use besides: the jobs, their code,
-    /// vertices.
+    /// `SlotGate`. The jobs also use `named`, such as vertices, and `kept`, which
+    /// the kernel does not have to know: the jobs, their code.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn submit_compute_batch_fast(
         &self,
         jc: u64,
-        kept: &[&Buffer],
+        (named, mut kept): (&[&Buffer], Vec<Buffer>),
         writers: &[&Buffer],
         readers: Readers<'_>,
         owned_writes: &[crate::ImageWrite],
@@ -2768,14 +2768,14 @@ impl Device {
             }
         }
 
-        let count = kept.len() + writers.len() + readers.images.len();
-        let mut buffers = take_buffer_vec(count);
+        let count = named.len() + writers.len() + readers.images.len();
+        let mut buffers = take_buffer_vec(count + kept.len());
         let mut push_unique = |bo: &Buffer| {
             if !buffers.iter().any(|b| b.handle() == bo.handle()) {
                 buffers.push(bo.clone());
             }
         };
-        for &buffer in kept.iter().chain(writers).chain(readers.images) {
+        for &buffer in named.iter().chain(writers).chain(readers.images) {
             push_unique(buffer);
         }
         buffers.sort_unstable_by_key(Buffer::handle);
@@ -2791,6 +2791,7 @@ impl Device {
             heap_handles.extend(buffers.iter().map(Buffer::handle));
             heap_handles.as_ptr() as u64
         };
+        buffers.append(&mut kept);
 
         let progress = self.progress()?;
         let reservation = Reservation::plain(self, progress.take_waiting()?)?;
@@ -3029,7 +3030,7 @@ impl Device {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
         // A pass that only clears has no vertices, and its only job waits for all.
-        let alone = vt_handles.is_empty();
+        let alone = vt_jc == 0;
         let (vt_waits, more_waits) = match alone {
             true => (&[][..], vt_waits),
             false => (vt_waits, &[][..]),
@@ -3038,8 +3039,9 @@ impl Device {
         // Panfrost's `panfrost_attach_object_fences` +
         // `drm_sched_job_add_implicit_dependencies` strictly orders FS after
         // VT via `dma_resv`, eliminating per-pass `vt_sync` syncobj overhead.
+        let shared = |first: &u32| fs_handles.contains(first);
         let implicit_vt_fs =
-            alone || !cfg!(any(test, debug_assertions)) && fs_handles.contains(&vt_handles[0]);
+            alone || !cfg!(any(test, debug_assertions)) && vt_handles.first().is_some_and(shared);
         let fs_sync_start = usize::from(!implicit_vt_fs);
         let mut vt_in_syncs = [0u32; 9];
         let mut vt_in_count = 0usize;

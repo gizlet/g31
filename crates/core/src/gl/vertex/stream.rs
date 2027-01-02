@@ -578,6 +578,13 @@ pub(super) struct Commands<'a> {
     pub ops: Vec<RenderOp<'a>>,
     pub mrt: Vec<MrtOp<'a>>,
 }
+/// The draws of a pass with several targets or samples, and the clears between them.
+#[derive(Default)]
+pub(super) struct Ops<'a> {
+    pub draws: Vec<g31_linux::RoutedDraw<'a>>,
+    pub clears: Vec<g31_linux::PassClear>,
+}
+
 impl Layout {
     #[inline]
     pub(super) fn raster(
@@ -876,22 +883,20 @@ impl Layout {
         clears: &[Clear],
         images: ImageList<'a>,
         rasters: &'a Rasters,
-    ) -> Result<Option<Vec<g31_linux::PassOp<'a>>>> {
+    ) -> Result<Option<Ops<'a>>> {
         let height = dst.size[1];
-        let mut ops = Vec::new();
-        ops.try_reserve_exact(packets.len() + clears.len())
+        let mut ops = Ops::default();
+        ops.draws
+            .try_reserve_exact(packets.len())
             .map_err(|_| OUT_OF_MEMORY)?;
-        let mut clears = clears.iter().peekable();
-        for idx in 0..=packets.len() {
-            while let Some((_, state, mask, color)) = clears.next_if(|c| c.0 == idx) {
-                ops.push(g31_linux::PassOp::Clear {
-                    clear: state.rect_clear(height, self.flip_y, self.attached, *mask, *color)?,
-                    masks: state.masks(),
-                });
-            }
-            let Some(packet) = packets.get(idx) else {
-                break;
-            };
+        for (behind, state, mask, color) in clears {
+            ops.clears.push(g31_linux::PassClear {
+                behind: *behind,
+                clear: state.rect_clear(height, self.flip_y, self.attached, *mask, *color)?,
+                masks: state.masks(),
+            });
+        }
+        for (idx, packet) in packets.iter().enumerate() {
             if packet.raster.passes() != 1 {
                 return Ok(None);
             }
@@ -899,7 +904,7 @@ impl Layout {
             let Some(draw) = self.list_draw(packet, state, images.get(idx), dst.size)? else {
                 return Ok(None);
             };
-            ops.push(g31_linux::PassOp::Draw {
+            ops.draws.push(g31_linux::RoutedDraw {
                 draw,
                 blend: packet.blends(),
                 masks: packet.raster.masks(),

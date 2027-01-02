@@ -253,10 +253,11 @@ materials. `vkcheck states-` changes all of this at random.
 
 The submission passes these tables on. The
 [core](../crates/core/src/graphics/vk_fast/draws.rs) looks at each entry once: at a
-program with its raster state, at textures, and at the contents of uniform
-buffers. Draws from the same vertex buffers have a mesh in common, of which each
-takes a part. Only the words of the uniforms are apart for each draw that changes
-them.
+program with its raster state, at textures, and at the contents of uniform buffers.
+Draws from the same vertex buffers have a mesh in common, of which each takes a
+part. Only the words of the uniforms are apart for each draw that changes them. If
+there are hundreds of draws, [up to three threads](../crates/linux/src/crew.rs) look
+at a part of them each, and write their jobs.
 
 A pipeline layout can give each stage several ranges of push constants. For the
 shader they are uniforms: some are constants of the draw, the others are loaded

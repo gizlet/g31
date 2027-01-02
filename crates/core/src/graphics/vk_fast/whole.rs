@@ -2,7 +2,7 @@
 //! The encoder for that writes each draw once, and leaves vertices, indices
 //! and textures where the application has them.
 use super::*;
-use g31_linux::{PassWaits, ReadBuffer};
+use g31_linux::{Calls, PassWaits, ReadBuffer};
 
 /// Draws of one pass. More of them go to the GPU in several pieces.
 pub(super) const MAX_DRAWS: usize = 4096;
@@ -41,15 +41,21 @@ impl Whole<'_> {
     pub fn draws(
         &self,
         target: &DrawTarget<'_>,
-        draws: &[ListDraw<'_>],
+        draws: &(impl Calls + ?Sized),
     ) -> Option<io::Result<Fence>> {
         let found = self.device.try_submit_draws(target, draws, self.waits());
         found.transpose()
     }
 
     /// The same for several images, or for one with four samples.
-    pub fn ops(&self, targets: &DrawTargets<'_>, ops: &[PassOp<'_>]) -> Option<io::Result<Fence>> {
-        let found = self.device.try_submit_ops(targets, ops, self.waits());
+    pub fn ops(
+        &self,
+        targets: &DrawTargets<'_>,
+        draws: &(impl Calls + ?Sized),
+        clears: &[PassClear],
+    ) -> Option<io::Result<Fence>> {
+        let waits = self.waits();
+        let found = self.device.try_submit_ops(targets, draws, clears, waits);
         found.transpose()
     }
 }

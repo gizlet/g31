@@ -1098,11 +1098,27 @@ impl Buffer {
             unsafe { read_uncached(from, dst) }
         })
     }
+    /// The same for a part of a buffer with code that no job has used yet.
+    pub(crate) fn write_code(&self, offset: u64, code: &[u8]) -> io::Result<()> {
+        if self.0.flags != 0 {
+            return Err(invalid("code in a buffer for data"));
+        }
+        self.part(offset, code.len(), |to| {
+            // SAFETY: a range of the mapping, which no job uses.
+            unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), to, code.len()) };
+            memory_barrier();
+        })
+    }
     /// Access a part of a private write-combined slab without waiting for the
     /// jobs that use other parts of it.
     fn slab(&self, offset: u64, bytes: usize, access: impl FnOnce(*mut u8)) -> io::Result<()> {
-        if !self.transfer_data()
-            || self.is_imported()
+        if !self.transfer_data() {
+            return Err(invalid("invalid access to a slab"));
+        }
+        self.part(offset, bytes, access)
+    }
+    fn part(&self, offset: u64, bytes: usize, access: impl FnOnce(*mut u8)) -> io::Result<()> {
+        if self.is_imported()
             || self.is_write_back()
             || self.is_sealed()
             || offset

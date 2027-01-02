@@ -3,7 +3,7 @@
 //! the CPU, and a draw is the same with and without feedback.
 use super::super::{finish_draws, handoff::jobs};
 use super::*;
-use g31_linux::{Device, Fence};
+use g31_linux::Fence;
 
 impl Binding {
     /// What the vertices of a draw without geometry shader have for buffers.
@@ -124,14 +124,11 @@ unsafe fn capture_vertices(
         sample.prepare_draw_all(device, second, more, &[], &[], others)
     });
     let image = image.transpose().map_err(failed)?;
-    let codes = &mut c.inputs.feedback.codes;
-    let code = codes.get(device, program, Device::capture_code);
     let captured = g31_linux::Captured {
         program,
         uniforms: &state.values,
         image: image.as_ref().map(|prepared| &prepared.image),
         mesh: &mesh,
-        code: &code.map_err(failed)?,
     };
     let strides = form.strides();
     let mut submitted = None;

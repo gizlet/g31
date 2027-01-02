@@ -1,6 +1,8 @@
 //! Write a draw.
 use super::*;
-use draw::{Draw, INDEXED_JOB_BYTES, Invocation, JOB_PAIR_BYTES, NEXT, VERTEX_JOB_BYTES};
+use draw::{
+    DEPENDENCIES, Draw, INDEXED_JOB_BYTES, Invocation, JOB_PAIR_BYTES, NEXT, VERTEX_JOB_BYTES,
+};
 use memory::Later;
 use vertices::Placed;
 
@@ -11,6 +13,8 @@ pub(super) const VECTOR: usize = 16;
 
 /// Room for what is in front of the draws.
 pub(super) const FIXED: usize = CONTEXT_BYTES + STORAGE_BYTES + frame::MAX_BYTES;
+/// Jobs of a draw.
+pub(super) const JOBS: usize = 2;
 /// Room for the table of outputs and the jobs of a draw.
 pub(super) const DRAW_BYTES: usize = 64 + JOB_PAIR_BYTES + 64;
 /// Room for its window, and what can be in front of that and of the constants
@@ -34,6 +38,24 @@ impl Start {
             storage: memory.leave(STORAGE_BYTES, 64),
             frame: memory.leave(frame, 64),
         }
+    }
+}
+
+/// Where a tiler job says which one comes before it.
+pub(super) struct Before {
+    place: Later,
+    /// What is in the other half of the word, and the place of the number.
+    word: u32,
+    shift: u32,
+}
+
+impl Before {
+    /// # Safety
+    /// The memory is still there, and the GPU does not have the job yet.
+    pub unsafe fn write(&self, number: u32) {
+        let word = self.word | number << self.shift;
+        // SAFETY: as the caller promises.
+        unsafe { self.place.write(&word.to_le_bytes()) };
     }
 }
 
@@ -79,7 +101,7 @@ struct State<'a> {
     loaded: Option<(&'a [f32], u64)>,
 }
 
-impl<'a, S: Supply> Encoder<'a, S> {
+impl<'a, S: Supply> Encoder<'_, 'a, S> {
     /// Write a draw. False if it needs another path, and the pass with it.
     pub fn draw(&mut self, call: &Call<'a>) -> io::Result<bool> {
         let Call {
@@ -189,7 +211,7 @@ impl<'a, S: Supply> Encoder<'a, S> {
             ..
         } = call;
         let memory = &mut self.memory;
-        let size = self.frame.size;
+        let size = self.pass.frame.size;
         let before = self.last.as_ref();
         let (window, viewport) = match before {
             Some(last) if std::ptr::eq(last.call.state, state) && last.call.place == place => {
@@ -307,7 +329,7 @@ impl<'a, S: Supply> Encoder<'a, S> {
         let Shape {
             vertices, indices, ..
         } = *shape;
-        let storage = self.start.storage.gpu;
+        let storage = self.pass.start.storage.gpu;
         let draw = Draw {
             invocation: Invocation::new(vertices, shape.instances),
             vertices,
@@ -323,18 +345,18 @@ impl<'a, S: Supply> Encoder<'a, S> {
             } else {
                 state.primitive_size.to_bits().into()
             },
-            tiler: self.start.tiler.gpu,
+            tiler: self.pass.start.tiler.gpu,
             vertex: draw::Stage {
                 flags: shape.instance_flags,
                 first: (shape.first - last.stream.low) as u32,
                 push: vertex_push,
-                renderer: placed.vertex.gpu,
+                renderer: placed.vertex,
                 attribute_buffers: last.stream.buffers,
                 attributes: last.stream.inputs,
                 textures: for_vertices(textures),
                 samplers: for_vertices(samplers),
                 varying_buffers,
-                varyings: placed.varyings.gpu,
+                varyings: placed.varyings,
                 storage,
                 ..Default::default()
             },
@@ -348,9 +370,9 @@ impl<'a, S: Supply> Encoder<'a, S> {
                 textures,
                 samplers,
                 push: fragment_push,
-                renderer: placed.fragment.gpu,
+                renderer: placed.fragment,
                 varying_buffers: if vectors { varying_buffers } else { 0 },
-                varyings: if vectors { placed.varyings.gpu + 8 } else { 0 },
+                varyings: if vectors { placed.varyings + 8 } else { 0 },
                 viewport: last.viewport,
                 occlusion: state.counter,
                 storage,
@@ -359,17 +381,22 @@ impl<'a, S: Supply> Encoder<'a, S> {
         };
         // SAFETY: the supply has the memory until the pass is submitted, and
         // this is the only place that writes it.
-        let (job, next) = if last.indexed {
+        let (job, tiler) = if last.indexed {
             let job = memory.leave(INDEXED_JOB_BYTES, 64);
             draw.indexed(unsafe { job.first() }, &mut self.chain);
-            (job, NEXT)
+            (job, 0)
         } else {
             let job = memory.leave(JOB_PAIR_BYTES, 64);
             draw.pair(unsafe { job.first() }, &mut self.chain, job.gpu);
-            (job, VERTEX_JOB_BYTES + NEXT)
+            (job, VERTEX_JOB_BYTES)
         };
+        self.first.get_or_insert_with(|| Before {
+            place: job.from(tiler + DEPENDENCIES, 4),
+            word: if tiler == 0 { 0 } else { self.chain.last() - 1 },
+            shift: if tiler == 0 { 0 } else { 16 },
+        });
         // SAFETY: as above.
-        unsafe { self.jobs.add(job, next) };
+        unsafe { self.jobs.add(job, tiler + NEXT) };
         Ok(())
     }
 }

@@ -4,7 +4,10 @@
 pub(super) mod blends;
 mod checksums;
 mod direct;
-pub use direct::{Captured, Dispatch, DrawTarget, DrawTargets, PassOp, PassWaits, ReadBuffer};
+pub use direct::{
+    Call, Calls, Captured, Dispatch, DrawTarget, DrawTargets, PassClear, PassWaits, ReadBuffer,
+    RoutedDraw,
+};
 mod draw;
 pub use draw::IndirectBatch;
 mod fast_pass;
@@ -29,6 +32,7 @@ pub use pool::{BatchPool, MeshFrame, PackedClearOp};
 mod tiles;
 mod tls;
 pub(super) use tiles::OpaqueBands;
+mod store;
 
 /// The tiler builds a single polygon list before any JS0 band runs.
 /// Bound the whole list, including both triangles per clear. The full

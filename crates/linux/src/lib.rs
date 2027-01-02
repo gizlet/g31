@@ -4,6 +4,7 @@ mod address;
 mod blit;
 mod compute;
 mod countdown;
+pub mod crew;
 mod feedback;
 mod gather;
 mod image;
@@ -65,14 +66,15 @@ pub use submit::{
 };
 pub use timing::{ClockReport, SYSTEM_TIMESTAMP_BITS, Timestamp, TimestampGuard};
 pub use triangle::batch::{
-    BatchDraw, BatchPool, Captured, Corners, DirectBuf, Dispatch, DrawPlace, DrawState, DrawTarget,
-    DrawTargets, GeneralMesh, HostBatch, IndexType, IndexedMesh, IndirectBatch, Integers, ListDraw,
-    ListSubmitOpts, MAX_ATTRIBUTES, MAX_DIRECT_BUFFERS, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS,
-    MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, MeshFrame, MeshPart, OpaqueBudget,
-    PackedClearOp, PartIndices, PassOp, PassWaits, PreparedFastSubmit, PreparedLists, RawAttrFmt,
-    RawAttrSpec, RawBuf, RawMesh, ReadBuffer, SharedBuf, TriangleArrays, clear_quad_program,
-    color_preload_program, decode_raw_attr_bits, depth_only_restore_program, depth_restore_program,
-    f16_to_f32, is_packable_draw, is_packable_draw_state, is_packable_program,
+    BatchDraw, BatchPool, Call, Calls, Captured, Corners, DirectBuf, Dispatch, DrawPlace,
+    DrawState, DrawTarget, DrawTargets, GeneralMesh, HostBatch, IndexType, IndexedMesh,
+    IndirectBatch, Integers, ListDraw, ListSubmitOpts, MAX_ATTRIBUTES, MAX_DIRECT_BUFFERS,
+    MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES,
+    MeshFrame, MeshPart, OpaqueBudget, PackedClearOp, PartIndices, PassClear, PassWaits,
+    PreparedFastSubmit, PreparedLists, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, ReadBuffer,
+    RoutedDraw, SharedBuf, TriangleArrays, clear_quad_program, color_preload_program,
+    decode_raw_attr_bits, depth_only_restore_program, depth_restore_program, f16_to_f32,
+    is_packable_draw, is_packable_draw_state, is_packable_program,
 };
 pub use triangle::geometry::GeometryOutput;
 pub use triangle::input::{
@@ -144,6 +146,8 @@ struct View {
     pool: Option<BatchPool>,
     counters: Arc<triangle::occlusion::Places>,
     forward_pixels: bool,
+    /// Whether several threads write a long pass, see `crew`.
+    helpers: bool,
     leased_samples: bool,
     clip_budget: bool,
     corner_budget: bool,
