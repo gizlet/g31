@@ -74,6 +74,35 @@ fn keep(channels: u32, given: u32, out: &mut [u8]) {
     }
 }
 
+/// Replaces texels with the nearest ones that a format with fewer bits has room for.
+pub(super) fn round(internal: u32, texels: &mut [u8]) {
+    let bits = match internal {
+        RGB565 => [5, 6, 5, 8],
+        RGB5_A1 => [5, 5, 5, 1],
+        RGBA4 => [4; 4],
+        _ => return,
+    };
+    let tables = bits.map(|bits| {
+        let most = (1u32 << bits) - 1;
+        let table: [u8; 256] = std::array::from_fn(|value| {
+            let mut near = ((value as u32 * most + 127) / 255) << (8 - bits);
+            // The lower bits repeat the others.
+            let mut known = bits;
+            while known < 8 {
+                near |= near >> known;
+                known *= 2;
+            }
+            near as u8
+        });
+        table
+    });
+    for texel in texels.as_chunks_mut::<4>().0 {
+        for (value, table) in texel.iter_mut().zip(&tables) {
+            *value = table[usize::from(*value)];
+        }
+    }
+}
+
 /// The averages of each 2x2 texels of two rows.
 pub(super) fn halve(above: &[u8], below: &[u8], out: &mut [u8]) {
     // Two channels of a texel, with room for the sum of four.
@@ -179,6 +208,33 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn colors_go_to_the_nearest_one_of_their_format() {
+        for (internal, bits) in [
+            (RGB565, [5, 6, 5, 8]),
+            (RGBA4, [4; 4]),
+            (RGB5_A1, [5, 5, 5, 1]),
+        ] {
+            let all: Vec<u8> = (0..=255).flat_map(|v| [v; 4]).collect();
+            let mut found = all.clone();
+            round(internal, &mut found);
+            for (texel, before) in found.as_chunks::<4>().0.iter().zip(0..=255u32) {
+                for (&v, bits) in texel.iter().zip(bits) {
+                    let most = (1u32 << bits) - 1;
+                    let near = (before * most + 127) / 255;
+                    // The bits of the number, again and again.
+                    let bit = |i: u32| near >> (bits - 1 - i % bits) & 1;
+                    let want = (0..8).fold(0, |sum, i| sum << 1 | bit(i));
+                    assert_eq!(u32::from(v), want, "{internal:x}: {before}");
+                }
+            }
+            round(RGBA8, &mut found);
+            let again = found.clone();
+            round(internal, &mut found);
+            assert_eq!(found, again);
         }
     }
 

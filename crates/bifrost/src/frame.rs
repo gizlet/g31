@@ -1037,6 +1037,19 @@ pub fn encode_pre_frame_color(
     Ok(())
 }
 
+/// Have the hardware draw what is at `draw` in every tile of a fragment job that has nothing else
+/// to draw.
+pub fn draw_by_frame(frame: &mut [u8], draw: u64) -> Result<(), Error> {
+    const ALWAYS: u32 = 1;
+    if frame.len() < crate::CLEAR_BYTES {
+        return Err(Error::Truncated);
+    }
+    end(draw, PRE_FRAME_BYTES as u64, 64)?;
+    word(frame, 64, ALWAYS);
+    double(frame, 88, draw);
+    Ok(())
+}
+
 /// Bind a hardware `Pre Frame 0` wallpaper DCD (`INTERSECT` mode) onto an
 /// encoded Bifrost v7 fragment job and clear `RT0.clean_pixel_write_enable`
 /// (bit 31) so untouched tiles skip both preload and DRAM writeback.

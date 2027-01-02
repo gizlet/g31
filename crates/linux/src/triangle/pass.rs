@@ -171,6 +171,15 @@ impl ColorAttachment<'_> {
         let texel = self.buffer.target_format().bytes_per_pixel();
         self.validate_texels(device, offset, texel)
     }
+    /// Width, and the rows that the image has memory for: whole tiles if it has some.
+    pub(super) fn stored(self) -> [u32; 2] {
+        let [width, height] = self.size;
+        match self.buffer.storage_layout() {
+            crate::StorageLayout::UTiled => [width, height.next_multiple_of(16)],
+            _ => [width, height],
+        }
+    }
+
     /// As `validate` for an image with texels of this size. The buffer knows
     /// the format of only one of its images.
     pub(super) fn validate_texels(
@@ -179,7 +188,7 @@ impl ColorAttachment<'_> {
         offset: u32,
         texel: u32,
     ) -> io::Result<()> {
-        let bytes = plane_bytes(self.size, self.stride, texel)?;
+        let bytes = plane_bytes(self.stored(), self.stride, texel)?;
         if self.buffer.file_id() != device.id()
             || self.buffer.is_heap()
             || !offset.is_multiple_of(64)

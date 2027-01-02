@@ -257,7 +257,7 @@ pub(in crate::triangle) fn check<'a>(
             .map_err(io::Error::other)?
             .total_bytes
     } else {
-        crate::triangle::pass::plane_bytes(target.size, target.stride, bytes_per_pixel)?
+        crate::triangle::pass::plane_bytes(target.stored(), target.stride, bytes_per_pixel)?
     };
     let bytes = plane_bytes
         .checked_mul(mode.color_planes())

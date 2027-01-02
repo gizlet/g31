@@ -1,7 +1,9 @@
 //! Private mip snapshots for v7 of RGBA8 texels. The allocation contains the
 //! same descriptor prefix as linear uploads. A rebound view retains this BO.
 use super::*;
+use crate::StorageLayout;
 use crate::TextureCharge;
+use crate::triangle::batch::levels::Level as Place;
 use std::{ops::Range, sync::Arc};
 
 /// How a tiled texture stores its colors.
@@ -15,15 +17,15 @@ pub struct Packing {
 
 impl Packing {
     pub const RGBA8: Self = Self::new(Format::Rgba8, [0, 1, 2, 3]);
-    const RED: Self = Self::new(Format::R8Unorm, [0, 4, 4, 5]);
-    const GRAY: Self = Self::new(Format::R8Unorm, [0, 0, 0, 5]);
-    const BLACK: Self = Self::new(Format::R8Unorm, [4, 4, 4, 0]);
+    pub const RED: Self = Self::new(Format::R8Unorm, [0, 4, 4, 5]);
+    pub const GRAY: Self = Self::new(Format::R8Unorm, [0, 0, 0, 5]);
+    pub const BLACK: Self = Self::new(Format::R8Unorm, [4, 4, 4, 0]);
     const WHITE: Self = Self::new(Format::R8Unorm, [5, 5, 5, 0]);
-    const RED_GREEN: Self = Self::new(Format::Rg8Unorm, [0, 1, 4, 5]);
+    pub const RED_GREEN: Self = Self::new(Format::Rg8Unorm, [0, 1, 4, 5]);
     const GRAY_ALPHA: Self = Self::new(Format::Rg8Unorm, [0, 0, 0, 1]);
-    const RGB565: Self = Self::new(Format::Rgb565, [0, 1, 2, 5]);
+    pub const RGB565: Self = Self::new(Format::Rgb565, [0, 1, 2, 5]);
     const RGBA4: Self = Self::new(Format::Rgba4444, [0, 1, 2, 3]);
-    const RGB5A1: Self = Self::new(Format::Rgb5A1, [0, 1, 2, 3]);
+    pub const RGB5A1: Self = Self::new(Format::Rgb5A1, [0, 1, 2, 3]);
 
     const fn new(format: Format, swizzle: [u8; 4]) -> Self {
         Self { format, swizzle }
@@ -41,6 +43,36 @@ impl Packing {
         Self::RGB5A1,
         Self::RED_GREEN,
     ];
+
+    /// Whether it has room for all colors of these RGBA8 texels.
+    pub fn fits(self, level: &[u8]) -> bool {
+        self.holds(std::iter::once(level))
+    }
+
+    /// The same for texels of which the GPU makes the averages. Colors with fewer bits have no
+    /// room for these.
+    pub fn smallest_with_levels(level: &[u8]) -> Self {
+        let whole = |packing: &Self| {
+            let few = [Self::RGBA4, Self::RGB565, Self::RGB5A1];
+            !few.contains(packing) && packing.fits(level)
+        };
+        Self::SMALL.into_iter().find(whole).unwrap_or(Self::RGBA8)
+    }
+
+    /// The format that passes write such texels with, whatever their channels stand for.
+    fn target(self, srgb: bool) -> Option<crate::TargetFormat> {
+        use crate::TargetFormat as Target;
+        Some(match self.format {
+            Format::Rgba8 if srgb => Target::Srgb8Alpha8,
+            Format::Rgba8 => Target::Rgba8,
+            Format::R8Unorm => Target::R8,
+            Format::Rg8Unorm => Target::Rg8,
+            Format::Rgb565 => Target::Rgb565,
+            // Both have five bits for each color, and one at the top.
+            Format::Rgb5A1 => Target::Bgr5A1,
+            _ => return None,
+        })
+    }
 
     /// The smallest one that has room for all colors of these RGBA8 texels.
     /// The GPU then reads half as much or less for the same picture. Many
@@ -149,14 +181,15 @@ pub fn utiled_texture_bytes(size: [u32; 2], count: usize, packing: Packing) -> i
     })
 }
 
+/// Write the first ones of `count` levels.
 fn pack(
     size: [u32; 2],
-    levels: &[&[u8]],
+    (levels, count): (&[&[u8]], usize),
     packing: Packing,
     dst: &mut [u8],
     header: &[u8; TEXTURE_BYTES],
 ) -> io::Result<()> {
-    if dst.len() != utiled_texture_bytes(size, levels.len(), packing)? as usize {
+    if dst.len() != utiled_texture_bytes(size, count, packing)? as usize {
         return Err(invalid("U-tiled upload size mismatch"));
     }
     let (prefix, mut tail) = dst.split_at_mut(sampled::UTILED_PIXELS);
@@ -362,18 +395,68 @@ impl Device {
         srgb: bool,
         charge: &Arc<TextureCharge>,
     ) -> io::Result<SampledImage> {
+        let all = levels.len();
+        self.upload_tiles(size, (levels, all), packing, sampler, params, srgb, charge)
+    }
+
+    /// The same for a texture with all its levels, of which the GPU makes the others from the
+    /// first one: `packing` is one with that it can. Every size is half of the one before.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_utiled_base(
+        &self,
+        size: [u32; 2],
+        base: &[u8],
+        packing: Packing,
+        sampler: Sampler,
+        params: SamplerParams,
+        srgb: bool,
+        charge: &Arc<TextureCharge>,
+    ) -> io::Result<SampledImage> {
+        let target = packing.target(srgb);
+        let target = target.ok_or_else(|| invalid("levels in a format without passes"))?;
+        let count = 1 + size[0].max(size[1]).ilog2() as usize;
+        let levels = (&[base][..], count);
+        let image = self.upload_tiles(size, levels, packing, sampler, params, srgb, charge)?;
+        let mut offset = sampled::UTILED_PIXELS as u32;
+        let places = (0..count).map(|i| {
+            let own = level(size, i, packing)?;
+            let place = Place {
+                size: size.map(|n| (n >> i).max(1)),
+                offset,
+                stride: own.pitch,
+            };
+            offset += own.bytes;
+            Ok(place)
+        });
+        let places = places.collect::<io::Result<Vec<_>>>()?;
+        image.buffer.set_storage_layout(StorageLayout::UTiled);
+        self.make_levels(&image.buffer, target, &places)?;
+        Ok(image)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_tiles(
+        &self,
+        size: [u32; 2],
+        (levels, count): (&[&[u8]], usize),
+        packing: Packing,
+        sampler: Sampler,
+        params: SamplerParams,
+        srgb: bool,
+        charge: &Arc<TextureCharge>,
+    ) -> io::Result<SampledImage> {
         upload::available(self.info(), packing.format, srgb, sampler)?;
         params
             .validate()
             .map_err(|_| invalid("invalid sampler parameters"))?;
         upload::tight(size, levels, Format::Rgba8)?;
-        let bytes = utiled_texture_bytes(size, levels.len(), packing)?;
+        let bytes = utiled_texture_bytes(size, count, packing)?;
         // Nobody reads what lies between the levels or beyond their edges.
         let mut buffer = self.allocate_unzeroed(bytes)?;
         let info = TextureInfo {
             mapping: buffer.mapping(),
             size,
-            levels: levels.len() as u8,
+            levels: count as u8,
             clamped: false,
             srgb,
             sampler,
@@ -383,7 +466,7 @@ impl Device {
         let header = info.descriptor_with_features(self.info().texture_features)?;
         let mut written = Err(invalid("missing U-tiled upload"));
         buffer.initialize_data(bytes, |out| {
-            written = pack(size, levels, packing, out, &header);
+            written = pack(size, (levels, count), packing, out, &header);
         })?;
         written?;
         SampledImage::new(ImageView {

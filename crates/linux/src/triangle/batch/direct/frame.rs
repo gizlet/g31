@@ -249,7 +249,10 @@ impl<'a> Frame<'a> {
                     let layout = g31_bifrost::afbc_tiled_layout(size, 4);
                     layout.map_err(io::Error::other)?.total_bytes.into()
                 }
-                false => u64::from(target.stride) * u64::from(size[1]) * u64::from(planes),
+                false => {
+                    let [_, rows] = target.stored();
+                    u64::from(target.stride) * u64::from(rows) * u64::from(planes)
+                }
             };
             colors[slot] = Some(Target {
                 surface: Surface {

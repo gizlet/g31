@@ -7775,6 +7775,7 @@ static void drawn_in_parts(int arg) {
 #include "extensions_gl.h"
 #include "settled_gl.h"
 #include "clients_gl.h"
+#include "levels_gl.h"
 
 // ---------------------------------------------------------------------- main
 
@@ -7986,6 +7987,7 @@ int main(int argc, char **argv) {
     add_extensions();
     add_settled();
     add_clients();
+    add_levels();
     add(facing, 0, "sides");
     add(facing, 1, "sides-clockwise");
     add(facing, 2, "sides-point");

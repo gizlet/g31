@@ -24,6 +24,21 @@ pub(super) fn encode(sum: u64, weight: u64) -> u8 {
     CUTS.partition_point(|&cut| u64::from(cut) * weight <= sum) as u8
 }
 
+/// The averages of each 2x2 texels of two rows. `linear` is `DECODE`.
+pub(super) fn halve(linear: &[u32; 256], above: &[u8], below: &[u8], out: &mut [[u8; 4]]) {
+    let above = above.as_chunks::<4>().0.as_chunks::<2>().0;
+    let below = below.as_chunks::<4>().0.as_chunks::<2>().0;
+    for ((to, [a, b]), [c, d]) in out.iter_mut().zip(above).zip(below) {
+        let four = [a, b, c, d];
+        for (channel, to) in to[..3].iter_mut().enumerate() {
+            let light = four.map(|texel| u64::from(linear[usize::from(texel[channel])]));
+            *to = encode(light.iter().sum(), 4);
+        }
+        let alpha: u32 = four.iter().map(|texel| u32::from(texel[3])).sum();
+        to[3] = ((alpha + 2) >> 2) as u8;
+    }
+}
+
 #[test]
 fn all_bytes_round_trip_and_linear_light_is_not_encoded_midgray() {
     for byte in 0..=255u8 {
