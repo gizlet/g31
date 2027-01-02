@@ -11,7 +11,6 @@
 //! draws of a pass that follow each other. `Pass::submit` writes all that
 //! belongs to the pass as a whole, and hands it to the GPU.
 use super::*;
-use crate::ClearColor;
 use crate::crew;
 use crate::triangle::raster::{self, SampledImage, pair};
 use crate::{ColorAttachment, MrtColor, Primitive};
@@ -33,6 +32,7 @@ mod frame;
 mod memory;
 mod ops;
 mod shaders;
+mod submit;
 #[cfg(test)]
 mod tests;
 mod textures;
@@ -44,6 +44,8 @@ pub(in crate::triangle::batch) use vertices::Shape;
 pub use capture::Captured;
 pub use dispatch::Dispatch;
 pub use ops::{DrawTargets, PassClear, RoutedDraw};
+#[cfg(test)]
+use submit::join;
 
 pub(super) const MAX_DRAWS: usize = 4096;
 /// Outputs of a draw with more bytes than that are not between its descriptors.
@@ -53,16 +55,6 @@ const CHUNK: usize = 32 << 10;
 /// What the vertex shader of a draw stores has a buffer of its own if it is as
 /// large as this.
 pub(super) const PIECE: usize = 2 << 20;
-
-/// A single image that the draws of a pass go to.
-#[derive(Clone, Copy)]
-pub struct DrawTarget<'a> {
-    pub color: ColorAttachment<'a>,
-    pub offset: u64,
-    pub clear: ClearColor,
-    pub depth: Option<DepthStencil<'a>>,
-    pub opts: packed::ListSubmitOpts,
-}
 
 /// A buffer that shaders of a pass read from any place.
 #[derive(Clone, Copy)]
@@ -328,17 +320,21 @@ pub(super) fn in_halves(program: &Program, state: &RasterState, shape: &Shape) -
 /// What all draws of a pass have in common, whoever writes them.
 struct Pass<'a> {
     device: &'a Device,
-    frame: Frame,
+    frame: Frame<'a>,
     queries: crate::triangle::occlusion::Batch<'a>,
     forward_pixels: bool,
     start: encode::Start,
+    /// The number before those of its jobs, if the pass can wait for others.
+    waits: Option<u16>,
+    /// What the only target has, and a program that brings it into the tiles.
+    preload: Option<(&'a Program, &'a SampledImage)>,
 }
 
 impl<'a> Pass<'a> {
     /// The first draws can have the rest of the memory that this takes.
     fn new(
         device: &'a Device,
-        frame: Frame,
+        frame: Frame<'a>,
         queries: &[&'a crate::Occlusion],
         supply: &mut impl Supply,
     ) -> io::Result<(Self, Memory<'a>)> {
@@ -351,6 +347,8 @@ impl<'a> Pass<'a> {
             frame,
             device,
             start,
+            waits: None,
+            preload: None,
         };
         Ok((pass, memory))
     }
@@ -388,8 +386,13 @@ struct Encoder<'p, 'a, S> {
     jobs: memory::Jobs,
     /// Where the first draw says which one is before it.
     first: Option<encode::Before>,
-    draws: usize,
     primitives: usize,
+    /// What the draws need of a heap that the pass shares with others, and how many tuples
+    /// their fragment shaders run. Only if it can wait for them.
+    load: packed::HeapLoad,
+    work: u64,
+    /// The address of what the hardware draws in front of each tile.
+    preload: Option<u64>,
 }
 
 impl<'p, 'a, S: Supply> Encoder<'p, 'a, S> {
@@ -409,11 +412,15 @@ impl<'p, 'a, S: Supply> Encoder<'p, 'a, S> {
             vertices: Vec::new(),
             streams: Vec::new(),
             last: None,
-            chain: draw::Chain::after((encode::JOBS * before) as u32),
+            chain: draw::Chain::after(
+                u32::from(pass.waits.unwrap_or_default()) + (encode::JOBS * before) as u32,
+            ),
             jobs: memory::Jobs::default(),
             first: None,
-            draws: 0,
             primitives: 0,
+            load: packed::HeapLoad::new(pass.frame.size),
+            work: 0,
+            preload: None,
         }
     }
 
@@ -501,7 +508,7 @@ impl<'p, 'a, S: Supply> Encoder<'p, 'a, S> {
             return Ok(None);
         }
         let Pass { frame, queries, .. } = self.pass;
-        frame.check(program, state, call.route.is_some())?;
+        frame.check(program, state)?;
         if state.counter != 0 && (!queries.counts_at(state.counter) || program.restores_depth()) {
             return Err(invalid("a draw for an unknown query"));
         }
@@ -542,86 +549,21 @@ impl<'p, 'a, S: Supply> Encoder<'p, 'a, S> {
             }
         }
         key.code = self.code(program.id(), program.code())?;
-        key.policy = frame.policy(pass.forward_pixels, &key);
+        // The state does not decide on the colors of a draw that says so for each target.
+        let [color, ..] = colors;
+        let state = RasterState {
+            blend: color.map_or_else(Default::default, |c| c.blend),
+            color_mask: color.map_or(0, |c| c.mask),
+            ..*key.state
+        };
+        key.policy = frame.policy(pass.forward_pixels, program, &state);
         let targets = frame.targets(program);
         self.reserve(shaders::bytes(program, targets) + 64)?;
         let features = pass.device.info().tiler_features;
-        let placed = key.write(&mut self.memory, frame, features)?;
+        let placed = key.write(&mut self.memory, frame, &state, &colors, features)?;
         self.shaders.push((key, placed));
         u16::try_from(self.shaders.len() - 1).map_err(|_| invalid("too many shader states"))
     }
-}
-
-impl Pass<'_> {
-    /// Write what belongs to the pass as a whole: the context of the tiler with
-    /// its heap, and the memory of threads.
-    fn finish(&self, (heap, heap_bytes): (u64, u32), scratch: Option<[u8; 32]>) -> io::Result<()> {
-        let tiler = g31_bifrost::Tiler {
-            extent: self.frame.size,
-            samples: self.frame.mode.samples(),
-            features: self.device.info().tiler_features,
-            heap_gpu: heap,
-            heap_bytes,
-        };
-        let tiler = tiler
-            .encode(self.start.tiler.gpu)
-            .map_err(io::Error::other)?;
-        let mut storage = [0u8; encode::STORAGE_BYTES];
-        match scratch {
-            Some(words) => storage[..32].copy_from_slice(&words),
-            None => storage[4] = 31,
-        }
-        // SAFETY: the supply has all memory, and no job has been submitted.
-        unsafe {
-            self.start.tiler.write(&tiler);
-            self.start.storage.write(&storage);
-        }
-        Ok(())
-    }
-
-    /// The bytes of the heap that the tiler needs.
-    fn heap_bytes<S>(&self, parts: &[Encoder<'_, '_, S>]) -> io::Result<u32> {
-        // These are only addresses, but the GPU has to wait for each piece of
-        // memory that it writes to in a new heap. Few sizes keep that rare.
-        let all = parts.iter().map(|part| part.primitives).sum();
-        let heap = packed::heap_bytes(self.frame.size, std::iter::once((true, all)))?;
-        Ok(heap.next_power_of_two())
-    }
-
-    /// The memory that threads need, if some shader does.
-    fn scratch<S>(&self, parts: &[Encoder<'_, '_, S>]) -> io::Result<Option<tls::Layout>> {
-        let programs = parts.iter().flat_map(|part| &part.programs);
-        let stack = programs.map(|f| f.program.fragment_config().tls_per_thread);
-        stack
-            .max()
-            .filter(|&bytes| bytes != 0)
-            .map(|bytes| tls::Layout::new(self.device.info(), bytes, 0, false))
-            .transpose()
-    }
-}
-
-/// Put the jobs of all parts of a pass in one chain.
-fn join<S>(parts: &[Encoder<'_, '_, S>]) -> io::Result<memory::Jobs> {
-    let mut all = memory::Jobs::default();
-    let mut last = 0;
-    for part in parts {
-        // SAFETY: the parts have all memory, and no job has been submitted.
-        unsafe {
-            all.append(&part.jobs);
-            if let Some(before) = part.first.as_ref().filter(|_| last != 0) {
-                before.write(last);
-            }
-        }
-        // It counts only the jobs of this part, which can be none.
-        last = match part.chain.last() {
-            0 => last,
-            own => own,
-        };
-    }
-    if all.first == 0 {
-        return Err(invalid("a pass without any job"));
-    }
-    Ok(all)
 }
 
 #[cfg(not(test))]
@@ -662,34 +604,52 @@ impl Calls for [ListDraw<'_>] {
 /// Draws that are worth another thread.
 const SHARE: usize = 96;
 
-/// Write all draws. None if they need another path. `first` has the memory for
-/// the first ones.
+/// What becomes of some draws that shall be one pass.
+enum Tried<T> {
+    Done(T),
+    /// The encoder has no form for one of them.
+    Refused,
+    /// They have too many triangles, or are too many themselves.
+    TooLarge,
+}
+
+/// Write all draws. `first` has the memory for the first ones.
 fn encode<'p, 'a, S: Supply + Send, C: Calls + ?Sized>(
     pass: &'p Pass<'a>,
     first: (Memory<'a>, S),
     more: impl Fn() -> S + Sync,
     calls: &'a C,
-) -> io::Result<Option<Vec<Encoder<'p, 'a, S>>>> {
+) -> io::Result<Tried<Vec<Encoder<'p, 'a, S>>>> {
     let count = calls.count();
     if count > MAX_DRAWS {
-        return Ok(None);
+        return Ok(Tried::TooLarge);
     }
     let write = |(memory, supply): (_, S), range: Range<usize>| {
         let mut to = Encoder::new(pass, memory, supply, range.start);
+        if let Some((program, image)) = pass.preload.filter(|_| range.start == 0) {
+            to.load_picture(program, image)?;
+        }
         for call in calls.range(range) {
             if !to.draw(&call)? {
-                return Ok(None);
+                return Ok(Tried::Refused);
+            }
+            if to.primitives > packed::MAX_MESH_PASS_TRIANGLES {
+                return Ok(Tried::TooLarge);
             }
         }
         to.supply.end(to.memory.used());
-        io::Result::Ok(Some(to))
+        io::Result::Ok(Tried::Done(to))
     };
     let parts = match pass.device.1.helpers {
         true => crew::parts(count, SHARE),
         false => 1,
     };
     if parts == 1 {
-        return Ok(write(first, 0..count)?.map(|all| vec![all]));
+        return Ok(match write(first, 0..count)? {
+            Tried::Done(all) => Tried::Done(vec![all]),
+            Tried::Refused => Tried::Refused,
+            Tried::TooLarge => Tried::TooLarge,
+        });
     }
     let first = Mutex::new(Some(first));
     let done: Vec<_> = (0..parts).map(|_| Mutex::new(None)).collect();
@@ -703,204 +663,38 @@ fn encode<'p, 'a, S: Supply + Send, C: Calls + ?Sized>(
         let written = write(own, range);
         *done[part].lock().unwrap_or_else(PoisonError::into_inner) = Some(written);
     });
-    let result = |part: Mutex<Option<_>>| {
+    let mut all = Vec::with_capacity(parts);
+    let mut primitives = 0;
+    for part in done {
         let part = part.into_inner().unwrap_or_else(PoisonError::into_inner);
-        part.unwrap_or(Ok(None))
-    };
-    done.into_iter().map(result).collect()
+        match part.unwrap_or(Ok(Tried::Refused))? {
+            Tried::Done(part) => {
+                primitives += part.primitives;
+                all.push(part);
+            }
+            Tried::Refused => return Ok(Tried::Refused),
+            Tried::TooLarge => return Ok(Tried::TooLarge),
+        }
+    }
+    Ok(match primitives > packed::MAX_MESH_PASS_TRIANGLES {
+        true => Tried::TooLarge,
+        false => Tried::Done(all),
+    })
 }
 
 impl Device {
-    /// Whether `submit_draws` can draw `draws` with this depth.
-    pub fn accepts_draws(&self, draws: &[ListDraw<'_>]) -> bool {
-        self.direct() && accepts(draws.iter().map(Call::new))
-    }
-
-    /// Draw `draws`, which `accepts_draws` has seen, into `target`.
-    pub fn submit_draws(
-        &self,
-        target: &DrawTarget<'_>,
-        draws: &[ListDraw<'_>],
-        waits: PassWaits<'_>,
-    ) -> io::Result<Fence> {
-        let found = self.try_submit_draws(target, draws, waits)?;
-        found.ok_or_else(|| invalid("draws for another encoder"))
-    }
-
-    /// The same for draws that nobody has looked at. None if they need another
-    /// path.
-    pub fn try_submit_draws<C: Calls + ?Sized>(
-        &self,
-        target: &DrawTarget<'_>,
-        draws: &C,
-        waits: PassWaits<'_>,
-    ) -> io::Result<Option<Fence>> {
-        if !self.direct() {
-            return Ok(None);
-        }
-        let frame = Frame::one(self, target)?;
-        let depth = target.depth.map(|z| z.buffer);
-        let written: Vec<&Buffer> = [target.color.buffer].into_iter().chain(depth).collect();
-        let checksums = frame.checksums(target.color);
-        if draws.count() == 0 {
-            let nothing = [ops::nothing()?];
-            return self.submit_calls(frame, &nothing[..], &written, checksums, waits);
-        }
-        self.submit_calls(frame, draws, &written, checksums, waits)
-    }
-
-    fn submit_calls<C: Calls + ?Sized>(
-        &self,
-        frame: Frame,
-        calls: &C,
-        written: &[&Buffer],
-        checksums: Option<Checksums>,
-        waits: PassWaits<'_>,
-    ) -> io::Result<Option<Fence>> {
-        let mut supply = Shared::new(self);
-        let (pass, memory) = Pass::new(self, frame, waits.queries, &mut supply)?;
-        let first = (memory, supply);
-        let Some(parts) = encode(&pass, first, || Shared::new(self), calls)? else {
-            return Ok(None);
-        };
-        pass.submit(parts, written, checksums, waits).map(Some)
-    }
-
+    /// Whether OpenGL uses this encoder in the process.
     fn direct(&self) -> bool {
         !strict_audit() && self.1.trace.is_none()
     }
-}
 
-/// Handles of buffers, each once.
-fn names<'b>(buffers: impl Iterator<Item = &'b Buffer>) -> Vec<u32> {
-    let mut names: Vec<u32> = buffers.map(Buffer::handle).collect();
-    names.sort_unstable();
-    names.dedup();
-    names
-}
+    /// Whether OpenGL uses this encoder in the process, and it has a form for these draws.
+    pub fn accepts_list(&self, draws: &[ListDraw<'_>]) -> bool {
+        self.direct() && accepts(draws.iter().map(Call::new))
+    }
 
-impl Pass<'_> {
-    /// Hand the pass to the GPU. `written` has all images that it writes, that
-    /// with the first color in front.
-    fn submit(
-        &self,
-        mut parts: Vec<Encoder<'_, '_, Shared<'_>>>,
-        written: &[&Buffer],
-        checksums: Option<Checksums>,
-        waits: PassWaits<'_>,
-    ) -> io::Result<Fence> {
-        let device = self.device;
-        device.submit_chain()?;
-        let jobs = join(&parts)?;
-        let heap_bytes = self.heap_bytes(&parts)?;
-        let heap = pool::heap(device, heap_bytes)?;
-        let mut kept = vec![heap.clone()];
-        let scratch = match self.scratch(&parts)? {
-            Some(layout) => {
-                let bytes = layout.tls_bytes();
-                let pool = device.1.pool.as_ref();
-                let (buffer, at) = match pool.and_then(|p| p.acquire_tls_slot(device, bytes)) {
-                    Some(found) => found,
-                    None => (device.allocate(bytes, MemoryKind::Data)?, 0),
-                };
-                let words = layout.encode_direct(buffer.mapping(), Some((buffer.mapping(), at)))?;
-                kept.push(buffer);
-                Some(words.1)
-            }
-            None => None,
-        };
-        self.finish((heap.gpu_va(), heap_bytes), scratch)?;
-        let addresses = Addresses {
-            geometry: self.start.tiler.gpu,
-            fragment: self.start.frame.gpu,
-            code: 0,
-            heap: heap.gpu_va(),
-            target: written[0].gpu_va(),
-        };
-        let mut frame = [0u8; frame::MAX_BYTES];
-        let frame = &mut frame[..self.frame.bytes()];
-        self.frame.encode(addresses, frame)?;
-
-        let claims = self.queries.begin()?;
-        // The kernel puts jobs that name the same buffer in order. What only
-        // passes of this driver have is not among these.
-        let mut vertex: Vec<Buffer> = Vec::new();
-        let mut pieces = Vec::new();
-        for part in &mut parts {
-            vertex.append(&mut part.vertices);
-            kept.append(&mut part.supply.kept);
-            pieces.append(&mut part.supply.pieces);
-        }
-        let tables = parts.iter().map(|part| &part.textures);
-        let (mut fragment, planes) = textures::buffers_of(tables, written)?;
-        let programs = parts.iter().flat_map(|part| &part.programs);
-        let samples = programs.clone().any(|f| f.program.samples_in_vertices());
-        if samples {
-            vertex.extend(fragment.iter().cloned());
-        }
-        for read in waits.buffers {
-            if read.vertex {
-                vertex.push(read.buffer.clone());
-            }
-            if read.fragment {
-                fragment.push(read.buffer.clone());
-            }
-        }
-        fragment.extend(written.iter().map(|&b| b.clone()));
-        fragment.extend(self.queries.buffers().cloned());
-
-        let deferred = match waits.deferred {
-            Some(resolve) => resolve()?,
-            None => Vec::new(),
-        };
-        // Look at the checksums only now. After the deferred waits, the passes
-        // before this one have recorded what they wrote.
-        if let Some(checksums) = &checksums {
-            fragment.push(checksums.bind(device, frame)?);
-        } else {
-            drop_checksums(written.iter().copied());
-        }
-        // SAFETY: as in `finish`.
-        unsafe { self.start.frame.write(frame) };
-        crate::memory::memory_barrier();
-        let handles = [names(vertex.iter()), names(fragment.iter())];
-        kept.extend_from_slice(&pieces);
-        let mut buffers = vertex;
-        buffers.append(&mut fragment);
-        buffers.append(&mut kept);
-        let buffers = unique(buffers);
-        let guard = waits.reads;
-        let guard = guard.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-        let extra = guard.as_deref().map_or(&[][..], Vec::as_slice);
-        let leases = device.sample_reads(&planes, waits.writes, extra)?;
-        let mut inputs = waits.inputs.to_vec();
-        // Samples are counted by the fragment job alone.
-        let mut before: Vec<&Fence> = Vec::new();
-        claims.dependencies(waits.fragment, &mut before)?;
-        before.extend(&deferred);
-        if samples {
-            // What draws an image comes before the first shader that reads it.
-            inputs.extend(&before);
-        }
-        let finish = device.submit_graphics_pair_waits_opt(
-            jobs.first,
-            &handles[0],
-            self.start.frame.gpu,
-            &handles[1],
-            buffers,
-            leases,
-            &inputs,
-            &before,
-            checksums.is_some(),
-        )?;
-        drop(guard);
-        claims.publish(&finish);
-        if let Some(checksums) = &checksums {
-            checksums.submitted(&finish);
-            crate::submit::run_submitted_hook(&finish);
-        }
-        pool::retire_heap(device, heap, &finish);
-        device.retire_pieces(pieces, &finish);
-        Ok(finish)
+    /// Whether the encoder has a form for a draw.
+    pub fn accepts(&self, call: Call<'_>) -> bool {
+        accepts(std::iter::once(call))
     }
 }

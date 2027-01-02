@@ -52,6 +52,12 @@ pub enum ColorLoad<'a> {
     FromAt(ColorAttachment<'a>, u32),
 }
 
+impl ColorLoad<'_> {
+    pub fn is_keep(&self) -> bool {
+        matches!(self, Self::Keep)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RectClear {
     /// Logical RGBA independent of memory order. Set bits 0..3 to

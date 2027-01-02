@@ -214,13 +214,13 @@ pub(in crate::triangle) struct Pass<'a> {
     budget: Budget,
 }
 /// What a pass draws into, or what one of its images takes up.
-struct Span<'a> {
+pub(in crate::triangle) struct Span<'a> {
     buffer: &'a Buffer,
     bytes: std::ops::Range<u64>,
 }
 impl Span<'_> {
     /// Images can share a buffer, but none of its bytes.
-    fn meets(&self, other: &Self) -> bool {
+    pub fn meets(&self, other: &Self) -> bool {
         let [a, b] = [self.buffer, other.buffer];
         if a.handle() != b.handle() {
             return a.shares_image(b);
@@ -242,7 +242,8 @@ fn aliases_attachment(
         || depth.is_some_and(|z| z.buffer.handle() == bo.handle())
 }
 
-fn check<'a>(
+/// Check where an image of a pass is.
+pub(in crate::triangle) fn check<'a>(
     device: &Device,
     target: ColorAttachment<'a>,
     at: u64,

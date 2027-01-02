@@ -5,7 +5,7 @@
 //! They become one chain, which the kernel gets when the GPU has only one other job left,
 //! when somebody needs what one of them leaves, or before any other job.
 use super::*;
-use std::ptr::NonNull;
+use crate::memory::Later;
 use std::sync::{MutexGuard, TryLockError, atomic::AtomicU64};
 
 /// Callers that one row takes jobs of.
@@ -15,32 +15,12 @@ const WAITS: usize = 12;
 /// Buffers that the kernel has to know for it.
 const BUFFERS: usize = 256;
 
-/// Where the last of some jobs has the address of the next one.
-pub(crate) struct Link(NonNull<u8>);
-
-// SAFETY: this is only an address. Who makes it promises that nobody else writes there.
-unsafe impl Send for Link {}
-
-impl Link {
-    /// # Safety
-    /// The eight bytes there are mapped as long as the buffers of the jobs live, and nobody
-    /// else uses them before the GPU has the jobs.
-    pub unsafe fn new(at: NonNull<u8>) -> Self {
-        Self(at)
-    }
-
-    fn set(&self, next: u64) {
-        let next = next.to_le_bytes();
-        // SAFETY: as whoever made this has promised.
-        unsafe { std::ptr::copy_nonoverlapping(next.as_ptr(), self.0.as_ptr(), next.len()) };
-    }
-}
-
 /// Jobs that follow each other, and what they have to do with others. All of them can run at
 /// the same time.
 pub(crate) struct Joining<'a> {
     pub first: u64,
-    pub link: Link,
+    /// Where the last of them has the address of the next one.
+    pub link: Later,
     /// Buffers that they read, such as vertices, and those that they write.
     pub read: &'a [&'a Buffer],
     pub written: &'a [&'a Buffer],
@@ -68,7 +48,8 @@ pub(super) struct Work {
 struct Row {
     device: Device,
     work: Work,
-    link: Link,
+    /// Where the last job has the address of the next one.
+    link: Option<Later>,
     /// The buffers that its jobs write.
     written: Vec<u32>,
     callers: usize,
@@ -211,11 +192,11 @@ impl Row {
         work.name(named);
         work.keep(jobs.kept);
         self.written.extend(jobs.written.iter().map(|b| b.handle()));
-        match self.callers {
-            0 => work.first = jobs.first,
-            _ => self.link.set(jobs.first),
+        match self.link.replace(jobs.link) {
+            // SAFETY: its buffer is among those that stay, and the GPU has none of the jobs.
+            Some(link) => unsafe { link.write(&jobs.first.to_le_bytes()) },
+            None => work.first = jobs.first,
         }
-        self.link = jobs.link;
         self.callers += 1;
         Ok(())
     }
@@ -333,7 +314,7 @@ impl Device {
             *guard = Some(Box::new(Row {
                 device: self.clone(),
                 work: Work::new(jobs.first, fence, permit),
-                link: Link(NonNull::dangling()),
+                link: None,
                 written: Vec::new(),
                 callers: 0,
             }));

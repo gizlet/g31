@@ -4615,10 +4615,12 @@ fn try_submit_bound(
         })
     });
     let targets = g31_linux::DrawTargets {
+        size: dst.size,
         colors: &targets[..count],
         depth: ds,
         restore,
         samples: dst.samples,
+        ..Default::default()
     };
     // Whether the pass can go to the GPU as a whole, without any other job.
     let whole = !deferred
@@ -4639,7 +4641,7 @@ fn try_submit_bound(
         let list = images.as_list();
         let ops = if whole && !one {
             let ops = layout.ops(dst, &i.pending, &i.clears, list, &rasters)?;
-            ops.filter(|ops| device.accepts_ops(&targets, &ops.draws))
+            ops.filter(|ops| device.accepts_ops(&targets, &ops.draws[..]))
         } else {
             None
         };
@@ -4706,7 +4708,7 @@ fn try_submit_bound(
                     },
                 )?;
                 if let Some(draws) = draws {
-                    if whole && one && device.accepts_draws(&draws) {
+                    if whole && one && device.accepts_list(&draws) {
                         tile_bounds_opt = bounds;
                         found = Some(Direct::Draws(draws));
                     } else if lists()
@@ -4867,7 +4869,7 @@ fn try_submit_bound(
             )
         }
         Direct::Draws(draws) => {
-            let target = g31_linux::DrawTarget {
+            let target = handoff::ListTarget {
                 color: target,
                 offset: u64::from(dst.offset),
                 clear: color_rgba,
@@ -4876,7 +4878,7 @@ fn try_submit_bound(
             };
             handoff::submit_list(packed_device, &layout, &target, &draws, waits)
         }
-        Direct::Ops(ops) => packed_device.submit_ops(&targets, &ops.draws, &ops.clears, waits),
+        Direct::Ops(ops) => packed_device.submit_ops(&targets, &ops.draws[..], &ops.clears, waits),
         Direct::Lists(mut batch) => {
             if c.trace_lists {
                 batch.trace_timestamps();

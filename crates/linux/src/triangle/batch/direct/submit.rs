@@ -1,0 +1,351 @@
+//! What belongs to a pass as a whole, and its way to the GPU.
+use super::*;
+use crate::submit::chain;
+
+/// A pass with so many draws can wait for others, to go to the kernel together with them.
+const SMALL: usize = chain::JOBS / encode::JOBS;
+const VERTEX: u8 = 1;
+const FRAGMENT: u8 = 2;
+
+/// The buffers of a pass. The kernel puts jobs that name the same buffer in order, so it gets
+/// to know those that others can use as well. The rest only has to stay.
+#[derive(Default)]
+struct Uses(Vec<(u32, u8, Buffer)>);
+
+impl Uses {
+    /// `jobs` are those that name it.
+    fn add(&mut self, buffer: Buffer, jobs: u8) {
+        self.0.push((buffer.handle(), jobs, buffer));
+    }
+
+    fn all(&mut self, buffers: impl IntoIterator<Item = Buffer>, jobs: u8) {
+        for buffer in buffers {
+            self.add(buffer, jobs);
+        }
+    }
+
+    /// The names for both jobs, and each buffer once.
+    fn finish(mut self) -> ([Vec<u32>; 2], Vec<Buffer>) {
+        self.0.sort_unstable_by_key(|&(handle, ..)| handle);
+        let mut names = [VERTEX, FRAGMENT].map(|_| Vec::with_capacity(self.0.len()));
+        let mut buffers = crate::submit::take_buffer_vec(self.0.len());
+        for (handle, jobs, buffer) in self.0 {
+            for (list, job) in names.iter_mut().zip([VERTEX, FRAGMENT]) {
+                if jobs & job != 0 && list.last() != Some(&handle) {
+                    list.push(handle);
+                }
+            }
+            if buffers
+                .last()
+                .is_none_or(|last: &Buffer| last.handle() != handle)
+            {
+                buffers.push(buffer);
+            }
+        }
+        (names, buffers)
+    }
+}
+
+/// Memory for the lists of the tiler: a part of a heap, or all of it.
+struct Heap {
+    buffer: Buffer,
+    /// The size that the context of the tiler is made for.
+    bytes: u32,
+    /// Where the part starts and how long it is.
+    part: Option<[u32; 2]>,
+}
+
+impl Heap {
+    /// Where the next pass can have some of it.
+    fn end(&self) -> u32 {
+        self.part.map_or(u32::MAX, |[start, bytes]| start + bytes)
+    }
+}
+
+impl Pass<'_> {
+    /// The heap for the draws of all parts. A pass that waits for others `shares` theirs.
+    fn heap<S>(&self, parts: &[Encoder<'_, '_, S>], shares: bool) -> io::Result<Heap> {
+        let device = self.device;
+        // These are only addresses, but the GPU has to wait for each piece of
+        // memory that it writes to in a new heap. Few sizes keep that rare.
+        let all = parts.iter().map(|part| part.primitives).sum();
+        let bytes = packed::heap_bytes(self.frame.size, std::iter::once((true, all)))?;
+        let bytes = bytes.next_power_of_two();
+        if !shares {
+            let buffer = pool::heap(device, bytes)?;
+            return Ok(Heap {
+                buffer,
+                bytes,
+                part: None,
+            });
+        }
+        let mut load = packed::HeapLoad::new(self.frame.size);
+        parts.iter().for_each(|part| load.add_all(&part.load));
+        let part = load.bytes(device.info().shader_count());
+        let (buffer, start) = match device.part_of_heap(part) {
+            Some(found) => found,
+            None => (pool::heap(device, bytes)?, 0),
+        };
+        let fits = u64::from(start) + u64::from(part) <= buffer.size();
+        Ok(Heap {
+            buffer,
+            bytes,
+            part: fits.then_some([start, part]),
+        })
+    }
+
+    /// The memory that threads need, if some shader does.
+    pub(super) fn scratch<S>(
+        &self,
+        parts: &[Encoder<'_, '_, S>],
+    ) -> io::Result<Option<tls::Layout>> {
+        let programs = parts.iter().flat_map(|part| &part.programs);
+        let stack = programs.map(|f| f.program.fragment_config().tls_per_thread);
+        stack
+            .max()
+            .filter(|&bytes| bytes != 0)
+            .map(|bytes| tls::Layout::new(self.device.info(), bytes, 0, false))
+            .transpose()
+    }
+
+    /// Write what belongs to the pass as a whole: the context of the tiler with
+    /// its heap, and the memory of threads.
+    pub(super) fn finish(
+        &self,
+        (heap, heap_bytes): (u64, u32),
+        part: Option<[u32; 2]>,
+        scratch: Option<[u8; 32]>,
+    ) -> io::Result<()> {
+        let tiler = g31_bifrost::Tiler {
+            extent: self.frame.size,
+            samples: self.frame.mode.samples(),
+            features: self.device.info().tiler_features,
+            heap_gpu: heap,
+            heap_bytes,
+        };
+        let mut tiler = tiler
+            .encode(self.start.tiler.gpu)
+            .map_err(io::Error::other)?;
+        if let Some([start, bytes]) = part {
+            g31_bifrost::use_part_of_heap(&mut tiler, heap + u64::from(start), bytes)
+                .map_err(io::Error::other)?;
+        }
+        let mut storage = [0u8; encode::STORAGE_BYTES];
+        match scratch {
+            Some(words) => storage[..32].copy_from_slice(&words),
+            None => storage[4] = 31,
+        }
+        // SAFETY: the supply has all memory, and no job has been submitted.
+        unsafe {
+            self.start.tiler.write(&tiler);
+            self.start.storage.write(&storage);
+        }
+        Ok(())
+    }
+}
+
+/// Put the jobs of all parts of a pass in one chain, which can be empty.
+pub(super) fn join<S>(parts: &[Encoder<'_, '_, S>]) -> memory::Jobs {
+    let mut all = memory::Jobs::default();
+    let mut last = 0;
+    for part in parts {
+        // SAFETY: the parts have all memory, and no job has been submitted.
+        unsafe {
+            all.append(&part.jobs);
+            if let Some(before) = part.first.as_ref().filter(|_| last != 0) {
+                before.write(last);
+            }
+        }
+        // It counts only the jobs of this part, which can be none.
+        last = match part.chain.last() {
+            0 => last,
+            own => own,
+        };
+    }
+    all
+}
+
+impl Device {
+    /// Write the pass and hand it to the GPU. The `preload` is what the only target has, for a
+    /// program that brings it into the tiles.
+    pub(super) fn submit_calls<'a, C: Calls + ?Sized>(
+        &'a self,
+        frame: Frame<'a>,
+        preload: Option<(&'a Program, &'a SampledImage)>,
+        calls: &'a C,
+        checksums: Option<Checksums>,
+        waits: PassWaits<'a>,
+    ) -> io::Result<Tried<Fence>> {
+        let small = calls.count() <= SMALL && checksums.is_none() && waits.queries.is_empty();
+        let number = match small && self.collects()? {
+            true => Some(self.first_job()),
+            false => {
+                // The GPU has something to do meanwhile.
+                self.submit_chain()?;
+                None
+            }
+        };
+        let mut supply = Shared::new(self);
+        let (mut pass, memory) = Pass::new(self, frame, waits.queries, &mut supply)?;
+        (pass.waits, pass.preload) = (number, preload);
+        let first = (memory, supply);
+        match encode(&pass, first, || Shared::new(self), calls)? {
+            Tried::Done(parts) => pass.submit(parts, checksums, waits).map(Tried::Done),
+            Tried::Refused => Ok(Tried::Refused),
+            Tried::TooLarge => Ok(Tried::TooLarge),
+        }
+    }
+}
+
+impl Pass<'_> {
+    fn submit(
+        &self,
+        mut parts: Vec<Encoder<'_, '_, Shared<'_>>>,
+        checksums: Option<Checksums>,
+        waits: PassWaits<'_>,
+    ) -> io::Result<Fence> {
+        let device = self.device;
+        let jobs = join(&parts);
+        let mut uses = Uses(Vec::with_capacity(16));
+        let mut heap = None;
+        let mut waiting = self.waits;
+        if jobs.first != 0 {
+            let scratch = self.scratch(&parts)?;
+            if scratch.is_some() {
+                // There is memory for the threads of a few passes only.
+                waiting = None;
+            }
+            let own = self.heap(&parts, waiting.is_some())?;
+            let scratch = match scratch {
+                Some(layout) => {
+                    let bytes = layout.tls_bytes();
+                    let pool = device.1.pool.as_ref();
+                    let (buffer, at) = match pool.and_then(|p| p.acquire_tls_slot(device, bytes)) {
+                        Some(found) => found,
+                        None => (device.allocate(bytes, MemoryKind::Data)?, 0),
+                    };
+                    let place = Some((buffer.mapping(), at));
+                    let words = layout.encode_direct(buffer.mapping(), place)?;
+                    uses.add(buffer, 0);
+                    Some(words.1)
+                }
+                None => None,
+            };
+            self.finish((own.buffer.gpu_va(), own.bytes), own.part, scratch)?;
+            uses.add(own.buffer.clone(), 0);
+            heap = Some(own);
+        }
+        let mut frame = [0u8; frame::MAX_BYTES];
+        let frame = &mut frame[..self.frame.bytes()];
+        let job = self.start.frame.gpu;
+        self.frame.encode(job, self.start.tiler.gpu, frame)?;
+        if jobs.first == 0 {
+            // It only gives its images the values that they are cleared to.
+            g31_bifrost::leave_out_tiler(frame).map_err(io::Error::other)?;
+        }
+        if let Some(preload) = parts.iter().find_map(|part| part.preload) {
+            g31_bifrost::apply_pre_frame_color(frame, preload).map_err(io::Error::other)?;
+        }
+
+        let claims = self.queries.begin()?;
+        let mut pieces = Vec::new();
+        for part in &mut parts {
+            uses.all(part.vertices.drain(..), VERTEX);
+            // What only passes of this driver have does not need a name.
+            uses.all(part.supply.kept.drain(..), 0);
+            pieces.append(&mut part.supply.pieces);
+        }
+        let written: Vec<&Buffer> = self.frame.images().collect();
+        let programs = parts.iter().flat_map(|part| &part.programs);
+        let samples = programs.clone().any(|f| f.program.samples_in_vertices());
+        let tables = parts.iter().map(|part| &part.textures);
+        let (sources, planes) = textures::buffers_of(tables, &written)?;
+        uses.all(sources, if samples { VERTEX | FRAGMENT } else { FRAGMENT });
+        for read in waits.buffers {
+            let jobs = u8::from(read.vertex) * VERTEX + u8::from(read.fragment) * FRAGMENT;
+            uses.add(read.buffer.clone(), jobs);
+        }
+        uses.all(written.iter().map(|&b| b.clone()), FRAGMENT);
+        uses.all(self.frame.unseen().cloned(), 0);
+        uses.all(self.queries.buffers().cloned(), FRAGMENT);
+
+        let deferred = match waits.deferred {
+            Some(resolve) => resolve()?,
+            None => Vec::new(),
+        };
+        // Look at the checksums only now. After the deferred waits, the passes
+        // before this one have recorded what they wrote.
+        if let Some(checksums) = &checksums {
+            uses.add(checksums.bind(device, frame)?, FRAGMENT);
+        } else {
+            drop_checksums(written.iter().copied());
+        }
+        // SAFETY: as in `finish`.
+        unsafe { self.start.frame.write(frame) };
+        crate::memory::memory_barrier();
+        uses.all(pieces.iter().cloned(), 0);
+        let (names, buffers) = uses.finish();
+        let guard = waits.reads;
+        let guard = guard.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        let extra = guard.as_deref().map_or(&[][..], Vec::as_slice);
+        let leases = device.sample_reads(&planes, waits.writes, extra)?;
+        let mut inputs = waits.inputs.to_vec();
+        // Samples are counted by the fragment job alone.
+        let mut before: Vec<&Fence> = Vec::new();
+        claims.dependencies(waits.fragment, &mut before)?;
+        before.extend(&deferred);
+        if samples {
+            // What draws an image comes before the first shader that reads it.
+            inputs.extend(&before);
+        }
+        // A new heap needs the GPU for itself once.
+        let warm = heap.as_ref().is_none_or(|h| h.buffer.is_heap_warm());
+        let chained = waiting.filter(|_| warm);
+        let finish = if let Some(first) = chained {
+            let place = chain::Place {
+                link: jobs.end(),
+                fragment: self.start.frame,
+                flush: self.start.flush,
+                first,
+                written: &written,
+                heap: heap.as_ref().map(|h| (h.buffer.clone(), h.end())),
+                work: parts.iter().map(|part| part.work).sum(),
+            };
+            let [vertex, fragment] = names;
+            let jobs = chain::Jobs {
+                vertex: jobs.first,
+                vertex_buffers: vertex,
+                fragment: job,
+                fragment_buffers: fragment,
+                buffers,
+                samples: leases,
+            };
+            device.join_chain(place, jobs, &inputs, &before)?
+        } else {
+            let finish = device.submit_graphics_pair_waits_opt(
+                jobs.first,
+                &names[0],
+                job,
+                &names[1],
+                buffers,
+                leases,
+                &inputs,
+                &before,
+                checksums.is_some(),
+            )?;
+            // A chain keeps its heap for the passes that follow.
+            if let Some(heap) = heap {
+                pool::retire_heap(device, heap.buffer, &finish);
+            }
+            finish
+        };
+        drop(guard);
+        claims.publish(&finish);
+        if let Some(checksums) = &checksums {
+            checksums.submitted(&finish);
+            crate::submit::run_submitted_hook(&finish);
+        }
+        device.retire_pieces(pieces, &finish);
+        Ok(finish)
+    }
+}

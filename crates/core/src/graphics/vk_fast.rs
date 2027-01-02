@@ -8,18 +8,15 @@ use g31_compiler::graphics::{
 };
 use g31_linux::ClearColor;
 use g31_linux::{
-    Arithmetic, BatchDraw, BatchPool, BlendMode, Buffer, Channel, ColorAttachment, ColorLoad,
-    ColorState, Compare, DepthBias, DepthFormat, DepthLoad, DepthStencil, DepthTest, Device,
-    DrawPlace, DrawState, DrawTarget, DrawTargets, Equation, Factor, Fence, Filter, GeneralMesh,
-    ImageWrite, IndexType, Layers, ListDraw, ListSubmitOpts, MAX_MESH_PASS_TRIANGLES,
-    MAX_PACKED_DRAWS, MemoryKind, MrtColor, MrtOp, Occlusion, PassClear, PreparedLists, Primitive,
-    RasterDraw, RasterState, RectClear, RenderOp, RoutedDraw, SampledImage, Sampler, SamplerParams,
-    Status, StencilOp, StencilTest, StorageLayout, Texels, TextureCharge, TextureFormat, Triangle,
-    TriangleArrays, Wrap, afbc_tiled_layout, clear_quad_program, color_preload_program, report,
-    utiled_texture_bytes,
+    Arithmetic, BatchPool, BlendMode, Buffer, Channel, ColorAttachment, ColorLoad, ColorState,
+    Compare, DepthBias, DepthFormat, DepthStencil, DepthTest, Device, DrawPlace, DrawTargets,
+    Equation, Factor, Fence, Filter, GeneralMesh, ImageWrite, IndexType, Layers, ListDraw,
+    ListSubmitOpts, MemoryKind, MrtColor, Occlusion, PassClear, Primitive, RasterState, RectClear,
+    SampledImage, Sampler, SamplerParams, Status, StencilOp, StencilTest, StorageLayout, Texels,
+    TextureCharge, TextureFormat, TriangleArrays, Wrap, afbc_tiled_layout, color_preload_program,
+    report, utiled_texture_bytes,
 };
 use std::{
-    cell::LazyCell,
     collections::{HashMap, VecDeque},
     ffi::{CStr, c_char},
     hash::{BuildHasherDefault, Hasher},
@@ -644,8 +641,6 @@ struct SessionState {
     /// Tracks exact uniform `(clear_depth_bits, clear_stencil)` for depth BOs
     /// when no draw has modified depth/stencil since the clear.
     depth_uniform: HashMap<u64, (u32, u8)>,
-    /// One private, masked color plane for single-sample depth-only passes.
-    depth_only_color: Option<([u32; 2], Buffer, u32)>,
     /// Reusable temporary linear planes (size-keyed, cap 8) for overlapping same-BO blits/copies.
     blit_tmp: Vec<([u32; 2], Buffer, u32)>,
     cache_tick: u64,
@@ -723,19 +718,6 @@ impl SessionState {
         let bo = device.allocate(bytes.len() as u32, MemoryKind::Data)?;
         bo.write(0, &bytes)?;
         Ok(place.insert(bo).clone())
-    }
-
-    fn depth_only_target(&mut self, device: &Device, size: [u32; 2]) -> io::Result<(Buffer, u32)> {
-        if let Some((extent, bo, stride)) = &self.depth_only_color {
-            if *extent == size && !bo.image_failed() {
-                return Ok((bo.clone(), *stride));
-            }
-            // Passes in flight keep the old plane.
-            self.depth_only_color = None;
-        }
-        let (bo, stride) = device.allocate_unseen_color(size, 1)?;
-        self.depth_only_color = Some((size, bo.clone(), stride));
-        Ok((bo, stride))
     }
 
     fn blit_tmp_target(&mut self, device: &Device, size: [u32; 2]) -> io::Result<(Buffer, u32)> {
@@ -885,26 +867,6 @@ impl SessionState {
             }
         }
         Ok(())
-    }
-
-    fn wait_inflight(&mut self) -> io::Result<()> {
-        let mut first_err: Option<io::Error> = None;
-        while let Some(f) = self.inflight.pop_back() {
-            if let Err(e) = f.wait(WAIT_TIMEOUT)
-                && first_err.is_none()
-            {
-                first_err = Some(e);
-            }
-        }
-        self.clear_fences();
-        self.pending_transfers.clear();
-        match first_err {
-            None => Ok(()),
-            Some(e) => {
-                self.release_writes(false);
-                Err(e)
-            }
-        }
     }
 
     /// Whether no job in flight and none that waits writes to the memory of a buffer.
@@ -1772,14 +1734,13 @@ mod keep;
 mod kernel;
 mod mark;
 mod mix;
+mod pass;
 mod steps;
 mod targets;
 mod textures;
 mod transfers;
-use textures::resolve_draw_texture;
-mod whole;
 pub(super) use count::{create_vk_counter, destroy_vk_counter, read_vk_counter};
-use draws::{PreparedDraw, index_range, most_vertices, put_sizes};
+use draws::{index_range, most_vertices, put_sizes};
 pub(super) use kernel::{
     compile_vk_kernel, destroy_vk_kernel, dispatch_vk, read_vk_buffer, vk_kernel_info,
 };
@@ -1789,9 +1750,9 @@ pub(super) use steps::{
     set_vk_clear_words, submit_vk_counted_pass, submit_vk_depth_clears, submit_vk_pass,
     submit_vk_pass_msaa4, submit_vk_steps, submit_vk_tile_resolve4,
 };
+use textures::resolve_draw_texture;
 use transfers::Asked;
 pub(super) use transfers::transfer_vk;
-use whole::Whole;
 
 type XyPair = [[[f32; 2]; 3]; 2];
 type MeshResult = Option<(Arc<GeneralMesh>, Option<keep::Coverage>)>;
@@ -2287,8 +2248,8 @@ fn direct_mesh(
 
 /// Indices and vertex numbers that one draw may expand on the CPU.
 const MAX_EXPANDED_COUNT: u32 = 1 << 22;
-/// Primitives that one draw may turn into on the CPU, over all instances.
-const MAX_EXPANDED_PRIMITIVES: usize = 1 << 18;
+/// Bytes of the vertices that the CPU copies for one draw.
+const MAX_COPIED_BYTES: usize = 64 << 20;
 
 /// The bytes of a vertex buffer that feed one input of the vertex shader.
 #[derive(Clone, Copy)]
@@ -2572,14 +2533,13 @@ fn build_or_get_mesh(
     let Some((list, min_v, max_v)) = MeshIndices::capture(draw, count, index_bytes)? else {
         return Ok(None);
     };
-    // Compact sparse `u32` (or wide `u16`) indices into `0..distinct` so
-    // draws referencing e.g. `0..256` and `65536..65792` run on the fast
-    // hardware `GeneralMesh` path (preserving `r62` `gl_InstanceIndex`)
-    // instead of falling back to CPU `expand_draw_tris`.
+    // Copy only the vertices that the indices name if these are far apart. Without indices if
+    // there are too many of them for 16 bits: each corner has a vertex of its own then.
     let mut unique: Vec<u32> = Vec::new();
     let range = (max_v - min_v) as usize;
     let sparse = range >= usize::from(u16::MAX)
         || GeneralMesh::is_sparse(range + 1, list.len(), draw.instances as usize);
+    let mut indices_len = list.len();
     let list = if sparse {
         let mut map: HashMap<u32, u32> = HashMap::with_capacity(list.len().min(4096));
         let mut remapped: Vec<u32> = Vec::with_capacity(list.len());
@@ -2588,12 +2548,16 @@ fn build_or_get_mesh(
             let next = unique.len() as u32;
             let id = *map.entry(vertex).or_insert(next);
             if id == next {
-                if unique.len() >= usize::from(u16::MAX) {
-                    return Ok(None);
-                }
                 unique.push(vertex);
             }
             remapped.push(id);
+        }
+        if unique.len() > usize::from(u16::MAX) {
+            indices_len = 0;
+            unique = (0..list.len())
+                .map(|i| list.relative(i) as u32 + min_v)
+                .collect();
+            remapped = (0..corners as u32).collect();
         }
         MeshIndices::Assembled(remapped, 0)
     } else {
@@ -2650,7 +2614,6 @@ fn build_or_get_mesh(
         spans: spans.list,
         epoch,
     };
-    let indices_len = list.len();
     // Fast compact hardware-format `RawMesh` path: skip CPU float unpacking for
     // single-instance draws whose attributes map directly to native Bifrost v7
     // hardware attribute formats. Only a pair of triangles needs decoded
@@ -2782,6 +2745,9 @@ fn build_or_get_mesh(
     else {
         return Ok(None);
     };
+    if total_bytes > MAX_COPIED_BYTES {
+        return Ok(None);
+    }
     let mut staged = GeneralMesh::take_staged_buf(total_bytes)?;
     staged.resize(total_bytes, 0);
 
@@ -2822,7 +2788,7 @@ fn build_or_get_mesh(
     }
 
     // Write rebased u16 indices (`vi - min_v`).
-    for i in 0..list.len() {
+    for i in 0..indices_len {
         let off = idx_off + i * 2;
         staged[off..off + 2].copy_from_slice(&(list.relative(i) as u16).to_le_bytes());
     }
@@ -2902,419 +2868,6 @@ fn build_or_get_mesh(
     Ok(Some((mesh, coverage)))
 }
 
-#[derive(Default)]
-struct ExpandedTris {
-    points: Vec<[[f32; 2]; 3]>,
-    z: Vec<[f32; 3]>,
-    w: Vec<[f32; 3]>,
-    extra: Vec<[[[f32; 4]; 3]; 3]>,
-    /// Primitives of one instance.
-    per_instance: usize,
-}
-
-impl ExpandedTris {
-    /// The instance that primitive `i` belongs to, if the shader reads it.
-    fn instance(&self, p: &PreparedDraw<'_>, i: usize) -> u32 {
-        if p.shader.reads_instance_id() {
-            p.step
-                .first_instance
-                .wrapping_add((i / self.per_instance) as u32)
-        } else {
-            0
-        }
-    }
-}
-
-/// The primitives of each draw, none for one that this path cannot make.
-fn expand_draws(draws: &[PreparedDraw<'_>], owned: &[ImageWrite]) -> Vec<ExpandedTris> {
-    draws
-        .iter()
-        .map(|p| {
-            let draw = draws::Drawn::new(p.desc, p.step, p.sources);
-            expand_draw_tris(p.prog, &draw, owned).unwrap_or_else(|e| {
-                report(format_args!("a draw was left out: {e}"));
-                ExpandedTris::default()
-            })
-        })
-        .collect()
-}
-
-fn expand_draw_tris(
-    prog: &VkProgram,
-    draw: &draws::Drawn<'_>,
-    owned: &[ImageWrite],
-) -> io::Result<ExpandedTris> {
-    let n_attrs = prog.inner.inputs.len();
-    if n_attrs > 4 {
-        return Err(unsupported!());
-    }
-    let bound = bind_inputs(prog, draw)?;
-    let mut read = |bo: &Buffer, at: u64, dst: &mut [u8]| bo.read_owned(at, dst, owned);
-    let (count, indices) = read_indices(&mut read, draw)?;
-    let corners = primitive_of(draw.topology).vertices();
-    let (list, max_v) = read_primitives(draw, count, indices.as_ref().map(|(_, b)| b.as_slice()))?;
-    let min_v = list.iter().copied().min().unwrap_or(0);
-    let mut out = ExpandedTris {
-        points: Vec::new(),
-        z: Vec::new(),
-        w: Vec::new(),
-        extra: Vec::new(),
-        per_instance: (list.len() / corners).max(1),
-    };
-    if list.is_empty() || draw.instances == 0 {
-        return Ok(out);
-    }
-    let steps = |f: &Field| draw.vbs[f.vb].rate == 1;
-    let mut data: [Option<Elements>; abi::MAX_VERTEX_INPUTS] = std::array::from_fn(|_| None);
-    for field in bound.iter().flatten() {
-        if data[field.vb].is_some() {
-            continue;
-        }
-        let vb = &draw.vbs[field.vb];
-        let end_of_last = bound
-            .iter()
-            .flatten()
-            .filter(|f| f.vb == field.vb)
-            .map(|f| f.offset + f.bytes)
-            .max()
-            .unwrap_or(0);
-        let (first, count) = if steps(field) {
-            instance_elements(draw, vb.divisor.max(1))
-        } else {
-            (min_v, (max_v - min_v) as usize + 1)
-        };
-        data[field.vb] = Some(Elements::read(&mut read, vb, first, count, end_of_last)?);
-    }
-    let n_tris = out
-        .per_instance
-        .checked_mul(draw.instances as usize)
-        .filter(|&n| n <= MAX_EXPANDED_PRIMITIVES)
-        .ok_or_else(|| unsupported!())?;
-    let want_extra = n_attrs > 1;
-    out.points.reserve(n_tris);
-    out.z.reserve(n_tris);
-    out.w.reserve(n_tris);
-    out.extra.reserve(if want_extra { n_tris } else { 0 });
-    for instance in 0..draw.instances {
-        for primitive in list.chunks_exact(corners) {
-            // Points and lines have their last vertex several times.
-            let vertices: [u32; 3] = std::array::from_fn(|i| primitive[i.min(corners - 1)]);
-            let mut p = [[0.0f32; 2]; 3];
-            let mut pz = [0.0f32; 3];
-            let mut pw = [1.0f32; 3];
-            let mut ex = [[[0.0f32; 4]; 3]; 3];
-            for (vi, vertex) in vertices.into_iter().enumerate() {
-                for (slot, input) in bound.iter().enumerate() {
-                    let f = floats(match input {
-                        None => vertex_number(vertex),
-                        Some(f) => {
-                            let element = if steps(f) {
-                                instance / draw.vbs[f.vb].divisor.max(1)
-                            } else {
-                                vertex - min_v
-                            };
-                            data[f.vb].as_ref().unwrap().get(element as usize, f)
-                        }
-                    });
-                    if slot == 0 {
-                        p[vi] = [f[0], f[1]];
-                        pz[vi] = f[2];
-                        pw[vi] = f[3];
-                    } else {
-                        ex[slot - 1][vi] = f;
-                    }
-                }
-            }
-            out.points.push(p);
-            out.z.push(pz);
-            out.w.push(pw);
-            if want_extra {
-                out.extra.push(ex);
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn try_promote_clear(first: &PreparedDraw<'_>, size: [u32; 2], color_count: usize) -> bool {
-    let prog = first.shader;
-    let slots = ((1u16 << color_count) - 1) as u8;
-    if prog.may_discard()
-        || prog.restores_depth()
-        || prog.writes_depth()
-        || prog.reads_tile()
-        || (prog.output_mask() & slots) != slots
-    {
-        return false;
-    }
-    let state = first.whole_state();
-    if state.primitive != Primitive::Triangles
-        || state.depth.is_some()
-        || state.stencil.is_some()
-        || state.cull_front
-        || state.cull_back
-        || state.alpha_to_coverage
-    {
-        return false;
-    }
-    let draws::Variant { blends, masks, .. } = first.variant;
-    for i in 0..color_count {
-        if blends[i] != BlendMode::Replace || (masks[i] & 0xf) != 0xf {
-            return false;
-        }
-    }
-    let full = [0, 0, size[0] as i32, size[1] as i32];
-    if state.viewport.is_some_and(|v| v != full)
-        || state
-            .scissor
-            .is_some_and(|s| s[0] > 0 || s[1] > 0 || s[2] < full[2] || s[3] < full[3])
-    {
-        return false;
-    }
-    let Some(keep::Coverage::Pair(raw)) = first.coverage.copied() else {
-        return false;
-    };
-    let Some(aff) = prog.affine_pos2d() else {
-        return false;
-    };
-    if !aff
-        .z
-        .eval(first.uniforms)
-        .is_some_and(|z| (z * aff.inv_w).abs() <= 1.)
-    {
-        return false;
-    }
-    let mut out = [[[0.0f32; 2]; 3]; 2];
-    for ti in 0..2 {
-        for vi in 0..3 {
-            let Some(p) = aff.eval(raw[ti][vi], first.uniforms) else {
-                return false;
-            };
-            out[ti][vi] = p;
-        }
-    }
-    two_tris_cover_unit_square(out)
-}
-
-fn depth_format(d: &abi::DepthAttachment) -> io::Result<DepthFormat> {
-    if d.reserved == [0; 2]
-        && d.offset.is_multiple_of(64)
-        && d.load_op <= abi::LOAD_OP_DONT_CARE
-        && d.stencil_load_op <= abi::LOAD_OP_DONT_CARE
-        && (0.0..=1.0).contains(&d.clear_depth)
-    {
-        let alone = d.stencil_load_op == abi::LOAD_OP_DONT_CARE && d.clear_stencil == 0;
-        match d.format {
-            abi::DEPTH_D24S8 => return Ok(DepthFormat::D24S8),
-            abi::DEPTH_D16 if alone => return Ok(DepthFormat::D16),
-            abi::DEPTH_D32F if alone => return Ok(DepthFormat::D32F),
-            _ => (),
-        }
-    }
-    Err(refused!())
-}
-
-// Validate the exact suballocation of a depth without a stencil before acquiring any image
-// leases. Depth sampling and writeback must agree even for odd widths and the last row.
-fn fits_depth(
-    d: &abi::DepthAttachment,
-    format: DepthFormat,
-    size: [u32; 2],
-    planes: u32,
-    layout: StorageLayout,
-    bytes: u64,
-) -> bool {
-    let all = match layout {
-        StorageLayout::Linear => u64::from(d.stride) * u64::from(size[1]) * u64::from(planes),
-        // Such an image has the buffer for itself.
-        StorageLayout::AfbcDepth if planes == 1 && d.offset == 0 => {
-            match afbc_tiled_layout(size, format.bytes()) {
-                Ok(layout) => u64::from(layout.total_bytes),
-                Err(_) => return false,
-            }
-        }
-        _ => return false,
-    };
-    size.into_iter().all(|n| (1..=16384).contains(&n))
-        && d.stride.is_multiple_of(64)
-        && d.stride >= format.bytes() * size[0]
-        && d.offset.checked_add(all).is_some_and(|end| end <= bytes)
-}
-
-fn valid_msaa4(
-    size: [u32; 2],
-    colors: &[abi::ColorAttachment],
-    depth: Option<&abi::DepthAttachment>,
-    coverage: &[abi::Coverage4],
-) -> bool {
-    let fits = |c: &abi::ColorAttachment| {
-        // A slot can be empty.
-        c.bo.is_null()
-            || c.width >= size[0] && c.height >= size[1] && c.load_op <= abi::LOAD_OP_DONT_CARE
-    };
-    colors.iter().all(fits)
-        && depth.is_none_or(|d| depth_format(d).is_ok())
-        && coverage
-            .iter()
-            .all(|s| s.mask <= 15 && s.alpha_to_coverage <= 1)
-}
-
-/// Passes with so many draws go a way of their own, one that loads an image included.
-const FEW: usize = 2;
-
-/// Try the direct `Device::try_submit_fast_draws` path for 1-2 draw
-/// single-sample Vulkan passes (bypassing `PreparedLists`, `Lists`, `Plan`,
-/// and `CodeBudget`). Returns `Ok(None)` without mutating leases so callers
-/// fall back cleanly to `packed_draws` + `submit_lists_deferred_waits_opts`.
-#[allow(clippy::too_many_arguments)]
-fn try_fast_packed_draws(
-    pooled: &Device,
-    prepared: &[PreparedDraw<'_>],
-    size: [u32; 2],
-    stride: u32,
-    clear: ClearColor,
-    prior: Option<&SampledImage>,
-    target: ColorAttachment<'_>,
-    offset: u64,
-    ds: Option<DepthStencil<'_>>,
-    wait_refs: &[&Fence],
-    owned_writes: &[ImageWrite],
-    opts: ListSubmitOpts,
-) -> io::Result<Option<Fence>> {
-    let total = prepared.len() + usize::from(prior.is_some());
-    if total > FEW {
-        return Ok(None);
-    }
-    let submit = |draws: &[ListDraw<'_>]| {
-        pooled.try_submit_fast_draws(
-            size,
-            stride,
-            clear,
-            draws,
-            target,
-            offset,
-            ds,
-            &[],
-            wait_refs,
-            None,
-            owned_writes,
-            None,
-            opts,
-        )
-    };
-    match list_of(prepared, prior, false) {
-        Some(draws) => submit(&draws),
-        None => Ok(None),
-    }
-}
-
-/// All draws of a pass, if they have meshes. In front of them one that reads
-/// every pixel of the earlier picture, so that the store keeps those that no
-/// draw touches.
-fn list_of<'a>(
-    prepared: &'a [PreparedDraw<'_>],
-    prior: Option<&'a SampledImage>,
-    places_apart: bool,
-) -> Option<Vec<ListDraw<'a>>> {
-    if prepared.is_empty() {
-        return None;
-    }
-    let mut draws = Vec::with_capacity(prepared.len() + 1);
-    if let Some(view) = prior {
-        let program = color_preload_program().ok()?;
-        let state = RasterState::default();
-        draws.push(whole::cover(program, &[], Some(view), state));
-    }
-    for draw in whole::meshes(prepared, places_apart) {
-        draws.push(draw?);
-    }
-    Some(draws)
-}
-
-/// The clears between the draws, for several images or samples, and `before` in front.
-fn clears_of(
-    found: &draws::Draws<'_>,
-    before: Option<RectClear>,
-    clears: &[InlineClear],
-) -> Vec<PassClear> {
-    let clear = |behind: usize, slot: Option<u8>, clear: RectClear| {
-        let mut masks = [0; 8];
-        if let Some(mask) = slot.and_then(|slot| masks.get_mut(usize::from(slot))) {
-            *mask = clear.color_mask;
-        }
-        PassClear {
-            behind,
-            clear,
-            masks,
-        }
-    };
-    let seen = |c: &&InlineClear| c.2.scissor.is_none_or(|r| r[2] > 0 && r[3] > 0);
-    let clears = clears.iter().filter(seen);
-    let between = clears.map(|&(at, slot, c)| clear(found.in_front(at), slot, c));
-    let before = before.map(|c| clear(0, None, c));
-    before.into_iter().chain(between).collect()
-}
-
-fn packed_draws<'a>(
-    prepared: &'a [PreparedDraw<'_>],
-    size: [u32; 2],
-    stride: u32,
-    clear: ClearColor,
-    depth: bool,
-    prior: Option<&'a SampledImage>,
-) -> Option<PreparedLists<'a>> {
-    if prepared.len() + usize::from(prior.is_some()) > MAX_PACKED_DRAWS
-        || prepared.iter().any(|p| p.counter.is_some())
-    {
-        return None;
-    }
-    let list_draws = list_of(prepared, prior, false)?;
-    PreparedLists::prepare_draws(size, stride, clear, &list_draws, depth)
-        .ok()
-        .flatten()
-}
-
-// The native pass keeps its initial load and final store. Rectangle positions
-// refer to original draws, even when zero-count draws disappear in preparation.
-fn check_depth_clears(
-    clears: &[abi::DepthClear],
-    size: [u32; 2],
-    draws: u32,
-    alone: bool,
-) -> io::Result<()> {
-    if !clears.is_empty()
-        && (!alone
-            || clears.len() > abi::MAX_DEPTH_CLEARS
-            || size.into_iter().any(|n| !(1..=16384).contains(&n))
-            || !clears.is_sorted_by_key(|c| c.before_draw)
-            || clears.iter().any(|c| {
-                c.before_draw > draws
-                    || !(0.0..=1.0).contains(&c.depth)
-                    || !g31_abi::rect_fits(c.rect, size)
-            }))
-    {
-        return Err(refused!());
-    }
-    Ok(())
-}
-
-/// A clear of a rectangle in front of the draw with this number, and the slot
-/// of the color that it clears.
-type InlineClear = (u32, Option<u8>, RectClear);
-
-/// Put the clears of the depth between the others.
-fn with_depth_clears(others: &mut Vec<InlineClear>, clears: &[abi::DepthClear]) {
-    others.extend(clears.iter().map(|c| {
-        let clear = RectClear {
-            depth: Some(c.depth),
-            scissor: Some(c.rect.map(|n| n as i32)),
-            ..Default::default()
-        };
-        (c.before_draw, None, clear)
-    }));
-    others.sort_by_key(|c| c.0);
-}
-
 fn out_of_memory(e: &io::Error) -> bool {
     // ENOMEM and ENOSPC, the second one for GPU addresses.
     e.kind() == io::ErrorKind::OutOfMemory || matches!(e.raw_os_error(), Some(12 | 28))
@@ -3345,7 +2898,6 @@ impl VkSession {
         st.mesh_cache.clear();
         st.mesh_seen.clear();
         st.blit_tmp.clear();
-        st.depth_only_color = None;
         drop(st);
         self.pool.purge();
     }
@@ -3369,7 +2921,7 @@ impl VkSession {
 
     fn submit(&self, pass: &draws::Pass<'_>) -> i32 {
         let declined = pass.resolve.is_some();
-        match self.attempt(|again| submit_pass_inner(self, pass, again)) {
+        match self.attempt(|again| pass::submit(self, pass, again)) {
             Ok(false) if declined => return g31_abi::VK_RESOLVE_LAYERED,
             Ok(_) => return 0,
             Err(e) => {
@@ -3383,1121 +2935,10 @@ impl VkSession {
             resolve: None,
             ..*pass
         };
-        let _ = submit_pass_inner(self, &empty, true);
+        let _ = pass::submit(self, &empty, true);
         match self.health() {
             0 if declined => g31_abi::VK_RESOLVE_LAYERED,
             health => health,
-        }
-    }
-}
-
-/// `again` marks the second attempt after memory ran out.
-fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) -> io::Result<bool> {
-    let &draws::Pass {
-        desc: pass,
-        coverage,
-        clears,
-        resolve,
-        ..
-    } = all;
-    let slots = pass.color_count as usize;
-    if slots > abi::MAX_COLOR_ATTACHMENTS
-        || (slots != 0 && (pass.colors.is_null() || !pass.colors.is_aligned()))
-        || !pass.depth.is_aligned()
-    {
-        return Err(refused!());
-    }
-    let slots = match slots {
-        0 => &[],
-        // SAFETY: the caller lends the attachments for this call.
-        _ => unsafe { std::slice::from_raw_parts(pass.colors, slots) },
-    };
-    // A slot without a buffer takes no color. Nobody sees one if there is nothing else.
-    let depth_only = slots.iter().all(|c| c.bo.is_null());
-    // SAFETY: the caller borrows every non-null attachment for this call.
-    let depth = unsafe { pass.depth.as_ref() };
-    let format = depth.map(depth_format).transpose()?;
-    // The depth has no stencil beside it, and no path but the ones for whole passes.
-    let alone = format.is_some_and(|format| format != DepthFormat::D24S8);
-    if let Some(d) = depth
-        && (d.bo.is_null() || !d.bo.cast::<Buffer>().is_aligned())
-    {
-        return Err(refused!());
-    }
-    let size = [pass.width, pass.height];
-    let msaa = coverage.is_some();
-    let counted = all.counters.iter().any(Option::is_some);
-    if counted && resolve.is_some() {
-        return Err(refused!());
-    }
-    check_depth_clears(clears, size, all.steps.len() as u32, alone)?;
-    let stencils = |state: &abi::DrawDesc| state.stencil_test != 0;
-    if alone && all.states.iter().any(stencils) {
-        return Err(refused!());
-    }
-
-    let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
-    st.settling.next_pass();
-    st.settle_asked(session)?;
-    if !st.pending_copies.is_empty() || !st.pending_mips.is_empty() {
-        let mut pass_handles = [0u32; 48];
-        let mut ph_len = 0usize;
-        let mut overflow = false;
-        let mut push_h = |bo_ptr: Handle| {
-            if !bo_ptr.is_null() && bo_ptr.cast::<Buffer>().is_aligned() {
-                // SAFETY: caller keeps BO live during submission.
-                let h = unsafe { &*bo_ptr.cast::<Buffer>() }.handle();
-                if !pass_handles[..ph_len].contains(&h) {
-                    if ph_len < pass_handles.len() {
-                        pass_handles[ph_len] = h;
-                        ph_len += 1;
-                    } else {
-                        overflow = true;
-                    }
-                }
-            }
-        };
-        for c in slots {
-            push_h(c.bo);
-        }
-        if let Some(d) = depth {
-            push_h(d.bo);
-        }
-        if let Some(r) = resolve {
-            push_h(r.bo);
-        }
-        for lists in all.lists {
-            if lists.texture_count > 0 && !lists.textures.is_null() {
-                let count = lists.texture_count as usize;
-                let textures = unsafe { std::slice::from_raw_parts(lists.textures, count) };
-                for t in textures {
-                    push_h(t.bo);
-                }
-            }
-        }
-        drop(push_h);
-        if overflow {
-            st.flush_pending_work(session)?;
-        } else {
-            let hs = &pass_handles[..ph_len];
-            st.flush_pending_copies_if_touched(&session.pooled, hs)?;
-            st.flush_pending_mips_if_touched(&session.pooled, hs)?;
-        }
-    }
-    st.throttle()?;
-
-    // The Linux single-target path requires a color plane even when every
-    // color write is disabled. Bind private storage and submit the actual
-    // shader, geometry, depth tests and depth writeback without a client RT.
-    let private;
-    let masked;
-    let colors = if depth_only {
-        // Each sample has a plane of its own.
-        let planes = if msaa { 4 } else { 1 };
-        let extent = [size[0], size[1].saturating_mul(planes)];
-        let (bo, stride) = st.depth_only_target(&session.device, extent)?;
-        private = bo;
-        masked = abi::ColorAttachment {
-            bo: std::ptr::from_ref(&private).cast_mut().cast(),
-            offset: 0,
-            width: size[0],
-            height: size[1],
-            stride,
-            format: VK_FMT_R8G8B8A8_UNORM,
-            load_op: abi::LOAD_OP_DONT_CARE,
-            clear_rgba: [0; 4],
-            image_uid: 0,
-        };
-        std::slice::from_ref(&masked)
-    } else {
-        slots
-    };
-    let color_count = colors.len();
-    let clear_colors = all.colors.unwrap_or_else(|| {
-        std::array::from_fn(|i| {
-            colors
-                .get(i)
-                .map_or(Default::default(), |c| c.clear_rgba.into())
-        })
-    });
-    if let Some(samples) = coverage
-        && (samples.len() != all.states.len() || !valid_msaa4(size, colors, depth, samples))
-    {
-        return Err(refused!());
-    }
-    let targets = draws::Targets {
-        size,
-        colors,
-        depth,
-        depth_only,
-    };
-    let mut found = draws::collect(session, &mut st, all, targets, again)?;
-    let mut inline_clears = std::mem::take(&mut found.uses.clears);
-    let sampled_rt_res = std::mem::take(&mut found.uses.sampled);
-    let mut read_res = std::mem::take(&mut found.uses.read);
-    let any_zs_used = depth_only || found.uses.tests_depth;
-    let any_zs_written = found.uses.writes_depth;
-    let whole_passes = Whole::enabled(&session.pooled_fpk);
-    // Only the older ways have to have all draws side by side.
-    let prepared = LazyCell::new(|| found.prepared());
-    with_depth_clears(&mut inline_clears, clears);
-
-    // Collect color & depth buffers and acquire/reuse `ImageWrite` leases.
-    let mut color_bos: Vec<Option<&Buffer>> = Vec::with_capacity(color_count);
-    let mut write_res: Vec<u64> = Vec::with_capacity(color_count + 2);
-    for c in colors {
-        if c.bo.is_null() {
-            color_bos.push(None);
-            continue;
-        }
-        let format = targets::format(c.format).filter(|_| c.bo.cast::<Buffer>().is_aligned());
-        let format = format.ok_or_else(|| refused!())?;
-        // SAFETY: the caller keeps the buffer for this call.
-        let bo = unsafe { &*c.bo.cast::<Buffer>() };
-        if msaa && bo.storage_layout() != StorageLayout::Linear {
-            return Err(refused!());
-        }
-        bo.set_target_format(format);
-        color_bos.push(Some(bo));
-        write_res.push(bo.mapping().reservation);
-    }
-    let depth_offset = u32::try_from(depth.map_or(0, |d| d.offset)).map_err(|_| refused!())?;
-    let depth_bo = if let Some(d) = depth {
-        if d.bo.is_null() || !d.bo.cast::<Buffer>().is_aligned() {
-            return Err(refused!());
-        }
-        let bo = unsafe { &*d.bo.cast::<Buffer>() };
-        let own = bo.mapping().reservation;
-        // Only the encoder for whole passes looks at what an image covers.
-        let shared = || {
-            let mut colors = color_bos.iter().flatten();
-            colors.any(|c| c.mapping().reservation == own)
-                || sampled_rt_res.iter().any(|(res, _)| *res == own)
-        };
-        let (layout, planes) = (bo.storage_layout(), if msaa { 4 } else { 1 });
-        let fits = |format| fits_depth(d, format, size, planes, layout, bo.size());
-        if msaa && layout != StorageLayout::Linear
-            || alone && (!format.is_some_and(fits) || !whole_passes && shared())
-        {
-            return Err(refused!());
-        }
-        Some(bo)
-    } else {
-        None
-    };
-    for &(res, _) in &sampled_rt_res {
-        if !read_res.contains(&res) {
-            read_res.push(res);
-        }
-    }
-    for &res in &read_res {
-        st.wait_pending_transfer(res)?;
-    }
-
-    // Exact depth elision: if depth is already known to hold `(clear_depth, clear_stencil)`
-    // and this pass neither tests nor writes depth/stencil, omit the D24S8 attachment.
-    let mut restore_depth = false;
-    let mut elide_depth = false;
-    if let (Some(d), Some(dbo)) = (depth, depth_bo) {
-        let d_bits = d.clear_depth.clamp(0.0, 1.0).to_bits();
-        let s_val = d.clear_stencil;
-        if msaa || alone {
-            // Only single-sample D24S8 entries participate in the uniform-clear cache.
-            restore_depth =
-                d.load_op == abi::LOAD_OP_LOAD || d.stencil_load_op == abi::LOAD_OP_LOAD;
-        } else if d.load_op == abi::LOAD_OP_LOAD || d.stencil_load_op == abi::LOAD_OP_LOAD {
-            let clears = d.load_op == abi::LOAD_OP_CLEAR || d.stencil_load_op == abi::LOAD_OP_CLEAR;
-            if !any_zs_used && !any_zs_written && !clears {
-                elide_depth = true;
-            } else {
-                restore_depth = true;
-            }
-        } else if !any_zs_used
-            && !any_zs_written
-            && depth_offset == 0
-            && st.depth_uniform.get(&dbo.mapping().reservation) == Some(&(d_bits, s_val))
-        {
-            elide_depth = true;
-        }
-        if !elide_depth {
-            write_res.push(dbo.mapping().reservation);
-        }
-    }
-
-    // The ways that only a single image can go do not count samples, and those for several
-    // samples know few formats. No buffer that shaders read has a place there.
-    let simple = found.uses.buffers.is_empty()
-        && match colors[0].format {
-            VK_FMT_R8G8B8A8_UNORM | VK_FMT_B8G8R8A8_UNORM => msaa || !counted,
-            format => targets::is_simple(format) && !msaa && !counted,
-        };
-
-    // Decide before leasing the resolve target. A declined pack retains the
-    // ordinary layered pass and its separately recorded resolve. A GPU error
-    // after submission is terminal and must never replay the draw list.
-    let tile = if let Some(dst) = resolve {
-        if !msaa
-            || dst.bo.is_null()
-            || !dst.bo.cast::<Buffer>().is_aligned()
-            || [dst.width, dst.height] != size
-            || dst.format != colors[0].format
-            || !dst.offset.is_multiple_of(64)
-            || dst.load_op != abi::LOAD_OP_DONT_CARE
-        {
-            return Err(refused!());
-        }
-        // SAFETY: the matched attachment reference pins this native BO
-        // through the callback, then the session retains its image lease.
-        let bo = unsafe { &*dst.bo.cast::<Buffer>() };
-        let clear = match colors[0].load_op {
-            abi::LOAD_OP_CLEAR => Some(clear_colors[0]),
-            abi::LOAD_OP_DONT_CARE => Some(ClearColor::default()),
-            _ => None,
-        };
-        clear
-            .filter(|_| {
-                simple
-                    && !restore_depth
-                    && color_bos[0].is_some_and(|color| !bo.shares_image(color))
-                    && depth_bo.is_none_or(|z| !bo.shares_image(z))
-                    && !sampled_rt_res
-                        .iter()
-                        .any(|&(res, _)| res == bo.mapping().reservation)
-                    && matches!(
-                        bo.storage_layout(),
-                        StorageLayout::Linear | StorageLayout::AfbcColor
-                    )
-            })
-            .and_then(|rgba| packed_draws(&prepared, size, dst.stride, rgba, depth.is_some(), None))
-            .map(|batch| (dst, bo, batch))
-    } else {
-        None
-    };
-    let resolved = tile.is_some();
-    if let Some((_, bo, _)) = &tile {
-        write_res.push(bo.mapping().reservation);
-    }
-    let old_writes = st.active_writes.len();
-    let resolved_to = tile.iter().map(|&(_, bo, _)| bo);
-    for bo in color_bos.iter().flatten().copied().chain(resolved_to) {
-        if let Err(e) = st.ensure_write(bo, true) {
-            st.rollback_new_writes(old_writes);
-            return Err(e);
-        }
-    }
-    if !elide_depth
-        && let Some(dbo) = depth_bo
-        && let Err(e) = st.ensure_write(dbo, true)
-    {
-        st.rollback_new_writes(old_writes);
-        return Err(e);
-    }
-    // The GPU can write to them later without a wait for this pass.
-    for &(_, bo) in &sampled_rt_res {
-        // SAFETY: caller keeps the BO live, resolving checked the handle.
-        st.try_hold_rt(unsafe { &*bo.cast::<Buffer>() });
-    }
-    let mut wait_stack: [Option<&Fence>; 16] = [None; 16];
-    let mut wait_len = 0usize;
-    let mut wait_overflow: Vec<&Fence> = Vec::new();
-    fn push_wait<'a>(
-        f: &'a Fence,
-        wait_stack: &mut [Option<&'a Fence>; 16],
-        wait_len: &mut usize,
-        wait_overflow: &mut Vec<&'a Fence>,
-    ) {
-        let fid = f.id();
-        let dup = if wait_overflow.is_empty() {
-            wait_stack[..*wait_len]
-                .iter()
-                .any(|w| w.is_some_and(|w| w.id() == fid))
-        } else {
-            wait_overflow.iter().any(|w| w.id() == fid)
-        };
-        if !dup {
-            if wait_overflow.is_empty() && *wait_len < wait_stack.len() {
-                wait_stack[*wait_len] = Some(f);
-                *wait_len += 1;
-            } else {
-                if wait_overflow.is_empty() {
-                    wait_overflow.extend(wait_stack[..*wait_len].iter().flatten().copied());
-                }
-                wait_overflow.push(f);
-            }
-        }
-    }
-    for &res in read_res.iter().chain(write_res.iter()) {
-        if let Some(f) = st.last_fence.get(&res) {
-            push_wait(f, &mut wait_stack, &mut wait_len, &mut wait_overflow);
-        }
-    }
-    let wait_inline: [&Fence; 16];
-    let wait_refs: &[&Fence] = if !wait_overflow.is_empty() {
-        &wait_overflow
-    } else if wait_len == 0 {
-        &[]
-    } else {
-        let first = wait_stack[0].unwrap();
-        wait_inline = std::array::from_fn(|i| wait_stack[i].unwrap_or(first));
-        &wait_inline[..wait_len]
-    };
-
-    let ds = if elide_depth {
-        None
-    } else {
-        depth
-            .zip(depth_bo)
-            .zip(format)
-            .map(|((d, bo), format)| DepthStencil {
-                format,
-                buffer: bo,
-                offset: depth_offset,
-                stride: d.stride,
-                clear_depth: d.clear_depth.clamp(0.0, 1.0),
-                clear_stencil: d.clear_stencil,
-            })
-    };
-
-    let pooled = &session.pooled_fpk;
-    let owned_writes = &st.active_writes;
-    let mut extra_fences: Vec<Fence> = Vec::new();
-    let queries = found.counters();
-    let buffers = found.uses.buffers.iter();
-    let buffers: Vec<_> = buffers
-        .map(|(buffer, [vertex, fragment])| g31_linux::ReadBuffer {
-            buffer,
-            vertex: *vertex,
-            fragment: *fragment,
-        })
-        .collect();
-    let whole = Whole {
-        device: pooled,
-        waits: wait_refs,
-        writes: owned_writes,
-        queries: &queries,
-        buffers: &buffers,
-    };
-    // Reading depth and stencil back restores both.
-    let half_clear = depth
-        .filter(|d| {
-            restore_depth
-                && (d.load_op == abi::LOAD_OP_CLEAR || d.stencil_load_op == abi::LOAD_OP_CLEAR)
-        })
-        .map(|d| RectClear {
-            depth: (d.load_op == abi::LOAD_OP_CLEAR).then_some(d.clear_depth),
-            stencil: (d.stencil_load_op == abi::LOAD_OP_CLEAR).then_some((d.clear_stencil, 255)),
-            ..RectClear::default()
-        });
-
-    let fence_res = 'pass: {
-        if let [Some(buffer)] = color_bos[..]
-            && simple
-        {
-            let c = &colors[0];
-            let target = ColorAttachment {
-                buffer,
-                size,
-                stride: c.stride,
-                bgra: targets::blue_first(c.format),
-            };
-            let mut load = match c.load_op {
-                abi::LOAD_OP_CLEAR => ColorLoad::Clear(clear_colors[0]),
-                abi::LOAD_OP_DONT_CARE => ColorLoad::Clear(ClearColor::default()),
-                _ => ColorLoad::Keep,
-            };
-            if !msaa
-                && inline_clears.is_empty()
-                && matches!(load, ColorLoad::Keep)
-                && let Some(first) = found.iter().next()
-                && try_promote_clear(&first, size, 1)
-            {
-                load = ColorLoad::Clear(ClearColor::default());
-            }
-
-            // Keep mesh order and fence dependencies across all packed paths.
-            let mut submitted = None;
-            if let Some((dst, bo, batch)) = tile {
-                let output = ColorAttachment {
-                    buffer: bo,
-                    stride: dst.stride,
-                    ..target
-                };
-                submitted = Some(pooled.submit_lists_tile_resolve4(
-                    batch,
-                    target,
-                    c.offset,
-                    output,
-                    dst.offset,
-                    ds,
-                    wait_refs,
-                    owned_writes,
-                ));
-            } else if msaa
-                && whole_passes
-                && let Some(draws) = found.sequence(None, true)
-            {
-                let colors = [Some(MrtColor {
-                    target,
-                    opaque: false,
-                    format: vk_target_format(c.format),
-                    offset: c.offset,
-                    load,
-                })];
-                let targets = DrawTargets {
-                    colors: &colors,
-                    depth: ds,
-                    restore: restore_depth,
-                    samples: 4,
-                };
-                let clears = clears_of(&found, half_clear, &inline_clears);
-                submitted = whole.ops(&targets, &draws, &clears);
-            } else if let ColorLoad::Clear(clear_rgba) = load
-                && inline_clears.is_empty()
-                && !restore_depth
-            {
-                if !msaa && found.len() <= FEW {
-                    match try_fast_packed_draws(
-                        pooled,
-                        &prepared,
-                        size,
-                        c.stride,
-                        clear_rgba,
-                        None,
-                        target,
-                        c.offset,
-                        ds,
-                        wait_refs,
-                        owned_writes,
-                        ListSubmitOpts::default(),
-                    ) {
-                        Ok(Some(fence)) => {
-                            submitted = Some(Ok(fence));
-                        }
-                        Ok(None) => {}
-                        Err(e) => submitted = Some(Err(e)),
-                    }
-                }
-                if submitted.is_none()
-                    && !msaa
-                    && found.len() != 0
-                    && let Some(draws) = found.sequence(None, false)
-                {
-                    let target = DrawTarget {
-                        color: target,
-                        offset: c.offset,
-                        clear: clear_rgba,
-                        depth: ds,
-                        opts: ListSubmitOpts::default(),
-                    };
-                    submitted = whole.draws(&target, &draws);
-                }
-                if submitted.is_none()
-                    && let Some(batch) =
-                        packed_draws(&prepared, size, c.stride, clear_rgba, ds.is_some(), None)
-                {
-                    submitted = Some(if msaa {
-                        // The first job must see all preceding writers, including
-                        // the sampled render targets still owned by this session.
-                        pooled.submit_lists_msaa4(
-                            batch,
-                            target,
-                            c.offset,
-                            ds,
-                            wait_refs,
-                            owned_writes,
-                        )
-                    } else {
-                        pooled.submit_lists_deferred_waits(
-                            batch,
-                            target,
-                            c.offset,
-                            ds,
-                            &[],
-                            wait_refs,
-                            None,
-                            owned_writes,
-                            None,
-                        )
-                    });
-                }
-            } else if keep::eligible(load, msaa, ds.is_some())
-                && inline_clears.is_empty()
-                && found.len() != 0
-                && found.sequence(None, false).is_some()
-                && let Ok(offset) = u32::try_from(c.offset)
-                && let Ok(prior) = target.load_view(&session.device, offset)
-            {
-                // LOAD preserves all channels throughout the selected tiles, even
-                // with masked writes or blending. Neither CLEAR nor depth/stencil
-                // initialization can be restricted to the user scissors this way.
-                let reach = |p: PreparedDraw<'_>| keep::reach(size, &p, |b| st.is_quiet(b));
-                let options = keep::options(size, found.iter().map(reach));
-                if found.len() < FEW {
-                    match try_fast_packed_draws(
-                        pooled,
-                        &prepared,
-                        size,
-                        c.stride,
-                        ClearColor::default(),
-                        Some(&prior),
-                        target,
-                        c.offset,
-                        None,
-                        wait_refs,
-                        owned_writes,
-                        options,
-                    ) {
-                        Ok(Some(fence)) => submitted = Some(Ok(fence)),
-                        Ok(None) => {}
-                        Err(e) => submitted = Some(Err(e)),
-                    }
-                }
-                let state = RasterState::default();
-                if submitted.is_none()
-                    && let Ok(program) = color_preload_program()
-                    && let first = whole::cover(program, &[], Some(&prior), state)
-                    && let Some(draws) = found.sequence(Some(&first), false)
-                {
-                    let target = DrawTarget {
-                        color: target,
-                        offset: c.offset,
-                        clear: ClearColor::default(),
-                        depth: None,
-                        opts: options,
-                    };
-                    submitted = whole.draws(&target, &draws);
-                }
-                if submitted.is_none()
-                    && let Some(batch) = packed_draws(
-                        &prepared,
-                        size,
-                        c.stride,
-                        ClearColor::default(),
-                        false,
-                        Some(&prior),
-                    )
-                {
-                    submitted = Some(pooled.submit_lists_deferred_waits_opts(
-                        batch,
-                        target,
-                        c.offset,
-                        None,
-                        &[],
-                        wait_refs,
-                        None,
-                        owned_writes,
-                        None,
-                        options,
-                    ));
-                }
-            }
-            // General chunked packed GeneralMesh path: handles ColorLoad::Keep + depth,
-            // depth/stencil LOAD restore, inline clears, >MAX_PACKED_DRAWS draws, and
-            // shaders with 5..=8 vertex attributes without falling back to CPU expansion.
-            if submitted.is_none()
-                && !msaa
-                && (!alone || whole_passes)
-                && !(prepared.is_empty() && inline_clears.is_empty())
-                && prepared.iter().all(|p| p.mesh.is_some())
-                && let Ok(c_off_u32) = u32::try_from(c.offset)
-            {
-                let preload_prog = color_preload_program().ok();
-                let clear_prog = clear_quad_program().ok();
-                let mut prior_view: Option<SampledImage> = None;
-                let mut depth_loads: Vec<DepthLoad> = Vec::new();
-                let can_pack = (!matches!(load, ColorLoad::Keep) || preload_prog.is_some())
-                    && (inline_clears.is_empty() || clear_prog.is_some());
-                if can_pack {
-                    let mut clear_ops: Vec<(u32, [f32; 4], RasterState)> = Vec::new();
-                    let mut clear_ok = true;
-                    if let Some(rc) = half_clear {
-                        match rc.state(ds.is_some()) {
-                            Ok(st_clear) => clear_ops.push((0, [0.0; 4], st_clear)),
-                            Err(_) => clear_ok = false,
-                        }
-                    }
-                    for &(ord, _, rc) in &inline_clears {
-                        if rc.color_mask == 0 && rc.depth.is_none() && rc.stencil.is_none() {
-                            continue;
-                        }
-                        if rc.scissor.is_some_and(|r| r[2] <= 0 || r[3] <= 0) {
-                            continue;
-                        }
-                        match rc.state(ds.is_some()) {
-                            Ok(st_clear) => clear_ops.push((ord, rc.color.to_floats(), st_clear)),
-                            Err(_) => clear_ok = false,
-                        }
-                    }
-                    if clear_ok {
-                        let mut chunk_start = 0usize;
-                        let mut ic_cursor = 0usize;
-                        let mut prev_fence: Option<Fence> = None;
-                        let mut chunk_err: Option<io::Error> = None;
-                        let mut all_ok = true;
-                        let mut in_one_piece = whole_passes;
-                        while chunk_start < prepared.len() || ic_cursor < clear_ops.len() {
-                            let first_chunk = chunk_start == 0;
-                            let chunk_keep = !first_chunk || matches!(load, ColorLoad::Keep);
-                            let chunk_restore = ds.is_some() && (!first_chunk || restore_depth);
-                            if chunk_keep && prior_view.is_none() {
-                                prior_view = target.load_view(&session.device, c_off_u32).ok();
-                            }
-                            // The application may not care for the stencil that is there.
-                            let stencil = !first_chunk
-                                || depth.is_some_and(|d| d.stencil_load_op == abi::LOAD_OP_LOAD);
-                            if chunk_restore
-                                && (depth_loads.is_empty() || !first_chunk)
-                                && let Some(d_att) = ds.as_ref()
-                                && let Ok(loads) = session.device.depth_loads(d_att, size, stencil)
-                            {
-                                depth_loads = loads;
-                            }
-                            if (chunk_keep && (prior_view.is_none() || preload_prog.is_none()))
-                                || (chunk_restore && depth_loads.is_empty())
-                            {
-                                all_ok = false;
-                                break;
-                            }
-                            let clear_rgba = if !first_chunk {
-                                ClearColor::default()
-                            } else {
-                                match load {
-                                    ColorLoad::Clear(rgba) => rgba,
-                                    _ => ClearColor::default(),
-                                }
-                            };
-                            let restores: &[DepthLoad] = match chunk_restore {
-                                true => &depth_loads,
-                                false => &[],
-                            };
-                            let overhead = usize::from(chunk_keep) + restores.len();
-                            let limit = if in_one_piece {
-                                whole::MAX_DRAWS
-                            } else {
-                                MAX_PACKED_DRAWS
-                            };
-                            let max_draws = limit - overhead;
-                            let mut chunk_end = chunk_start;
-                            let mut draw_slots = 0usize;
-                            let mut tri_budget = overhead;
-                            let mut scan_ic = ic_cursor;
-                            while chunk_end < prepared.len() {
-                                let p = &prepared[chunk_end];
-                                let mut ic_here = 0usize;
-                                while scan_ic < clear_ops.len() && clear_ops[scan_ic].0 <= p.ordinal
-                                {
-                                    ic_here += 1;
-                                    scan_ic += 1;
-                                }
-                                let p_tris = p.mesh.as_ref().map_or(1, |m| m.primitives().max(1));
-                                if chunk_end > chunk_start
-                                    && (draw_slots + ic_here + 1 > max_draws
-                                        || tri_budget + ic_here + p_tris > MAX_MESH_PASS_TRIANGLES)
-                                {
-                                    break;
-                                }
-                                draw_slots += ic_here + 1;
-                                tri_budget += ic_here + p_tris;
-                                chunk_end += 1;
-                            }
-                            let is_last = chunk_end == prepared.len();
-                            let mut list_draws: Vec<ListDraw<'_>> =
-                                Vec::with_capacity(overhead + draw_slots + 8);
-                            if chunk_keep {
-                                let state = RasterState::default();
-                                let program = preload_prog.unwrap();
-                                list_draws.push(whole::cover(
-                                    program,
-                                    &[],
-                                    prior_view.as_ref(),
-                                    state,
-                                ));
-                            }
-                            list_draws.extend(restores.iter().map(|load| {
-                                whole::cover(load.program, &[], Some(&load.image), load.state)
-                            }));
-                            let mut local_ic = ic_cursor;
-                            let clear = |i: usize| {
-                                let (_, color, state) = &clear_ops[i];
-                                whole::cover(clear_prog.unwrap(), color, None, state)
-                            };
-                            let chunk = &prepared[chunk_start..chunk_end];
-                            let draws = whole::meshes(chunk, in_one_piece);
-                            for (p, draw) in chunk.iter().zip(draws) {
-                                while local_ic < clear_ops.len()
-                                    && clear_ops[local_ic].0 <= p.ordinal
-                                {
-                                    list_draws.push(clear(local_ic));
-                                    local_ic += 1;
-                                }
-                                list_draws.extend(draw);
-                            }
-                            if is_last {
-                                while local_ic < clear_ops.len() && list_draws.len() < limit {
-                                    list_draws.push(clear(local_ic));
-                                    local_ic += 1;
-                                }
-                            }
-                            let chunk_ds = ds.map(|d| {
-                                if chunk_restore {
-                                    DepthStencil {
-                                        clear_depth: 1.0,
-                                        clear_stencil: 0,
-                                        ..d
-                                    }
-                                } else {
-                                    d
-                                }
-                            });
-                            // Nothing changes outside of the scissors if the pass keeps
-                            // all that its images have.
-                            let keeps = (chunk_keep || target.buffer.is_unseen())
-                                && (chunk_ds.is_none() || chunk_restore);
-                            let mut tile_bounds = None;
-                            if keeps {
-                                let draws = chunk
-                                    .iter()
-                                    .map(|p| keep::reach(size, p, |buffer| st.is_quiet(buffer)));
-                                let clears = clear_ops[ic_cursor..local_ic].iter();
-                                let clears = clears.map(|(_, _, state)| state.scissor);
-                                tile_bounds = keep::options(size, draws.chain(clears)).tile_bounds;
-                            }
-                            let opts = ListSubmitOpts {
-                                store_zs: true,
-                                allow_crc: !chunk_keep && !chunk_restore && clear_ops.is_empty(),
-                                tile_bounds,
-                            };
-                            let prev_one;
-                            let chunk_waits: &[&Fence] = match &prev_fence {
-                                Some(f) => {
-                                    prev_one = [f];
-                                    &prev_one
-                                }
-                                None => wait_refs,
-                            };
-                            let fast = pooled.try_submit_fast_draws(
-                                size,
-                                c.stride,
-                                clear_rgba,
-                                &list_draws,
-                                target,
-                                c.offset,
-                                chunk_ds,
-                                &[],
-                                chunk_waits,
-                                None,
-                                owned_writes,
-                                None,
-                                opts,
-                            );
-                            let chunk_fence = match fast {
-                                Ok(Some(f)) => Ok(f),
-                                Ok(None) if in_one_piece => {
-                                    let target = DrawTarget {
-                                        color: target,
-                                        offset: c.offset,
-                                        clear: clear_rgba,
-                                        depth: chunk_ds,
-                                        opts,
-                                    };
-                                    let piece = Whole {
-                                        waits: chunk_waits,
-                                        ..whole
-                                    };
-                                    match piece.draws(&target, &list_draws[..]) {
-                                        Some(result) => result,
-                                        // Again, in pieces for the other encoder,
-                                        // which has no lists for the other depths.
-                                        None if !alone => {
-                                            in_one_piece = false;
-                                            continue;
-                                        }
-                                        None if prev_fence.is_none() => {
-                                            all_ok = false;
-                                            break;
-                                        }
-                                        None => Err(refused!()),
-                                    }
-                                }
-                                Ok(None) => match PreparedLists::prepare_draws(
-                                    size,
-                                    c.stride,
-                                    clear_rgba,
-                                    &list_draws,
-                                    chunk_ds.is_some(),
-                                ) {
-                                    Ok(Some(batch)) => pooled.submit_lists_deferred_waits_opts(
-                                        batch,
-                                        target,
-                                        c.offset,
-                                        chunk_ds,
-                                        &[],
-                                        chunk_waits,
-                                        None,
-                                        owned_writes,
-                                        None,
-                                        opts,
-                                    ),
-                                    Ok(None) => {
-                                        if prev_fence.is_none() {
-                                            all_ok = false;
-                                        } else {
-                                            chunk_err = Some(io::Error::other(
-                                                "chunked packed draw preparation declined",
-                                            ));
-                                        }
-                                        break;
-                                    }
-                                    Err(e) => Err(e),
-                                },
-                                Err(e) => Err(e),
-                            };
-                            match chunk_fence {
-                                Ok(fence) => {
-                                    if let Some(old) = prev_fence.replace(fence) {
-                                        extra_fences.push(old);
-                                    }
-                                    chunk_start = chunk_end;
-                                    ic_cursor = local_ic;
-                                }
-                                Err(e) => {
-                                    chunk_err = Some(e);
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some(e) = chunk_err {
-                            submitted = Some(Err(e));
-                        } else if all_ok && let Some(f) = prev_fence {
-                            submitted = Some(Ok(f));
-                        }
-                    }
-                }
-            }
-            match submitted {
-                Some(r) => r,
-                None => {
-                    // Streamed per-triangle fallback (`Keep`, `restore_depth`, or `>128` draws / blend shader).
-                    let expanded = expand_draws(&prepared, owned_writes);
-                    let total_tris: usize = expanded.iter().map(|e| e.points.len()).sum();
-                    let mut ops: Vec<RenderOp<'_>> =
-                        Vec::with_capacity(total_tris + inline_clears.len());
-                    // A packed D24S8 LOAD restores both aspects. Apply an independent
-                    // clear of the other aspect before any of the user's geometry.
-                    ops.extend(half_clear.map(RenderOp::Clear));
-                    let mut ic_idx = 0usize;
-                    for (p, ex) in prepared.iter().zip(&expanded) {
-                        while ic_idx < inline_clears.len() && inline_clears[ic_idx].0 <= p.ordinal {
-                            ops.push(RenderOp::Clear(inline_clears[ic_idx].2));
-                            ic_idx += 1;
-                        }
-                        let pos_c = p.shader.position_components();
-                        let has_extra = p.shader.general_attributes().len() > 1;
-                        let state = p.whole_state();
-                        for ti in 0..ex.points.len() {
-                            ops.push(RenderOp::Draw(RasterDraw {
-                                extra: has_extra.then(|| &ex.extra[ti]),
-                                occlusion: p.counter,
-                                draw: BatchDraw {
-                                    program: p.shader,
-                                    uniforms: p.uniforms,
-                                    triangle: Triangle {
-                                        size,
-                                        stride: c.stride,
-                                        clear: ClearColor::default(),
-                                        points: ex.points[ti],
-                                        color: [0; 4],
-                                    },
-                                },
-                                state: RasterState {
-                                    position_z: (pos_c >= 3).then_some(ex.z[ti]),
-                                    position_w: (pos_c == 4).then_some(ex.w[ti]),
-                                    instance_id: ex.instance(p, ti),
-                                    ..state
-                                },
-                                texture: p.texture,
-                            }));
-                        }
-                    }
-                    while ic_idx < inline_clears.len() {
-                        ops.push(RenderOp::Clear(inline_clears[ic_idx].2));
-                        ic_idx += 1;
-                    }
-                    if msaa {
-                        pooled.render_pass_streamed_msaa4_chained(
-                            target,
-                            c.offset,
-                            load,
-                            &ops,
-                            ds,
-                            restore_depth,
-                            wait_refs,
-                            owned_writes,
-                        )
-                    } else {
-                        pooled.render_pass_streamed_chained(
-                            target,
-                            c.offset,
-                            load,
-                            &ops,
-                            ds,
-                            restore_depth,
-                            &[],
-                            wait_refs,
-                            owned_writes,
-                        )
-                    }
-                }
-            }
-        } else {
-            // MRT (or single RG16F target) path.
-            let mut targets: [Option<MrtColor<'_>>; 8] = [None; 8];
-            for (i, (c, &bo)) in colors.iter().zip(&color_bos).enumerate() {
-                let Some(buffer) = bo else {
-                    continue;
-                };
-                let load = match c.load_op {
-                    abi::LOAD_OP_CLEAR => ColorLoad::Clear(clear_colors[i]),
-                    abi::LOAD_OP_DONT_CARE => ColorLoad::Clear(ClearColor::default()),
-                    _ => ColorLoad::Keep,
-                };
-                targets[i] = Some(MrtColor {
-                    target: ColorAttachment {
-                        buffer,
-                        size,
-                        stride: c.stride,
-                        bgra: targets::blue_first(c.format),
-                    },
-                    opaque: false,
-                    format: vk_target_format(c.format),
-                    offset: c.offset,
-                    load,
-                });
-            }
-            let whole_targets = DrawTargets {
-                colors: &targets[..color_count],
-                depth: ds,
-                restore: restore_depth,
-                samples: if msaa { 4 } else { 0 },
-            };
-            if whole_passes
-                && let Some(draws) = found.sequence(None, true)
-                && let clears = clears_of(&found, half_clear, &inline_clears)
-                && let Some(result) = whole.ops(&whole_targets, &draws, &clears)
-            {
-                break 'pass result;
-            }
-            if !buffers.is_empty() {
-                break 'pass Err(unsupported!());
-            }
-            let expanded = expand_draws(&prepared, owned_writes);
-            let total_tris: usize = expanded.iter().map(|e| e.points.len()).sum();
-            let stride0 = targets.iter().flatten().next();
-            let stride0 = stride0.map_or(0, |c| c.target.stride);
-            let mut ops: Vec<MrtOp<'_>> = Vec::with_capacity(total_tris + inline_clears.len());
-            let depth_only_clear = |clear| MrtOp::Clear {
-                clear,
-                masks: [0; 8],
-            };
-            let to_mrt_clear = |(color_idx, clear): (Option<u8>, g31_linux::RectClear)| {
-                let mut masks = [0u8; 8];
-                if let Some(ci) = color_idx
-                    && (ci as usize) < 8
-                {
-                    masks[ci as usize] = clear.color_mask;
-                }
-                MrtOp::Clear { clear, masks }
-            };
-            ops.extend(half_clear.map(depth_only_clear));
-            let mut ic_idx = 0usize;
-            for (p, ex) in prepared.iter().zip(&expanded) {
-                while ic_idx < inline_clears.len() && inline_clears[ic_idx].0 <= p.ordinal {
-                    ops.push(to_mrt_clear((
-                        inline_clears[ic_idx].1,
-                        inline_clears[ic_idx].2,
-                    )));
-                    ic_idx += 1;
-                }
-                let pos_c = p.shader.position_components();
-                let has_extra = p.shader.general_attributes().len() > 1;
-                let state = p.whole_state();
-                for ti in 0..ex.points.len() {
-                    ops.push(MrtOp::Draw {
-                        draw: RasterDraw {
-                            extra: has_extra.then(|| &ex.extra[ti]),
-                            occlusion: p.counter,
-                            draw: BatchDraw {
-                                program: p.shader,
-                                uniforms: p.uniforms,
-                                triangle: Triangle {
-                                    size,
-                                    stride: stride0,
-                                    clear: ClearColor::default(),
-                                    points: ex.points[ti],
-                                    color: [0; 4],
-                                },
-                            },
-                            state: RasterState {
-                                position_z: (pos_c >= 3).then_some(ex.z[ti]),
-                                position_w: (pos_c == 4).then_some(ex.w[ti]),
-                                instance_id: ex.instance(p, ti),
-                                ..state
-                            },
-                            texture: p.texture,
-                        },
-                        blend: &p.variant.blends,
-                        masks: p.variant.masks,
-                    });
-                }
-            }
-            while ic_idx < inline_clears.len() {
-                ops.push(to_mrt_clear((
-                    inline_clears[ic_idx].1,
-                    inline_clears[ic_idx].2,
-                )));
-                ic_idx += 1;
-            }
-            pooled.render_pass_streamed_mrt_ordered_chained(
-                whole_targets.colors,
-                &ops,
-                ds,
-                restore_depth,
-                whole_targets.samples,
-                &[],
-                &[],
-                wait_refs,
-                owned_writes,
-            )
-        }
-    };
-
-    match fence_res {
-        Ok(fence) => {
-            for f in extra_fences {
-                st.inflight.push_back(f);
-            }
-            st.record_rw_fence(fence, &read_res, &write_res);
-            if let (Some(d), Some(dbo)) = (depth, depth_bo)
-                && !(msaa || alone || any_zs_written || depth_offset != 0 || depth_only)
-                && !elide_depth
-                && d.load_op == abi::LOAD_OP_CLEAR
-                && d.stencil_load_op == abi::LOAD_OP_CLEAR
-            {
-                st.depth_uniform.insert(
-                    dbo.mapping().reservation,
-                    (d.clear_depth.clamp(0.0, 1.0).to_bits(), d.clear_stencil),
-                );
-            }
-            Ok(resolved)
-        }
-        Err(e) => {
-            // The GPU may still be busy with the first part of the pass.
-            if !extra_fences.is_empty() {
-                st.inflight.extend(extra_fences);
-                let _ = st.wait_inflight();
-            }
-            st.rollback_new_writes(old_writes);
-            Err(e)
         }
     }
 }
@@ -4841,184 +3282,55 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
     st.try_hold_rt(src_bo);
     let src_res = src_bo.mapping().reservation;
     let dst_res = dst_bo.mapping().reservation;
-    let mut wait_fences: Vec<Fence> = Vec::with_capacity(4);
-    st.collect_waits(&[src_res], &[dst_res], &mut wait_fences);
-    let wait_refs_vec: Vec<&Fence> = wait_fences.iter().collect();
-    let wait_refs: &[&Fence] = &wait_refs_vec;
-    let pooled = &session.pooled;
-    // Pack all sub-rect quads into ONE single render pass (with 32x32-aligned
-    // tile_bounds for partial Keep copies) to eliminate per-rect pass/AFBC overhead.
-    let mut submitted = None;
-    let simple = targets::is_simple(b.dst_format);
-    if simple && b.dst_offset <= u64::from(u32::MAX) {
-        let tile_bounds = preload::tile_bounds(dst_size, [ux0, uy0, ux1, uy1]);
-        // Copy draws use complete color replacement, no depth and no discard.
-        // Avoid reading old texels in tiles they unconditionally overwrite.
-        let preload = if any_full {
-            preload::Geometry::default()
-        } else if writes != 15 {
-            preload::Geometry::new(dst_size, tile_bounds, [0; 4], &[])
-        } else {
-            preload::Geometry::new(dst_size, tile_bounds, b.dst_rect, extra_rects)
-        };
-        let preload_view = if !preload.points.is_empty() {
-            Some(target.load_view(&session.device, b.dst_offset as u32)?)
-        } else {
-            None
-        };
-        let main_draw = ListDraw::arrays(TriangleArrays {
-            program: prog,
-            uniforms: &[],
-            texture: Some(&view),
-            state: state.into(),
-            per_instance: pts.len(),
-            points: pts,
-            z: None,
-            uv: Some(uvs),
-            colors: None,
-            extra: None,
-        });
-        let draws_pair: [ListDraw<'_>; 2];
-        let draws: &[ListDraw<'_>] = if let Some(pv) = preload_view.as_ref() {
-            let pprog = color_preload_program()?;
-            let preload_draw = ListDraw::arrays(TriangleArrays {
-                program: pprog,
-                uniforms: &[],
-                texture: Some(pv),
-                state: RasterState::default().into(),
-                per_instance: preload.points.len(),
-                points: &preload.points,
-                z: None,
-                uv: Some(&preload.uv),
-                colors: None,
-                extra: None,
-            });
-            draws_pair = [preload_draw, main_draw];
-            &draws_pair
-        } else {
-            std::slice::from_ref(&main_draw)
-        };
-        let opts = ListSubmitOpts {
-            store_zs: false,
-            allow_crc: any_full,
-            tile_bounds,
-        };
-        match pooled.try_submit_fast_draws(
-            dst_size,
-            b.dst_stride,
-            ClearColor::default(),
-            draws,
-            target,
-            b.dst_offset,
-            None,
-            &[],
-            wait_refs,
-            None,
-            &st.active_writes,
-            None,
-            opts,
-        ) {
-            Ok(Some(fence)) => {
-                submitted = Some(Ok(fence));
+    let result = (|| {
+        let simple = targets::is_simple(b.dst_format);
+        let tiles = preload::tile_bounds(dst_size, [ux0, uy0, ux1, uy1]);
+        // The draws replace colors, and discard none. Nobody has to read the texels that they
+        // overwrite.
+        let around = match simple && !any_full {
+            true if writes == 15 => {
+                preload::Geometry::new(dst_size, tiles, b.dst_rect, extra_rects)
             }
-            Ok(None) => {
-                if let Ok(Some(batch)) = PreparedLists::prepare_draws(
-                    dst_size,
-                    b.dst_stride,
-                    ClearColor::default(),
-                    draws,
-                    false,
-                ) {
-                    submitted = Some(pooled.submit_lists_deferred_waits_opts(
-                        batch,
-                        target,
-                        b.dst_offset,
-                        None,
-                        &[],
-                        wait_refs,
-                        None,
-                        &st.active_writes,
-                        None,
-                        opts,
-                    ));
-                }
-            }
-            Err(e) => submitted = Some(Err(e)),
-        }
-    }
-    let fence_res = match submitted {
-        Some(r) => r,
-        None if !simple => {
-            let load = match any_full {
-                true => ColorLoad::Clear(ClearColor::default()),
-                false => ColorLoad::Keep,
-            };
+            true => preload::Geometry::new(dst_size, tiles, [0; 4], &[]),
+            false => preload::Geometry::default(),
+        };
+        let blit = targets::Blit {
+            device: &session.pooled_fpk,
+            view: &view,
+            color: MrtColor {
+                target,
+                opaque: false,
+                format: vk_target_format(b.dst_format),
+                offset: b.dst_offset,
+                load: match simple || any_full {
+                    true => ColorLoad::Clear(ClearColor::default()),
+                    false => ColorLoad::Keep,
+                },
+            },
+            tiles,
+            waits: &st.last_of([src_res, dst_res]),
+            writes: &st.active_writes,
+        };
+        if !simple {
             let first = abi::BlitRect {
                 src_rect: b.src_rect,
                 dst_rect: b.dst_rect,
             };
             let rects = [&[first], extra_rects].concat();
-            let blit = targets::Blit {
-                device: pooled,
-                view: &view,
-                color: MrtColor {
-                    target,
-                    opaque: false,
-                    format: vk_target_format(b.dst_format),
-                    offset: b.dst_offset,
-                    load,
-                },
-                waits: wait_refs,
-                writes: &st.active_writes,
-            };
-            blit.run(pts, uvs, &rects, [b.src_width, b.src_height])
+            return blit.run(pts, uvs, &rects, [b.src_width, b.src_height]);
         }
-        None => {
-            let load = if any_full {
-                ColorLoad::Clear(ClearColor::default())
-            } else {
-                ColorLoad::Keep
-            };
-            let ops: Vec<RenderOp<'_>> = pts
-                .iter()
-                .zip(uvs.iter())
-                .map(|(&p, &u)| {
-                    RenderOp::Draw(RasterDraw {
-                        extra: None,
-                        occlusion: None,
-                        draw: BatchDraw {
-                            program: prog,
-                            uniforms: &[],
-                            triangle: Triangle {
-                                size: dst_size,
-                                stride: b.dst_stride,
-                                clear: ClearColor::default(),
-                                points: p,
-                                color: [0; 4],
-                            },
-                        },
-                        state: RasterState {
-                            uv: Some(u),
-                            ..state
-                        },
-                        texture: Some(&view),
-                    })
-                })
-                .collect();
-            pooled.render_pass_streamed_chained(
-                target,
-                b.dst_offset,
-                load,
-                &ops,
-                None,
-                false,
-                &[],
-                wait_refs,
-                &st.active_writes,
-            )
+        let main = targets::triangles(prog, &view, state, pts, uvs);
+        if around.points.is_empty() {
+            return blit.submit(&[main]);
         }
-    };
-    match fence_res {
+        let offset = u32::try_from(b.dst_offset).map_err(|_| refused!())?;
+        let old = target.load_view(&session.device, offset)?;
+        let state = RasterState::default();
+        let program = color_preload_program()?;
+        let others = targets::triangles(program, &old, state, &around.points, &around.uv);
+        blit.submit(&[others, main])
+    })();
+    match result {
         Ok(fence) => {
             st.record_rw_fence(fence, &[src_res], &[dst_res]);
             Ok(())
@@ -5366,7 +3678,6 @@ pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
             asked: Vec::new(),
             marked: Vec::new(),
             depth_uniform: HashMap::new(),
-            depth_only_color: None,
             blit_tmp: Vec::new(),
             cache_tick: 0,
             tex_cache: FastMap::with_capacity_and_hasher(TEX_CACHE_CAP, Default::default()),
@@ -5728,8 +4039,7 @@ fn ordinary_indices_keep_tail_offsets_and_restart_semantics() {
 }
 
 #[cfg(test)]
-mod msaa_tests {
-    use super::*;
+mod table_tests {
     use std::ptr;
 
     #[test]
@@ -5786,7 +4096,7 @@ mod msaa_tests {
     }
 
     #[test]
-    fn ordered_depth_clears_require_the_complete_table_and_preserve_skipped_draws() {
+    fn ordered_depth_clears_require_the_complete_table() {
         // SAFETY: TABLE owns its immutable function pointers for process life.
         unsafe {
             let mut root = ptr::read(&crate::TABLE);
@@ -5809,272 +4119,6 @@ mod msaa_tests {
                 root.header.features |= feature;
             }
         }
-        let first = abi::DepthClear {
-            before_draw: 0,
-            rect: [3, 5, 41, 33],
-            depth: 0.25,
-        };
-        let last = abi::DepthClear {
-            before_draw: 3,
-            rect: [22, 9, 21, 35],
-            depth: 0.625,
-        };
-        let patches = [
-            first,
-            abi::DepthClear {
-                before_draw: 1,
-                ..last
-            },
-            abi::DepthClear {
-                before_draw: 1,
-                ..first
-            },
-            last,
-        ];
-        check_depth_clears(&patches, [64; 2], 3, true).unwrap();
-        // They come between the clears of colors, those of one place in order.
-        let color = |at| {
-            let clear = RectClear {
-                color: [at; 4].into(),
-                color_mask: 15,
-                ..RectClear::default()
-            };
-            (u32::from(at), Some(2), clear)
-        };
-        let mut all = vec![color(0), color(2)];
-        with_depth_clears(&mut all, &patches);
-        let order: Vec<_> = all
-            .iter()
-            .map(|&(at, slot, c)| (at, slot, c.depth))
-            .collect();
-        assert_eq!(
-            order,
-            [
-                (0, Some(2), None),
-                (0, None, Some(0.25)),
-                (1, None, Some(0.625)),
-                (1, None, Some(0.25)),
-                (2, Some(2), None),
-                (3, None, Some(0.625)),
-            ]
-        );
-        let depth = all[1].2;
-        assert_eq!((depth.color_mask, depth.stencil), (0, None));
-        assert_eq!(depth.scissor, Some([3, 5, 41, 33]));
-        assert!(check_depth_clears(&[first], [64; 2], 0, true).is_ok());
-        assert!(check_depth_clears(&[first], [64; 2], 0, false).is_err());
-        assert!(check_depth_clears(&[last, first], [64; 2], 3, true).is_err());
-        for bad in [
-            last,
-            abi::DepthClear {
-                rect: [0, 0, 0, 1],
-                ..first
-            },
-            abi::DepthClear {
-                rect: [u32::MAX, 0, 1, 1],
-                ..first
-            },
-            abi::DepthClear {
-                rect: [0, 62, 1, 3],
-                ..first
-            },
-            abi::DepthClear {
-                depth: f32::NAN,
-                ..first
-            },
-            abi::DepthClear {
-                depth: 1.1,
-                ..first
-            },
-        ] {
-            assert!(check_depth_clears(&[first, bad], [64; 2], 2, true).is_err());
-        }
-    }
-
-    #[test]
-    fn a_depth_without_a_stencil_has_its_storage_and_no_stencil_operations() {
-        let d = abi::DepthAttachment {
-            bo: null_mut(),
-            offset: 128,
-            stride: 64,
-            load_op: abi::LOAD_OP_LOAD,
-            stencil_load_op: abi::LOAD_OP_DONT_CARE,
-            clear_depth: 0.75,
-            clear_stencil: 0,
-            format: abi::DEPTH_D16,
-            reserved: [0; 2],
-        };
-        assert_ne!(crate::TABLE.header.features & g31_abi::GRAPHICS_VK_D16, 0);
-        for op in [
-            abi::LOAD_OP_CLEAR,
-            abi::LOAD_OP_DONT_CARE,
-            abi::LOAD_OP_LOAD,
-        ] {
-            let z = abi::DepthAttachment { load_op: op, ..d };
-            assert_eq!(depth_format(&z).unwrap(), DepthFormat::D16);
-        }
-        for (format, name) in [
-            (abi::DEPTH_D24S8, DepthFormat::D24S8),
-            (abi::DEPTH_D32F, DepthFormat::D32F),
-        ] {
-            let z = abi::DepthAttachment { format, ..d };
-            assert_eq!(depth_format(&z).unwrap(), name);
-        }
-        for bad in [
-            abi::DepthAttachment { format: 3, ..d },
-            abi::DepthAttachment {
-                reserved: [1, 0],
-                ..d
-            },
-            abi::DepthAttachment {
-                reserved: [0, 1],
-                ..d
-            },
-            abi::DepthAttachment { offset: 127, ..d },
-            abi::DepthAttachment { load_op: 3, ..d },
-            abi::DepthAttachment {
-                stencil_load_op: abi::LOAD_OP_LOAD,
-                ..d
-            },
-            abi::DepthAttachment {
-                stencil_load_op: abi::LOAD_OP_CLEAR,
-                ..d
-            },
-            abi::DepthAttachment {
-                clear_depth: f32::NAN,
-                ..d
-            },
-            abi::DepthAttachment {
-                clear_depth: -0.01,
-                ..d
-            },
-            abi::DepthAttachment {
-                clear_stencil: 1,
-                ..d
-            },
-        ] {
-            assert!(depth_format(&bad).is_err());
-        }
-        let size = [17, 3];
-        let exact = 128 + 3 * 64;
-        let linear = StorageLayout::Linear;
-        let d16_span = |d: &abi::DepthAttachment, size, layout, bytes| {
-            fits_depth(d, DepthFormat::D16, size, 1, layout, bytes)
-        };
-        assert!(d16_span(&d, size, linear, exact));
-        assert!(!d16_span(&d, size, linear, exact - 1));
-        for other in [[33, 3], [17, 4], [0, 3], [17, 0], [u32::MAX, 1]] {
-            assert!(!d16_span(&d, other, linear, exact));
-        }
-        // Floats take twice the room, and four samples four times as much.
-        for (format, size, planes, bytes) in [
-            (DepthFormat::D32F, [16, 3], 1, exact),
-            (DepthFormat::D16, size, 4, 128 + 4 * 3 * 64),
-        ] {
-            assert!(fits_depth(&d, format, size, planes, linear, bytes));
-            assert!(!fits_depth(&d, format, size, planes, linear, bytes - 1));
-            assert!(!fits_depth(&d, format, [33, 3], planes, linear, bytes));
-        }
-        assert!(!fits_depth(&d, DepthFormat::D32F, size, 1, linear, exact));
-        for layout in [
-            StorageLayout::AfbcDepth,
-            StorageLayout::AfbcColor,
-            StorageLayout::UTiled,
-        ] {
-            assert!(!d16_span(&d, size, layout, exact));
-        }
-        // Eight by eight blocks of 512 bytes, and their headers.
-        let (start, layout) = (
-            abi::DepthAttachment { offset: 0, ..d },
-            StorageLayout::AfbcDepth,
-        );
-        let most = 4096 + 64 * 512;
-        assert!(d16_span(&start, [17, 33], layout, most));
-        assert!(!d16_span(&start, [17, 33], layout, most - 1));
-        assert!(!d16_span(&d, [17, 33], layout, 1 << 20));
-        let format = DepthFormat::D16;
-        assert!(!fits_depth(&start, format, [17, 33], 4, layout, 1 << 20));
-        for bad in [
-            abi::DepthAttachment { stride: 34, ..d },
-            abi::DepthAttachment {
-                stride: u32::MAX - 63,
-                ..d
-            },
-            abi::DepthAttachment {
-                offset: u64::MAX - 63,
-                ..d
-            },
-        ] {
-            assert!(!d16_span(&bad, size, linear, 1 << 32));
-        }
-    }
-
-    #[test]
-    fn passes_with_four_samples_need_room_and_valid_masks() {
-        let color = abi::ColorAttachment {
-            bo: std::ptr::dangling_mut::<u64>().cast(),
-            offset: 64,
-            width: 31,
-            height: 9,
-            stride: 128,
-            format: VK_FMT_R8G8B8A8_UNORM,
-            load_op: abi::LOAD_OP_CLEAR,
-            clear_rgba: [0; 4],
-            image_uid: 1,
-        };
-        let depth = abi::DepthAttachment {
-            bo: null_mut(),
-            offset: 128,
-            stride: 128,
-            load_op: abi::LOAD_OP_CLEAR,
-            stencil_load_op: abi::LOAD_OP_LOAD,
-            clear_depth: 1.,
-            clear_stencil: 0,
-            format: abi::DEPTH_D24S8,
-            reserved: [0; 2],
-        };
-        let state = abi::Coverage4 {
-            mask: 5,
-            alpha_to_coverage: 1,
-        };
-        let valid =
-            |colors: &[abi::ColorAttachment], z: abi::DepthAttachment, s: abi::Coverage4| {
-                valid_msaa4([31, 9], colors, Some(&z), &[s])
-            };
-        assert!(valid(&[color], depth, state));
-        let narrow = abi::ColorAttachment { width: 30, ..color };
-        let large = abi::ColorAttachment { width: 64, ..color };
-        let empty = abi::ColorAttachment {
-            bo: null_mut(),
-            ..narrow
-        };
-        let halves = abi::ColorAttachment {
-            format: VK_FMT_R16G16_SFLOAT,
-            ..color
-        };
-        assert!(valid(&[empty, halves, large], depth, state));
-        assert!(!valid(&[color, narrow], depth, state));
-        assert!(!valid(
-            &[color],
-            abi::DepthAttachment {
-                clear_depth: f32::NAN,
-                ..depth
-            },
-            state
-        ));
-        assert!(!valid(
-            &[color],
-            depth,
-            abi::Coverage4 { mask: 16, ..state }
-        ));
-        assert!(!valid(
-            &[color],
-            depth,
-            abi::Coverage4 {
-                alpha_to_coverage: 2,
-                ..state
-            }
-        ));
     }
 }
 

@@ -5,6 +5,7 @@
 //! can collect them: their vertex jobs become one chain of jobs, their fragment jobs another
 //! one, and the kernel gets each chain once. The GPU keeps the jobs of a chain in order.
 use super::*;
+use crate::memory::Later;
 use crate::triangle::batch::retire_heap;
 use g31_bifrost::chain::{JOB_NUMBERS, NEXT_JOB, encode_texture_flush, fragment_numbers};
 use std::sync::{MutexGuard, atomic::AtomicU64};
@@ -18,8 +19,7 @@ const WAITS: usize = 8;
 /// after half a second.
 const WORK: u64 = 32 << 20;
 /// Numbers that a small pass has for its jobs.
-const JOBS: usize = 8;
-const NEXT: u64 = NEXT_JOB as u64;
+pub(crate) const JOBS: usize = 8;
 
 /// The passes of a render file that wait for others to join them.
 #[derive(Debug, Default)]
@@ -32,32 +32,33 @@ pub(crate) struct Chains {
     numbers: AtomicUsize,
 }
 
-/// A small pass: where its jobs are, and what it has to do with others.
+/// A small pass: where its jobs are, and what it has to do with others. The buffers among its
+/// jobs keep all of that memory, and the GPU has none of it yet.
 pub(crate) struct Place<'a> {
-    pub geometry: &'a Buffer,
-    /// The header of the last vertex or tiler job. A pass that only clears has none.
-    pub last: Option<u32>,
-    pub fragment: &'a Buffer,
-    /// Where the buffer of the fragment job has room for another job.
-    pub room: u32,
+    /// Where the last vertex or tiler job has the address of the next one. A pass that only
+    /// clears has no such job.
+    pub link: Option<Later>,
+    pub fragment: Later,
+    /// Memory for another job.
+    pub flush: Later,
     /// The number before those of its jobs.
     pub first: u16,
     /// The images that the pass draws to.
-    pub written: [u32; 2],
+    pub written: &'a [&'a Buffer],
     /// The heap of the tiler, and the end of the part that the pass uses.
-    pub heap: (&'a Buffer, u32),
+    pub heap: Option<(Buffer, u32)>,
     /// The tuples that its fragment shaders run.
     pub work: u64,
 }
 
 /// Jobs of one pass or of several.
-pub(super) struct Jobs {
+pub(crate) struct Jobs {
     pub vertex: u64,
     pub vertex_buffers: Vec<u32>,
     pub fragment: u64,
     pub fragment_buffers: Vec<u32>,
     pub buffers: Vec<Buffer>,
-    pub samples: SampleReads,
+    pub(crate) samples: SampleReads,
 }
 
 struct Chain {
@@ -65,15 +66,15 @@ struct Chain {
     fence: Fence,
     permit: Permit,
     jobs: Jobs,
-    /// Where the address of the next vertex job belongs.
-    last_vertex: Option<(Buffer, u64)>,
-    /// The same for the next fragment job, and the number of the last one.
-    last_fragment: (Buffer, u16),
+    /// Where the last vertex or tiler job has the address of the next one.
+    last_vertex: Option<Later>,
+    /// The last fragment job and its number.
+    last_fragment: (Later, u16),
     written: Vec<u32>,
     vertex_waits: Vec<Fence>,
     fragment_waits: Vec<Fence>,
     /// The heap whose rest the next pass can have, and where that starts.
-    heap: (Buffer, u32),
+    heap: Option<(Buffer, u32)>,
     /// Heaps that are full.
     full: Vec<Buffer>,
     passes: usize,
@@ -136,7 +137,7 @@ impl Chains {
             mut jobs,
             vertex_waits,
             fragment_waits,
-            heap: (heap, _),
+            heap,
             full,
             ..
         } = *all;
@@ -149,7 +150,7 @@ impl Chains {
         self.waiting.store(0, Ordering::Release);
         match result {
             Ok(_) => {
-                let heaps = full.into_iter().chain([heap]);
+                let heaps = full.into_iter().chain(heap.map(|(heap, _)| heap));
                 for heap in heaps.filter(|heap| Some(heap.handle()) != kept) {
                     retire_heap(&device, heap, &fence);
                 }
@@ -216,7 +217,7 @@ impl Device {
     pub(crate) fn part_of_heap(&self, bytes: u32) -> Option<(Buffer, u32)> {
         let mut guard = self.0.chains.lock();
         let chain = guard.as_mut().filter(|chain| chain.passes < MOST)?;
-        let (heap, free) = &mut chain.heap;
+        let (heap, free) = chain.heap.as_mut()?;
         let (start, end) = (*free, free.checked_add(bytes)?);
         (u64::from(end) <= heap.size()).then(|| {
             *free = end;
@@ -225,9 +226,9 @@ impl Device {
     }
 
     /// Let a small pass wait for others.
-    pub(super) fn join_chain(
+    pub(crate) fn join_chain(
         &self,
-        place: &Place<'_>,
+        place: Place<'_>,
         jobs: Jobs,
         vertex_waits: &[&Fence],
         fragment_waits: &[&Fence],
@@ -236,8 +237,7 @@ impl Device {
         jobs.buffers.iter().for_each(Buffer::mark_submitted);
         let chains = &self.0.chains;
         let mut guard = chains.lock();
-        let (heap, end) = place.heap;
-        let mut free = end;
+        let mut heap = place.heap.clone();
         if let Some(chain) = &*guard {
             // Vertex shaders run before all fragment shaders of their chain.
             let own = |f: &&Fence| f.id() == chain.fence.id();
@@ -248,32 +248,36 @@ impl Device {
                 || chain.vertex_waits.len() + vertex_waits.len() > WAITS
                 || chain.fragment_waits.len() + fragment_waits.len() > WAITS
             {
-                if chain.heap.0.handle() == heap.handle() {
-                    free = chain.heap.1;
+                // The rest of a heap that the last pass there has a part of stays here.
+                if let (Some((own, end)), Some((last, free))) = (&mut heap, &chain.heap)
+                    && own.handle() == last.handle()
+                {
+                    *end = *free;
                 }
-                chains.submit_waiting(&mut guard, Some(heap.handle()))?;
+                let kept = heap.as_ref().map(|(heap, _)| heap.handle());
+                chains.submit_waiting(&mut guard, kept)?;
             }
         }
-        let number = place.first + 2;
         if let Some(chain) = &mut *guard {
-            chain.link(place, &jobs, number)?;
+            chain.link(&place, &jobs);
             chain.add(place, jobs, [vertex_waits, fragment_waits]);
         } else {
             let permit = self.service()?.take_waiting()?;
             let cloned = |waits: &[&Fence]| waits.iter().map(|&f| f.clone()).collect();
-            number_fragment(place.fragment, number, 0)?;
+            let number = place.first + 2;
+            number_fragment(place.fragment, number, 0);
             let fence = Fence::create(self, false)?;
             let id = fence.id();
             *guard = Some(Box::new(Chain {
                 device: self.clone(),
                 fence,
                 permit,
-                last_vertex: (place.last).map(|at| (place.geometry.clone(), u64::from(at))),
-                last_fragment: (place.fragment.clone(), number),
-                written: place.written.to_vec(),
+                last_vertex: place.link,
+                last_fragment: (place.fragment, number),
+                written: place.written.iter().map(|b| b.handle()).collect(),
                 vertex_waits: cloned(vertex_waits),
                 fragment_waits: cloned(fragment_waits),
-                heap: (heap.clone(), free),
+                heap,
                 full: Vec::new(),
                 jobs,
                 passes: 1,
@@ -294,37 +298,40 @@ impl Device {
 
 impl Chain {
     /// Have the jobs of a pass follow those that are there.
-    fn link(&mut self, place: &Place<'_>, jobs: &Jobs, number: u16) -> io::Result<()> {
-        if let Some(last) = place.last {
-            match &self.last_vertex {
-                Some((buffer, at)) => buffer.write_slab(at + NEXT, &jobs.vertex.to_le_bytes())?,
-                None => self.jobs.vertex = jobs.vertex,
-            }
-            self.last_vertex = Some((place.geometry.clone(), u64::from(last)));
-        }
-        let (before, last) = &self.last_fragment;
+    fn link(&mut self, place: &Place<'_>, jobs: &Jobs) {
         let flush = place.first + 1;
-        let job = encode_texture_flush(flush, *last, jobs.fragment);
-        place.fragment.write_slab(u64::from(place.room), &job)?;
-        number_fragment(place.fragment, number, flush)?;
-        let next = jobs.fragment + u64::from(place.room);
-        before.write_slab(NEXT, &next.to_le_bytes())?;
-        self.last_fragment = (place.fragment.clone(), number);
-        Ok(())
+        let (before, last) = self.last_fragment;
+        let job = encode_texture_flush(flush, last, place.fragment.gpu);
+        // SAFETY: the buffers of the chain and of `jobs` keep the memory, and the GPU has none
+        // of these jobs yet.
+        unsafe {
+            if let Some(link) = place.link {
+                match self.last_vertex.replace(link) {
+                    Some(before) => before.write(&jobs.vertex.to_le_bytes()),
+                    None => self.jobs.vertex = jobs.vertex,
+                }
+            }
+            place.flush.write(&job);
+            before
+                .from(NEXT_JOB, 8)
+                .write(&place.flush.gpu.to_le_bytes());
+        }
+        number_fragment(place.fragment, flush + 1, flush);
+        self.last_fragment = (place.fragment, flush + 1);
     }
 
-    fn add(&mut self, place: &Place<'_>, jobs: Jobs, [vertex, fragment]: [&[&Fence]; 2]) {
-        let join = |list: &mut Vec<u32>, more: &[u32]| {
-            for &handle in more {
+    fn add(&mut self, place: Place<'_>, jobs: Jobs, [vertex, fragment]: [&[&Fence]; 2]) {
+        fn join(list: &mut Vec<u32>, more: impl IntoIterator<Item = u32>) {
+            for handle in more {
                 if !list.contains(&handle) {
                     list.push(handle);
                 }
             }
-        };
+        }
         let all = &mut self.jobs;
-        join(&mut all.vertex_buffers, &jobs.vertex_buffers);
-        join(&mut all.fragment_buffers, &jobs.fragment_buffers);
-        join(&mut self.written, &place.written);
+        join(&mut all.vertex_buffers, jobs.vertex_buffers);
+        join(&mut all.fragment_buffers, jobs.fragment_buffers);
+        join(&mut self.written, place.written.iter().map(|b| b.handle()));
         all.buffers.extend(jobs.buffers);
         all.samples.0.extend(jobs.samples.0);
         let own = self.fence.id();
@@ -338,10 +345,18 @@ impl Chain {
                 }
             }
         }
-        let (heap, end) = place.heap;
-        if self.heap.0.handle() != heap.handle() {
-            let (full, _) = std::mem::replace(&mut self.heap, (heap.clone(), end));
-            self.full.push(full);
+        if let Some(heap) = place.heap {
+            let own = heap.0.handle();
+            match self.heap.replace(heap) {
+                Some((old, _)) if old.handle() != own => self.full.push(old),
+                // What others have taken since stays theirs.
+                Some((_, free)) => {
+                    if let Some((_, end)) = &mut self.heap {
+                        *end = free.max(*end);
+                    }
+                }
+                None => (),
+            }
         }
         self.passes += 1;
         self.work += place.work;
@@ -349,6 +364,8 @@ impl Chain {
 }
 
 /// Write the number of a fragment job, and that of the one which has to end before it.
-fn number_fragment(job: &Buffer, number: u16, after: u16) -> io::Result<()> {
-    job.write_slab(JOB_NUMBERS as u64, &fragment_numbers(number, after))
+fn number_fragment(job: Later, number: u16, after: u16) {
+    let numbers = fragment_numbers(number, after);
+    // SAFETY: the caller has the buffers with the job, and the GPU does not have it yet.
+    unsafe { job.from(JOB_NUMBERS, 8).write(&numbers) };
 }

@@ -5,8 +5,7 @@ pub(super) mod blends;
 mod checksums;
 mod direct;
 pub use direct::{
-    Call, Calls, Captured, Dispatch, DrawTarget, DrawTargets, PassClear, PassWaits, ReadBuffer,
-    RoutedDraw,
+    Call, Calls, Captured, Dispatch, DrawTargets, PassClear, PassWaits, ReadBuffer, RoutedDraw,
 };
 mod draw;
 pub use draw::IndirectBatch;

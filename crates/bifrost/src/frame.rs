@@ -578,6 +578,16 @@ impl MrtPass<'_> {
         self.encode_pass(job_gpu, Some(tiler_gpu), output, true)
     }
 
+    /// The same without room and memory for depth and stencil, which only live in the tiles.
+    pub fn encode_for_tiler_transient_depth(
+        &self,
+        job_gpu: u64,
+        tiler_gpu: u64,
+        output: &mut [u8],
+    ) -> Result<usize, Error> {
+        self.encode_pass(job_gpu, Some(tiler_gpu), output, false)
+    }
+
     fn encode_pass(
         &self,
         job_gpu: u64,
@@ -586,11 +596,9 @@ impl MrtPass<'_> {
         store_zs: bool,
     ) -> Result<usize, Error> {
         let emit_zs = self.depth.is_some() && store_zs;
-        let len = frame_length(
-            self.colors.len(),
-            emit_zs,
-            self.colors.iter().take(MAX_COLORS).any(Option::is_some),
-        )?;
+        // Draws can count samples without any image.
+        let color = self.colors.iter().take(MAX_COLORS).any(Option::is_some);
+        let len = frame_length(self.colors.len(), emit_zs, color || tiler.is_some())?;
         let out = output.get_mut(..len).ok_or(Error::Truncated)?;
         let mut ranges = [(0u64, 0u64); MAX_COLORS + 3];
         ranges[0] = (job_gpu, end(job_gpu, len as u64, 64)?);

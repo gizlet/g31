@@ -236,10 +236,13 @@ that read each other's pictures.
 
 ## Draws of the general graphics path
 
-Passes of three and more draws go to the GPU [in one piece](../crates/core/src/graphics/vk_fast/whole.rs)
-of up to 4,096 draws, with the [encoder that OpenGL uses](architecture.md#whole-passes-in-one-buffer).
-Vertices and indices stay where the application has them if a draw has a list
-of triangles, or a strip or fan without indices.
+All render passes and blits go to the GPU [the same
+way](../crates/core/src/graphics/vk_fast/pass.rs). The core looks at the images and
+at what the pass has to wait for. Then the [encoder that OpenGL
+uses](architecture.md#whole-passes-in-one-buffer) writes the draws. Vertices and
+indices stay where the application has them if a draw has a list of triangles, or a
+strip or fan without indices. If an indexed draw takes its vertices from places that
+are far apart, the core makes a vertex for each corner.
 
 A draw in a command buffer is [a few
 numbers](../crates/vulkan/src/device/graphics/vk_fast/recorded.rs): those of its

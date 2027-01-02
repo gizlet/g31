@@ -1,18 +1,25 @@
-//! Passes with several targets or samples, and the draws that they start with.
+//! The images that a pass draws into, and the draws of the driver that it starts with.
 use super::*;
-use crate::triangle::{mrt, pass};
+use crate::triangle::pass;
 use crate::{Arithmetic, BlendMode, ColorLoad, RectClear, StorageLayout};
 use std::sync::OnceLock;
 
 /// The images that a pass draws into, at the locations of the outputs.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct DrawTargets<'a> {
+    pub size: [u32; 2],
     pub colors: &'a [Option<MrtColor<'a>>],
     pub depth: Option<DepthStencil<'a>>,
     /// Keep the depth and the stencil that are there.
     pub restore: bool,
+    /// Nobody asks for the stencil beside a depth that is kept.
+    pub only_depth: bool,
     /// Zero or four.
     pub samples: u32,
+    /// Where the mean of the four samples of the only color goes. Neither they nor the depth are
+    /// in memory afterwards.
+    pub resolve: Option<(ColorAttachment<'a>, u64)>,
+    pub opts: packed::ListSubmitOpts,
 }
 
 /// A draw that says for each target what happens to the color. Its state does
@@ -33,7 +40,7 @@ impl Calls for [RoutedDraw<'_>] {
     }
 }
 
-/// A clear between the draws of a pass with several targets or samples.
+/// A clear between the draws of a pass.
 pub struct PassClear {
     /// The number of draws in front of it.
     pub behind: usize,
@@ -85,6 +92,16 @@ struct Load {
     masks: [u8; 8],
 }
 
+impl Load {
+    fn cover(&self) -> Cover<'_> {
+        Cover {
+            draw: cover(self.program, &[], Some(&self.image), self.state),
+            blend: &REPLACE,
+            masks: self.masks,
+        }
+    }
+}
+
 impl DrawTargets<'_> {
     /// Whether draws can bring what the images have into the tiles.
     fn loads_directly(&self) -> bool {
@@ -99,7 +116,7 @@ impl DrawTargets<'_> {
 }
 
 /// What a pass has to read before its first draw, in order.
-fn loads(device: &Device, targets: &DrawTargets<'_>, frame: &Frame) -> io::Result<Vec<Load>> {
+fn loads(device: &Device, targets: &DrawTargets<'_>, frame: &Frame<'_>) -> io::Result<Vec<Load>> {
     let mut loads = Vec::new();
     // Each sample has a plane of its own. A fragment reads the very pixel that
     // it writes, and the tile is stored later.
@@ -116,13 +133,13 @@ fn loads(device: &Device, targets: &DrawTargets<'_>, frame: &Frame) -> io::Resul
             ColorLoad::Clear(_) => {}
             ColorLoad::Keep => {
                 let target = color.target;
-                let format = frame.formats[slot];
                 let step = if planes == 1 {
                     0
                 } else {
-                    pass::plane_bytes(target.size, target.stride, format.bytes_per_pixel())?
+                    let texel = color.format.bytes_per_pixel();
+                    pass::plane_bytes(target.size, target.stride, texel)?
                 };
-                let program = match format {
+                let program = match color.format {
                     crate::TargetFormat::Raw(raw) => pass::raw_copy(slot, raw.class())?,
                     _ => program(slot, true)?,
                 };
@@ -130,7 +147,7 @@ fn loads(device: &Device, targets: &DrawTargets<'_>, frame: &Frame) -> io::Resul
                     let at = color.offset as u32 + plane * step;
                     loads.push(Load {
                         program,
-                        image: target.load_view_target_format(device, at, format)?,
+                        image: target.load_view_target_format(device, at, color.format)?,
                         state: sample(RasterState::default(), plane),
                         masks: [15; 8],
                     });
@@ -144,13 +161,14 @@ fn loads(device: &Device, targets: &DrawTargets<'_>, frame: &Frame) -> io::Resul
     if targets.restore {
         let depth = targets
             .depth
-            .ok_or_else(|| invalid("missing MRT depth attachment"))?;
+            .ok_or_else(|| invalid("a pass without the depth that it restores"))?;
         let step = pass::plane_bytes(frame.size, depth.stride, depth.format.bytes())?;
         for plane in 0..planes {
             let offset = depth.offset + plane * step;
             let depth = DepthStencil { offset, ..depth };
             // Some of these programs have a color as well.
-            let all = device.depth_loads(&depth, frame.size, true)?.into_iter();
+            let all = device.depth_loads(&depth, frame.size, !targets.only_depth)?;
+            let all = all.into_iter();
             loads.extend(all.map(|load| Load {
                 program: load.program,
                 image: load.image,
@@ -182,17 +200,7 @@ fn cover<'a>(
     })
 }
 
-/// A draw without any effect. The frame clears its targets, but only a chain
-/// of jobs makes the list of what is in the tiles.
-pub(super) fn nothing() -> io::Result<ListDraw<'static>> {
-    let state = RasterState {
-        color_mask: 0,
-        ..Default::default()
-    };
-    Ok(cover(program(0, false)?, &[0.; 4], None, state))
-}
-
-/// A draw of the driver in a pass with several targets.
+/// A draw of the driver.
 struct Cover<'a> {
     draw: ListDraw<'a>,
     blend: &'static [BlendMode; 8],
@@ -207,7 +215,7 @@ impl<'a> Cover<'a> {
     /// One draw for each target that a clear writes, as a shader writes the
     /// color to one of them. The first one takes care of depth and stencil.
     fn clear(
-        frame: &Frame,
+        frame: &Frame<'_>,
         clear: &RectClear,
         masks: [u8; 8],
         color: &'a [f32; 4],
@@ -218,7 +226,8 @@ impl<'a> Cover<'a> {
             ..*clear
         };
         let has_depth = frame.depth.is_some();
-        for slot in (0..frame.count).filter(|&slot| frame.writes(slot, masks[slot])) {
+        let written = (0..frame.count()).filter(|&slot| frame.writes(slot, masks[slot]) != 0);
+        for slot in written {
             all.push(Self {
                 draw: cover(program(slot, false)?, color, None, clear.state(has_depth)?),
                 blend: match clear.blend(slot, masks[slot]) {
@@ -240,53 +249,149 @@ impl<'a> Cover<'a> {
     }
 }
 
-/// All draws of a pass.
-struct All<'a, C: ?Sized> {
-    /// Those of the driver with their places among all.
-    covers: Vec<(usize, Cover<'a>)>,
+/// The draws and the clears of a pass in their order.
+struct Ops<'a, C: ?Sized> {
+    /// The clears with their places among all.
+    clears: Vec<(usize, Cover<'a>)>,
     draws: &'a C,
 }
 
-impl<C: Calls + ?Sized> Calls for All<'_, C> {
+impl<'a, C: Calls + ?Sized> Ops<'a, C> {
+    /// `colors` are those of the clears.
+    fn new(
+        frame: &Frame<'_>,
+        draws: &'a C,
+        clears: &[PassClear],
+        colors: &'a [[f32; 4]],
+    ) -> io::Result<Self> {
+        let mut covers = Vec::with_capacity(clears.len());
+        let mut places = Vec::with_capacity(clears.len());
+        for (clear, color) in clears.iter().zip(colors) {
+            let PassClear { behind, .. } = *clear;
+            Cover::clear(frame, &clear.clear, clear.masks, color, &mut covers)?;
+            places.extend(places.len() + behind..covers.len() + behind);
+        }
+        Ok(Self {
+            clears: places.into_iter().zip(covers).collect(),
+            draws,
+        })
+    }
+
+    /// Ranges of them that are not too large for a pass each, if such a pass has so many other
+    /// draws. None if the encoder has no form for one of them.
+    fn cut(&self, others: usize) -> Option<Vec<Range<usize>>> {
+        let most = MAX_DRAWS - others;
+        let count = self.count();
+        let mut parts = Vec::new();
+        let (mut start, mut primitives) = (0, others);
+        let mut last: Option<Facts<'_>> = None;
+        for (at, call) in self.range(0..count).enumerate() {
+            let facts = match last.filter(|f| std::ptr::eq(f.program, call.program)) {
+                Some(facts) => facts,
+                None => Facts::of(call.program)?,
+            };
+            last = Some(facts);
+            let own = call.vertices.primitives(&facts, call.state)?;
+            let full = at - start == most || primitives + own > packed::MAX_MESH_PASS_TRIANGLES;
+            if full && at != start {
+                parts.push(start..at);
+                (start, primitives) = (at, others);
+            }
+            primitives += own;
+        }
+        parts.push(start..count);
+        Some(parts)
+    }
+}
+
+impl<C: Calls + ?Sized> Calls for Ops<'_, C> {
     fn count(&self) -> usize {
-        self.covers.len() + self.draws.count()
+        self.clears.len() + self.draws.count()
     }
 
     fn range(&self, range: Range<usize>) -> impl Iterator<Item = Call<'_>> {
-        let in_front = |place| self.covers.partition_point(|(at, _)| *at < place);
+        let in_front = |place| self.clears.partition_point(|(at, _)| *at < place);
         let [from, to] = [range.start, range.end].map(in_front);
-        let mut covers = self.covers[from..to].iter().peekable();
+        let mut clears = self.clears[from..to].iter().peekable();
         let mut draws = self.draws.range(range.start - from..range.end - to);
-        range.filter_map(move |place| match covers.next_if(|(at, _)| *at == place) {
-            Some((_, cover)) => Some(cover.call()),
+        range.filter_map(move |place| match clears.next_if(|(at, _)| *at == place) {
+            Some((_, clear)) => Some(clear.call()),
             None => draws.next(),
         })
     }
 }
 
-impl Device {
-    /// Whether `submit_ops` can do these draws with `targets`.
-    pub fn accepts_ops(&self, targets: &DrawTargets<'_>, draws: &[RoutedDraw<'_>]) -> bool {
-        self.direct()
-            && targets.loads_directly()
-            && accepts(draws.iter().map(|draw| Call::new(&draw.draw)))
+/// Some of them that follow each other, behind what brings the images into the tiles.
+struct Part<'a, C: ?Sized> {
+    loads: &'a [Cover<'a>],
+    ops: &'a Ops<'a, C>,
+    range: Range<usize>,
+}
+
+impl<C: Calls + ?Sized> Calls for Part<'_, C> {
+    fn count(&self) -> usize {
+        self.loads.len() + self.range.len()
     }
 
-    /// Do `draws`, which `accepts_ops` has seen, with `targets`. The `clears`
-    /// between them are in their order.
-    pub fn submit_ops(
+    fn range(&self, range: Range<usize>) -> impl Iterator<Item = Call<'_>> {
+        let loads = self.loads.len();
+        let first = &self.loads[range.start.min(loads)..range.end.min(loads)];
+        let behind = |at: usize| self.range.start + at.saturating_sub(loads);
+        let others = self.ops.range(behind(range.start)..behind(range.end));
+        first.iter().map(Cover::call).chain(others)
+    }
+}
+
+/// Whether the picture that the only target has can come into the tiles without a draw. The
+/// hardware reads it then in each tile that a draw reaches, before all of them. That is best as
+/// long as none of them hides it. What a draw brings can be hidden, and is not read then.
+fn loads_by_frame<C: Calls + ?Sized>(targets: &DrawTargets<'_>, draws: &C) -> bool {
+    /// It takes time to look at more of them.
+    const MOST: usize = 16;
+    let hides = |call: Call<'_>| {
+        let s = call.state;
+        let (blend, mask) = match &call.route {
+            Some(route) => (route.blend[0], route.masks[0]),
+            None => (s.blend, s.color_mask),
+        };
+        mask == 15
+            && blend == BlendMode::Replace
+            && !(s.alpha_to_coverage || s.alpha_to_one)
+            && s.sample_mask == u16::MAX
+            && !call.program.may_discard()
+    };
+    let [Some(color)] = targets.colors else {
+        return false;
+    };
+    let count = draws.count();
+    color.load.is_keep()
+        && targets.samples == 0
+        && targets.depth.is_none()
+        && !matches!(color.format, crate::TargetFormat::Raw(_))
+        && (1..=MOST).contains(&count)
+        && !draws.range(0..count).any(hides)
+}
+
+impl Device {
+    /// Whether OpenGL uses this encoder in the process, and it can do these draws with `targets`.
+    pub fn accepts_ops<C: Calls + ?Sized>(&self, targets: &DrawTargets<'_>, draws: &C) -> bool {
+        self.direct() && targets.loads_directly() && accepts(draws.range(0..draws.count()))
+    }
+
+    /// Do `draws`, which `accepts_ops` has seen.
+    pub fn submit_ops<C: Calls + ?Sized>(
         &self,
         targets: &DrawTargets<'_>,
-        draws: &[RoutedDraw<'_>],
+        draws: &C,
         clears: &[PassClear],
         waits: PassWaits<'_>,
     ) -> io::Result<Fence> {
-        let found = self.try_submit_ops(targets, draws, clears, waits)?;
-        found.ok_or_else(|| invalid("operations for another encoder"))
+        let fence = self.try_submit_ops(targets, draws, clears, waits)?;
+        fence.ok_or_else(|| invalid("operations for another encoder"))
     }
 
-    /// The same for some that nobody has looked at. None if they need another
-    /// path.
+    /// Do `draws` with `targets`. The `clears` between them are in their order. None if they need
+    /// another path, which is the only answer where the images cannot be resolved this way.
     pub fn try_submit_ops<C: Calls + ?Sized>(
         &self,
         targets: &DrawTargets<'_>,
@@ -294,50 +399,108 @@ impl Device {
         clears: &[PassClear],
         waits: PassWaits<'_>,
     ) -> io::Result<Option<Fence>> {
-        if !self.direct() || !targets.loads_directly() {
+        if self.1.trace.is_some() || !targets.loads_directly() {
             return Ok(None);
         }
-        let checked = mrt::Pass::new(
-            self,
-            targets.colors,
-            targets.depth,
-            targets.restore,
-            targets.samples,
-            &[],
-        )?;
-        let frame = Frame::several(&checked);
-        let loads = loads(self, targets, &frame)?;
+        let frame = Frame::new(self, targets)?;
         let colors = clears.iter().map(|c| c.clear.color.to_floats());
         let colors: Vec<[f32; 4]> = colors.collect();
-        let mut covers = Vec::with_capacity(loads.len() + clears.len());
-        for load in &loads {
-            covers.push(Cover {
-                draw: cover(load.program, &[], Some(&load.image), load.state),
-                blend: &REPLACE,
-                masks: load.masks,
-            });
-        }
-        let mut places: Vec<usize> = (0..covers.len()).collect();
-        for (clear, color) in clears.iter().zip(&colors) {
-            let PassClear { behind, .. } = *clear;
-            Cover::clear(&frame, &clear.clear, clear.masks, color, &mut covers)?;
-            // All in front of them are covers, and so many draws.
-            places.extend(places.len() + behind..covers.len() + behind);
-        }
-        if covers.is_empty() && draws.count() == 0 {
-            places.push(0);
-            covers.push(Cover {
-                draw: nothing()?,
-                blend: &REPLACE,
-                masks: [0; 8],
-            });
-        }
-        let all = All {
-            covers: places.into_iter().zip(covers).collect(),
-            draws,
+        let ops = Ops::new(&frame, draws, clears, &colors)?;
+        let all = 0..ops.count();
+        Ok(match self.submit_part(targets, frame, &ops, all, waits)? {
+            Tried::Done(fence) => Some(fence),
+            Tried::Refused => None,
+            // Nobody else can go on with samples that are not in memory.
+            Tried::TooLarge if targets.resolve.is_some() => None,
+            Tried::TooLarge => self.submit_in_parts(targets, &ops, waits)?,
+        })
+    }
+
+    /// Do those of the range.
+    fn submit_part<C: Calls + ?Sized>(
+        &self,
+        targets: &DrawTargets<'_>,
+        frame: Frame<'_>,
+        ops: &Ops<'_, C>,
+        range: Range<usize>,
+        waits: PassWaits<'_>,
+    ) -> io::Result<Tried<Fence>> {
+        let mut loads = loads(self, targets, &frame)?;
+        let part = Part {
+            loads: &[],
+            ops,
+            range,
         };
-        let colors = targets.colors.iter().flatten().map(|c| c.target.buffer);
-        let written: Vec<&Buffer> = colors.chain(targets.depth.map(|z| z.buffer)).collect();
-        self.submit_calls(frame, &all, &written, None, waits)
+        let preload = match loads_by_frame(targets, &part) {
+            true => loads.pop(),
+            false => None,
+        };
+        let covers: Vec<Cover<'_>> = loads.iter().map(Load::cover).collect();
+        let only_draws = covers.is_empty() && ops.clears.is_empty();
+        let checksums = frame.checksums().filter(|_| only_draws);
+        let part = Part {
+            loads: &covers,
+            ..part
+        };
+        let preload = preload.as_ref().map(|load| (load.program, &load.image));
+        self.submit_calls(frame, preload, &part, checksums, waits)
+    }
+
+    /// Do the same with several passes, each of which goes on with what the one before leaves.
+    fn submit_in_parts<C: Calls + ?Sized>(
+        &self,
+        targets: &DrawTargets<'_>,
+        ops: &Ops<'_, C>,
+        waits: PassWaits<'_>,
+    ) -> io::Result<Option<Fence>> {
+        /// The draws that bring all images into the tiles, each sample by its own.
+        const LOADS: usize = 64;
+        const TIME: std::time::Duration = std::time::Duration::from_secs(5);
+        let Some(ranges) = ops.cut(LOADS) else {
+            return Ok(None);
+        };
+        let mut kept = targets.colors.to_vec();
+        for color in kept.iter_mut().flatten() {
+            if !color.target.buffer.is_unseen() {
+                color.load = ColorLoad::Keep;
+            }
+        }
+        let count = ranges.len();
+        let mut last: Option<Fence> = None;
+        for (i, range) in ranges.into_iter().enumerate() {
+            let opts = packed::ListSubmitOpts {
+                store_zs: i + 1 < count || targets.opts.store_zs,
+                allow_crc: false,
+                ..targets.opts
+            };
+            let mut targets = DrawTargets { opts, ..*targets };
+            let before: Vec<&Fence> = last.iter().collect();
+            let mut waits = waits;
+            if !before.is_empty() {
+                (targets.colors, targets.restore) = (&kept, targets.depth.is_some());
+                targets.only_depth = false;
+                (waits.fragment, waits.deferred) = (&before, None);
+            }
+            let frame = Frame::new(self, &targets);
+            let done = frame.and_then(|f| self.submit_part(&targets, f, ops, range, waits));
+            let failed = match done {
+                Ok(Tried::Done(fence)) => {
+                    last = Some(fence);
+                    continue;
+                }
+                Ok(_) => None,
+                Err(e) => Some(e),
+            };
+            // Who gets no fence takes the images for free.
+            return match (last, failed) {
+                (Some(last), failed) => {
+                    last.wait(TIME)?;
+                    Err(failed.unwrap_or_else(|| invalid("a part of a pass was refused")))
+                }
+                (None, Some(e)) => Err(e),
+                (None, None) => Ok(None),
+            };
+        }
+        Ok(last)
     }
 }
