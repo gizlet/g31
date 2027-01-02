@@ -1,5 +1,6 @@
 //! Snapshot the referenced VBO elements while each backing is locked.
 //! Index assembly and primitive restart validation precede this step.
+use super::again::Asked;
 use super::direct::{Direct, Found, Span};
 use super::*;
 use g31_linux::{IndexedMesh, Primitive, Strip};
@@ -495,6 +496,64 @@ impl Arrays {
     /// vertices of the draw.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::gl::vertex) unsafe fn cached_general_mesh(
+        &self,
+        attr_count: u8,
+        loc: Locations,
+        index: Option<(usize, usize)>,
+        first: usize,
+        count: usize,
+        instances: usize,
+        mode: u32,
+        restart: Option<u32>,
+        base_vertex: i32,
+        uploads: Option<Uploads<'_>>,
+        allow_direct_quad: bool,
+        first_provoking: bool,
+        range_hint: Option<(u32, u32)>,
+    ) -> Result<Option<CachedGeneralHit>> {
+        let array = self.unmapped_attributes()?;
+        let asked = Asked {
+            attributes: attr_count,
+            locations: loc,
+            index,
+            first,
+            count,
+            instances,
+            mode,
+            restart,
+            base_vertex,
+            direct: [uploads.is_some(), allow_direct_quad],
+            first_provoking,
+        };
+        if let Some(hit) = array.again(&asked) {
+            return Ok(Some(hit));
+        }
+        // SAFETY: the caller has made the same promise.
+        let found = unsafe {
+            self.find_general_mesh(
+                attr_count,
+                loc,
+                index,
+                first,
+                count,
+                instances,
+                mode,
+                restart,
+                base_vertex,
+                uploads,
+                allow_direct_quad,
+                first_provoking,
+                range_hint,
+            )?
+        };
+        array.note(&asked, found.as_ref());
+        Ok(found)
+    }
+
+    /// # Safety
+    /// The same as for `cached_general_mesh`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn find_general_mesh(
         &self,
         attr_count: u8,
         loc: Locations,

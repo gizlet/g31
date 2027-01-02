@@ -276,6 +276,7 @@ struct Level {
     internal: u32,
     source: Source,
     gpu: Mutex<Cache>,
+    drawable: std::sync::OnceLock<bool>,
 }
 impl Level {
     fn new(size: [u32; 2], internal: u32, source: Source) -> Self {
@@ -284,6 +285,7 @@ impl Level {
             internal,
             source,
             gpu: Mutex::default(),
+            drawable: Default::default(),
         }
     }
     fn block(&self) -> Option<blocks::Spec> {
@@ -365,7 +367,8 @@ impl Level {
     /// Whether the driver can draw into it. That includes formats which no
     /// framebuffer takes.
     fn drawable(&self) -> bool {
-        self.renderable() || legacy_color(self.internal)
+        let find = || self.renderable() || legacy_color(self.internal);
+        *self.drawable.get_or_init(find)
     }
 }
 pub(super) fn half_float_bpp(internal: u32) -> Option<usize> {

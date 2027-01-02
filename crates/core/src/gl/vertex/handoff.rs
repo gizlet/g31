@@ -645,8 +645,9 @@ impl Drop for SubmittedHookGuard {
 #[derive(Default)]
 pub(super) struct PreparedReads {
     items: Vec<super::super::texture::Prepared>,
-    /// The number of the images of each draw.
+    /// The number of the images of each draw, if some draw has any.
     of: Vec<Option<usize>>,
+    draws: usize,
 }
 
 impl PreparedReads {
@@ -657,7 +658,13 @@ impl PreparedReads {
         skip_ids: &[u64],
         others: Others,
     ) -> io::Result<Self> {
-        let mut all = Self::default();
+        let mut all = Self {
+            draws: pending.len(),
+            ..Self::default()
+        };
+        if pending.iter().all(|p| p.state.source.texture.is_none()) {
+            return Ok(all);
+        }
         if all.of.try_reserve_exact(pending.len()).is_err() {
             return Err(io::ErrorKind::OutOfMemory.into());
         }
@@ -703,7 +710,10 @@ impl PreparedReads {
     }
     #[inline]
     pub(super) fn as_list(&self) -> stream::ImageList<'_> {
-        stream::ImageList::Unique(&self.items, &self.of)
+        match self.items.is_empty() {
+            true => stream::ImageList::None(self.draws),
+            false => stream::ImageList::Unique(&self.items, &self.of),
+        }
     }
     /// Whether no draw samples any.
     pub(super) fn is_empty(&self) -> bool {

@@ -62,7 +62,7 @@ impl OwnJobs {
     /// Before a wait for anything but a fence: one of the jobs that the thread has kept may
     /// be in the way.
     pub fn leave() {
-        for own in JOBS.take() {
+        while let Some(own) = take_first() {
             hand_over(own.job);
         }
     }
@@ -113,6 +113,11 @@ pub(super) fn keep(job: Pending) -> Option<Pending> {
     None
 }
 
+/// The oldest job. The list keeps its memory for those that come later.
+fn take_first() -> Option<Own> {
+    JOBS.with_borrow_mut(|jobs| (!jobs.is_empty()).then(|| jobs.remove(0)))
+}
+
 /// Give a job to the thread that retires the others.
 fn hand_over(job: Pending) {
     let progress = job.fence.0.render.progress.lock();
@@ -151,8 +156,7 @@ pub(super) fn wait(fence: &Fence, left: &mut Countdown) {
 /// Wait for the oldest job that this thread has kept, and retire it. Returns whether that
 /// made sense.
 fn retire_first(left: &mut Countdown) -> bool {
-    let first = |jobs: &mut Vec<Own>| (!jobs.is_empty()).then(|| jobs.remove(0));
-    let Some(Own { mut job, end }) = JOBS.with_borrow_mut(first) else {
+    let Some(Own { mut job, end }) = take_first() else {
         return false;
     };
     let begin = Instant::now();

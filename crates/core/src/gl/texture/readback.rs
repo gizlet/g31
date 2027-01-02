@@ -73,10 +73,10 @@ unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Re
         .map(|p| p.buffer.image_read_waiting())
         .transpose()
         .map_err(|_| INVALID_OPERATION)?;
-    let dev = super::super::framebuffer::pooled_device(c);
+    let device = || super::super::framebuffer::pooled_device(c);
     let (view, rect) = match plane.as_ref() {
         Some(p) => {
-            let (v, r) = p.read_rect(dev.as_ref(), request.rect)?;
+            let (v, r) = p.read_rect(device, request.rect)?;
             (Some(v), r)
         }
         None => (None, request.rect),

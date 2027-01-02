@@ -2,6 +2,7 @@
 //! references are shared. Deleting a name detaches the *current* array,
 //! preserving every inactive VAO and every other context's storage pins.
 use super::*;
+mod again;
 pub(super) mod bindings;
 pub(super) mod conventional;
 mod direct;
@@ -97,6 +98,7 @@ pub(super) struct Array {
     last_dyn_remap: std::cell::Cell<(usize, u64, usize, usize, usize, i32)>,
     quad_ebo_cache: std::cell::RefCell<Option<indexed::CachedQuadEbo>>,
     last: std::cell::RefCell<direct::Last>,
+    again: std::cell::RefCell<again::Again>,
 }
 
 #[derive(Clone, Copy)]
@@ -202,6 +204,7 @@ impl Arrays {
         };
         // Its attributes can change.
         array.last.get_mut().forget();
+        array.again.get_mut().forget();
         Ok(array)
     }
     /// Array objects that a program keeps while its buffers come and go.
@@ -214,6 +217,7 @@ impl Arrays {
     pub(super) fn doubt_meshes(&mut self) {
         for array in self.lasting() {
             array.general_mesh_cache.get_mut().doubt();
+            array.again.get_mut().forget();
         }
     }
     /// Give back a few of these. A frame has no time for thousands.
