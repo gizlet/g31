@@ -1,5 +1,5 @@
-//! Memory for meshes that stay. Many small ones share a buffer object, so that
-//! a pass does not have to name one for each of its draws.
+//! Memory for meshes and for other data that stay. Many small ones share a buffer
+//! object, so that a pass does not have to name one for each of its draws.
 use super::{Buffer, Device};
 use crate::invalid;
 use std::io;
@@ -46,9 +46,9 @@ impl Slabs {
 }
 
 impl Device {
-    /// A copy of a mesh that the GPU can read, and where it is. It stays as
-    /// long as the buffer does.
-    pub(crate) fn keep_mesh(&self, mesh: &[u8]) -> io::Result<(Buffer, u64)> {
+    /// A copy of a mesh or of a part of one that the GPU can read, and where it
+    /// is. It stays as long as the buffer does.
+    pub fn keep_mesh(&self, mesh: &[u8]) -> io::Result<(Buffer, u64)> {
         if mesh.is_empty() {
             return Err(invalid("empty mesh allocation"));
         }

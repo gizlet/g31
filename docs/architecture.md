@@ -117,13 +117,14 @@ memory that is not in the cache. So the less a draw reads and writes, the
 better:
 
 - A draw that differs from the one before only in vertices, uniforms and textures
-  [takes everything else over](../crates/core/src/gl/objects/repeat.rs). It also
-  knows the textures of a few draws before, since programs go back and forth
-  between them. Shader programs that take turns each find their own last draw, as
-  long as nothing else changes. A sample query may begin or end in between. Other
-  draws [share their state](../crates/core/src/gl/vertex/recent.rs) with an earlier
-  draw of the pass. Later steps then know from the address alone that they have
-  seen a state, a program or an image.
+  [takes everything else over](../crates/core/src/gl/objects/repeat.rs), also if a
+  new pass begins between the two. It also knows the textures of a few draws before,
+  since programs go back and forth between them. Shader programs that take turns
+  each find their own last draw, as long as nothing else changes. A sample query may
+  begin or end in between. Other draws [share their
+  state](../crates/core/src/gl/vertex/recent.rs) with an earlier draw of the pass.
+  Later steps then know from the address alone that they have seen a state, a
+  program or an image.
 - What only few draws do, such as a logic operation or a sample query, is
   [noted for the whole pass](../crates/core/src/gl/vertex/facts.rs) when they are
   recorded. The steps that care about it do not go through all draws to find
@@ -169,13 +170,14 @@ page tables of the GPU. On an RK3326 that takes up to a millisecond while the
 GPU draws, longer than hundreds of draws. Nothing that a program does in every
 frame may need a new one.
 
-What a program writes into a buffer that it keeps changing therefore goes into
-a [ring](../crates/linux/src/memory.rs) of slabs. The buffer
-[remembers](../crates/core/src/gl/vertex/uploads.rs) which of its bytes the
-ring has. A draw that reads them gets their address there. Arrays and indices
-in the memory of the application, and buffers that are new with every draw, go
-into the ring as well, as many bytes as the draw needs. A buffer that is drawn
-often without a change gets a buffer object of its own.
+What a program writes into a buffer that it keeps changing therefore goes into a
+[ring](../crates/linux/src/memory.rs) of slabs. The buffer
+[remembers](../crates/core/src/gl/vertex/uploads.rs) which of its bytes the ring
+has. A draw that reads them gets their address there. Arrays and indices in the
+memory of the application, and buffers that are new with every draw, go into the
+ring as well, as many bytes as the draw needs. A buffer that is drawn often without
+a change gets a buffer object of its own. One of up to 16 KiB that the program calls
+static (`GL_STATIC_DRAW`) gets a place in a slab at its first draw.
 
 A slab has room for what a program writes in eight frames, at least 1 MiB and at
 most 8. Most programs need three of the small ones. A slab is used again when

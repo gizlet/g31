@@ -105,7 +105,7 @@ struct Bytes {
     version: u64,
     data: Vec<u8>,
     overlays: uploads::Overlays,
-    gpu_cache: Option<(u64, u64, g31_linux::Buffer)>,
+    kept: Option<Kept>,
     /// Bytes of this version that draws have copied into the upload ring.
     copied: usize,
     /// The smallest and the largest index of ranges that were drawn, for this
@@ -113,6 +113,13 @@ struct Bytes {
     index_ranges: vao::IndexRanges,
     cached_staging: Vec<u8>,
     budget: Arc<AtomicUsize>,
+}
+/// All bytes of a version, in memory that the GPU can read.
+struct Kept {
+    device: u64,
+    version: u64,
+    buffer: g31_linux::Buffer,
+    at: u64,
 }
 impl Bytes {
     /// An empty buffer. Both budgets are those of the share group.
@@ -128,7 +135,7 @@ impl Bytes {
             version: 0,
             data: Vec::new(),
             overlays: Default::default(),
-            gpu_cache: None,
+            kept: None,
             copied: 0,
             index_ranges: Default::default(),
             cached_staging: Vec::new(),
@@ -144,36 +151,36 @@ impl Bytes {
     #[inline]
     fn bump(&mut self) {
         self.version = self.version.wrapping_add(1);
-        self.gpu_cache = None;
+        self.kept = None;
         self.copied = 0;
         self.index_ranges.clear();
     }
-    /// Lazily upload a static/read-only GL buffer into a persistent
-    /// client-ordered GPU BO for zero-copy multi-BO `GeneralMesh::new_direct_multi`.
-    fn static_gpu_buffer(&mut self, device: &g31_linux::Device) -> Option<g31_linux::Buffer> {
-        const MAX_STATIC_GPU_BYTES: usize = 8 << 20;
-        if self.data.len() > MAX_STATIC_GPU_BYTES {
-            return None;
-        }
-        self.gpu_copy(device)
-    }
-    /// A buffer object with these bytes, which stays until they change.
-    fn gpu_copy(&mut self, device: &g31_linux::Device) -> Option<g31_linux::Buffer> {
+    /// Memory with all of these bytes, which stays until they change, and where they are in
+    /// it. Small ones share a buffer object with others.
+    fn keep(&mut self, device: &g31_linux::Device) -> Option<(g31_linux::Buffer, u64)> {
+        const SHARED: usize = 64 << 10;
         if device.is_lost() || self.data.is_empty() {
             return None;
         }
-        let dev_id = device.id();
-        if let Some((cached_dev, cached_ver, bo)) = &self.gpu_cache
-            && *cached_dev == dev_id
-            && *cached_ver == self.version
+        let of = (device.id(), self.version);
+        if let Some(kept) = &self.kept
+            && (kept.device, kept.version) == of
         {
-            return Some(bo.clone());
+            return Some((kept.buffer.clone(), kept.at));
         }
         // The caller goes on to look at the data.
         self.settle(0..self.data.len());
-        let bo = g31_linux::Buffer::with_bytes(device, &self.data)?;
-        self.gpu_cache = Some((dev_id, self.version, bo.clone()));
-        Some(bo)
+        let (buffer, at) = match self.data.len() {
+            ..=SHARED => device.keep_mesh(&self.data).ok()?,
+            _ => (g31_linux::Buffer::with_bytes(device, &self.data)?, 0),
+        };
+        self.kept = Some(Kept {
+            device: of.0,
+            version: of.1,
+            buffer: buffer.clone(),
+            at,
+        });
+        Some((buffer, at))
     }
     /// Where the GPU finds the bytes `lo..hi`, which no overlay has.
     ///
@@ -181,7 +188,8 @@ impl Bytes {
     /// away, again and again. A new buffer object for each version would take
     /// much longer than the draw, so the draw gets a copy of its bytes in the
     /// ring. If a version is drawn often, the copies add up to the price of a
-    /// buffer object, and then it gets one.
+    /// buffer object, and then it gets one. Few bytes find a place beside others
+    /// that stay, which costs no more than a copy for one draw.
     fn on_gpu(
         &mut self,
         device: &g31_linux::Device,
@@ -190,22 +198,29 @@ impl Bytes {
     ) -> Option<(g31_linux::Buffer, u64)> {
         /// As many bytes can be copied while a buffer object is made.
         const NEW_BUFFER: usize = 512 << 10;
+        const FEW: usize = 16 << 10;
+        const LARGEST: usize = 8 << 20;
         const STATIC_DRAW: u32 = 0x88e4;
         let copied = self.copied.saturating_add(range.len());
+        let few = self.data.len() <= FEW;
         // What a program loads once it is going to draw often.
         let limit = match self.usage {
-            STATIC_DRAW if self.version <= 8 => NEW_BUFFER / 8,
+            STATIC_DRAW if self.version <= 8 => NEW_BUFFER / 8 * usize::from(!few),
+            _ if few => 8 * self.data.len(),
             _ => self.data.len() + NEW_BUFFER,
         };
-        if self.gpu_cache.is_none() && copied <= limit {
+        if self.kept.is_none() && copied <= limit {
             self.settle(range.clone());
             if let Some(found) = ring.alloc_write(device, &self.data[range.clone()]) {
                 self.copied = copied;
                 return Some(found);
             }
         }
-        let bo = self.static_gpu_buffer(device)?;
-        Some((bo, range.start as u64))
+        if self.data.len() > LARGEST {
+            return None;
+        }
+        let (buffer, at) = self.keep(device)?;
+        Some((buffer, at + range.start as u64))
     }
     fn resize(&mut self, n: usize) -> Result<()> {
         let old = self.data.len();
@@ -226,7 +241,7 @@ impl Bytes {
             }
         }
         self.clear_overlays();
-        self.gpu_cache = None;
+        self.kept = None;
         self.data.resize(n, 0);
         if old > n {
             self.data.shrink_to_fit();
@@ -900,7 +915,7 @@ unsafe extern "C" fn delete(n: i32, keys: *const u32) {
                 if b.mapping.is_some() {
                     let _ = b.unmap(None);
                 }
-                b.gpu_cache = None;
+                b.kept = None;
             }
             c.inputs.forget(&store);
         }
@@ -2519,6 +2534,7 @@ impl Draw {
             || instances < 1
             || mode > 6
             || lost(c)
+            || c.inputs.submission_failed
             || c.inputs.copy_target.is_some()
             || c.inputs.feedback.restarts() && self.index.is_some()
         {
@@ -2894,7 +2910,7 @@ pub(super) extern "C" fn configure(w: u32, h: u32, depth_stencil: bool) {
     })
 }
 pub(super) extern "C" fn clear_mask(mask: u32, color: u32) -> u32 {
-    current(|c| {
+    within(|c| {
         // The caller only has eight bits of what the context knows exactly.
         let exact = ClearColor::floats(c.clear_color);
         let color = color.to_le_bytes();
@@ -3270,7 +3286,7 @@ pub(super) fn lost(c: &Binding) -> bool {
     c.inputs.submission_failed
 }
 pub(super) extern "C" fn pending() -> bool {
-    current(|c| Ok(has_work(c) || handoff::pending(c)))
+    within(|c| Ok(has_work(c) || handoff::pending(c)))
 }
 pub(super) unsafe extern "C" fn flush(
     render: Handle,
@@ -3381,7 +3397,7 @@ unsafe fn surface(
             let mut colors: super::framebuffer::Colors = Default::default();
             colors[0] = Some(target);
             let device = &device.with_leased_samples();
-            if let Some(Some(rc)) = current(|c| {
+            if let Some(Some(rc)) = within(|c| {
                 if c.inputs.copy_target.is_some()
                     && let Err(e) = flush_copy_target(c, false)
                 {
@@ -3527,11 +3543,11 @@ pub(super) fn flush_target_mode(
     }
     // Others come apart into many jobs, so that asking for a query is no
     // reason to put them off.
-    if !wait && current(|c| Ok(audited() || c.inputs.draws_whole())) {
+    if !wait && within(|c| Ok(audited() || c.inputs.draws_whole())) {
         return stream::launch(device, colors, depth, flip_y);
     }
     let _own = g31_linux::OwnJobs::new();
-    let job = match current(|c| Ok(Some(submit_bound(c, device, colors, depth, flip_y, false)))) {
+    let job = match within(|c| Ok(Some(submit_bound(c, device, colors, depth, flip_y, false)))) {
         Some(Ok(job)) => job,
         Some(Err(error)) => {
             super::dispatch::record_error(error);
@@ -3647,11 +3663,11 @@ impl WaitSource {
 }
 
 pub(crate) fn snapshot_current_fences(device: &g31_linux::Device) -> Option<Vec<WaitSource>> {
-    current(|c| Ok(handoff::snapshot_fences(c, device.id())))
+    within(|c| Ok(handoff::snapshot_fences(c, device.id())))
 }
 
 pub(crate) fn push_server_wait(fence: g31_linux::Fence) -> bool {
-    current(|c| {
+    within(|c| {
         if lost(c) {
             return Ok(false);
         }

@@ -362,7 +362,8 @@ pub(super) fn current<T: Default, F: FnOnce(&mut Binding) -> Result<T>>(call: F)
 }
 /// The same for draws and for commands that change nothing for them but their
 /// vertices, the buffers of those, uniforms and textures. The next draw can then
-/// take over everything else from the last one.
+/// take over everything else from the last one, also if a new pass begins
+/// between them.
 #[inline(always)]
 pub(super) fn within<T: Default, F: FnOnce(&mut Binding) -> Result<T>>(call: F) -> T {
     run(call, std::any::type_name::<F>)

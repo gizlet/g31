@@ -11,7 +11,7 @@ mod region;
 mod routing;
 pub(super) mod samples;
 use super::{
-    dispatch::{associate, current},
+    dispatch::{associate, current, within},
     objects::*,
     raster::Targets,
     texture::{self, Slot},
@@ -1879,7 +1879,7 @@ impl Bindings {
     }
 }
 pub(super) extern "C" fn bound(read: bool) -> bool {
-    current(|c| Ok(if read { c.frames.read } else { c.frames.draw } != 0))
+    within(|c| Ok(if read { c.frames.read } else { c.frames.draw } != 0))
 }
 extern "C" fn flush() -> i32 {
     flush_with(true)
@@ -1889,7 +1889,7 @@ pub(super) fn flush_with(wait: bool) -> i32 {
         return 0;
     }
     if wait && !cfg!(any(test, debug_assertions)) {
-        let chained = current(|c| {
+        let chained = within(|c| {
             if c.fbo_handoff == vertex::handoff::Mode::Off
                 || c.legacy.in_begin()
                 || vertex::lost(c)
@@ -1921,7 +1921,7 @@ pub(super) fn flush_with(wait: bool) -> i32 {
     if let Some(code) = vertex::before_flush(wait) {
         return code;
     }
-    let resolved = current(|c| {
+    let resolved = within(|c| {
         let output = if vertex::lost(c) {
             Err(0x507)
         } else {
@@ -1954,7 +1954,7 @@ fn flush_result(status: i32) -> Result<()> {
 }
 pub(super) fn synchronize() -> bool {
     if !bound(false) {
-        return current(|c| {
+        return within(|c| {
             if c.inputs.copy_target.is_some() {
                 vertex::flush_copy_target(c, false)?;
             }
@@ -2177,7 +2177,7 @@ unsafe extern "C" fn read(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, 
     if !synchronize() {
         return;
     }
-    current(|c| {
+    within(|c| {
         let request = g31_abi::pixel::Request {
             rect: [x, y, w, h],
             format,

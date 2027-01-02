@@ -1,7 +1,7 @@
 //! What the glGet functions return for fixed-function state and for limits.
 //! Other state is answered by the module that owns it.
 use super::{
-    dispatch::current,
+    dispatch::{current, within},
     objects::{Binding, Client, INVALID_OPERATION, INVALID_VALUE, Result, blocks},
 };
 use g31_compiler::graphics::{COUNTER_BUFFERS, COUNTER_BYTES, MAX_COUNTERS};
@@ -191,7 +191,7 @@ fn limit(c: &Binding, name: u32) -> Option<Answer> {
 }
 
 extern "C" fn clear_color(r: f32, g: f32, b: f32, a: f32) {
-    current(|c| {
+    within(|c| {
         c.clear_color = [r, g, b, a];
         Ok(())
     })

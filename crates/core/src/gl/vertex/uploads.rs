@@ -384,7 +384,7 @@ impl Bytes {
         let ring = |o: &&Overlay| matches!(o.place, Place::Ring { .. }) && o.covers(&range);
         match self.overlays.list.iter().rev().find(ring) {
             Some(overlay) => overlay.start..overlay.end(),
-            None if self.gpu_cache.is_some() => 0..self.data.len(),
+            None if self.kept.is_some() => 0..self.data.len(),
             None => range,
         }
     }

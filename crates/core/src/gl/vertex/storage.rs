@@ -509,7 +509,7 @@ pub(in crate::gl) fn retire_images(c: &mut Binding) {
 }
 
 pub(in crate::gl) extern "C" fn finish() -> u32 {
-    current(|c| Ok(progress(c, true).err().unwrap_or(0)))
+    within(|c| Ok(progress(c, true).err().unwrap_or(0)))
 }
 
 fn bind(target: u32, index: u32, name: u32, range: Option<(isize, isize)>) {

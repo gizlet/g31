@@ -496,11 +496,11 @@ pub(super) fn before_bound(c: &mut Binding, wait: bool) -> Option<i32> {
 }
 
 pub(in crate::gl) fn before_flush(wait: bool) -> Option<i32> {
-    current(|c| Ok(Some(before_bound(c, wait)))).unwrap_or(Some(0))
+    within(|c| Ok(Some(before_bound(c, wait)))).unwrap_or(Some(0))
 }
 
 pub(super) fn launch(device: &Device, colors: &Colors, depth: Option<&Plane>, flip_y: bool) -> i32 {
-    let result = current(|c| {
+    let result = within(|c| {
         let ready = generations(&c.inputs).and_then(|generations| {
             // Tests let another thread wait for one job after the other.
             let apart = super::audited();
