@@ -508,6 +508,8 @@ pub(super) struct Inputs {
     /// Context-local pool of write-combined GPU slabs for zero-copy streaming
     /// VBO/EBO uploads (`GeneralMesh::new_direct`).
     upload_ring: g31_linux::UploadRing,
+    /// Places in it for small draws out of the memory of the application.
+    rooms: vao::Rooms,
     ring_users: uploads::Users,
     /// Per-lane shared-`FastCache` sibling pools used when multi-threaded apps
     /// spill offscreen passes across dynamically balanced worker lanes `[0, 2, 3]`.
@@ -2540,6 +2542,17 @@ impl Draw {
         let Some(state) = c.repeat(last)? else {
             return Ok(false);
         };
+        let few = vao::Few::new(mode, first as usize, count, self.index, self.base);
+        let state = match few.filter(|_| instances == 1) {
+            // SAFETY: the caller has made the same promise.
+            Some(few) => {
+                match unsafe { record_few(c, &few, state, last, primitive, primitives)? } {
+                    Some(state) => state,
+                    None => return Ok(true),
+                }
+            }
+            None => state,
+        };
         // SAFETY: the caller has made the same promise.
         let found = unsafe {
             indexed::cached_general(
@@ -2624,6 +2637,68 @@ impl Draw {
             order.prepare_raster(packet)
         }
         outcome
+    }
+}
+
+/// Record a draw whose few vertices are in the memory of the application, or go on
+/// with the draw before. Gives the state back if it has to be done in another way.
+///
+/// # Safety
+/// The same as for `Draw::record`.
+unsafe fn record_few(
+    c: &mut Binding,
+    few: &vao::Few,
+    state: Recorded,
+    last: &mut repeat::Last,
+    primitive: Primitive,
+    primitives: usize,
+) -> Result<Option<Recorded>> {
+    let program = &state.program;
+    let attributes = last.attributes;
+    let i = &c.inputs;
+    if !i.vaos.reads_client(&state.all_locations[..usize::from(attributes)])
+        || audited()
+        // The CPU has to look at the first triangles of a pass that begins with
+        // what is there.
+        || i.clear.is_none() && i.pending.is_empty()
+        || !program.is_general() && attributes == 2
+        || c.raster.first_provoking()
+    {
+        return Ok(Some(state));
+    }
+    if !i.pending.is_empty() && c.client == Client::Es {
+        split_mesh_prefix(c, primitives, program)?;
+    }
+    let raster = c.raster_like(last, primitive);
+    let goes_on = c.inputs.goes_on(&state, &raster, primitives);
+    let Some(device) = c.frames.device.as_ref() else {
+        return Ok(Some(state));
+    };
+    let i = &mut c.inputs;
+    let before = i.pending.last_mut().filter(|_| goes_on);
+    let before = before.and_then(|packet| packet.general_mesh.as_mut()?.part());
+    let locations = &state.all_locations[..usize::from(attributes)];
+    // SAFETY: the caller has made the same promise.
+    let place = unsafe {
+        i.rooms
+            .take(&mut i.upload_ring, device, &i.vaos, locations, few, before)
+    };
+    match place {
+        Some(vao::Place::Joined(vertices)) => {
+            i.discard_zs = false;
+            i.grow_last(primitives, vertices);
+            Ok(None)
+        }
+        Some(vao::Place::Own(mesh)) if mesh.primitives() == primitives => {
+            let Some((capture, next)) = indexed::GeneralCapture::part_of_room(c, &state, mesh)
+            else {
+                return Ok(Some(state));
+            };
+            c.inputs.discard_zs = false;
+            capture.enqueue_captured(c, state, raster, next)?;
+            Ok(None)
+        }
+        _ => Ok(Some(state)),
     }
 }
 

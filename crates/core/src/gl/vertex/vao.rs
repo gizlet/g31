@@ -11,6 +11,8 @@ mod gather;
 mod indexed;
 use indexed::{XyPair, gl_attr_to_raw_fmt, min_max_u16_le};
 mod integer;
+mod rooms;
+pub(super) use rooms::{Few, Place, Rooms};
 
 const MAX: usize = super::MAX_ATTRIBS;
 const CURRENT: u32 = 0x8626;

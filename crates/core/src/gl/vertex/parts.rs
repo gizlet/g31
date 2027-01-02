@@ -60,7 +60,12 @@ impl Packet {
             .map_or(3 * self.primitives(), |capture| {
                 capture.mesh.vertices() * capture.mesh.instances()
             });
-        vertices * (1 + self.state.program.interpolator_count()) * 16
+        vertices * self.vertex_bytes()
+    }
+
+    /// What the vertex shader writes for each vertex.
+    pub(super) fn vertex_bytes(&self) -> usize {
+        (1 + self.state.program.interpolator_count()) * 16
     }
 
     /// Whether the draw needs more than one command.

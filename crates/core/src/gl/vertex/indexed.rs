@@ -465,6 +465,23 @@ impl GeneralCapture {
         Some((capture, next))
     }
 
+    /// A mesh that nobody has to look at.
+    pub(super) fn part_of_room(
+        c: &Binding,
+        state: &Recorded,
+        mesh: g31_linux::GeneralMesh,
+    ) -> Option<(Self, budget::Usage)> {
+        Self::checked_with_xy(c, state, Mesh::Part(mesh), None, None)
+    }
+
+    /// The mesh if it is for this draw alone.
+    pub(super) fn part(&mut self) -> Option<&mut g31_linux::GeneralMesh> {
+        match &mut self.mesh {
+            Mesh::Part(mesh) => Some(mesh),
+            Mesh::Shared(_) => None,
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn new(mesh: Arc<g31_linux::GeneralMesh>) -> Self {
         Self {
