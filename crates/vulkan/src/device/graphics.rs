@@ -211,6 +211,12 @@ impl Push {
         }
     }
 
+    fn clear(&mut self) {
+        if std::mem::take(&mut self.changes) != 0 {
+            self.bytes = [0; Self::ROOM];
+        }
+    }
+
     /// How many bytes from the start the shaders can read with this layout.
     fn reach(layout: &pipeline::PipelineLayout) -> usize {
         let words = 64 - layout.graphics_push.leading_zeros() as usize;
@@ -252,6 +258,41 @@ pub(super) struct State {
     pub(super) query: Option<query::samples::Active>,
 }
 impl State {
+    /// Forget everything.
+    pub(super) fn clear(&mut self) {
+        let Self {
+            push,
+            changes,
+            pipeline,
+            vk_pipeline,
+            sets,
+            input,
+            inputs,
+            dynamic_stride,
+            index,
+            viewport,
+            vk_viewport,
+            scissor,
+            dyn_blend_constants,
+            dyn_depth_bias,
+            dyn_line_width,
+            dyn_stencil_compare_mask,
+            dyn_stencil_write_mask,
+            dyn_stencil_reference,
+            query,
+        } = self;
+        push.clear();
+        *changes = vk_fast::Changes::default();
+        (*pipeline, *vk_pipeline) = (Weak::new(), Weak::new());
+        sets.iter_mut().for_each(|set| *set = None);
+        inputs.iter_mut().for_each(|input| *input = None);
+        (*input, *index, *query) = (None, None, None);
+        (*dynamic_stride, *viewport, *vk_viewport, *scissor) = (None, None, None, None);
+        (*dyn_blend_constants, *dyn_depth_bias, *dyn_line_width) = (None, None, None);
+        (*dyn_stencil_compare_mask, *dyn_stencil_write_mask) = ([None; 2], [None; 2]);
+        *dyn_stencil_reference = [None; 2];
+    }
+
     pub(super) fn bind(&mut self, pipeline: &Arc<Pipeline>) {
         self.pipeline = Arc::downgrade(pipeline);
         self.vk_pipeline = Weak::new();

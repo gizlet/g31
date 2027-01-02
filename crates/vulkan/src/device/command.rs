@@ -30,7 +30,7 @@ impl Drop for Commands {
 
 struct Bindings {
     graphics: graphics::State,
-    scope: Option<rendering::Scope>,
+    scope: Option<Box<rendering::Scope>>,
     /// What a secondary command buffer records for a pass that it is in.
     continued: Option<rendering::Inside>,
     /// The pipeline for dispatches.
@@ -58,6 +58,31 @@ impl Default for Bindings {
     }
 }
 
+impl Bindings {
+    /// Forget everything. Most of it has not changed since the last time, and is not even
+    /// looked at.
+    fn clear(&mut self) {
+        let Self {
+            graphics,
+            scope,
+            continued,
+            compute,
+            sets,
+            bytes,
+            written,
+            push_ranges,
+            error,
+        } = self;
+        graphics.clear();
+        (*scope, *continued, *compute, *error) = (None, None, None, None);
+        sets.iter_mut().for_each(|set| *set = None);
+        if std::mem::take(written) != 0 {
+            *bytes = [0; MAX_PUSH];
+            *push_ranges = [[0; 2]; MAX_PUSH / 4];
+        }
+    }
+}
+
 pub(super) struct Command {
     pub(super) device: vk::Device,
     pub(super) synchronization2: bool,
@@ -69,7 +94,7 @@ pub(super) struct Command {
 }
 impl Command {
     fn forget(&self) {
-        *self.state.lock().unwrap() = Bindings::default();
+        self.state.lock().unwrap().clear();
         *self.part.lock().unwrap() = None;
     }
 }
@@ -222,14 +247,18 @@ unsafe extern "system" fn begin(
 unsafe extern "system" fn end(cmd: vk::CommandBuffer) -> vk::Result {
     status(|| unsafe {
         let cmd = cmd.get()?;
-        let state = std::mem::take(&mut *cmd.state.lock().unwrap());
+        let mut state = cmd.state.lock().unwrap();
         let open = state.scope.is_some() || state.graphics.query.is_some();
-        if let Some(e) = state.error.or_else(|| open.then_some(INVALID)) {
+        let failed = state.error.or_else(|| open.then_some(INVALID));
+        let continued = state.continued.take();
+        state.clear();
+        drop(state);
+        if let Some(e) = failed {
             cmd.stream.invalidate_recording();
             return Err(e);
         }
         cmd.stream.end().map_err(error)?;
-        *cmd.part.lock().unwrap() = state.continued.map(Arc::new);
+        *cmd.part.lock().unwrap() = continued.map(Arc::new);
         #[cfg(all(test, target_os = "linux"))]
         if !cmd.stream.primary() {
             crate::queue::sealed::observe(&cmd.stream);
@@ -306,7 +335,7 @@ pub(super) unsafe fn record_draw(
         })
     }
 }
-pub(super) unsafe fn begin_render(cmd: vk::CommandBuffer, scope: Result<rendering::Scope>) {
+pub(super) unsafe fn begin_render(cmd: vk::CommandBuffer, scope: Result<Box<rendering::Scope>>) {
     unsafe {
         record(cmd, |stream, state| {
             if state.scope.is_some() || !stream.primary() {
@@ -322,18 +351,16 @@ pub(super) unsafe fn begin_render(cmd: vk::CommandBuffer, scope: Result<renderin
 fn finish_subpass(
     stream: &queue::Buffer,
     state: &graphics::State,
-    mut scope: rendering::Scope,
+    mut scope: Box<rendering::Scope>,
 ) -> Result {
     if state.query.as_ref().is_some_and(|query| query.in_pass) {
         return Err(INVALID);
     }
-    match scope.vk.take() {
-        Some(vk_scope) if vk_scope.should_emit() => {
-            for pass in vk_scope.finish()? {
-                stream.vk_pass(pass).map_err(error)?;
-            }
+    match &mut scope.vk {
+        Some(pass) if pass.should_emit() => {
+            pass.finish(&mut |pass| stream.vk_pass(pass).map_err(error))?;
         }
-        Some(vk_scope) if vk_scope.required => (),
+        Some(pass) if pass.required => (),
         // Also retain empty LOAD passes for object lifetime validation.
         _ => stream
             .graphics(graphics::Recorded::finish(&scope)?)

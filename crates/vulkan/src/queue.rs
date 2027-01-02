@@ -68,9 +68,9 @@ pub enum State {
 
 enum Op {
     Graphics(crate::device::graphics::Recorded),
-    VkPass(vk_fast::RecordedPass),
+    VkPass(Box<vk_fast::RecordedPass>),
     VkBlit(vk_fast::RecordedBlit),
-    VkCopy(vk_fast::RecordedCopy),
+    VkCopy(Box<vk_fast::RecordedCopy>),
     VkClear(vk_fast::RecordedClear),
     VkDispatch(general::Recorded),
     Clear(Clear),
@@ -371,8 +371,7 @@ impl Batch {
                     }
                 }
                 Op::VkPass(pass) => {
-                    let pass = Box::new(pass.resolve(Some(&mut uses))?);
-                    self.work.push(Work::VkPass(pass));
+                    self.work.push(Work::VkPass(pass.resolve(Some(&mut uses))?));
                 }
                 Op::VkBlit(blit) => {
                     let resolved = blit.resolve()?;
@@ -666,7 +665,7 @@ impl Buffer {
             .push(Op::VkDispatch(operation), &[])
     }
 
-    pub(crate) fn vk_pass(&self, operation: vk_fast::RecordedPass) -> Result<()> {
+    pub(crate) fn vk_pass(&self, operation: Box<vk_fast::RecordedPass>) -> Result<()> {
         let accesses = operation.attachment_accesses()?;
         self.data
             .lock()
@@ -686,7 +685,7 @@ impl Buffer {
             .push(Op::VkClear(operation), &[access])
     }
 
-    pub(crate) fn vk_copy(&self, operation: vk_fast::RecordedCopy) -> Result<()> {
+    pub(crate) fn vk_copy(&self, operation: Box<vk_fast::RecordedCopy>) -> Result<()> {
         self.data.lock().unwrap().push(Op::VkCopy(operation), &[])
     }
 
