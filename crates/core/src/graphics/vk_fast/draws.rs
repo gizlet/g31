@@ -3,6 +3,7 @@
 //! set, a mesh and the words of the uniforms. A draw refers to these by numbers,
 //! so that one after another with the same state costs little.
 use super::*;
+use std::cell::Cell;
 
 /// A pass as its caller describes it.
 pub(super) struct Pass<'a> {
@@ -46,6 +47,8 @@ pub(super) struct Shared<'a> {
     coverage: Option<abi::Coverage4>,
     /// The mesh of the first draw, if the GPU reads its vertices in place.
     base: Option<Base>,
+    /// The numbers of the last draw that had a mesh, and the number of this.
+    last: Option<([u32; 5], u32)>,
 }
 
 /// A state together with the numbers that commands can change.
@@ -141,8 +144,10 @@ struct Table<'a> {
     /// still missing.
     words: usize,
     textures: &'a [abi::BoundTexture],
-    /// The numbers of the views for the variants of the program so far.
-    views: Vec<u32>,
+    /// The number of the view for the first variant of the program that a draw had, and
+    /// those for other variants. Most programs have only one.
+    view: u32,
+    others: Vec<u32>,
 }
 
 /// A fragment shader and the textures in the order that it has.
@@ -172,18 +177,51 @@ struct Listed {
 /// Stands for no mesh.
 const NONE: u32 = u32::MAX;
 
+/// Lists that are long for a pass with many draws.
+#[derive(Default)]
+struct Long {
+    variants: Vec<Variant>,
+    /// One for each entry of the numbers that change, or none at all.
+    places: Vec<DrawPlace>,
+    words: Vec<f32>,
+    listed: Vec<Listed>,
+}
+
+thread_local! {
+    /// The memory of the last pass, for the next one.
+    static LONG: Cell<Long> = Cell::default();
+}
+
+impl Long {
+    fn take() -> Self {
+        LONG.take()
+    }
+}
+
+impl Drop for Draws<'_> {
+    fn drop(&mut self) {
+        /// Nobody keeps more than that.
+        const MOST: usize = 1 << 20;
+        let mut long = std::mem::take(&mut self.long);
+        if size_of_val(&long.words[..]) > MOST {
+            return;
+        }
+        long.variants.clear();
+        long.places.clear();
+        long.words.clear();
+        long.listed.clear();
+        LONG.set(long);
+    }
+}
+
 /// The draws of a pass while they are collected, and after that.
 pub(super) struct Draws<'a> {
     pass: &'a Pass<'a>,
     states: Vec<Entry<Shared<'a>>>,
     tables: Vec<Entry<Table<'a>>>,
-    variants: Vec<Variant>,
-    /// One for each entry of the numbers that change, or none at all.
-    places: Vec<DrawPlace>,
+    long: Long,
     views: Vec<View<'a>>,
     meshes: Vec<Mesh>,
-    words: Vec<f32>,
-    listed: Vec<Listed>,
     /// The clears between the draws.
     pub clears: Vec<InlineClear>,
     /// The buffers that the shaders read, and whether those for vertices and for pixels do.
@@ -311,6 +349,7 @@ impl<'a> Shared<'a> {
             counter,
             coverage,
             base: None,
+            last: None,
         })
     }
 }
@@ -494,13 +533,12 @@ pub(super) fn collect<'a>(
                     d.load_op != abi::LOAD_OP_LOAD && d.stencil_load_op != abi::LOAD_OP_LOAD
                 })));
     let whole = Whole::enabled(&session.pooled_fpk);
-    let places = match pass.steps.len() <= SHORT {
-        true => Vec::new(),
-        false => {
-            let place = |numbers| place_of(numbers, targets.size);
-            pass.dynamics.iter().map(place).collect()
-        }
-    };
+    let mut long = Long::take();
+    if pass.steps.len() > SHORT {
+        let place = |numbers| place_of(numbers, targets.size);
+        long.places.extend(pass.dynamics.iter().map(place));
+    }
+    long.listed.reserve(pass.steps.len());
     let mut collector = Collector {
         session,
         st,
@@ -511,12 +549,9 @@ pub(super) fn collect<'a>(
             pass,
             states: pass.states.iter().map(|_| Entry::New).collect(),
             tables: pass.lists.iter().map(|_| Entry::New).collect(),
-            variants: Vec::with_capacity(pass.states.len()),
-            places,
+            long,
             views: Vec::with_capacity(pass.lists.len()),
             meshes: Vec::new(),
-            words: Vec::new(),
-            listed: Vec::with_capacity(pass.steps.len()),
             clears: Vec::new(),
             buffers: Vec::new(),
             sampled: Vec::new(),
@@ -548,7 +583,7 @@ impl<'a> Collector<'a, '_> {
         if step.instances == 0 || (step.count as usize) < corners {
             return Ok(());
         }
-        let last = self.out.listed.last().copied();
+        let last = self.out.long.listed.last().copied();
         let before = last.map(|last| (last, &pass.steps[last.ordinal as usize]));
         let like = before.filter(|(_, old)| old.state == step.state);
         if like.is_none() && !self.state(step, desc)? {
@@ -580,7 +615,7 @@ impl<'a> Collector<'a, '_> {
         let reads = self.out.views[view as usize].shader.reads_instance_id();
         let first = if reads { step.first_instance } else { 0 };
         let variant = self.variant(like.map(|(last, _)| last.variant), step, desc, first)?;
-        self.out.listed.push(Listed {
+        self.out.long.listed.push(Listed {
             ordinal,
             variant,
             view,
@@ -602,8 +637,8 @@ impl<'a> Collector<'a, '_> {
         let dynamics = self.out.pass.dynamics;
         let numbers = dynamics.get(step.dynamic as usize);
         let numbers = numbers.ok_or_else(|| refused!())?;
-        let with_place = self.out.places.is_empty();
-        let variants = &mut self.out.variants;
+        let with_place = self.out.long.places.is_empty();
+        let variants = &mut self.out.long.variants;
         let same = |v: &Variant| {
             v.state == step.state
                 && v.raster.instance_id == first_instance
@@ -716,7 +751,7 @@ impl<'a> Collector<'a, '_> {
             return Ok(None);
         };
         let from = table.words..table.words + prog.inner.program.uniform_words();
-        let words = &mut self.out.words;
+        let words = &mut self.out.long.words;
         let start = words.len();
         words.extend_from_within(from);
         let pass = self.out.pass;
@@ -725,9 +760,17 @@ impl<'a> Collector<'a, '_> {
         let (shader, map, len) = prog.inner.select_fragment_in_place(&mut words[start..]);
         words.truncate(start + len);
         let views = &mut self.out.views;
-        let same = |&&n: &&u32| std::ptr::eq(views[n as usize].shader, shader);
-        let view = match table.views.iter().find(same) {
-            Some(&view) => view,
+        let is = |n: u32| {
+            views
+                .get(n as usize)
+                .is_some_and(|v| std::ptr::eq(v.shader, shader))
+        };
+        let known = match is(table.view) {
+            true => Some(table.view),
+            false => table.others.iter().copied().find(|&n| is(n)),
+        };
+        let view = match known {
+            Some(view) => view,
             None => {
                 let texture = resolve_draw_texture(
                     &self.session.device,
@@ -738,8 +781,12 @@ impl<'a> Collector<'a, '_> {
                     map,
                 )?;
                 views.push(View { shader, texture });
-                table.views.push(views.len() as u32 - 1);
-                views.len() as u32 - 1
+                let view = views.len() as u32 - 1;
+                match table.view {
+                    NONE => table.view = view,
+                    _ => table.others.push(view),
+                }
+                view
             }
         };
         Ok(Some([view, start as u32, len as u32]))
@@ -755,10 +802,10 @@ impl<'a> Collector<'a, '_> {
                 lent(lists.textures, lists.texture_count)?,
             )
         };
-        let start = self.out.words.len();
+        let start = self.out.long.words.len();
         let count = prog.inner.program.uniform_words();
-        self.out.words.resize(start + count, 0.0);
-        let words = &mut self.out.words[start..];
+        self.out.long.words.resize(start + count, 0.0);
+        let words = &mut self.out.long.words[start..];
         build_uniforms(prog, ubos, self.st, words)?;
         let program = &prog.inner;
         put_sizes(&program.texture_sizes, &program.samplers, textures, words);
@@ -770,7 +817,8 @@ impl<'a> Collector<'a, '_> {
             prog,
             words: start,
             textures,
-            views: Vec::with_capacity(1),
+            view: NONE,
+            others: Vec::new(),
         })
     }
 
@@ -814,7 +862,7 @@ impl<'a> Collector<'a, '_> {
         }
         for &(word, what) in &prog.inner.buffer_words {
             let value = kernel::Block::word(&blocks, what).ok_or_else(|| refused!())?;
-            let word = self.out.words.get_mut(start + word as usize);
+            let word = self.out.long.words.get_mut(start + word as usize);
             *word.ok_or_else(|| refused!())? = f32::from_bits(value);
         }
         Ok(())
@@ -825,6 +873,10 @@ impl<'a> Collector<'a, '_> {
         let Entry::Known(shared) = &mut self.out.states[step.state as usize] else {
             return Ok(NONE);
         };
+        let numbers = numbers(step);
+        if let Some((_, mesh)) = shared.last.filter(|(last, _)| *last == numbers) {
+            return Ok(mesh);
+        }
         let near = match &shared.base {
             Some(base) => mesh_like(self.st, base, desc, shared.sources.vbs, step)?,
             None => None,
@@ -841,7 +893,7 @@ impl<'a> Collector<'a, '_> {
             let covers = self.packs
                 && self.out.pass.coverage.is_none()
                 && desc.topology >= 3
-                && self.out.listed.is_empty()
+                && self.out.long.listed.is_empty()
                 && self.targets.colors[0].load_op == abi::LOAD_OP_LOAD
                 && step.count <= 96
                 && shared.prog.inner.program.affine_pos2d().is_some();
@@ -864,7 +916,9 @@ impl<'a> Collector<'a, '_> {
             Mesh { mesh, coverage }
         };
         self.out.meshes.push(mesh);
-        Ok(self.out.meshes.len() as u32 - 1)
+        let number = self.out.meshes.len() as u32 - 1;
+        shared.last = Some((numbers, number));
+        Ok(number)
     }
 }
 
@@ -872,7 +926,7 @@ impl Draws<'_> {
     pub fn prepared(&self) -> Vec<PreparedDraw<'_>> {
         let prepared = |draw: &Listed| {
             let step = &self.pass.steps[draw.ordinal as usize];
-            let variant = &self.variants[draw.variant as usize];
+            let variant = &self.long.variants[draw.variant as usize];
             let Entry::Known(shared) = &self.states[variant.state as usize] else {
                 unreachable!("a draw has its state");
             };
@@ -884,16 +938,16 @@ impl Draws<'_> {
                 step,
                 desc: &self.pass.states[variant.state as usize],
                 shader: view.shader,
-                uniforms: &self.words[start..start + len],
+                uniforms: &self.long.words[start..start + len],
                 texture: view.texture.as_ref(),
                 variant,
-                place: self.places.get(step.dynamic as usize),
+                place: self.long.places.get(step.dynamic as usize),
                 mesh: mesh.map(|m| &*m.mesh),
                 coverage: mesh.and_then(|m| m.coverage.as_ref()),
                 shared,
             }
         };
-        self.listed.iter().map(prepared).collect()
+        self.long.listed.iter().map(prepared).collect()
     }
 }
 

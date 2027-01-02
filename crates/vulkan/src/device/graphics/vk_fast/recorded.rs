@@ -218,7 +218,52 @@ fn both<A, B>(a: &Option<A>, b: &Option<B>, same: impl FnOnce(&A, &B) -> bool) -
     }
 }
 
+/// Memory of passes that are gone, for those that are recorded next. It would take long to
+/// grow all lists again for each pass with many draws.
+static GONE: Mutex<Vec<Drawn>> = Mutex::new(Vec::new());
+
+impl Drop for Drawn {
+    fn drop(&mut self) {
+        /// The steps of the longest pass that leaves its memory, and how many do.
+        const LONGEST: usize = 1 << 14;
+        const MOST: usize = 8;
+        // What is left after a move, or what is dropped with the list of others.
+        if self.steps.capacity() == 0 || self.steps.capacity() > LONGEST {
+            return;
+        }
+        let mut lists = std::mem::take(self);
+        lists.clear_all();
+        let mut gone = GONE.lock().unwrap_or_else(|e| e.into_inner());
+        if gone.len() < MOST {
+            gone.push(lists);
+        } else {
+            drop(gone);
+            // Nothing is in them, so that their drop ends above.
+            lists.steps = Vec::new();
+        }
+    }
+}
+
 impl Drawn {
+    /// An empty list, with memory if there is some.
+    fn take() -> Self {
+        let mut gone = GONE.lock().unwrap_or_else(|e| e.into_inner());
+        gone.pop().unwrap_or_default()
+    }
+
+    fn clear_all(&mut self) {
+        self.steps.clear();
+        self.states.clear();
+        self.numbers.clear();
+        self.lists.clear();
+        self.found.places.clear();
+        self.sets.clear();
+        self.push.clear();
+        self.indirect.clear();
+        self.splits.clear();
+        self.last = None;
+    }
+
     /// The number of a state, which may be one of the last ones.
     fn state(&mut self, captured: Captured<'_>) -> u32 {
         let recent = self.states.iter().enumerate().rev().take(RECENT);
@@ -336,7 +381,7 @@ impl Inside {
             colors,
             depth,
             depth_clears: Vec::new(),
-            drawn: Drawn::default(),
+            drawn: Drawn::take(),
             others: Vec::new(),
             queries: Vec::new(),
             used: false,
