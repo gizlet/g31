@@ -35,6 +35,28 @@ enum MeshMode {
     Transient,
     Retain,
 }
+/// The views of a device that a context has for its passes. To make one takes as long as a few
+/// draws, because of all that it shares.
+#[derive(Default)]
+pub struct PassViews([Option<Device>; 2]);
+
+impl PassViews {
+    /// `device` with the memory of `pool`. Pixels `hide` those below if that changes nothing.
+    pub fn of(&mut self, device: &Device, pool: Option<&BatchPool>, hide: bool) -> &Device {
+        let view = &mut self.0[usize::from(device.1.leased_samples)];
+        let fits = |view: &Device| view.is_for_passes_of(device, pool, hide);
+        if !view.as_ref().is_some_and(fits) {
+            *view = None;
+        }
+        view.get_or_insert_with(|| {
+            let mut view = device.clone();
+            view.1.pool = pool.cloned().or(view.1.pool);
+            view.1.forward_pixels = hide;
+            view
+        })
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct BatchPool {
     slots: Arc<Mutex<[Option<Entry>; 2]>>,
@@ -1298,6 +1320,17 @@ impl Device {
         let mut view = self.clone();
         view.1.pool = Some(pool.clone());
         view
+    }
+
+    /// Whether this is what `for_passes` makes of `device`.
+    fn is_for_passes_of(&self, device: &Self, pool: Option<&BatchPool>, hides: bool) -> bool {
+        let own = |pool: &BatchPool| Arc::as_ptr(&pool.store);
+        let pool = pool.or(device.1.pool.as_ref());
+        Arc::ptr_eq(&self.0, &device.0)
+            && self.1.pool.as_ref().map(own) == pool.map(own)
+            && self.1.leased_samples == device.1.leased_samples
+            && self.1.forward_pixels == hides
+            && device.1.trace.is_none()
     }
 
     /// Submit `frames` (`1..=24`) homogeneous static `IndexedMesh` draws on one

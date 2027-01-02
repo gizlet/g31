@@ -19,11 +19,13 @@ pub(super) enum Fact {
     Apart,
     /// It samples an image that a pass can draw to.
     Drawn,
+    /// It samples any image.
+    Sampled,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Facts {
-    bits: u8,
+    bits: u16,
     /// Color outputs that are written.
     pub written: u8,
 }
@@ -68,9 +70,10 @@ impl Packet {
                 Fact::Drawn,
                 source.textures().any(|t| t.gpu_buffer().is_some()),
             ),
+            (Fact::Sampled, source.texture.is_some()),
         ];
         let bits = facts.iter().fold(0, |bits, (fact, does)| {
-            bits | u8::from(*does) << *fact as u8
+            bits | u16::from(*does) << *fact as u8
         });
         Facts {
             bits,

@@ -102,9 +102,11 @@ The encoder gets [the images, the clears and the
 draws](../crates/linux/src/triangle/batch/direct/ops.rs) of a pass. The draws come
 one after the other from where they were recorded, and nobody makes a list of them
 in between. Vulkan has [one way](../crates/core/src/graphics/vk_fast/pass.rs) for
-all its render passes and blits. The encoder brings the old contents of the images
-into the tiles, and leaves out the tiles that no draw can reach. It also divides
-what is too large:
+all its render passes and blits. OpenGL has [one for the thread of the
+application](../crates/core/src/gl/vertex/whole.rs) and [one for the
+workers](../crates/core/src/gl/vertex/handoff.rs), which encode the passes of
+framebuffers. The encoder brings the old contents of the images into the tiles, and
+leaves out the tiles that no draw can reach. It also divides what is too large:
 
 - Passes with more than 4,096 draws or about a million triangles become several.
   Each of them goes on with what the one before it has stored.

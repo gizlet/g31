@@ -435,6 +435,7 @@ impl<'a> Plan<'a> {
                 tile_bounds,
                 ..ListSubmitOpts::default()
             },
+            ..DrawTargets::default()
         };
         let first = depth.and_then(|z| z.half_clear());
         let device = &session.pooled_fpk;

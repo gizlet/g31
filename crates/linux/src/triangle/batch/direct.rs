@@ -701,11 +701,6 @@ impl Device {
         !strict_audit() && self.1.trace.is_none()
     }
 
-    /// Whether OpenGL uses this encoder in the process, and it has a form for these draws.
-    pub fn accepts_list(&self, draws: &[ListDraw<'_>]) -> bool {
-        self.direct() && accepts(draws.iter().map(Call::new))
-    }
-
     /// Whether the encoder has a form for a draw.
     pub fn accepts(&self, call: Call<'_>) -> bool {
         accepts(std::iter::once(call))

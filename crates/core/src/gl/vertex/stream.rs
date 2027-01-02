@@ -29,7 +29,11 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// in `packets` reads depth or stencil. Safe only when `store_zs == false`.
 /// Returns `None` for the full target, or `Some([0, 0, 0, 0])` when nothing
 /// reads depth/stencil.
-fn depth_read_bbox(size: [u32; 2], packets: &[Packet], rasters: &Rasters) -> Option<[i32; 4]> {
+pub(super) fn depth_read_bbox(
+    size: [u32; 2],
+    packets: &[Packet],
+    rasters: &Rasters,
+) -> Option<[i32; 4]> {
     let w = size[0] as i32;
     let h = size[1] as i32;
     let full = [0, 0, w, h];
@@ -679,7 +683,7 @@ impl<'a> ImageList<'a> {
     }
 
     #[inline]
-    fn get(self, idx: usize) -> Option<&'a g31_linux::SampledImage> {
+    pub(super) fn get(self, idx: usize) -> Option<&'a g31_linux::SampledImage> {
         match self {
             Self::None(_) => None,
             Self::Slice(s) => s[idx].as_ref().map(|t| &t.image),
@@ -708,7 +712,7 @@ fn mesh_draw<'a>(
 impl Layout {
     /// A packet as one draw with all of its vertices. None if another job has
     /// to make them.
-    fn list_draw<'a>(
+    pub(super) fn list_draw<'a>(
         &self,
         packet: &'a Packet,
         state: &'a g31_linux::RasterState,

@@ -14,6 +14,8 @@ pub struct DrawTargets<'a> {
     pub restore: bool,
     /// Nobody asks for the stencil beside a depth that is kept.
     pub only_depth: bool,
+    /// The only pixels whose depth some draw looks at, if the pass does not store it.
+    pub depth_area: Option<[i32; 4]>,
     /// Zero or four.
     pub samples: u32,
     /// Where the mean of the four samples of the only color goes. Neither they nor the depth are
@@ -158,7 +160,9 @@ fn loads(device: &Device, targets: &DrawTargets<'_>, frame: &Frame<'_>) -> io::R
             }
         }
     }
-    if targets.restore {
+    // An area without any pixel has no place either.
+    let area = targets.depth_area.filter(|_| !targets.opts.store_zs);
+    if targets.restore && area != Some([0; 4]) {
         let depth = targets
             .depth
             .ok_or_else(|| invalid("a pass without the depth that it restores"))?;
@@ -172,7 +176,10 @@ fn loads(device: &Device, targets: &DrawTargets<'_>, frame: &Frame<'_>) -> io::R
             loads.extend(all.map(|load| Load {
                 program: load.program,
                 image: load.image,
-                state: sample(load.state, plane),
+                state: RasterState {
+                    scissor: area,
+                    ..sample(load.state, plane)
+                },
                 masks: [0; 8],
             }));
         }
@@ -478,7 +485,7 @@ impl Device {
             let mut waits = waits;
             if !before.is_empty() {
                 (targets.colors, targets.restore) = (&kept, targets.depth.is_some());
-                targets.only_depth = false;
+                (targets.only_depth, targets.depth_area) = (false, None);
                 (waits.fragment, waits.deferred) = (&before, None);
             }
             let frame = Frame::new(self, &targets);

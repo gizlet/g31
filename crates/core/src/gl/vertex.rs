@@ -33,6 +33,7 @@ mod storage;
 mod stream;
 mod uploads;
 mod vao;
+mod whole;
 use super::{
     Locations, MAX_ATTRIBS, MAX_INPUTS, VERTEX_NUMBER,
     dispatch::{current, within},
@@ -506,6 +507,8 @@ pub(super) struct Inputs {
     depth: f32,
     stencil: u8,
     pending: Vec<Packet>,
+    /// The list of the last pass, for the next one.
+    rasters: stream::Rasters,
     facts: Facts,
     pipeline_splits: u8,
     pipeline_split_fbo: u32,
@@ -4199,6 +4202,15 @@ fn submit_part(
     chained: &mut Option<ChainedWrite>,
 ) -> Result<Flush> {
     let attempt = |c: &mut Binding, chained: &mut Option<ChainedWrite>| {
+        if !deferred {
+            try_promote_leading_clear(c, colors, flip_y, depth);
+            try_promote_fullscreen_clear(c, colors);
+            handoff::forget_unseen(c, colors);
+            let done = whole::submit(c, device, colors, depth, leave_out_zs, flip_y, chained)?;
+            if let Some(done) = done {
+                return Ok(done);
+            }
+        }
         try_submit_bound(
             c,
             device,
@@ -4482,116 +4494,9 @@ fn try_submit_bound(
     };
     /// What the commands of the pass became.
     enum Direct<'a> {
-        /// Whole draws, with one target and one sample.
-        Draws(Vec<g31_linux::ListDraw<'a>>),
-        /// Whole draws and clears, with several targets or samples.
-        Ops(stream::Ops<'a>),
         Lists(g31_linux::PreparedLists<'a>),
         /// Single primitives.
         Ordered(stream::Commands<'a>),
-    }
-    // Ultra-fast baked single-draw IndexedMesh path: bypasses PreparedLists,
-    // Plan, and full descriptor re-encoding whenever a retired baked slot
-    // already holds the static hardware descriptors and staged mesh inputs.
-    if !deferred
-        && !multi
-        && dst.samples == 0
-        && (!dst.bgra() || !cfg!(any(test, debug_assertions)))
-        && !needs_bands
-        && !c.force_tile_rows
-        && !c.trace_lists
-        && c.mesh_lists
-        && c.packed_triangles
-        && c.batch_pool.is_some()
-        && c.batch_encoder.is_none()
-        && !i.observed()
-        && server_refs.is_empty()
-        && (ds.is_none() || effective_reset_zs)
-        && chained.as_ref().is_none_or(|ch| {
-            ch.has_target_leases()
-                && !ch.has_deferred_war()
-                && ch.read_leases.is_none()
-                && ch.fs_waits.len() == 1
-                && ch.fs_waits[0].as_ready().is_some()
-        })
-        && let Some(clear_color) = i.clear
-        && i.pending.len() == 1
-        && images.is_empty()
-        && i.pending[0].raster.passes() == 1
-        && let Some(indexed) = &i.pending[0].indexed
-    {
-        let packet = &i.pending[0];
-        let state = layout.raster(packet, dst.size[1], 0)?;
-        let (mut state, external) =
-            polygon::state_for(packet, state, 0, 0, dst.size, layout.has_depth)?;
-        if !external {
-            state.uv = None;
-            state.colors = None;
-            state.position_z = None;
-            let write = if chained.is_some() {
-                Vec::new()
-            } else {
-                match acquire() {
-                    Ok(write) => write,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        return Ok(Flush::Rejected(g31_abi::BUSY));
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
-                        return Ok(Flush::Rejected(g31_abi::NO_MEMORY));
-                    }
-                    Err(_) => return Ok(Flush::Rejected(g31_abi::INVALID_LAYOUT)),
-                }
-            };
-            let forward = c.forward_pixels.then(|| device.with_forward_pixel_kill());
-            let dev = forward.as_ref().unwrap_or(device);
-            let pooled = c.batch_pool.as_ref().map(|pool| dev.with_batch_pool(pool));
-            let packed_device = pooled.as_ref().unwrap_or(dev);
-            match packed_device.try_submit_indexed_fast(
-                &indexed.mesh,
-                &packet.state.program,
-                &packet.state.values,
-                state,
-                target,
-                u64::from(dst.offset),
-                clear_rgba(clear_color),
-                ds,
-                chained
-                    .as_ref()
-                    .and_then(|prev| prev.fs_waits.first().and_then(WaitSource::as_ready)),
-            ) {
-                Ok(Some(fence)) => {
-                    drop(expanded);
-                    i.submitted(true);
-                    if let Some(z) = plane {
-                        z.initialized.publish(depth_publish, dirties_stencil);
-                    }
-                    let write = chained
-                        .as_mut()
-                        .filter(|ch| ch.has_target_leases())
-                        .map_or(write, ChainedWrite::take_target_leases);
-                    let held = chained
-                        .as_mut()
-                        .map_or_else(Vec::new, ChainedWrite::take_read_leases);
-                    return Ok(Flush::Active {
-                        fence,
-                        write,
-                        held,
-                        _reads: images,
-                    });
-                }
-                Ok(None) => {
-                    // Cold slot miss before any GPU submission: restore the
-                    // untouched leases so the standard path can acquire cleanly.
-                    for lease in write {
-                        lease.complete();
-                    }
-                }
-                Err(e) => {
-                    drop(expanded);
-                    return Ok(i.leave_out(device, &e, write, chained.take()));
-                }
-            }
-        }
     }
     let keep_color = i.clear.is_none();
     let color_rgba = i.clear.map_or_else(ClearColor::default, clear_rgba);
@@ -4638,14 +4543,6 @@ fn try_submit_bound(
         samples: dst.samples,
         ..Default::default()
     };
-    // Whether the pass can go to the GPU as a whole, without any other job.
-    let whole = !deferred
-        && can_preload
-        && !c.trace_lists
-        && !needs_bands
-        && !c.force_tile_rows
-        && i.barriers.is_empty();
-    let one = !multi && dst.samples == 0;
     let rasters = if deferred {
         stream::Rasters::default()
     } else {
@@ -4655,12 +4552,6 @@ fn try_submit_bound(
         None
     } else {
         let list = images.as_list();
-        let ops = if whole && !one {
-            let ops = layout.ops(dst, &i.pending, &i.clears, list, &rasters)?;
-            ops.filter(|ops| device.accepts_ops(&targets, &ops.draws[..]))
-        } else {
-            None
-        };
         let listed = (c.mesh_lists || c.packed_arrays)
             && c.packed_triangles
             && !multi
@@ -4679,8 +4570,8 @@ fn try_submit_bound(
                 c.packed_arrays,
             )
         };
-        let mut found = ops.map(Direct::Ops);
-        if found.is_none() && listed && (whole && one || lists()) {
+        let mut found = None;
+        if listed && lists() {
             let mut preload_ok = true;
             if keep_color {
                 match stream::color(dst).load_view(device, dst.offset) {
@@ -4723,17 +4614,12 @@ fn try_submit_bound(
                         only_depths: full_zs_restore && c.frames.has_only_depths(),
                     },
                 )?;
-                if let Some(draws) = draws {
-                    if whole && one && device.accepts_list(&draws) {
-                        tile_bounds_opt = bounds;
-                        found = Some(Direct::Draws(draws));
-                    } else if lists()
-                        && let Some(batch) =
-                            layout.lists_of(dst.size, dst.stride, color_rgba, &draws)?
-                    {
-                        tile_bounds_opt = bounds;
-                        found = Some(Direct::Lists(batch));
-                    }
+                if let Some(draws) = draws
+                    && let Some(batch) =
+                        layout.lists_of(dst.size, dst.stride, color_rgba, &draws)?
+                {
+                    tile_bounds_opt = bounds;
+                    found = Some(Direct::Lists(batch));
                 }
             }
         }
@@ -4748,8 +4634,7 @@ fn try_submit_bound(
     // across Direct::Lists, single-RT Ordered, and MRT Ordered passes.
     // Only the packed layered submission accepts chained fences for a
     // four-sample target. The streamed fallback finishes them first.
-    let layered_lists = matches!(&commands, Some(Direct::Ops(_)))
-        || layered_clear && matches!(&commands, Some(Direct::Lists(_)));
+    let layered_lists = layered_clear && matches!(&commands, Some(Direct::Lists(_)));
     let use_chained = chained.is_some()
         && !deferred
         && (dst.samples == 0 || layered_lists)
@@ -4884,17 +4769,6 @@ fn try_submit_bound(
                 owned_writes,
             )
         }
-        Direct::Draws(draws) => {
-            let target = handoff::ListTarget {
-                color: target,
-                offset: u64::from(dst.offset),
-                clear: color_rgba,
-                depth: list_ds,
-                opts,
-            };
-            handoff::submit_list(packed_device, &layout, &target, &draws, waits)
-        }
-        Direct::Ops(ops) => packed_device.submit_ops(&targets, &ops.draws[..], &ops.clears, waits),
         Direct::Lists(mut batch) => {
             if c.trace_lists {
                 batch.trace_timestamps();
