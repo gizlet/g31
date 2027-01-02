@@ -25,6 +25,7 @@ use std::ops::Range;
 use std::sync::{Mutex, PoisonError};
 use vertices::Vertices;
 
+mod bands;
 mod capture;
 mod dispatch;
 mod encode;
@@ -188,6 +189,8 @@ struct Facts<'a> {
     loads: bool,
     /// Room for the window and the constants of a draw.
     room: usize,
+    /// What the fragment shader costs if it is a long one, see `bands`.
+    long: u32,
 }
 
 impl<'a> Facts<'a> {
@@ -204,6 +207,7 @@ impl<'a> Facts<'a> {
             words,
             loads,
             room: encode::STATE_BYTES + 8 * pairs as usize + in_memory,
+            long: bands::cost(program),
         })
     }
 }
@@ -396,6 +400,8 @@ struct Encoder<'p, 'a, S> {
     /// their fragment shaders run. Only if it can wait for them.
     load: packed::HeapLoad,
     work: u64,
+    /// What draws with long fragment shaders do.
+    long: bands::Rows,
     /// The address of what the hardware draws in front of each tile.
     preload: Option<u64>,
 }
@@ -424,6 +430,7 @@ impl<'p, 'a, S: Supply> Encoder<'p, 'a, S> {
             primitives: 0,
             load: packed::HeapLoad::new(pass.frame.size),
             work: 0,
+            long: bands::Rows::default(),
             preload: None,
         }
     }

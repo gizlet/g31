@@ -229,6 +229,44 @@ impl Device {
     }
 }
 
+impl Device {
+    /// Go on with the other frames of a pass whose first one has this fence. Each of them draws
+    /// other tiles, and sees what the first one does.
+    fn submit_frames(
+        &self,
+        first: Fence,
+        frames: &[crate::memory::Later],
+        names: &[u32],
+        (buffers, leases): (Vec<Buffer>, crate::submit::SampleReads),
+    ) -> io::Result<Fence> {
+        let mut finish = first;
+        let mut leases = Some(leases);
+        for (at, place) in frames.iter().enumerate() {
+            let last = at + 1 == frames.len();
+            let next = self.submit_graphics_pair_waits_opt(
+                0,
+                &[],
+                place.gpu,
+                names,
+                buffers.clone(),
+                leases.take_if(|_| last).unwrap_or_default(),
+                &[],
+                &[&finish],
+                false,
+            );
+            finish = match next {
+                Ok(next) => next,
+                Err(e) => {
+                    // Who gets no fence takes the images for free.
+                    finish.wait(std::time::Duration::from_secs(5))?;
+                    return Err(e);
+                }
+            };
+        }
+        Ok(finish)
+    }
+}
+
 impl Pass<'_> {
     fn submit(
         &self,
@@ -238,6 +276,15 @@ impl Pass<'_> {
     ) -> io::Result<Fence> {
         let device = self.device;
         let jobs = join(parts);
+        let [_, top, _, bottom] = self.frame.tiles();
+        let bands = bands::Rows::cut(parts.iter().map(|part| &part.long), [top, bottom]);
+        let mut frames = Vec::new();
+        for _ in bands.iter().flatten().skip(1) {
+            let mut memory = block(&mut parts[0].supply, self.frame.bytes() + 64)?;
+            frames.push(memory.leave(self.frame.bytes(), 64));
+        }
+        // All that looks at the whole pass at once is for those with a single job.
+        let checksums = checksums.filter(|_| bands.is_none());
         let mut uses = Uses(Vec::with_capacity(16));
         let mut pieces = Vec::new();
         for part in &mut *parts {
@@ -252,8 +299,8 @@ impl Pass<'_> {
         let tables = parts.iter().map(|part| &part.textures);
         let (sources, planes) = textures::buffers_of(tables, &written)?;
         // Who draws an image of several processes next has to know of this pass.
-        let mut waiting = self.waits;
-        waiting = waiting.filter(|_| sources.iter().all(Buffer::private_image));
+        let alone = bands.is_some() || !sources.iter().all(Buffer::private_image);
+        let mut waiting = self.waits.filter(|_| !alone);
         let mut heap = None;
         if jobs.first != 0 {
             let scratch = self.scratch(parts)?;
@@ -287,15 +334,27 @@ impl Pass<'_> {
         }
         let mut frame = [0u8; frame::MAX_BYTES];
         let frame = &mut frame[..self.frame.bytes()];
+        let preload = parts.iter().find_map(|part| part.preload);
+        let encode = |job: u64, rows: Option<[u32; 2]>, frame: &mut [u8]| {
+            self.frame.encode(job, self.start.tiler.gpu, rows, frame)?;
+            if jobs.first == 0 {
+                // It only gives its images the values that they are cleared to.
+                g31_bifrost::leave_out_tiler(frame).map_err(io::Error::other)?;
+            }
+            if let Some(preload) = preload {
+                g31_bifrost::apply_pre_frame_color(frame, preload).map_err(io::Error::other)?;
+            }
+            Ok::<_, io::Error>(())
+        };
+        let mut rows = bands.into_iter().flatten();
+        let first = rows.next();
+        for (place, rows) in frames.iter().zip(rows) {
+            encode(place.gpu, Some(rows), frame)?;
+            // SAFETY: as in `finish`.
+            unsafe { place.write(frame) };
+        }
         let job = self.start.frame.gpu;
-        self.frame.encode(job, self.start.tiler.gpu, frame)?;
-        if jobs.first == 0 {
-            // It only gives its images the values that they are cleared to.
-            g31_bifrost::leave_out_tiler(frame).map_err(io::Error::other)?;
-        }
-        if let Some(preload) = parts.iter().find_map(|part| part.preload) {
-            g31_bifrost::apply_pre_frame_color(frame, preload).map_err(io::Error::other)?;
-        }
+        encode(job, first, frame)?;
 
         let claims = self.queries.begin()?;
         uses.all(sources, if samples { VERTEX | FRAGMENT } else { FRAGMENT });
@@ -368,7 +427,13 @@ impl Pass<'_> {
             // Alone in its chain, the frame has the first number.
             // SAFETY: as in `finish`.
             let write = |end| unsafe { chain::write_end(self.start.frame, 1, end) };
-            let end = self.start.end.and_then(write);
+            let end = self.start.end.filter(|_| frames.is_empty());
+            let end = end.and_then(write);
+            // The last frame has what nobody may change before all of them have ended.
+            let (leases, others) = match frames.is_empty() {
+                true => (leases, None),
+                false => (Default::default(), Some((buffers.clone(), leases))),
+            };
             let finish = device.submit_graphics_pair_waits_opt(
                 jobs.first,
                 &names[0],
@@ -383,6 +448,10 @@ impl Pass<'_> {
             if let Some(end) = end {
                 crate::OwnJobs::ends_with(&finish, end);
             }
+            let finish = match others {
+                Some(kept) => device.submit_frames(finish, &frames, &names[1], kept)?,
+                None => finish,
+            };
             if let Some(heap) = heap {
                 heap.used_by(device, &finish);
             }

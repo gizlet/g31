@@ -103,9 +103,15 @@ draws](../crates/linux/src/triangle/batch/direct/ops.rs) of a pass. The draws co
 one after the other from where they were recorded, and nobody makes a list of them
 in between. Vulkan has [one way](../crates/core/src/graphics/vk_fast/pass.rs) for
 all its render passes and blits. The encoder brings the old contents of the images
-into the tiles, and leaves out the tiles that no draw can reach. Passes with more
-than 4,096 draws or about a million triangles become several. Each of them goes on
-with what the one before it has stored.
+into the tiles, and leaves out the tiles that no draw can reach. It also divides
+what is too large:
+
+- Passes with more than 4,096 draws or about a million triangles become several.
+  Each of them goes on with what the one before it has stored.
+- If the fragment shaders may take longer than a quarter of a second, the tiles are
+  divided into [bands](../crates/linux/src/triangle/batch/direct/bands.rs). Each
+  band has a fragment job of its own, and all of them go through the same lists of
+  the tiler. The kernel ends every job after half a second.
 
 What the encoder does not take, such as vertices that a geometry shader makes, goes
 the older ways that the other sections describe.

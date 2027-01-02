@@ -9,7 +9,7 @@ pub use opaque::OpaqueBudget;
 // An embedded constant consumes instruction storage even though it does
 // not count as an ALU tuple. Keep the larger cost for both admission and
 // subdivision so a smaller tuple count cannot disable long-job protection.
-fn fragment_cost(p: &Program) -> usize {
+pub(super) fn fragment_cost(p: &Program) -> usize {
     let words = p
         .fragment_end()
         .saturating_sub(p.fragment_entry())
