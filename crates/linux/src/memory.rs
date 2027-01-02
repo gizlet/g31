@@ -712,7 +712,9 @@ impl Buffer {
             done => done.map(|()| true),
         }
     }
-    pub(crate) fn mark_retired(&self) {
+    /// The caller knows from their fences that all jobs with it have ended, and that nobody
+    /// hands over others meanwhile. So nobody has to ask the kernel.
+    pub fn mark_retired(&self) {
         if self.0.dma_buf.is_none() {
             self.0.submitted.store(false, Ordering::Release);
         }
@@ -1031,7 +1033,11 @@ impl Buffer {
             return Err(invalid("invalid range of a mapping"));
         };
         memory_barrier();
-        self.sync_native(offset, bytes, again)
+        let map = self.0.client_map.lock().unwrap_or_else(|p| p.into_inner());
+        let map = map
+            .as_ref()
+            .ok_or_else(|| invalid("a range without a mapping"))?;
+        self.sync_native(map, offset, bytes, again)
     }
 
     pub fn export(&self) -> io::Result<OwnedFd> {
@@ -1327,7 +1333,7 @@ impl Buffer {
                 } else if start || write {
                     // A partial WB store can refill stale neighboring GPU bytes.
                     // Invalidate before both directions, flush only after writes.
-                    self.sync_native(offset as u32, len as u32, start)
+                    self.sync_native(map, offset as u32, len as u32, start)
                 } else {
                     Ok(())
                 }
@@ -1339,7 +1345,36 @@ impl Buffer {
         )
     }
 
-    fn sync_native(&self, offset: u32, len: u32, invalidate: bool) -> io::Result<()> {
+    /// Bring what the caches of the CPU have of these bytes into the memory, and with
+    /// `invalidate` have them forget it. `map` is one of its mappings.
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    fn sync_native(
+        &self,
+        map: &Mapping,
+        offset: u32,
+        len: u32,
+        invalidate: bool,
+    ) -> io::Result<()> {
+        if !self.is_write_back() || self.0.device.info.coherent || len == 0 {
+            return Ok(());
+        }
+        let end = u64::from(offset) + u64::from(len);
+        if end > map.size as u64 {
+            return Err(invalid("cache maintenance outside of a mapping"));
+        }
+        // SAFETY: the bytes belong to this mapping.
+        unsafe {
+            sync_lines(
+                map.ptr.as_ptr().add(offset as usize),
+                len as usize,
+                invalidate,
+            )
+        };
+        Ok(())
+    }
+
+    #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+    fn sync_native(&self, _: &Mapping, offset: u32, len: u32, invalidate: bool) -> io::Result<()> {
         if !self.is_write_back() || self.0.device.info.coherent {
             return Ok(());
         }
@@ -1382,6 +1417,7 @@ fn host_transfer(
     Ok(())
 }
 
+#[cfg(any(test, not(all(target_arch = "aarch64", target_os = "linux"))))]
 fn cache_range(offset: u32, len: u32, page: u32) -> io::Result<(u32, u32)> {
     // Whole-page isolation also covers devices with different cache line
     // lengths. Access to the entire BO is serialized until the copy completes.
@@ -1391,6 +1427,36 @@ fn cache_range(offset: u32, len: u32, page: u32) -> io::Result<(u32, u32)> {
         .ok_or_else(|| invalid("cache maintenance range overflow"))?;
     let start = offset & !(page - 1);
     Ok((start, end - start))
+}
+
+/// Write the lines of the caches with these bytes to the memory, and with `forget` leave
+/// nothing of them in the caches. Linux lets programs do this themselves, which takes a
+/// fraction of the time of `SYNC_BO`.
+///
+/// # Safety
+/// The bytes belong to a mapping.
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+unsafe fn sync_lines(start: *const u8, bytes: usize, forget: bool) {
+    use std::arch::asm;
+    let kind: usize;
+    // SAFETY: programs can read this register, and it has no other effect.
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) kind, options(nomem, nostack, preserves_flags)) };
+    // The shortest line of all data caches, as a power of two of words.
+    let line = 4usize << (kind >> 16 & 15);
+    let end = start.addr() + bytes;
+    let mut at = start.addr() & !(line - 1);
+    while at < end {
+        // SAFETY: a line of the mapping. What it has stays the same.
+        unsafe {
+            match forget {
+                true => asm!("dc civac, {}", in(reg) at, options(nostack, preserves_flags)),
+                false => asm!("dc cvac, {}", in(reg) at, options(nostack, preserves_flags)),
+            }
+        }
+        at += line;
+    }
+    // SAFETY: this waits until all of that has reached the memory.
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
 }
 
 fn dma_sync(file: &File, flags: u64) -> io::Result<()> {

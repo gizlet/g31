@@ -201,8 +201,9 @@ overtaking the GPU:
 | Buffer that a dispatch or a transfer uses | The session keeps the last ones of each buffer. It waits for them before the CPU reads vertices, uniforms or the numbers of an indirect command there. |
 | Block-compressed texture | The GPU samples it in place. Passes record the image as read, so an update waits for them. |
 | Copy between an image and a buffer | The GPU makes it [like a copy between buffers](#copies-between-images-and-buffers). Only stencils alone, and depths of compressed images, go through the CPU after everything that is in flight. |
+| Copies of up to 4 KiB at the end of a submission | They [wait](../crates/core/src/graphics/vk_fast/transfers/asked.rs) for the next command, in front of which the GPU makes them. If none has come when the GPU has nothing left to do, the CPU makes them. The submission ends after that. |
 
-`vkcheck overlap- fences many` tests this on a board.
+`vkcheck overlap- fences many tails-` tests this on a board.
 
 ### Small passes in one chain
 
@@ -472,14 +473,13 @@ there is a plane in between.
 
 ## Memory for the CPU
 
-The CPU can map all memory, and the GPU is as fast with one type as with the
-other. Writes to the first type go straight to the memory. Reads from there are
-slow, at about 100 MB per second. The second one is for what the CPU reads
-(`HOST_CACHED`). It is about ten times as fast, but not coherent:
-`vkFlushMappedMemoryRanges` and `vkInvalidateMappedMemoryRanges`
-[have the kernel](../crates/linux/src/memory.rs) bring caches and memory together.
-This needs Panfrost 1.6, and older kernels have only the first type. All buffers
-and images with linear tiling can use both.
+The CPU can map all memory, and the GPU is as fast with one type as with the other.
+Writes to the first type go straight to the memory. Reads from there are slow, at
+about 100 MB per second. The second one is for what the CPU reads (`HOST_CACHED`).
+It is about ten times as fast, but not coherent: `vkFlushMappedMemoryRanges` and
+`vkInvalidateMappedMemoryRanges` [bring caches and memory
+together](../crates/linux/src/memory.rs). This needs Panfrost 1.6, and older kernels
+have only the first type. All buffers and images with linear tiling can use both.
 
 `vkcheck copy-parts-*-cached` tests this on a board.
 

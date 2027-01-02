@@ -66,7 +66,9 @@ layout!(CreateBo, 24, { size: u32, flags: u32, handle: u32, pad: u32, offset: u6
 layout!(MapBo, 16, { handle: u32, flags: u32, offset: u64 });
 layout!(WaitBo, 16, { handle: u32, pad: u32, timeout_ns: i64 });
 layout!(QueryBo, 16, { handle: u32, extra: u32, flags: u32, pad: u32 });
+#[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
 layout!(SyncOp, 16, { handle: u32, op: u32, offset: u32, size: u32 });
+#[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
 layout!(SyncBo, 16, { ops: u64, count: u32, pad: u32 });
 layout!(Prime, 12, { handle: u32, flags: u32, fd: i32 });
 layout!(DmaBufSync, 8, { flags: u64 });
@@ -77,6 +79,8 @@ pub const WAIT_BO: Request<WaitBo> = Request::new(WRITE, DRM, 0x41);
 pub const CREATE_BO: Request<CreateBo> = Request::new(RW, DRM, 0x42);
 pub const MMAP_BO: Request<MapBo> = Request::new(RW, DRM, 0x43);
 pub const GET_BO_OFFSET: Request<MapBo> = Request::new(RW, DRM, 0x45);
+/// The CPU of this driver's devices keeps its caches in step itself.
+#[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
 pub const SYNC_BO: Request<SyncBo> = Request::new(RW, DRM, 0x4c);
 pub const QUERY_BO: Request<QueryBo> = Request::new(RW, DRM, 0x4d);
 pub const DMA_BUF_SYNC: Request<DmaBufSync> = Request::new(WRITE, b'b', 0);
@@ -164,6 +168,7 @@ mod tests {
         assert_eq!(MMAP_BO.0, 0xc0106443);
         assert_eq!(GET_PARAM.0, 0xc0106444);
         assert_eq!(GET_BO_OFFSET.0, 0xc0106445);
+        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
         assert_eq!(SYNC_BO.0, 0xc010644c);
         assert_eq!(QUERY_BO.0, 0xc010644d);
         assert_eq!(SYNC_CREATE.0, 0xc00864bf);

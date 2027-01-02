@@ -286,19 +286,27 @@ impl<'a> Transfer<'a> {
 
 /// Buffers that no job uses, as far as a call knows.
 #[derive(Default)]
-struct Idle(Vec<u32>);
+struct Idle {
+    known: Vec<u32>,
+    /// Everything that the session has handed to the GPU has ended.
+    all: bool,
+}
 
 impl Idle {
     fn has(&mut self, bo: &Buffer, st: &SessionState, batch: &Batch<'_>) -> bool {
         let handle = bo.handle();
+        if self.all && batch.buffers.is_empty() {
+            bo.mark_retired();
+            return true;
+        }
         if batch.buffers.iter().any(|b| b.handle() == handle)
             || st.active_writes.iter().any(|w| w.owns(bo))
         {
             return false;
         }
-        let known = self.0.contains(&handle);
+        let known = self.known.contains(&handle);
         if !known && bo.is_idle() {
-            self.0.push(handle);
+            self.known.push(handle);
             return true;
         }
         known
@@ -459,7 +467,10 @@ fn joined<'a>(all: impl Iterator<Item = Transfer<'a>>) -> Vec<Transfer<'a>> {
 fn transfer_all(session: &VkSession, all: &[Transfer<'_>]) -> io::Result<()> {
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
     let st = &mut *st;
-    st.flush_pending_work(&session.pooled)?;
+    if st.ask_for(session, all)? {
+        return Ok(());
+    }
+    st.flush_pending_work(session)?;
     session.pooled.submit_chain()?;
     st.buffers_changed();
     let mut rest: usize = all.iter().map(Transfer::staged).sum();
@@ -625,6 +636,9 @@ pub(crate) unsafe extern "C" fn transfer_vk(
     let done = all.and_then(|all| transfer_all(s, &joined(all.into_iter())));
     s.outcome("a copy", done)
 }
+
+mod asked;
+pub(super) use asked::Asked;
 
 #[cfg(test)]
 mod tests;

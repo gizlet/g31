@@ -3,6 +3,7 @@
 
 mod access;
 mod batch;
+mod bell;
 mod buffer;
 mod command;
 pub use access::{Access, Hazard, ImageRange, Mode, Stage};
@@ -11,6 +12,7 @@ mod chain;
 mod habit;
 mod queue;
 pub use batch::{BatchDispatch, BatchEncoder, BatchProof, RenderGraph};
+pub use bell::Bell;
 pub use buffer::{Binding, BufferId, Buffers, Snapshot, Update, UploadStats, atom_range};
 pub use habit::Habit;
 pub use queue::{

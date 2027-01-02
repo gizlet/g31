@@ -6,12 +6,12 @@
 //! hands the work to the GPU, the other follows it to its end. So the next
 //! submission can be prepared while the GPU still works on this one.
 
-use crate::{Error, Habit};
+use crate::{Bell, Error, Habit};
 use std::{
     cell::RefCell,
     collections::VecDeque,
     sync::{
-        Arc, Condvar, Mutex, OnceLock, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -81,7 +81,7 @@ pub struct Ticket {
 #[derive(Default)]
 struct Outcome {
     status: Mutex<Option<Result<(), Error>>>,
-    done: Condvar,
+    done: Bell,
 }
 
 impl Ticket {
@@ -97,11 +97,8 @@ impl Ticket {
         if let Some(result) = *status {
             return result;
         }
-        let (guard, _) = self
-            .result
-            .done
-            .wait_timeout_while(status, timeout, |v| v.is_none())
-            .unwrap();
+        let done = &self.result.done;
+        let guard = done.wait_timeout_while(status, timeout, |v| v.is_none());
         guard.unwrap_or(Err(Error::Timeout))
     }
 
@@ -112,7 +109,7 @@ impl Ticket {
 
     fn finish(&self, result: Result<(), Error>) {
         *self.result.status.lock().unwrap() = Some(result);
-        self.result.done.notify_all();
+        self.result.done.ring();
     }
 }
 
@@ -308,11 +305,11 @@ struct Shared {
     state: Mutex<State>,
     cancel: Cancellation,
     /// The thread that does all but encoding waits here.
-    changed: Condvar,
+    changed: Bell,
     /// Threads of the application wait here for values of timelines.
-    reached: Condvar,
+    reached: Bell,
     /// The thread that only encodes waits here, if there is one.
-    encode: Option<Condvar>,
+    encode: Option<Bell>,
     max_pending: usize,
     max_active: usize,
 }
@@ -329,7 +326,7 @@ impl Waker {
             state.woken = true;
             state.wakes += 1;
             drop(state);
-            shared.changed.notify_all();
+            shared.changed.ring();
         }
     }
 }
@@ -337,9 +334,9 @@ impl Waker {
 impl Shared {
     /// Wake everyone that what just changed may concern.
     fn notify(&self, state: &State) {
-        self.reached.notify_all();
+        self.reached.ring();
         if !state.jobs.is_empty() {
-            self.changed.notify_all();
+            self.changed.ring();
         }
         if let Some(encode) = &self.encode
             && state
@@ -347,7 +344,7 @@ impl Shared {
                 .iter()
                 .any(|j| j.stage == Stage::Encode && j.start.is_some())
         {
-            encode.notify_one();
+            encode.ring_once();
         }
     }
 
@@ -362,10 +359,10 @@ impl Shared {
         state.stats.active = 0;
         state.stats.pending = 0;
         drop(state);
-        self.changed.notify_all();
-        self.reached.notify_all();
+        self.changed.ring();
+        self.reached.ring();
         if let Some(encode) = &self.encode {
-            encode.notify_all();
+            encode.ring();
         }
         // A cancelled start callback may own a guard whose destructor
         // waits on a later job. Wake every waiter before dropping even
@@ -538,7 +535,7 @@ impl Device {
         if max_pending == 0 || max_active == 0 {
             return Err(Error::InvalidRange);
         }
-        let encode = duties.contains(&Duty::Encode).then(Condvar::new);
+        let encode = duties.contains(&Duty::Encode).then(Bell::new);
         let mut device = Self {
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
@@ -548,8 +545,8 @@ impl Device {
                     wakes: 0,
                 }),
                 cancel: Cancellation(Arc::default()),
-                changed: Condvar::new(),
-                reached: Condvar::new(),
+                changed: Bell::new(),
+                reached: Bell::new(),
                 encode,
                 max_pending,
                 max_active,
@@ -634,13 +631,10 @@ impl Device {
             }
         };
         let state = self.shared.state.lock().unwrap();
-        let (_state, _) = self
-            .shared
-            .reached
-            .wait_timeout_while(state, timeout, |_| {
-                self.shared.cancel.check().is_ok() && !satisfied()
-            })
-            .unwrap();
+        let reached = &self.shared.reached;
+        let _state = reached.wait_timeout_while(state, timeout, |_| {
+            self.shared.cancel.check().is_ok() && !satisfied()
+        });
         self.shared.cancel.check()?;
         if satisfied() {
             Ok(())
@@ -693,7 +687,7 @@ impl Device {
         });
         state.stats.pending += 1;
         state.stats.peak_pending = state.stats.peak_pending.max(state.stats.pending);
-        self.shared.changed.notify_all();
+        self.shared.changed.ring();
         Ok(ticket)
     }
 
@@ -786,8 +780,8 @@ impl Device {
             state.stats.pending += 1;
             state.stats.peak_pending = state.stats.peak_pending.max(state.stats.pending);
             match &self.shared.encode {
-                Some(encode) => encode.notify_one(),
-                None => self.shared.changed.notify_all(),
+                Some(encode) => encode.ring_once(),
+                None => self.shared.changed.ring(),
             }
         }
         Ok(ended)
@@ -824,12 +818,11 @@ impl Device {
     fn finish_here(&self, ticket: &Ticket, start: Work, wakes: u64, wait: Option<impl FnOnce()>) {
         let mut guard = Guard(Some(&self.shared));
         let result = start().and_then(|mut poll| {
-            let mut ended = poll()?;
-            if !ended && let Some(wait) = wait {
+            // The poll would have somebody wake the other thread.
+            if let Some(wait) = wait {
                 wait();
-                ended = poll()?;
             }
-            Ok((!ended).then_some(poll))
+            Ok((!poll()?).then_some(poll))
         });
         guard.0 = None;
         let poll = match result {
