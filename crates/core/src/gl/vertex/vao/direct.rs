@@ -411,7 +411,7 @@ impl<'a> Direct<'a> {
                 found
             } else if let Some((buffer, at)) = data.on_gpu(device, ring, offset..offset + bytes) {
                 let seen = look(&data.data[offset..offset + bytes], known);
-                (buffer, at, data.gpu_cache.is_some(), seen)
+                (buffer, at, data.kept.is_some(), seen)
             } else {
                 return Ok(None);
             };
@@ -778,7 +778,7 @@ impl<'a> Direct<'a> {
                         lasting = false;
                         found
                     } else if let Some((buffer, at)) = data.on_gpu(device, ring, from..to) {
-                        lasting &= data.gpu_cache.is_some();
+                        lasting &= data.kept.is_some();
                         (buffer, at, look(&data.data[from..to]))
                     } else {
                         return Ok(None);

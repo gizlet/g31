@@ -1,6 +1,10 @@
 //! State is captured at draw time. Only the final target extent and orientation
 //! are needed to convert GL's lower-left rectangles to storage coordinates.
-use super::{dispatch::current, objects::*, queries::Answer};
+use super::{
+    dispatch::{current, within},
+    objects::*,
+    queries::Answer,
+};
 use g31_linux::{
     Advanced, Arithmetic, BlendMode, Channel, ColorState, Compare, DepthTest, Equation, Factor,
     LogicOp, Range, RasterState, RawColors, StencilOp, StencilTest, TargetFormat, TexelClass,
@@ -1196,13 +1200,13 @@ extern "C" fn clear_depth(v: f64) {
     clear_depth_f(v as f32)
 }
 extern "C" fn clear_depth_f(v: f32) {
-    current(|c| {
+    within(|c| {
         c.raster.clear_depth = v.clamp(0., 1.);
         Ok(())
     })
 }
 extern "C" fn clear_stencil(v: i32) {
-    current(|c| {
+    within(|c| {
         c.raster.clear_stencil = v as u8;
         Ok(())
     })

@@ -188,7 +188,7 @@ fn place<'a>(c: &mut Binding, device: &Device, need: &'a Need) -> Result<Used<'a
                 true => None,
                 false => bytes
                     .on_gpu(device, ring, 0..len)
-                    .or_else(|| Some((bytes.gpu_copy(device)?, 0))),
+                    .or_else(|| bytes.keep(device)),
             };
             match kept.filter(roomy) {
                 Some((buffer, start)) => {

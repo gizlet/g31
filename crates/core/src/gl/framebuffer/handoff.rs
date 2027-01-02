@@ -313,7 +313,10 @@ fn transition(c: &mut Binding, target: u32, name: u32) -> Result<i32> {
 }
 pub(super) extern "C" fn try_bind(target: u32, name: u32) -> i32 {
     // Never interpret a missing binding as a successful switch.
-    current(|c| {
+    within(|c| {
+        if !matches!(target, g31_abi::FRAME_END | g31_abi::FRAME_FLUSH_ASYNC) {
+            c.repeat.forget();
+        }
         Ok(Some(match transition(c, target, name) {
             Ok(status) => status,
             Err(OUT_OF_MEMORY) => NO_MEMORY,
