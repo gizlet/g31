@@ -107,9 +107,8 @@ into the tiles, and leaves out the tiles that no draw can reach. Passes with mor
 than 4,096 draws or about a million triangles become several. Each of them goes on
 with what the one before it has stored.
 
-OpenGL passes of up to three draws take a shorter path. What the encoder does not
-take, such as vertices that a geometry shader makes, goes the older ways that the
-other sections describe.
+What the encoder does not take, such as vertices that a geometry shader makes, goes
+the older ways that the other sections describe.
 
 A handheld draws hundreds of small meshes in a frame, and what the driver does
 for each of them adds up. Most of the time is not the number of instructions but
@@ -827,6 +826,11 @@ whose levels share a buffer after `glGenerateMipmap`, or the depth buffer that
 its draws are tested against. Such a pass waits for the earlier ones, and its
 own write lease covers the read. A draw that samples the texels it is about
 to replace has no defined result, but it does no harm to the context.
+
+Passes with fewer than eight draws all go to the same worker. Those that wait there
+go to the kernel together, as [small passes of
+Vulkan](vulkan.md#small-passes-in-one-chain) do. Programs that blur an image in many
+steps, or draw each letter into an atlas, have hundreds of such passes.
 
 This permits earlier submission without removing either job chain's
 kernel references. Shared texture buffers may still serialize work

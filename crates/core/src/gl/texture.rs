@@ -3846,48 +3846,53 @@ fn generate_mips_gpu(
             allow_crc: false,
             tile_bounds: None,
         };
-        match dev.try_submit_fast_draws(
+        let targets = g31_linux::DrawTargets {
+            size: dst_size,
+            colors: &[Some(g31_linux::MrtColor {
+                target,
+                opaque: false,
+                format: bo.target_format(),
+                offset: u64::from(dst_mip.offset),
+                load: g31_linux::ColorLoad::Clear(ClearColor::default()),
+            })],
+            opts,
+            ..Default::default()
+        };
+        let waits = g31_linux::PassWaits {
+            fragment: waits,
+            writes: &owned_writes,
+            ..Default::default()
+        };
+        let draws = std::slice::from_ref(&draw);
+        if !super::vertex::audited()
+            && let Some(fence) = dev
+                .try_submit_ops(&targets, draws, &[], waits)
+                .map_err(|_| INVALID_OPERATION)?
+        {
+            return Ok(fence);
+        }
+        let batch = g31_linux::PreparedLists::prepare_draws(
             dst_size,
             dst_mip.row_pitch,
             ClearColor::default(),
-            std::slice::from_ref(&draw),
+            draws,
+            false,
+        )
+        .map_err(|_| INVALID_OPERATION)?
+        .ok_or(INVALID_OPERATION)?;
+        dev.submit_lists_deferred_waits_opts(
+            batch,
             target,
             u64::from(dst_mip.offset),
             None,
-            &[],
-            waits,
+            waits.inputs,
+            waits.fragment,
             None,
-            &owned_writes,
+            waits.writes,
             None,
             opts,
-        ) {
-            Ok(Some(f)) => Ok(f),
-            Ok(None) => {
-                let batch = g31_linux::PreparedLists::prepare_draws(
-                    dst_size,
-                    dst_mip.row_pitch,
-                    ClearColor::default(),
-                    std::slice::from_ref(&draw),
-                    false,
-                )
-                .map_err(|_| INVALID_OPERATION)?
-                .ok_or(INVALID_OPERATION)?;
-                dev.submit_lists_deferred_waits_opts(
-                    batch,
-                    target,
-                    u64::from(dst_mip.offset),
-                    None,
-                    &[],
-                    waits,
-                    None,
-                    &owned_writes,
-                    None,
-                    opts,
-                )
-                .map_err(|_| INVALID_OPERATION)
-            }
-            Err(_) => Err(INVALID_OPERATION),
-        }
+        )
+        .map_err(|_| INVALID_OPERATION)
     };
 
     let mut keep_alive: Vec<g31_linux::Fence> = Vec::with_capacity(max + 1 + initial_waits.len());
