@@ -4,6 +4,7 @@ use super::{
     memory::{Allocation, Backing, Buffer},
     *,
 };
+#[cfg(test)]
 use g31_execution::{Access, Mode, Stage};
 use std::sync::Weak;
 use vk::BufferUsageFlags as Usage;
@@ -126,6 +127,8 @@ impl Invocation {
         Ok(ops)
     }
 
+    /// What it reads, and what it writes.
+    #[cfg(test)]
     pub(crate) fn accesses(&self) -> (Option<Access>, Access) {
         let access = |memory: &Arc<Allocation>, start, mode| {
             // The ICD allocates a unique BO for each DeviceMemory and has

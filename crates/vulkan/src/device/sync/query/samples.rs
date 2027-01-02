@@ -284,7 +284,7 @@ unsafe extern "system" fn end(cmd: vk::CommandBuffer, h: vk::QueryPool, index: u
             }
             match place {
                 Some(place) => place.open()?.0.end_query(begun),
-                None => stream.samples(Command::End(begun), &[]).map_err(error)?,
+                None => stream.samples(Command::End(begun)).map_err(error)?,
             }
             Ok(())
         })

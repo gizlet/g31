@@ -13,7 +13,7 @@ pub(crate) use render::Render;
 use render::{Clear, Work};
 
 use ash::vk::{self, CommandBufferLevel as Level, CommandBufferUsageFlags as Usage};
-use g31_execution::{Commands, Device, Error, Recorder, Submit, Ticket};
+use g31_execution::{Device, Error, Submit, Ticket};
 use std::sync::{
     Arc, Mutex, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -85,8 +85,8 @@ enum Op {
 
 enum Recording {
     Initial,
-    Open(Recorder<Op>),
-    Sealed(Commands<Op>),
+    Open,
+    Sealed,
     Invalid,
     Freed,
 }
@@ -94,6 +94,8 @@ enum Recording {
 struct Data {
     budget: Budget,
     recording: Recording,
+    /// The operations in their order.
+    stream: Vec<Op>,
     usage: Usage,
     pending: Vec<Ticket>,
     // Resetting a secondary invalidates every primary referencing that version.
@@ -102,15 +104,13 @@ struct Data {
 }
 
 impl Data {
-    fn push(&mut self, operation: Op, accesses: &[g31_execution::Access]) -> Result<()> {
-        let Recording::Open(stream) = &mut self.recording else {
+    fn push(&mut self, operation: Op) -> Result<()> {
+        if !matches!(self.recording, Recording::Open) {
             return Err(Error::InvalidSync);
-        };
-        let next = self.budget.after(&operation)?;
-        if matches!(operation, Op::Address(_)) {
-            stream.uses_device_addresses();
         }
-        stream.record(operation, accesses)?;
+        let next = self.budget.after(&operation)?;
+        self.stream.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+        self.stream.push(operation);
         self.budget = next;
         Ok(())
     }
@@ -118,6 +118,7 @@ impl Data {
         Self {
             budget: Budget::default(),
             recording: Recording::Initial,
+            stream: Vec::new(),
             usage: Usage::empty(),
             pending: Vec::new(),
             generation: Arc::new(AtomicBool::new(true)),
@@ -130,12 +131,24 @@ impl Data {
         for parent in self.parents.drain(..).filter_map(|p| p.upgrade()) {
             parent.store(false, Ordering::Release);
         }
+        /// The next recording gets the memory of so many.
+        const KEPT: usize = 64;
         self.recording = Recording::Invalid;
+        self.stream.clear();
+        self.stream.shrink_to(KEPT);
     }
 
     fn reset(&mut self) {
         self.invalidate();
-        *self = Self::new();
+        self.budget = Budget::default();
+        self.recording = Recording::Initial;
+        self.usage = Usage::empty();
+        self.pending.clear();
+        // Who has the old one sees that it is gone.
+        match Arc::get_mut(&mut self.generation) {
+            Some(unused) => *unused.get_mut() = true,
+            None => self.generation = Arc::new(AtomicBool::new(true)),
+        }
     }
 
     fn simultaneous(&self) -> bool {
@@ -168,8 +181,8 @@ impl Data {
         }
         match self.recording {
             Recording::Initial => State::Initial,
-            Recording::Open(_) => State::Recording,
-            Recording::Sealed(_) => State::Executable,
+            Recording::Open => State::Recording,
+            Recording::Sealed => State::Executable,
             Recording::Invalid => State::Invalid,
             Recording::Freed => State::Freed,
         }
@@ -330,15 +343,15 @@ impl Batch {
                 .map_err(|_| Error::OutOfMemory)?;
             self.buffers.push(buffer.clone());
         }
-        let Recording::Sealed(stream) = &data.recording else {
+        if !matches!(data.recording, Recording::Sealed) {
             return Err(Error::InvalidSync);
-        };
+        }
         // Each submission counts samples anew.
         let mut uses = query::samples::Uses::new(self.session.as_ref());
         // Local to this recording and admission. Any intervening op,
         // even one without GPU work, breaks a run of identical gathers.
         let mut prepared = None;
-        for (op, _) in stream.iter() {
+        for op in &data.stream {
             let prior = prepared.take();
             self.budget = self.budget.after(op)?;
             self.work.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
@@ -509,8 +522,8 @@ impl Buffer {
     // that order. Inspect a repeated simultaneous-use generation once.
     fn inspect(&self, seen: &mut std::collections::HashSet<*const AtomicBool>) -> State {
         let mut data = self.data.lock().unwrap();
-        if let Recording::Sealed(stream) = &data.recording {
-            let invalid = stream.iter().any(|(op, _)| match op {
+        if matches!(data.recording, Recording::Sealed) {
+            let invalid = data.stream.iter().any(|op| match op {
                 Op::Graphics(packet) => packet.resolve_for(false).is_err(),
                 Op::VkPass(packet) => packet.resolve(None).is_err(),
                 Op::VkBlit(packet) => packet.resolve().is_err(),
@@ -555,7 +568,7 @@ impl Buffer {
             _ => data.reset(),
         }
         data.usage = usage;
-        data.recording = Recording::Open(Recorder::new(0));
+        data.recording = Recording::Open;
         self.recording.store(true, Ordering::Release);
         Ok(())
     }
@@ -577,121 +590,66 @@ impl Buffer {
         }
     }
 
-    pub(crate) fn query(
-        &self,
-        op: query::Recorded,
-        accesses: &[g31_execution::Access],
-    ) -> Result<()> {
-        self.data.lock().unwrap().push(Op::Query(op), accesses)
+    pub(crate) fn query(&self, op: query::Recorded) -> Result<()> {
+        self.data.lock().unwrap().push(Op::Query(op))
     }
-    pub(crate) fn samples(
-        &self,
-        command: query::samples::Command,
-        accesses: &[g31_execution::Access],
-    ) -> Result<()> {
-        self.data
-            .lock()
-            .unwrap()
-            .push(Op::Samples(command), accesses)
+    pub(crate) fn samples(&self, command: query::samples::Command) -> Result<()> {
+        self.data.lock().unwrap().push(Op::Samples(command))
     }
     pub(crate) fn event(&self, operation: event::Recorded) -> Result<()> {
-        self.data.lock().unwrap().push(Op::Event(operation), &[])
+        self.data.lock().unwrap().push(Op::Event(operation))
     }
     pub(crate) fn graphics(&self, packet: crate::device::graphics::Recorded) -> Result<()> {
         let mut data = self.data.lock().unwrap();
         if let Some(draw) = packet.resolve_for(false)? {
-            let (vertices, target) = draw.accesses();
-            if let Some((args, counter, index)) = draw.indirect_access() {
-                if draw.sampled_access()?.is_some() {
-                    return Err(Error::InvalidRange);
-                }
-                if let Some(c) = counter {
-                    return match (vertices, index) {
-                        (Some(v), Some(i)) => {
-                            data.push(Op::Graphics(packet), &[args, c, i, v, target])
-                        }
-                        (Some(v), None) | (None, Some(v)) => {
-                            data.push(Op::Graphics(packet), &[args, c, v, target])
-                        }
-                        (None, None) => data.push(Op::Graphics(packet), &[args, c, target]),
-                    };
-                }
-                return match (vertices, index) {
-                    (Some(v), Some(i)) => data.push(Op::Graphics(packet), &[args, i, v, target]),
-                    (Some(v), None) | (None, Some(v)) => {
-                        data.push(Op::Graphics(packet), &[args, v, target])
-                    }
-                    (None, None) => data.push(Op::Graphics(packet), &[args, target]),
-                };
+            let sampled = draw.sampled_access()?.is_some();
+            let complete = match draw.indirect_access() {
+                Some(_) => !sampled,
+                None => draw.index_access().is_none() || draw.accesses().0.is_some(),
+            };
+            if !complete {
+                return Err(Error::InvalidRange);
             }
-            if let Some(i) = draw.index_access() {
-                let v = vertices.ok_or(Error::InvalidRange)?;
-                return match draw.sampled_access()? {
-                    Some(s) => data.push(Op::Graphics(packet), &[i, v, s, target]),
-                    None => data.push(Op::Graphics(packet), &[i, v, target]),
-                };
-            }
-            match (vertices, draw.sampled_access()?) {
-                (Some(v), Some(s)) => data.push(Op::Graphics(packet), &[v, s, target]),
-                (Some(v), None) | (None, Some(v)) => data.push(Op::Graphics(packet), &[v, target]),
-                (None, None) => data.push(Op::Graphics(packet), &[target]),
-            }
-        } else {
-            data.push(Op::Graphics(packet), &[])
         }
+        data.push(Op::Graphics(packet))
     }
     pub(crate) fn transfer(&self, operation: transfer::Recorded) -> Result<()> {
-        let mut data = self.data.lock().unwrap();
-        let (read, write) = operation.resolve()?.accesses();
-        if let Some(read) = read {
-            data.push(Op::Transfer(operation), &[read, write])
-        } else {
-            data.push(Op::Transfer(operation), &[write])
-        }
+        operation.resolve()?;
+        self.data.lock().unwrap().push(Op::Transfer(operation))
     }
 
     pub(crate) fn address(&self, operation: address::Recorded) -> Result<()> {
-        self.data.lock().unwrap().push(Op::Address(operation), &[])
+        self.data.lock().unwrap().push(Op::Address(operation))
     }
 
     pub(crate) fn dispatch(&self, operation: crate::device::Recorded) -> Result<()> {
-        self.data.lock().unwrap().push(Op::Compute(operation), &[])
+        self.data.lock().unwrap().push(Op::Compute(operation))
     }
 
     pub(crate) fn vk_dispatch(&self, operation: general::Recorded) -> Result<()> {
-        self.data
-            .lock()
-            .unwrap()
-            .push(Op::VkDispatch(operation), &[])
+        self.data.lock().unwrap().push(Op::VkDispatch(operation))
     }
 
     pub(crate) fn vk_pass(&self, operation: Box<vk_fast::RecordedPass>) -> Result<()> {
-        let accesses = operation.attachment_accesses()?;
-        self.data
-            .lock()
-            .unwrap()
-            .push(Op::VkPass(operation), &accesses)
+        self.data.lock().unwrap().push(Op::VkPass(operation))
     }
 
     pub(crate) fn vk_blit(&self, operation: vk_fast::RecordedBlit) -> Result<()> {
-        self.data.lock().unwrap().push(Op::VkBlit(operation), &[])
+        self.data.lock().unwrap().push(Op::VkBlit(operation))
     }
 
     pub(crate) fn vk_clear(&self, operation: vk_fast::RecordedClear) -> Result<()> {
-        let access = operation.resolve()?.access();
-        self.data
-            .lock()
-            .unwrap()
-            .push(Op::VkClear(operation), &[access])
+        operation.resolve()?;
+        self.data.lock().unwrap().push(Op::VkClear(operation))
     }
 
     pub(crate) fn vk_copy(&self, operation: Box<vk_fast::RecordedCopy>) -> Result<()> {
-        self.data.lock().unwrap().push(Op::VkCopy(operation), &[])
+        self.data.lock().unwrap().push(Op::VkCopy(operation))
     }
 
     pub(crate) fn invalidate_recording(&self) {
         let mut data = self.data.lock().unwrap();
-        if matches!(data.recording, Recording::Open(_)) {
+        if matches!(data.recording, Recording::Open) {
             data.invalidate();
             self.recording.store(false, Ordering::Release);
         }
@@ -709,7 +667,7 @@ impl Buffer {
             image: image.clone(),
             rgba: u32::from_le_bytes(rgba),
         };
-        data.push(Op::Clear(clear), &[image.access()])
+        data.push(Op::Clear(clear))
     }
 
     pub fn execute(&self, secondary: &Arc<Buffer>) -> Result<()> {
@@ -741,16 +699,7 @@ impl Buffer {
             .parents
             .try_reserve(1)
             .map_err(|_| Error::OutOfMemory)?;
-        if let (Recording::Open(primary), Recording::Sealed(commands)) =
-            (&mut parent.recording, &child.recording)
-            && commands.uses_device_addresses()
-        {
-            primary.uses_device_addresses();
-        }
-        parent.push(
-            Op::Secondary(secondary.clone(), child.generation.clone()),
-            &[],
-        )?;
+        parent.push(Op::Secondary(secondary.clone(), child.generation.clone()))?;
         if !child.simultaneous() {
             for parent in child.parents.drain(..).filter_map(|p| p.upgrade()) {
                 parent.store(false, Ordering::Release);
@@ -767,12 +716,8 @@ impl Buffer {
         if data.state() != State::Recording {
             return Err(Error::InvalidSync);
         }
-        let Recording::Open(recorder) = std::mem::replace(&mut data.recording, Recording::Invalid)
-        else {
-            return Err(Error::InvalidSync);
-        };
         self.recording.store(false, Ordering::Release);
-        data.recording = Recording::Sealed(recorder.seal());
+        data.recording = Recording::Sealed;
         Ok(())
     }
 }

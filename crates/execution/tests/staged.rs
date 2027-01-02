@@ -247,6 +247,40 @@ fn the_calling_thread_encodes_only_if_nothing_is_ahead() {
 }
 
 #[test]
+fn others_come_second_while_the_calling_thread_still_encodes() {
+    for gpu in devices() {
+        let (go, until) = channel();
+        let (dev, log) = (&gpu.dev, gpu.log.clone());
+        thread::scope(|scope| {
+            let first = scope.spawn(move || {
+                let encode = move || {
+                    log.send(("first", thread::current().id())).unwrap();
+                    until.recv_timeout(LIMIT).unwrap();
+                    Ok(Box::new(|| Ok(true)) as _)
+                };
+                dev.submit_staged(
+                    Submit::default(),
+                    true,
+                    encode,
+                    || Ok(Box::new(|| Ok(true))),
+                    || (),
+                )
+            });
+            gpu.expect("first");
+            let second = gpu.submit("second", Submit::default(), true);
+            gpu.quiet();
+            go.send(()).unwrap();
+            let first = first.join().unwrap().unwrap();
+            first.wait(LIMIT).unwrap();
+            gpu.expect("second");
+            assert_eq!(second.ticket.status(), None);
+            gpu.end(&second);
+            second.ticket.wait(LIMIT).unwrap();
+        });
+    }
+}
+
+#[test]
 fn running_work_is_left_alone_until_the_waker_calls() {
     for gpu in devices() {
         let a = gpu.submit("a", Submit::default(), false);
