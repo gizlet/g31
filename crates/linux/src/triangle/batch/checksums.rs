@@ -205,7 +205,7 @@ mod tests {
                     images: &[&source],
                     beside_others: false,
                 };
-                d.submit_compute_batch_fast(jc, &[&job, &code], &dst, src, &leases, &[])
+                d.submit_compute_batch_fast(jc, (&[&job, &code], vec![]), &dst, src, &leases, &[])
                     .is_err()
             }),
             ("clear", &|| {

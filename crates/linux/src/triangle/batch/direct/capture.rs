@@ -18,29 +18,16 @@ pub struct Captured<'a> {
     pub uniforms: &'a [f32],
     pub image: Option<&'a SampledImage>,
     pub mesh: &'a packed::GeneralMesh,
-    /// What `Device::capture_code` has made for this program.
-    pub code: &'a Buffer,
 }
+
+/// Tells the code for captures from that for draws.
+const FORM: u64 = 1 << 63;
 
 fn put(out: &mut [u8], at: usize, value: u32) {
     out[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 
 impl Device {
-    pub(super) fn code_buffer(&self, bytes: &[u8]) -> io::Result<Buffer> {
-        let code = self.allocate(bytes.len() as u32, MemoryKind::Code)?;
-        code.write(0, bytes)?;
-        code.seal();
-        Ok(code)
-    }
-
-    /// The code of the form of `program` that writes to buffers.
-    pub fn capture_code(&self, program: &Program) -> io::Result<Buffer> {
-        let form = program.feedback().filter(|f| f.stage().is_some());
-        let form = form.ok_or_else(|| invalid("a program without transform feedback"))?;
-        self.code_buffer(form.code())
-    }
-
     /// Write what the program captures of each vertex to the start of
     /// `targets`, instance after instance. The caller has submitted all its own
     /// passes that write what the program samples, and can have their leases.
@@ -56,7 +43,6 @@ impl Device {
             uniforms,
             image,
             mesh,
-            code,
         } = *captured;
         let unfit = || invalid("vertices that do not fit their transform feedback");
         let form = program.feedback().ok_or_else(unfit)?;
@@ -102,32 +88,25 @@ impl Device {
         } else {
             0
         };
-        let used = FIXED + tables + 4 * words + 3 * 64 + jobs * each;
+        let used = FIXED + tables + 4 * words + 4 * 64 + jobs * each;
         let used = used.next_multiple_of(64) + inline;
-        let scratch = (stage.private_bytes != 0)
-            .then(|| tls::Layout::new(self.info(), stage.private_bytes, used, false))
-            .transpose()?;
-        let size = scratch.map_or(used as u32, tls::Layout::allocation);
-        let pool = self.1.pool.as_ref();
-        let memory = match pool.and_then(|pool| pool.take_data_buffer(self, size)) {
-            Some(memory) => memory,
-            None => self.allocate(size, MemoryKind::Data)?,
-        };
-        let mut data = vec![0u8; used];
-        let gpu = memory.gpu_va();
-        let first = {
-            let mut to = Memory::new(&mut data[..used - inline], gpu);
-            let mut storage = [0u8; 64];
-            match scratch {
-                Some(layout) => {
-                    let words = layout.encode_direct(memory.mapping(), None)?.1;
-                    storage[..32].copy_from_slice(&words);
-                }
-                None => put(&mut storage, 4, 31),
+        let mut supply = Shared::new(self);
+        let mut storage = [0u8; 64];
+        match stage.private_bytes {
+            0 => put(&mut storage, 4, 31),
+            bytes => {
+                let layout = tls::Layout::new(self.info(), bytes, 0, false)?;
+                let memory = supply.scratch(layout.tls_bytes())?.mapping();
+                let words = layout.encode_direct(memory, Some((memory, 0)))?.1;
+                storage[..32].copy_from_slice(&words);
             }
+        }
+        let code = supply.code(program.id() | FORM, form.code())?;
+        let first = {
+            let to = &mut block(&mut supply, used)?;
             let storage = to.put(&storage, 64);
             let [textures, samplers] = match image {
-                Some(image) => textures::place(image, None, &mut to)?,
+                Some(image) => textures::place(image, None, to)?,
                 None => [0; 2],
             };
             let buffer = match words {
@@ -144,7 +123,7 @@ impl Device {
                 .map_err(io::Error::other)?
                 / 2;
             let state = draw::vertex_state(draw::VertexState {
-                code: code.gpu_va(),
+                code,
                 textures: (views as u32) << 16 | views as u32,
                 attributes: layout.attrs,
                 outputs: form.outputs().len() as u16,
@@ -153,7 +132,9 @@ impl Device {
             });
             let renderer = to.put(&state, 64);
             let vertices = if inline != 0 {
-                gpu + (used - inline) as u64
+                let (out, gpu) = to.fill(inline, 64);
+                mesh.write_payload_into(out)?;
+                gpu
             } else {
                 let (buffer, offset) = mesh.gpu_slice(self)?;
                 buffer.gpu_va() + offset
@@ -214,36 +195,28 @@ impl Device {
                 let count = layout.vertices as u32;
                 draw::vertex_job(&mut job, i as u32 + 1, 0, invocation, count, &vertex);
                 let place = to.leave(VERTEX_JOB_BYTES, 64);
-                // SAFETY: all of this is in `data`.
+                // SAFETY: the supply has the memory, and the GPU no job yet.
                 unsafe {
                     place.write(&job);
                     all.add(place, draw::NEXT);
                 }
             }
+            supply.end(to.used());
             all.first
         };
-        if inline != 0 {
-            mesh.write_payload_into(&mut data[used - inline..])?;
-        }
-        memory.write(0, &data)?;
 
         // Vertices can come from an earlier capture. The kernel orders jobs
         // that name the same buffer.
         let vertices = (inline == 0).then(|| mesh.gpu_slice(self)).transpose()?;
-        let mut kept = vec![&memory, code];
-        kept.extend(vertices.iter().map(|(buffer, _)| buffer));
-        kept.extend(mesh.extra_gpu_bos().iter().flatten());
+        let mut read: Vec<&Buffer> = vertices.iter().map(|(buffer, _)| buffer).collect();
+        read.extend(mesh.extra_gpu_bos().iter().flatten());
         let images = textures::buffers(image.into_iter())?;
         let images: Vec<&Buffer> = images.iter().collect();
         let readers = crate::submit::Readers {
             images: &images,
             beside_others: true,
         };
-        let finish =
-            self.submit_compute_batch_fast(first, &kept, targets, readers, owned, waits)?;
-        if let Some(pool) = pool {
-            pool.retire_data_buffer(memory, &finish);
-        }
-        Ok(finish)
+        let kept = supply.kept;
+        self.submit_compute_batch_fast(first, (&read, kept), targets, readers, owned, waits)
     }
 }

@@ -124,6 +124,11 @@ better:
 - The [jobs](../crates/bifrost/src/draw.rs) go line by line straight into memory
   that the CPU does not cache. Nothing builds them somewhere else first, and no
   byte is written twice.
+- This memory is a [ring](../crates/linux/src/triangle/batch/store.rs) that all
+  passes of a context share. The code of the shaders is there once for all of them.
+- Vulkan programs often have another state or new uniforms for each draw. If a pass
+  has hundreds of them, [two more threads](../crates/linux/src/crew.rs) take a part
+  each.
 
 Most of the time that a vertex takes goes into the memory for its outputs. So
 they are [as small](../crates/compiler/src/glsl/graphics/emit/general/varyings.rs)

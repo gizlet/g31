@@ -10,7 +10,6 @@ mod capture;
 #[cfg(test)]
 #[path = "framebuffer/clear/tests.rs"]
 mod clears;
-mod codes;
 mod facts;
 mod feedback;
 mod geometry;
@@ -4395,7 +4394,7 @@ fn try_submit_bound(
         /// Whole draws, with one target and one sample.
         Draws(Vec<g31_linux::ListDraw<'a>>),
         /// Whole draws and clears, with several targets or samples.
-        Ops(Vec<g31_linux::PassOp<'a>>),
+        Ops(stream::Ops<'a>),
         Lists(g31_linux::PreparedLists<'a>),
         /// Single primitives.
         Ordered(stream::Commands<'a>),
@@ -4565,7 +4564,7 @@ fn try_submit_bound(
         let list = images.as_list();
         let ops = if whole && !one {
             let ops = layout.ops(dst, &i.pending, &i.clears, list, &rasters)?;
-            ops.filter(|ops| device.accepts_ops(&targets, ops))
+            ops.filter(|ops| device.accepts_ops(&targets, &ops.draws))
         } else {
             None
         };
@@ -4802,7 +4801,7 @@ fn try_submit_bound(
             };
             handoff::submit_list(packed_device, &layout, &target, &draws, waits)
         }
-        Direct::Ops(ops) => packed_device.submit_ops(&targets, &ops, waits),
+        Direct::Ops(ops) => packed_device.submit_ops(&targets, &ops.draws, &ops.clears, waits),
         Direct::Lists(mut batch) => {
             if c.trace_lists {
                 batch.trace_timestamps();

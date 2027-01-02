@@ -91,7 +91,6 @@ pub(super) struct Bindings {
     generated: VecDeque<Fence>,
     /// Outputs of earlier captures and dispatches.
     spares: Arc<Spares>,
-    codes: codes::Codes,
     issued: u64,
     last_feedback: u64,
     failed: Arc<AtomicBool>,
@@ -234,12 +233,12 @@ pub(super) struct Write {
 }
 impl Write {
     /// Stands for a job that leaves nothing in buffer objects, so that whoever
-    /// waits for all jobs waits for it, too.
-    fn nowhere(storage: &Bindings, code: &Buffer, fence: Fence) -> Arc<Self> {
+    /// waits for all jobs waits for it, too. It has `any` buffer.
+    fn nowhere(storage: &Bindings, any: &Buffer, fence: Fence) -> Arc<Self> {
         Arc::new(Self {
             projection: None,
             target: 0..0,
-            buffer: code.clone(),
+            buffer: any.clone(),
             fence,
             failed: storage.failed.clone(),
             _charge: Arc::new(Charge {

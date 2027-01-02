@@ -1,10 +1,10 @@
 //! The memory of a pass while the CPU fills it. The CPU does not cache it, so
 //! that each byte should be written once and in order.
 use super::*;
-use std::{marker::PhantomData, ptr::NonNull};
+use std::{marker::PhantomData, ptr::NonNull, sync::Arc};
+use store::Store;
 
-/// A piece of memory. Descriptors fill it from the front. What only the GPU
-/// writes and reads is at the back.
+/// A piece of memory, which fills from the front.
 pub(super) struct Memory<'m> {
     start: NonNull<u8>,
     gpu: u64,
@@ -33,7 +33,12 @@ impl<'m> Memory<'m> {
         }
     }
 
-    /// The bytes that are free between the front and the back.
+    /// None at all.
+    pub fn none() -> Self {
+        Self::new(&mut [], 0)
+    }
+
+    /// The bytes that are free.
     pub fn room(&self) -> usize {
         self.end - self.at
     }
@@ -87,16 +92,22 @@ impl<'m> Memory<'m> {
         )
     }
 
-    /// The address of memory at the back, on 64 bytes. None if there is no room
-    /// for it besides so many bytes at the front.
-    pub fn outputs(&mut self, bytes: usize, front: usize) -> Option<u64> {
-        let start = self.end.checked_sub(bytes)? & !63;
-        (start >= self.at + front).then(|| {
-            self.end = start;
-            self.gpu + start as u64
-        })
+    /// The address of memory that only the GPU needs, on a line of the cache. None if
+    /// there is no room for it besides so many bytes behind it.
+    pub fn outputs(&mut self, bytes: usize, behind: usize) -> Option<u64> {
+        let fits = self.at.next_multiple_of(64) + bytes + behind + 64 <= self.end;
+        fits.then(|| self.take(bytes, 64).1)
+    }
+
+    /// The address behind all that is in use.
+    pub fn used(&self) -> u64 {
+        self.gpu + self.at as u64
     }
 }
+
+// SAFETY: the pieces are borrowed, or belong to whoever made this from a block. Only who has
+// this value writes there.
+unsafe impl Send for Memory<'_> {}
 
 /// Memory of a pass that gets its contents only when others are known.
 #[derive(Clone, Copy)]
@@ -105,6 +116,11 @@ pub(super) struct Later {
     len: usize,
     pub gpu: u64,
 }
+
+// SAFETY: this is only an address. Who writes there promises that nobody else does.
+unsafe impl Send for Later {}
+// SAFETY: the same.
+unsafe impl Sync for Later {}
 
 impl Later {
     /// A part of it.
@@ -156,11 +172,25 @@ impl Jobs {
     /// The memory of all jobs is still there, and the GPU does not have them
     /// yet.
     pub unsafe fn add(&mut self, job: Later, next: usize) {
-        match self.link.replace(job.from(next, 8)) {
+        let jobs = Self {
+            first: job.gpu,
+            link: Some(job.from(next, 8)),
+        };
+        // SAFETY: as the caller promises.
+        unsafe { self.append(&jobs) };
+    }
+
+    /// The same for others that follow each other already.
+    ///
+    /// # Safety
+    /// As for `add`.
+    pub unsafe fn append(&mut self, jobs: &Self) {
+        match self.link {
             // SAFETY: as the caller promises.
-            Some(link) => unsafe { link.write(&job.gpu.to_le_bytes()) },
-            None => self.first = job.gpu,
+            Some(link) => unsafe { link.write(&jobs.first.to_le_bytes()) },
+            None => self.first = jobs.first,
         }
+        self.link = jobs.link.or(self.link);
     }
 }
 
@@ -171,38 +201,108 @@ pub(super) trait Supply {
     fn block(&mut self, bytes: usize) -> io::Result<(NonNull<[u8]>, u64)>;
     /// The address of memory that only the GPU needs.
     fn outputs(&mut self, bytes: usize) -> io::Result<u64>;
+    /// The address of the code with this identity.
+    fn code(&mut self, id: u64, code: &[u8]) -> io::Result<u64>;
+    /// Nothing behind `used` is in use of the last block.
+    fn end(&mut self, used: u64);
 }
 
-/// Buffers that other passes have had before.
-pub(super) struct Pooled<'d> {
+/// Memory that the passes of a context have in common.
+pub(super) struct Shared<'d> {
     device: &'d Device,
-    /// Those that the CPU fills, the first one in front.
-    pub blocks: Vec<Buffer>,
+    store: Arc<Store>,
+    /// Buffers that have to stay until the GPU is done, though no job names them.
+    pub kept: Vec<Buffer>,
+    /// The same for larger ones that only the GPU needs.
     pub pieces: Vec<Buffer>,
+    /// The end of the last block, if nothing was taken behind it.
+    end: u64,
 }
 
-impl<'d> Pooled<'d> {
+impl<'d> Shared<'d> {
     pub fn new(device: &'d Device) -> Self {
+        let pool = device.1.pool.as_ref();
         Self {
             device,
-            blocks: Vec::with_capacity(1),
+            store: pool.map_or_else(Arc::default, |pool| pool.store().clone()),
+            kept: Vec::with_capacity(2),
             pieces: Vec::new(),
+            end: 0,
+        }
+    }
+
+    /// Memory for the threads of a job without triangles.
+    pub fn scratch(&mut self, bytes: u32) -> io::Result<Buffer> {
+        let found = self.store.scratch(self.device, bytes)?;
+        self.keep(found.clone());
+        Ok(found)
+    }
+
+    fn keep(&mut self, buffer: Buffer) {
+        // The last one is nearly always the same.
+        let same = |known: &Buffer| known.handle() == buffer.handle();
+        if !self.kept.iter().rev().any(same) {
+            self.kept.push(buffer);
         }
     }
 }
 
-impl Supply for Pooled<'_> {
+impl Supply for Shared<'_> {
     fn block(&mut self, bytes: usize) -> io::Result<(NonNull<[u8]>, u64)> {
-        let bytes = u32::try_from(bytes).map_err(|_| invalid("too much memory for a pass"))?;
-        let mut buffer = pool::block(self.device, bytes)?;
-        let (bytes, gpu) = (buffer.private_bytes()?, buffer.gpu_va());
-        self.blocks.push(buffer);
-        Ok((bytes, gpu))
+        let piece = self.store.take(self.device, bytes)?;
+        self.keep(piece.block);
+        self.end = piece.gpu + piece.bytes.len() as u64;
+        Ok((piece.bytes, piece.gpu))
     }
+
     fn outputs(&mut self, bytes: usize) -> io::Result<u64> {
+        if bytes < PIECE {
+            let piece = self.store.take(self.device, bytes)?;
+            self.keep(piece.block);
+            // The rest of the last block is no longer the end of the ring.
+            self.end = 0;
+            return Ok(piece.gpu);
+        }
         let found = self.device.take_pieces(&[bytes])?;
         let gpu = found.iter().map(Buffer::gpu_va).next();
         self.pieces.extend(found);
         gpu.ok_or_else(|| invalid("no memory for the outputs of a pass"))
+    }
+
+    fn code(&mut self, id: u64, code: &[u8]) -> io::Result<u64> {
+        let (gpu, sheet) = self.store.code(self.device, id, code)?;
+        self.keep(sheet);
+        Ok(gpu)
+    }
+
+    fn end(&mut self, used: u64) {
+        self.store.shorten(used, self.end);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outputs_stay_when_the_rest_of_a_block_goes_back() {
+        let device = crate::submit::faults::fixture();
+        let store = Arc::new(Store::with_block(&device, 1 << 20));
+        let mut supply = Shared {
+            device: &device,
+            store: store.clone(),
+            kept: Vec::new(),
+            pieces: Vec::new(),
+            end: 0,
+        };
+        let (_, block) = supply.block(4096).unwrap();
+        supply.end(block + 100);
+        let (_, next) = supply.block(4096).unwrap();
+        assert_eq!(next, block + 128);
+        // These are behind what the CPU fills, which ends later.
+        let outputs = supply.outputs(1000).unwrap();
+        supply.end(next + 100);
+        let piece = store.take(&device, 64).unwrap();
+        assert!(outputs >= next + 4096 && piece.gpu >= outputs + 1000);
     }
 }

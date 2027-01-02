@@ -11,7 +11,7 @@ const MAX_DISPATCHES: usize = 4096;
 /// Memory of all workgroups on a core. With less of it than workgroups that
 /// could run, the hardware lets some of them wait.
 const SHARED_BYTES: u32 = 1 << 20;
-const PAGE: usize = 4096;
+const PAGE: u32 = 4096;
 
 /// A compute shader for a grid of workgroups, with all that it reads.
 #[derive(Clone, Copy)]
@@ -20,8 +20,6 @@ pub struct Dispatch<'a> {
     /// With the words that the driver fills, and those of uniform blocks.
     pub uniforms: &'a [f32],
     pub image: Option<&'a SampledImage>,
-    /// What `Device::kernel_code` has made for this program.
-    pub code: &'a Buffer,
     pub groups: [u32; 3],
 }
 
@@ -95,14 +93,6 @@ impl Plan {
 }
 
 impl Device {
-    /// The code of a program with a compute shader.
-    pub fn kernel_code(&self, program: &Program) -> io::Result<Buffer> {
-        if program.kernel().is_none() {
-            return Err(invalid("a program without a compute shader"));
-        }
-        self.code_buffer(program.code())
-    }
-
     /// Run dispatches one after the other. Their shaders may change all of
     /// `changed`, and read all of `read` besides their textures. The caller has
     /// submitted all its own passes that write any of these images, and can have
@@ -123,40 +113,32 @@ impl Device {
         }
         let plans = dispatches.iter().map(|d| Plan::new(self, d));
         let plans = plans.collect::<io::Result<Vec<_>>>()?;
-        let used: usize = plans.iter().map(Plan::bytes).sum();
         // Only one of them runs at a time, so that all can have the same
         // memory for their threads.
         let largest = |k: usize| plans.iter().map(|p| p.scratch.sizes()[k]).max();
         let [own, shared] = [0, 1].map(|k| largest(k).unwrap_or(0));
-        let own_at = used.next_multiple_of(PAGE);
-        let shared_at = own_at + (own as usize).next_multiple_of(PAGE);
-        let size = match own + shared {
-            0 => used,
-            _ => shared_at + shared as usize,
+        let shared_at = own.next_multiple_of(PAGE);
+        let mut supply = Shared::new(self);
+        let scratch = match own + shared {
+            0 => 0,
+            _ => supply.scratch(shared_at + shared)?.gpu_va(),
         };
-        let size = u32::try_from(size).map_err(io::Error::other)?;
-        let pool = self.1.pool.as_ref();
-        let memory = match pool.and_then(|pool| pool.take_data_buffer(self, size)) {
-            Some(memory) => memory,
-            None => self.allocate(size, MemoryKind::Data)?,
-        };
-        let gpu = memory.gpu_va();
-        let mut data = vec![0u8; used];
-        let mut to = Memory::new(&mut data, gpu);
+        let used: usize = plans.iter().map(Plan::bytes).sum();
+        let to = &mut block(&mut supply, used)?;
         let mut jobs = Jobs::default();
         for (i, (d, plan)) in dispatches.iter().zip(&plans).enumerate() {
             // Addresses of memory that a shader does not have are zero.
-            let at = |bytes: u32, at: usize| match bytes {
+            let at = |bytes: u32, at: u32| match bytes {
                 0 => 0,
-                _ => gpu + at as u64,
+                _ => scratch + u64::from(at),
             };
             let [own, shared] = plan.scratch.sizes();
-            let scratch = plan.scratch.encode(at(own, own_at), at(shared, shared_at));
+            let words = plan.scratch.encode(at(own, 0), at(shared, shared_at));
             let mut storage = [0; 64];
-            storage[..32].copy_from_slice(&scratch.map_err(io::Error::other)?);
+            storage[..32].copy_from_slice(&words.map_err(io::Error::other)?);
             let storage = to.put(&storage, 64);
             let [textures, samplers] = match d.image {
-                Some(image) => textures::place(image, None, &mut to)?,
+                Some(image) => textures::place(image, None, to)?,
                 None => [0; 2],
             };
             let loaded = match plan.loaded {
@@ -177,7 +159,7 @@ impl Device {
             let kernel = d.program.kernel();
             let kernel = kernel.ok_or_else(|| invalid("a program without a compute shader"))?;
             let state = draw::kernel_state(KernelState {
-                code: d.code.gpu_va(),
+                code: supply.code(d.program.id(), d.program.code())?,
                 textures: (plan.views as u32) << 16 | plan.views as u32,
                 push_pairs: count as u32 / 2,
                 wide_registers: kernel.wide_registers,
@@ -195,21 +177,18 @@ impl Device {
             let mut job = [0u8; DISPATCH_JOB_BYTES];
             draw::dispatch_job(&mut job, i as u32 + 1, 0, plan.grid, &stage);
             let place = to.leave(DISPATCH_JOB_BYTES, 64);
-            // SAFETY: all of this is in `data`.
+            // SAFETY: the supply has the memory, and the GPU no job yet.
             unsafe {
                 place.write(&job);
                 jobs.add(place, draw::NEXT);
             }
         }
-        memory.write(0, &data)?;
+        supply.end(to.used());
 
-        let mut kept = vec![&memory];
-        kept.extend(dispatches.iter().map(|d| d.code));
         // The next dispatch may change the same buffers while this one runs.
         // The kernel orders the two, and a lease would refuse the next.
-        for &buffer in changed {
+        for buffer in changed {
             buffer.invalidate_crc();
-            kept.push(buffer);
         }
         let images = textures::buffers(dispatches.iter().filter_map(|d| d.image))?;
         let images: Vec<&Buffer> = images.iter().chain(read.iter().copied()).collect();
@@ -217,11 +196,7 @@ impl Device {
             images: &images,
             beside_others: true,
         };
-        let finish =
-            self.submit_compute_batch_fast(jobs.first, &kept, &[], readers, owned, waits)?;
-        if let Some(pool) = pool {
-            pool.retire_data_buffer(memory, &finish);
-        }
-        Ok(finish)
+        let kept = (changed, supply.kept);
+        self.submit_compute_batch_fast(jobs.first, kept, &[], readers, owned, waits)
     }
 }

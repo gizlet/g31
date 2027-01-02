@@ -214,10 +214,10 @@ impl Blit<'_> {
         };
         let masks = [15; 8];
         let blend = &REPLACE;
-        let ops: Vec<_> = draws
-            .map(|draw| PassOp::Draw { draw, blend, masks })
+        let draws: Vec<_> = draws
+            .map(|draw| RoutedDraw { draw, blend, masks })
             .collect();
-        if let Some(result) = whole.ops(&targets, &ops) {
+        if let Some(result) = whole.ops(&targets, &draws[..], &[]) {
             return result;
         }
         let triangle = |points| Triangle {

@@ -12,13 +12,14 @@ use g31_linux::{
     ColorState, Compare, DepthBias, DepthFormat, DepthLoad, DepthStencil, DepthTest, Device,
     DrawPlace, DrawState, DrawTarget, DrawTargets, Equation, Factor, Fence, Filter, GeneralMesh,
     ImageWrite, IndexType, Layers, ListDraw, ListSubmitOpts, MAX_MESH_PASS_TRIANGLES,
-    MAX_PACKED_DRAWS, MemoryKind, MrtColor, MrtOp, Occlusion, PassOp, PreparedLists, Primitive,
-    RasterDraw, RasterState, RectClear, RenderOp, SampledImage, Sampler, SamplerParams, Status,
-    StencilOp, StencilTest, StorageLayout, Texels, TextureCharge, TextureFormat, Triangle,
+    MAX_PACKED_DRAWS, MemoryKind, MrtColor, MrtOp, Occlusion, PassClear, PreparedLists, Primitive,
+    RasterDraw, RasterState, RectClear, RenderOp, RoutedDraw, SampledImage, Sampler, SamplerParams,
+    Status, StencilOp, StencilTest, StorageLayout, Texels, TextureCharge, TextureFormat, Triangle,
     TriangleArrays, Wrap, afbc_tiled_layout, clear_quad_program, color_preload_program, report,
     utiled_texture_bytes,
 };
 use std::{
+    cell::LazyCell,
     collections::{HashMap, VecDeque},
     ffi::{CStr, c_char},
     hash::{BuildHasherDefault, Hasher},
@@ -441,6 +442,47 @@ struct UniformBlock {
     bytes: Vec<u8>,
 }
 
+/// The blocks of uniforms that the CPU has read last. Draws often share one, and the CPU reads
+/// the memory of the GPU slowly.
+#[derive(Default)]
+struct UniformBlocks(VecDeque<UniformBlock>);
+
+impl UniformBlocks {
+    /// `load` reads the bytes at `offset` if they are not here.
+    fn read(
+        &mut self,
+        bo: &Buffer,
+        offset: u64,
+        dst: &mut [u8],
+        load: impl FnOnce(&mut [u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        const BLOCKS: usize = 8;
+        const MOST: usize = 1024;
+        let buffer = bo.generation();
+        let is = |b: &&UniformBlock| b.offset == offset && b.buffer == buffer;
+        let mut known = self.0.iter().filter(is);
+        if let Some(block) = known.find(|b| b.bytes.len() >= dst.len()) {
+            dst.copy_from_slice(&block.bytes[..dst.len()]);
+            return Ok(());
+        }
+        load(dst)?;
+        if dst.len() <= MOST {
+            let mut bytes = match self.0.len() {
+                BLOCKS => self.0.pop_front().unwrap().bytes,
+                _ => Vec::with_capacity(MOST),
+            };
+            bytes.clear();
+            bytes.extend_from_slice(dst);
+            self.0.push_back(UniformBlock {
+                buffer,
+                offset,
+                bytes,
+            });
+        }
+        Ok(())
+    }
+}
+
 struct CachedDirectMesh {
     key: DirectMeshCacheKey,
     mesh: Arc<GeneralMesh>,
@@ -590,7 +632,6 @@ struct SessionState {
     kernels: Vec<(u64, Fence)>,
     /// Zeros for the blocks of compute shaders that have no buffer.
     nothing: Option<Buffer>,
-    transfer_codes: transfers::Codes,
     /// Deferred 2x2 linear mip blits coalesced into a single JS1 compute submission.
     pending_mips: Vec<PendingMip>,
     /// Deferred 4-byte-aligned linear uploads coalesced into a single JS1 transfer submission.
@@ -618,8 +659,8 @@ struct SessionState {
     mesh_seen: VecDeque<u64>,
     /// How often commands other than draws may have written to buffers.
     buffer_changes: u64,
-    /// Valid until the next of these changes, the oldest is replaced first.
-    uniform_blocks: VecDeque<UniformBlock>,
+    /// Valid until the next of these changes.
+    uniform_blocks: UniformBlocks,
     /// The floats 0, 1, 2, ... for shaders that read the number of the vertex.
     numbers: Option<Buffer>,
     /// Indices that turn a line strip, a triangle strip and a fan into separate
@@ -884,35 +925,11 @@ impl SessionState {
         }
     }
 
-    /// Draws often share a block of uniforms, and the CPU reads the memory of
-    /// the GPU slowly.
     fn read_uniforms(&mut self, bo: &Buffer, offset: u64, dst: &mut [u8]) -> io::Result<()> {
-        const BLOCKS: usize = 8;
-        const MOST: usize = 1024;
-        let buffer = bo.generation();
-        let known = self
-            .uniform_blocks
-            .iter()
-            .find(|b| b.offset == offset && b.buffer == buffer && b.bytes.len() >= dst.len());
-        if let Some(block) = known {
-            dst.copy_from_slice(&block.bytes[..dst.len()]);
-            return Ok(());
-        }
-        self.read_bo(bo, offset, dst)?;
-        if dst.len() <= MOST {
-            let mut bytes = match self.uniform_blocks.len() {
-                BLOCKS => self.uniform_blocks.pop_front().unwrap().bytes,
-                _ => Vec::with_capacity(MOST),
-            };
-            bytes.clear();
-            bytes.extend_from_slice(dst);
-            self.uniform_blocks.push_back(UniformBlock {
-                buffer,
-                offset,
-                bytes,
-            });
-        }
-        Ok(())
+        let mut blocks = std::mem::take(&mut self.uniform_blocks);
+        let read = blocks.read(bo, offset, dst, |dst| self.read_bo(bo, offset, dst));
+        self.uniform_blocks = blocks;
+        read
     }
 
     fn read_scratch(&mut self, bo: &Buffer, off: u64, len: usize) -> io::Result<&[u8]> {
@@ -3131,6 +3148,9 @@ fn valid_msaa4(
             .all(|s| s.mask <= 15 && s.alpha_to_coverage <= 1)
 }
 
+/// Passes with so many draws go a way of their own, one that loads an image included.
+const FEW: usize = 2;
+
 /// Try the direct `Device::try_submit_fast_draws` path for 1-2 draw
 /// single-sample Vulkan passes (bypassing `PreparedLists`, `Lists`, `Plan`,
 /// and `CodeBudget`). Returns `Ok(None)` without mutating leases so callers
@@ -3151,7 +3171,7 @@ fn try_fast_packed_draws(
     opts: ListSubmitOpts,
 ) -> io::Result<Option<Fence>> {
     let total = prepared.len() + usize::from(prior.is_some());
-    if total > 2 {
+    if total > FEW {
         return Ok(None);
     }
     let submit = |draws: &[ListDraw<'_>]| {
@@ -3200,37 +3220,28 @@ fn list_of<'a>(
     Some(draws)
 }
 
-/// The same with clears between the draws, for several images or samples.
-fn ops_of<'a>(
-    prepared: &'a [PreparedDraw<'_>],
+/// The clears between the draws, for several images or samples, and `before` in front.
+fn clears_of(
+    found: &draws::Draws<'_>,
     before: Option<RectClear>,
     clears: &[InlineClear],
-) -> Option<Vec<PassOp<'a>>> {
-    let clear = |slot: Option<u8>, clear: RectClear| {
+) -> Vec<PassClear> {
+    let clear = |behind: usize, slot: Option<u8>, clear: RectClear| {
         let mut masks = [0; 8];
         if let Some(mask) = slot.and_then(|slot| masks.get_mut(usize::from(slot))) {
             *mask = clear.color_mask;
         }
-        PassOp::Clear { clear, masks }
-    };
-    let mut clears = clears
-        .iter()
-        .filter(|c| c.2.scissor.is_none_or(|r| r[2] > 0 && r[3] > 0))
-        .peekable();
-    let mut ops = Vec::with_capacity(prepared.len() + 1);
-    ops.extend(before.map(|c| clear(None, c)));
-    for (p, draw) in prepared.iter().zip(whole::meshes(prepared, true)) {
-        while let Some(&(_, slot, c)) = clears.next_if(|c| c.0 <= p.ordinal) {
-            ops.push(clear(slot, c));
+        PassClear {
+            behind,
+            clear,
+            masks,
         }
-        ops.push(PassOp::Draw {
-            draw: draw?,
-            blend: &p.variant.blends,
-            masks: p.variant.masks,
-        });
-    }
-    ops.extend(clears.map(|&(_, slot, c)| clear(slot, c)));
-    Some(ops)
+    };
+    let seen = |c: &&InlineClear| c.2.scissor.is_none_or(|r| r[2] > 0 && r[3] > 0);
+    let clears = clears.iter().filter(seen);
+    let between = clears.map(|&(at, slot, c)| clear(found.in_front(at), slot, c));
+    let before = before.map(|c| clear(0, None, c));
+    before.into_iter().chain(between).collect()
 }
 
 fn packed_draws<'a>(
@@ -3509,13 +3520,14 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
         depth_only,
     };
     let mut found = draws::collect(session, &mut st, all, targets, again)?;
-    let mut inline_clears = std::mem::take(&mut found.clears);
-    let sampled_rt_res = std::mem::take(&mut found.sampled);
-    let mut read_res = std::mem::take(&mut found.read);
-    let any_zs_used = depth_only || found.tests_depth;
-    let any_zs_written = found.writes_depth;
+    let mut inline_clears = std::mem::take(&mut found.uses.clears);
+    let sampled_rt_res = std::mem::take(&mut found.uses.sampled);
+    let mut read_res = std::mem::take(&mut found.uses.read);
+    let any_zs_used = depth_only || found.uses.tests_depth;
+    let any_zs_written = found.uses.writes_depth;
     let whole_passes = Whole::enabled(&session.pooled_fpk);
-    let prepared = found.prepared();
+    // Only the older ways have to have all draws side by side.
+    let prepared = LazyCell::new(|| found.prepared());
     with_depth_clears(&mut inline_clears, clears);
 
     // Collect color & depth buffers and acquire/reuse `ImageWrite` leases.
@@ -3602,7 +3614,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
 
     // The ways that only a single image can go do not count samples, and those for several
     // samples know few formats. No buffer that shaders read has a place there.
-    let simple = found.buffers.is_empty()
+    let simple = found.uses.buffers.is_empty()
         && match colors[0].format {
             VK_FMT_R8G8B8A8_UNORM | VK_FMT_B8G8R8A8_UNORM => msaa || !counted,
             format => targets::is_simple(format) && !msaa && !counted,
@@ -3737,9 +3749,8 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
     let pooled = &session.pooled_fpk;
     let owned_writes = &st.active_writes;
     let mut extra_fences: Vec<Fence> = Vec::new();
-    let mut queries: Vec<&Occlusion> = prepared.iter().filter_map(|p| p.counter).collect();
-    queries.dedup_by_key(|counter| counter.address());
-    let buffers = found.buffers.iter();
+    let queries = found.counters();
+    let buffers = found.uses.buffers.iter();
     let buffers: Vec<_> = buffers
         .map(|(buffer, [vertex, fragment])| g31_linux::ReadBuffer {
             buffer,
@@ -3785,8 +3796,8 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
             if !msaa
                 && inline_clears.is_empty()
                 && matches!(load, ColorLoad::Keep)
-                && let Some(first) = prepared.first()
-                && try_promote_clear(first, size, 1)
+                && let Some(first) = found.iter().next()
+                && try_promote_clear(&first, size, 1)
             {
                 load = ColorLoad::Clear(ClearColor::default());
             }
@@ -3811,7 +3822,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                 ));
             } else if msaa
                 && whole_passes
-                && let Some(ops) = ops_of(&prepared, half_clear, &inline_clears)
+                && let Some(draws) = found.sequence(None, true)
             {
                 let colors = [Some(MrtColor {
                     target,
@@ -3826,12 +3837,13 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                     restore: restore_depth,
                     samples: 4,
                 };
-                submitted = whole.ops(&targets, &ops);
+                let clears = clears_of(&found, half_clear, &inline_clears);
+                submitted = whole.ops(&targets, &draws, &clears);
             } else if let ColorLoad::Clear(clear_rgba) = load
                 && inline_clears.is_empty()
                 && !restore_depth
             {
-                if !msaa {
+                if !msaa && found.len() <= FEW {
                     match try_fast_packed_draws(
                         pooled,
                         &prepared,
@@ -3855,7 +3867,8 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                 }
                 if submitted.is_none()
                     && !msaa
-                    && let Some(draws) = list_of(&prepared, None, true)
+                    && found.len() != 0
+                    && let Some(draws) = found.sequence(None, false)
                 {
                     let target = DrawTarget {
                         color: target,
@@ -3897,40 +3910,41 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                 }
             } else if keep::eligible(load, msaa, ds.is_some())
                 && inline_clears.is_empty()
-                && !prepared.is_empty()
-                && prepared.iter().all(|p| p.mesh.is_some())
+                && found.len() != 0
+                && found.sequence(None, false).is_some()
                 && let Ok(offset) = u32::try_from(c.offset)
                 && let Ok(prior) = target.load_view(&session.device, offset)
             {
                 // LOAD preserves all channels throughout the selected tiles, even
                 // with masked writes or blending. Neither CLEAR nor depth/stencil
                 // initialization can be restricted to the user scissors this way.
-                let options = keep::options(
-                    size,
-                    prepared
-                        .iter()
-                        .map(|p| keep::reach(size, p, |buffer| st.is_quiet(buffer))),
-                );
-                match try_fast_packed_draws(
-                    pooled,
-                    &prepared,
-                    size,
-                    c.stride,
-                    ClearColor::default(),
-                    Some(&prior),
-                    target,
-                    c.offset,
-                    None,
-                    wait_refs,
-                    owned_writes,
-                    options,
-                ) {
-                    Ok(Some(fence)) => submitted = Some(Ok(fence)),
-                    Ok(None) => {}
-                    Err(e) => submitted = Some(Err(e)),
+                let reach = |p: PreparedDraw<'_>| keep::reach(size, &p, |b| st.is_quiet(b));
+                let options = keep::options(size, found.iter().map(reach));
+                if found.len() < FEW {
+                    match try_fast_packed_draws(
+                        pooled,
+                        &prepared,
+                        size,
+                        c.stride,
+                        ClearColor::default(),
+                        Some(&prior),
+                        target,
+                        c.offset,
+                        None,
+                        wait_refs,
+                        owned_writes,
+                        options,
+                    ) {
+                        Ok(Some(fence)) => submitted = Some(Ok(fence)),
+                        Ok(None) => {}
+                        Err(e) => submitted = Some(Err(e)),
+                    }
                 }
+                let state = RasterState::default();
                 if submitted.is_none()
-                    && let Some(draws) = list_of(&prepared, Some(&prior), true)
+                    && let Ok(program) = color_preload_program()
+                    && let first = whole::cover(program, &[], Some(&prior), state)
+                    && let Some(draws) = found.sequence(Some(&first), false)
                 {
                     let target = DrawTarget {
                         color: target,
@@ -4178,7 +4192,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                                         waits: chunk_waits,
                                         ..whole
                                     };
-                                    match piece.draws(&target, &list_draws) {
+                                    match piece.draws(&target, &list_draws[..]) {
                                         Some(result) => result,
                                         // Again, in pieces for the other encoder,
                                         // which has no lists for the other depths.
@@ -4355,8 +4369,9 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
                 samples: if msaa { 4 } else { 0 },
             };
             if whole_passes
-                && let Some(ops) = ops_of(&prepared, half_clear, &inline_clears)
-                && let Some(result) = whole.ops(&whole_targets, &ops)
+                && let Some(draws) = found.sequence(None, true)
+                && let clears = clears_of(&found, half_clear, &inline_clears)
+                && let Some(result) = whole.ops(&whole_targets, &draws, &clears)
             {
                 break 'pass result;
             }
@@ -5316,6 +5331,7 @@ pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
         .with_fast_cache();
     let pooled = dev.with_batch_pool(&pool);
     let pooled_fpk = dev.with_forward_pixel_kill().with_batch_pool(&pool);
+    let pooled_fpk = pooled_fpk.with_helpers();
     allocate(VkSession {
         device: dev,
         pool,
@@ -5330,7 +5346,6 @@ pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
             pending_transfers: Vec::new(),
             kernels: Vec::new(),
             nothing: None,
-            transfer_codes: transfers::Codes::default(),
             pending_mips: Vec::new(),
             pending_copies: Vec::new(),
             staged: Vec::new(),
@@ -5349,7 +5364,7 @@ pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
             mesh_cache: Recent::new(MESH_CACHE_CAP),
             mesh_seen: VecDeque::with_capacity(MESH_CACHE_CAP),
             buffer_changes: 0,
-            uniform_blocks: VecDeque::new(),
+            uniform_blocks: UniformBlocks::default(),
             numbers: None,
             assembled: [const { None }; 3],
             scratch: Vec::new(),

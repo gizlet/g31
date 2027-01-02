@@ -31,7 +31,6 @@ pub(super) struct Bindings {
     pub discard: bool,
     restart: bool,
     index: u32,
-    codes: codes::Codes,
 }
 #[derive(Default)]
 struct Object {

@@ -151,40 +151,41 @@ impl<'a> Tables<'a> {
         self.all.push(known);
         Ok(())
     }
-
-    /// The buffers of all textures, and the images that passes can write. The
-    /// write lease of the pass covers what it samples from its own images, such
-    /// as another level of its target.
-    pub fn buffers<'b>(
-        &'b self,
-        written: &[&Buffer],
-    ) -> io::Result<(Vec<Buffer>, Vec<&'b Buffer>)> {
-        let mut buffers = Vec::with_capacity(2 * self.all.len());
-        let mut sources = Vec::with_capacity(self.all.len());
-        for view in self.all.iter().flat_map(|known| known.image.views()) {
-            if !view.known_tables()?.can_move() {
-                buffers.push(view.buffer.clone());
-            }
-            if let Some(source) = &view.source {
-                let shared = view.sampled_plane().is_some();
-                sources.push((source.handle(), !shared, source));
-            }
-        }
-        sources.sort_unstable_by_key(|&(handle, own, _)| (handle, own));
-        sources.dedup_by_key(|&mut (handle, ..)| handle);
-        let mut planes: Vec<&Buffer> = Vec::with_capacity(sources.len());
-        for &(_, own, source) in &sources {
-            buffers.push(source.clone());
-            let mut known = planes.iter().copied().chain(written.iter().copied());
-            if !own && !known.any(|old| old.shares_image(source)) {
-                planes.push(source);
-            }
-        }
-        Ok((buffers, planes))
-    }
 }
 
-impl<'a, S: Supply> Encoder<'a, S> {
+/// The buffers of all textures, and the images that passes can write. The write
+/// lease of the pass covers what it samples from its own images, such as another
+/// level of its target.
+pub(super) fn buffers_of<'b, 'a: 'b>(
+    all: impl Iterator<Item = &'b Tables<'a>>,
+    written: &[&Buffer],
+) -> io::Result<(Vec<Buffer>, Vec<&'b Buffer>)> {
+    let mut buffers = Vec::new();
+    let mut sources = Vec::new();
+    let images = all.flat_map(|tables| &tables.all);
+    for view in images.flat_map(|known| known.image.views()) {
+        if !view.known_tables()?.can_move() {
+            buffers.push(view.buffer.clone());
+        }
+        if let Some(source) = &view.source {
+            let shared = view.sampled_plane().is_some();
+            sources.push((source.handle(), !shared, source));
+        }
+    }
+    sources.sort_unstable_by_key(|&(handle, own, _)| (handle, own));
+    sources.dedup_by_key(|&mut (handle, ..)| handle);
+    let mut planes: Vec<&Buffer> = Vec::with_capacity(sources.len());
+    for &(_, own, source) in &sources {
+        buffers.push(source.clone());
+        let mut known = planes.iter().copied().chain(written.iter().copied());
+        if !own && !known.any(|old| old.shares_image(source)) {
+            planes.push(source);
+        }
+    }
+    Ok((buffers, planes))
+}
+
+impl<'a, S: Supply> Encoder<'_, 'a, S> {
     /// Where the shaders of a draw find these images. None if they cannot.
     pub(super) fn textures(
         &mut self,
@@ -206,7 +207,7 @@ impl<'a, S: Supply> Encoder<'a, S> {
         if !fit(program, Some(image)) {
             return Ok(None);
         }
-        let bytes = room(self.device, image)?;
+        let bytes = room(self.pass.device, image)?;
         self.reserve(bytes)?;
         let counts = match program.restores_depth() {
             true => TextureTable::new(true, Some(program)).counts(),

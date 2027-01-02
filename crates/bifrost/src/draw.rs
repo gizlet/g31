@@ -12,6 +12,8 @@ pub const INDEXED_JOB_BYTES: usize = 384;
 pub const VERTEX_JOB_BYTES: usize = 192;
 pub const DISPATCH_JOB_BYTES: usize = 192;
 pub const STATE_BYTES: usize = 64;
+/// Where a job has the numbers of up to two jobs that it waits for, 16 bits each.
+pub const DEPENDENCIES: usize = 20;
 /// Where a job has the address of the next one.
 pub const NEXT: usize = 24;
 /// Four vectors per vertex, and a descriptor with addresses of 64 bits.
@@ -116,8 +118,21 @@ pub struct Chain {
 }
 
 impl Chain {
+    /// For jobs that come behind so many others, which somebody else numbers.
+    pub fn after(jobs: u32) -> Self {
+        Self {
+            index: jobs,
+            tiler: 0,
+        }
+    }
+
     pub fn jobs(self) -> u32 {
         self.index
+    }
+
+    /// The number of the last tiler job, or zero.
+    pub fn last(self) -> u32 {
+        self.tiler
     }
 
     /// The numbers of a vertex job and a tiler job, and the tiler job that has

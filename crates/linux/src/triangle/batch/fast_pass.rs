@@ -1814,9 +1814,15 @@ impl PreparedFastSubmit {
                 &fs_waits_heap
             }
         };
+        let vertex_handles = &self.vt_handles[..usize::from(self.vt_len)];
+        let vertex = match vertex_handles {
+            // It only clears.
+            [] => 0,
+            _ => self.geometry.gpu_va(),
+        };
         let finish = device.submit_graphics_pair_waits_opt(
-            self.geometry.gpu_va(),
-            &self.vt_handles[..usize::from(self.vt_len)],
+            vertex,
+            vertex_handles,
             self.fragment.gpu_va(),
             &self.fs_stack[..fs_len],
             self.fs_buffers,

@@ -17,6 +17,14 @@ impl Device {
         self.with_clipped_budget()
     }
 
+    /// Let other threads help to write long passes. This is for callers that somebody waits
+    /// for while most cores have nothing to do.
+    pub fn with_helpers(&self) -> Self {
+        let mut view = self.clone();
+        view.1.helpers = true;
+        view
+    }
+
     /// Enable forward pixel kill on this device view's eligible GL passes.
     /// No state is changed on the render file or any sibling device view.
     pub fn with_forward_pixel_kill(&self) -> Self {
