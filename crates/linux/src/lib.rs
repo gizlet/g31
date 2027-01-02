@@ -192,6 +192,8 @@ struct Render {
     slot_gate: submit::SlotGate,
     /// Small passes that wait for others, to go to the kernel with them.
     chains: submit::chain::Chains,
+    /// The same for jobs without triangles.
+    row: Arc<submit::row::Waiting>,
     /// Serializes a brand-new unfaulted `PANFROST_BO_HEAP`'s one-time initial
     /// 2 MiB MMU page fault against concurrent submits, BO maps, and worker
     /// unmaps (avoids Panfrost 7.x `panfrost_mmu_map_fault_addr` vs
@@ -262,6 +264,7 @@ impl Device {
                         cache: Default::default(),
                         slot_gate: Default::default(),
                         chains: Default::default(),
+                        row: Default::default(),
                         heap_fault_gate: std::sync::RwLock::new(()),
                         meshes: Default::default(),
                         mip_code: Default::default(),

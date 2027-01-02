@@ -165,6 +165,14 @@ pub(super) struct Jobs {
 }
 
 impl Jobs {
+    /// Where the last one has the address of the next. None if there is no job.
+    pub fn end(&self) -> Option<crate::submit::row::Link> {
+        // SAFETY: the memory of the jobs is ours alone until the GPU has them, and stays as
+        // long as its buffer does.
+        self.link
+            .map(|link| unsafe { crate::submit::row::Link::new(link.bytes) })
+    }
+
     /// Put a job behind all others. `next` is where it has the address of the
     /// next one.
     ///

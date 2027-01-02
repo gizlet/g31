@@ -27,6 +27,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) mod chain;
 mod credits;
 mod own;
+pub(crate) mod row;
 mod staged;
 mod streams;
 pub use own::OwnJobs;
@@ -766,7 +767,8 @@ impl Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+        // Whoever looks at the count behind it has to see jobs that wait for company.
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1628,7 +1630,7 @@ pub(super) struct Progress {
 }
 
 impl Progress {
-    fn new() -> io::Result<Self> {
+    fn new(row: Arc<row::Waiting>) -> io::Result<Self> {
         let (wake, reader) = wake_pair()?;
         let in_poll = Arc::new(AtomicBool::new(false));
         let poll_flag = in_poll.clone();
@@ -1637,7 +1639,7 @@ impl Progress {
             .name("g31-retire".into())
             .spawn(move || {
                 let _own = crate::threads::DriverThread::new();
-                retire(reader, receiver, poll_flag)
+                retire(reader, receiver, poll_flag, &row)
             })?
             .thread()
             .id();
@@ -1757,12 +1759,12 @@ fn pin_retire_to_irq_cpu() {
 }
 
 #[cfg(target_os = "linux")]
-fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
+fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>, row: &row::Waiting) {
     pin_retire_to_irq_cpu();
     // SAFETY: epoll_create1(EPOLL_CLOEXEC) returns a valid fd or -1.
     let ep_raw = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
     if ep_raw < 0 {
-        retire_poll(wake, receiver, in_poll);
+        retire_poll(wake, receiver, in_poll, row);
         return;
     }
     // SAFETY: ep_raw >= 0 is a newly created epoll descriptor.
@@ -1781,7 +1783,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
         )
     } < 0
     {
-        retire_poll(wake, receiver, in_poll);
+        retire_poll(wake, receiver, in_poll, row);
         return;
     }
 
@@ -1950,6 +1952,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
                 }
             }
         }
+        row.submit_idle();
         if live_count == 0 {
             continue;
         }
@@ -2361,11 +2364,16 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn retire(wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
-    retire_poll(wake, receiver, in_poll);
+fn retire(wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>, row: &row::Waiting) {
+    retire_poll(wake, receiver, in_poll, row);
 }
 
-fn retire_poll(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
+fn retire_poll(
+    mut wake: WakeReader,
+    receiver: RetireRx,
+    in_poll: Arc<AtomicBool>,
+    row: &row::Waiting,
+) {
     let mut jobs: Vec<(Accepted, bool)> = Vec::with_capacity(2 * MAX_PENDING);
     let mut fds = Vec::with_capacity(MAX_PENDING + 1);
     let mut fd_jobs: Vec<usize> = Vec::with_capacity(MAX_PENDING);
@@ -2394,6 +2402,7 @@ fn retire_poll(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool
                 break;
             }
         }
+        row.submit_idle();
         if jobs.is_empty() {
             continue;
         }
@@ -2535,7 +2544,7 @@ impl Device {
         if let Some(service) = guard.as_ref() {
             return Ok(service.clone());
         }
-        let service = Arc::new(Progress::new()?);
+        let service = Arc::new(Progress::new(self.0.row.clone())?);
         *guard = Some(service.clone());
         Ok(service)
     }
@@ -2742,150 +2751,15 @@ impl Device {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
-        let mut in_syncs = [0u32; 16];
-        let mut in_count = 0usize;
-        let mut deps = if inputs.is_empty() {
-            Vec::new()
-        } else {
-            take_fence_vec(inputs.len())
-        };
-        for &f in inputs {
-            if f.0.render.id != self.id() {
-                return Err(invalid("foreign syncobj"));
-            }
-            f.require_attached()?;
-            let status = f.status();
-            if status != Status::Active {
-                status.result()?;
-            } else if !in_syncs[..in_count].contains(&f.0.handle) {
-                if in_count >= in_syncs.len() {
-                    f.wait(TIMEOUT)?;
-                    continue;
-                }
-                in_syncs[in_count] = f.0.handle;
-                in_count += 1;
-                deps.push(f.clone());
-            }
-        }
-
-        let count = named.len() + writers.len() + readers.images.len();
-        let mut buffers = take_buffer_vec(count + kept.len());
-        let mut push_unique = |bo: &Buffer| {
-            if !buffers.iter().any(|b| b.handle() == bo.handle()) {
-                buffers.push(bo.clone());
-            }
-        };
-        for &buffer in named.iter().chain(writers).chain(readers.images) {
-            push_unique(buffer);
-        }
-        buffers.sort_unstable_by_key(Buffer::handle);
-        let bo_count = buffers.len();
-        let mut stack_handles = [0u32; 16];
-        let mut heap_handles: Vec<u32> = Vec::new();
-        let handles_ptr = if bo_count <= stack_handles.len() {
-            for (slot, bo) in stack_handles[..bo_count].iter_mut().zip(&buffers) {
-                *slot = bo.handle();
-            }
-            stack_handles.as_ptr() as u64
-        } else {
-            heap_handles.extend(buffers.iter().map(Buffer::handle));
-            heap_handles.as_ptr() as u64
-        };
-        buffers.append(&mut kept);
-
-        let progress = self.progress()?;
-        let reservation = Reservation::plain(self, progress.take_waiting()?)?;
-        let (mut pending, _) = reservation.pending(deps, buffers);
-        let fence = pending.fence.clone();
-        let mut req = drm::Submit {
-            jc,
-            in_syncs: if in_count > 0 {
-                in_syncs.as_ptr() as u64
-            } else {
-                0
-            },
-            in_sync_count: in_count as u32,
-            out_sync: fence.0.handle,
-            bo_handles: handles_ptr,
-            bo_handle_count: bo_count
-                .try_into()
-                .map_err(|_| invalid("too many compute batch BOs"))?,
-            requirements: 0,
-            ..Default::default()
-        };
-        let _fault_read = self.0.pass_gate();
-        let mut stack_locks: [Option<_>; 16] = std::array::from_fn(|_| None);
-        let mut heap_locks = Vec::new();
-        if pending.buffers.len() <= stack_locks.len() {
-            for (slot, bo) in stack_locks.iter_mut().zip(&pending.buffers) {
-                if bo.is_heap() || bo.is_sealed() || bo.is_client_ordered() {
-                    continue;
-                }
-                *slot = Some(bo.lock()?);
-            }
-        } else {
-            heap_locks.reserve(pending.buffers.len());
-            for bo in &pending.buffers {
-                if bo.is_heap() || bo.is_sealed() || bo.is_client_ordered() {
-                    continue;
-                }
-                heap_locks.push(bo.lock()?);
-            }
-        }
-        if self.is_lost() {
-            return Err(io::Error::from_raw_os_error(libc::ENODEV));
-        }
-
-        let mut leases = Leases::default();
-        for &r in readers.images {
-            if writers.iter().any(|w| w.shares_image(r)) || owned_writes.iter().any(|ow| ow.owns(r))
-            {
-                continue;
-            }
-            let read = r.image_read_after(inputs);
-            match read.or_else(|e| match readers.beside_others {
-                true => r.image_read_shared(),
-                false => Err(e),
-            }) {
-                Ok(read) => leases._samples.0.push(read),
-                Err(e) => {
-                    leases.release(true);
-                    return Err(e);
-                }
-            }
-        }
-        for &w in writers {
-            if owned_writes.iter().any(|ow| ow.owns(w)) {
-                // The next pass with tile checksums may run under this lease.
-                w.invalidate_crc();
-                continue;
-            }
-            match w.begin_image_write(None) {
-                Ok(write) => leases.writes.push(write),
-                Err(e) => {
-                    leases.release(true);
-                    return Err(e);
-                }
-            }
-        }
-        leases.tag(&fence);
-        pending.leases = leases;
-        for bo in &pending.buffers {
-            bo.mark_submitted();
-        }
-        memory::memory_barrier();
-        if let Err(error) = issue(&self.0, &mut req) {
-            std::mem::take(&mut pending.leases).release(true);
-            return Err(error);
-        }
-        pending.leases.accepted();
-        pending.fence.0.deferred.store(false, Ordering::Release);
-        drop((stack_locks, heap_locks));
-        drop(heap_handles);
-        pending.file = None;
-        pending.fast_retire = !cfg!(any(test, debug_assertions));
-        progress.enqueue_quiet(pending)?;
-        drop(_fault_read);
+        let permit = self.progress()?.take_waiting()?;
+        let fence = Fence::create(self, false)?;
+        let mut work = row::Work::new(jc, fence.clone(), permit);
+        work.wait_for(self, inputs)?;
+        work.lease(writers, readers, owned_writes, inputs)?;
+        work.name(named.iter().chain(writers).chain(readers.images).copied());
+        work.keep(std::mem::take(&mut kept));
+        let gate = self.0.pass_gate();
+        self.submit_work(work, &gate)?;
         Ok(fence)
     }
 
@@ -3778,6 +3652,7 @@ pub(crate) mod faults {
             cache: Default::default(),
             slot_gate: Default::default(),
             chains: Default::default(),
+            row: Default::default(),
             heap_fault_gate: std::sync::RwLock::new(()),
             meshes: Default::default(),
             linear_scratch: Default::default(),
