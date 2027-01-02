@@ -181,6 +181,12 @@ impl<'a> Frame<'a> {
         colors.chain(depth.map(|z| z.buffer)).chain(resolved)
     }
 
+    /// Whether no other process or device looks at what the pass draws. They would only see
+    /// what the kernel knows.
+    pub fn is_private(&self) -> bool {
+        self.images().all(Buffer::private_image)
+    }
+
     /// Addresses of colors without memory.
     pub fn unseen(&self) -> impl Iterator<Item = &'a Buffer> {
         let colors = self.targets.colors.iter().flatten();

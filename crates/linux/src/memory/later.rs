@@ -25,6 +25,16 @@ impl Later {
         }
     }
 
+    /// The first word, which the GPU may write at any time.
+    ///
+    /// # Safety
+    /// The memory is still there.
+    pub unsafe fn read(self) -> u32 {
+        assert!(self.len >= 4 && self.bytes.addr().get().is_multiple_of(4));
+        // SAFETY: as the caller promises, and the place has the alignment.
+        unsafe { self.bytes.cast::<u32>().read_volatile() }
+    }
+
     /// A part of it.
     pub fn from(self, at: usize, len: usize) -> Self {
         assert!(at + len <= self.len, "a part behind the end");

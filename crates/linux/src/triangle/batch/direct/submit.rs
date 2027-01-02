@@ -1,6 +1,7 @@
 //! What belongs to a pass as a whole, and its way to the GPU.
 use super::*;
-use crate::submit::chain;
+use crate::submit::chain::{self, SharedHeap};
+use std::sync::Arc;
 
 /// A pass with so many draws can wait for others, to go to the kernel together with them.
 const SMALL: usize = chain::JOBS / encode::JOBS;
@@ -48,18 +49,11 @@ impl Uses {
 
 /// Memory for the lists of the tiler: a part of a heap, or all of it.
 struct Heap {
-    buffer: Buffer,
+    heap: Arc<SharedHeap>,
     /// The size that the context of the tiler is made for.
     bytes: u32,
     /// Where the part starts and how long it is.
     part: Option<[u32; 2]>,
-}
-
-impl Heap {
-    /// Where the next pass can have some of it.
-    fn end(&self) -> u32 {
-        self.part.map_or(u32::MAX, |[start, bytes]| start + bytes)
-    }
 }
 
 impl Pass<'_> {
@@ -71,27 +65,27 @@ impl Pass<'_> {
         let all = parts.iter().map(|part| part.primitives).sum();
         let bytes = packed::heap_bytes(self.frame.size, std::iter::once((true, all)))?;
         let bytes = bytes.next_power_of_two();
-        if !shares {
+        let own = |used: Option<u32>| {
             let buffer = pool::heap(device, bytes)?;
-            return Ok(Heap {
-                buffer,
-                bytes,
-                part: None,
-            });
+            let used = used.filter(|&used| u64::from(used) <= buffer.size());
+            let heap = SharedHeap::new(device, buffer, used.unwrap_or(u32::MAX));
+            let part = used.map(|used| [0, used]);
+            Ok(Heap { heap, bytes, part })
+        };
+        if !shares {
+            return own(None);
         }
         let mut load = packed::HeapLoad::new(self.frame.size);
         parts.iter().for_each(|part| load.add_all(&part.load));
         let part = load.bytes(device.info().shader_count());
-        let (buffer, start) = match device.part_of_heap(part) {
-            Some(found) => found,
-            None => (pool::heap(device, bytes)?, 0),
-        };
-        let fits = u64::from(start) + u64::from(part) <= buffer.size();
-        Ok(Heap {
-            buffer,
-            bytes,
-            part: fits.then_some([start, part]),
-        })
+        match device.part_of_heap(part) {
+            Some((heap, start)) => Ok(Heap {
+                heap,
+                bytes,
+                part: Some([start, part]),
+            }),
+            None => own(Some(part)),
+        }
     }
 
     /// The memory that threads need, if some shader does.
@@ -180,7 +174,8 @@ impl Device {
         if count > MAX_DRAWS {
             return Ok(Tried::TooLarge);
         }
-        let small = count <= SMALL && checksums.is_none() && waits.queries.is_empty();
+        let small =
+            count <= SMALL && checksums.is_none() && waits.queries.is_empty() && frame.is_private();
         let number = match small && self.collects()? {
             true => Some(self.first_job()),
             false => {
@@ -231,8 +226,22 @@ impl Pass<'_> {
         let device = self.device;
         let jobs = join(parts);
         let mut uses = Uses(Vec::with_capacity(16));
-        let mut heap = None;
+        let mut pieces = Vec::new();
+        for part in &mut *parts {
+            uses.all(part.vertices.drain(..), VERTEX);
+            // What only passes of this driver have does not need a name.
+            uses.all(part.supply.kept.drain(..), 0);
+            pieces.append(&mut part.supply.pieces);
+        }
+        let written: Vec<&Buffer> = self.frame.images().collect();
+        let programs = parts.iter().flat_map(|part| &part.programs);
+        let samples = programs.clone().any(|f| f.program.samples_in_vertices());
+        let tables = parts.iter().map(|part| &part.textures);
+        let (sources, planes) = textures::buffers_of(tables, &written)?;
+        // Who draws an image of several processes next has to know of this pass.
         let mut waiting = self.waits;
+        waiting = waiting.filter(|_| sources.iter().all(Buffer::private_image));
+        let mut heap = None;
         if jobs.first != 0 {
             let scratch = self.scratch(parts)?;
             if scratch.is_some() {
@@ -255,9 +264,10 @@ impl Pass<'_> {
                 }
                 None => None,
             };
-            self.finish((own.buffer.gpu_va(), own.bytes), own.part, scratch)?;
-            uses.add(own.buffer.clone(), 0);
-            heap = Some(own);
+            let buffer = own.heap.buffer();
+            self.finish((buffer.gpu_va(), own.bytes), own.part, scratch)?;
+            uses.add(buffer.clone(), 0);
+            heap = Some(own.heap);
         }
         let mut frame = [0u8; frame::MAX_BYTES];
         let frame = &mut frame[..self.frame.bytes()];
@@ -272,18 +282,6 @@ impl Pass<'_> {
         }
 
         let claims = self.queries.begin()?;
-        let mut pieces = Vec::new();
-        for part in &mut *parts {
-            uses.all(part.vertices.drain(..), VERTEX);
-            // What only passes of this driver have does not need a name.
-            uses.all(part.supply.kept.drain(..), 0);
-            pieces.append(&mut part.supply.pieces);
-        }
-        let written: Vec<&Buffer> = self.frame.images().collect();
-        let programs = parts.iter().flat_map(|part| &part.programs);
-        let samples = programs.clone().any(|f| f.program.samples_in_vertices());
-        let tables = parts.iter().map(|part| &part.textures);
-        let (sources, planes) = textures::buffers_of(tables, &written)?;
         uses.all(sources, if samples { VERTEX | FRAGMENT } else { FRAGMENT });
         for read in waits.buffers {
             let jobs = u8::from(read.vertex) * VERTEX + u8::from(read.fragment) * FRAGMENT;
@@ -323,16 +321,17 @@ impl Pass<'_> {
             inputs.extend(&before);
         }
         // A new heap needs the GPU for itself once.
-        let warm = heap.as_ref().is_none_or(|h| h.buffer.is_heap_warm());
+        let warm = heap.as_ref().is_none_or(|h| h.buffer().is_heap_warm());
         let chained = waiting.filter(|_| warm);
         let finish = if let Some(first) = chained {
             let place = chain::Place {
                 link: jobs.end(),
                 fragment: self.start.frame,
                 flush: self.start.flush,
+                end: self.start.end,
                 first,
                 written: &written,
-                heap: heap.as_ref().map(|h| (h.buffer.clone(), h.end())),
+                heap,
                 work: parts.iter().map(|part| part.work).sum(),
             };
             let [vertex, fragment] = names;
@@ -346,6 +345,10 @@ impl Pass<'_> {
             };
             device.join_chain(place, jobs, &inputs, &before)?
         } else {
+            // Alone in its chain, the frame has the first number.
+            // SAFETY: as in `finish`.
+            let write = |end| unsafe { chain::write_end(self.start.frame, 1, end) };
+            let end = self.start.end.and_then(write);
             let finish = device.submit_graphics_pair_waits_opt(
                 jobs.first,
                 &names[0],
@@ -357,9 +360,11 @@ impl Pass<'_> {
                 &before,
                 checksums.is_some(),
             )?;
-            // A chain keeps its heap for the passes that follow.
+            if let Some(end) = end {
+                crate::OwnJobs::ends_with(&finish, end);
+            }
             if let Some(heap) = heap {
-                pool::retire_heap(device, heap.buffer, &finish);
+                heap.used_by(&finish);
             }
             finish
         };

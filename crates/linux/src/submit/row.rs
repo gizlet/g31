@@ -188,7 +188,7 @@ impl Row {
         let named = jobs.read.iter().chain(jobs.written);
         let named = named.chain(jobs.readers.images).copied();
         // The kernel does not know of the jobs yet.
-        named.clone().for_each(Buffer::mark_submitted);
+        named.clone().for_each(|b| b.mark_submitted(&work.fence));
         work.name(named);
         work.keep(jobs.kept);
         self.written.extend(jobs.written.iter().map(|b| b.handle()));
@@ -395,7 +395,9 @@ impl Device {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
-        pending.buffers.iter().for_each(Buffer::mark_submitted);
+        for buffer in &pending.buffers {
+            buffer.mark_submitted(&pending.fence);
+        }
         memory::memory_barrier();
         if let Err(error) = issue(&self.0, &mut req) {
             std::mem::take(&mut pending.leases).release(true);
