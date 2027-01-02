@@ -1852,6 +1852,18 @@ impl SmallValues {
         }
     }
 
+    /// Whether these are the same bits.
+    #[inline]
+    pub fn same(&self, other: &Self) -> bool {
+        if let (Self::Shared(a), Self::Shared(b)) = (self, other)
+            && Arc::ptr_eq(a, b)
+        {
+            return true;
+        }
+        let (a, b) = (self.as_slice(), other.as_slice());
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [f32] {
         if let Self::Shared(a) = self {

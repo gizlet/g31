@@ -206,6 +206,13 @@ of inputs for all parts of a mesh, and the hardware adds the number of the first
 vertex of each draw. The checks `part-*` of `glcheck` look for that. Some of them
 mix all shapes, textures and changes of the buffers at random.
 
+Programs without buffers draw each small picture with vertices in their own memory.
+These get places one after the other in a
+[room](../crates/core/src/gl/vertex/vao/rooms.rs), a part of the ring that is one
+mesh for the GPU. A draw that differs from the one before only in its vertices goes
+on with the same job. The checks `clients-*` of `glcheck` mix such draws with
+others.
+
 In OpenGL ES 3.1 an attribute can name a
 [binding](../crates/core/src/gl/vertex/vao/bindings.rs), which has the buffer,
 its offset, the stride and the divisor. An array object gets its bindings when

@@ -256,6 +256,47 @@ impl Inputs {
         self.budget = Usage { outputs, ..next };
         Ok(())
     }
+    /// Whether a draw with `primitives` can be the end of the last one: nothing
+    /// but its vertices is different, and nothing has come between them.
+    pub(super) fn goes_on(
+        &self,
+        state: &Recorded,
+        raster: &Arc<crate::gl::raster::Captured>,
+        primitives: usize,
+    ) -> bool {
+        let Some(last) = self.pending.last() else {
+            return false;
+        };
+        let counted = match (&last.occlusion, self.queries.occlusion()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.ptr_eq(&b),
+            _ => false,
+        };
+        counted
+            && last.rare.is_none()
+            && Arc::ptr_eq(&last.raster, raster)
+            && Arc::ptr_eq(&last.state.source, &state.source)
+            && last.state.values.same(&state.values)
+            && !state.program.reads_primitive_id()
+            && self.clears.last().is_none_or(|c| c.0 < self.pending.len())
+            && self
+                .barriers
+                .last()
+                .is_none_or(|&at| at < self.operation_count())
+            && self.budget.triangles + primitives < g31_linux::MAX_MESH_PASS_TRIANGLES
+    }
+
+    /// The last draw has got more primitives and vertices.
+    pub(super) fn grow_last(&mut self, primitives: usize, vertices: usize) {
+        let Some(last) = self.pending.last_mut() else {
+            return;
+        };
+        last.per_instance += primitives;
+        self.budget.triangles += primitives;
+        self.budget.whole += primitives;
+        self.budget.outputs += vertices * last.vertex_bytes();
+    }
+
     pub(super) fn push_packet(&mut self, packet: Packet, page: usize) -> Result<()> {
         let mut next = self.projected(
             packet.primitives() * packet.raster.passes(),

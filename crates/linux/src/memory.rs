@@ -1525,24 +1525,33 @@ impl Strip {
     }
 
     const fn bytes(self, vertices: usize) -> usize {
-        2 * self.corners() * (vertices + 1 - self.corners())
+        2 * self.indices_of(vertices)
     }
 
-    /// The vertices of all primitives as 16-bit indices. The last one of each
-    /// is the provoking vertex.
-    fn order(self, vertices: usize) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(self.bytes(vertices));
-        for i in 0..(vertices + 1 - self.corners()) as u16 {
+    /// How many indices a list of these primitives has.
+    pub const fn indices_of(self, vertices: usize) -> usize {
+        self.corners() * (vertices + 1).saturating_sub(self.corners())
+    }
+
+    /// The vertices of all primitives in a list. The last one of each is the
+    /// provoking vertex.
+    pub fn indices(self, vertices: usize) -> impl Iterator<Item = u16> {
+        let corners = self.corners();
+        let primitives = 0..(vertices + 1).saturating_sub(corners) as u16;
+        primitives.flat_map(move |i| {
             let odd = i % 2;
             let primitive = match self {
                 Self::Triangles => [i + odd, i + 1 - odd, i + 2],
                 Self::Fan => [0, i + 1, i + 2],
                 Self::Lines => [i, i + 1, 0],
             };
-            for vertex in &primitive[..self.corners()] {
-                bytes.extend(vertex.to_le_bytes());
-            }
-        }
+            primitive.into_iter().take(corners)
+        })
+    }
+
+    fn order(self, vertices: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.bytes(vertices));
+        bytes.extend(self.indices(vertices).flat_map(u16::to_le_bytes));
         bytes
     }
 }
@@ -1559,10 +1568,87 @@ const MAX_UPLOAD_BYTES: u64 = 40 << 20;
 /// After that many frames slabs that none of them needed go back.
 const UPLOAD_IDLE_FRAMES: u32 = 120;
 
+/// A part of the ring that its owner fills step by step, while jobs read what is
+/// there already.
+#[derive(Debug)]
+pub struct Reserved {
+    slab: Buffer,
+    start: u64,
+    bytes: usize,
+}
+
+impl Reserved {
+    pub fn slab(&self) -> &Buffer {
+        &self.slab
+    }
+    /// Where it begins in the slab.
+    pub fn start(&self) -> u64 {
+        self.start
+    }
+    /// Write to places that no job reads yet. False if the memory is gone.
+    pub fn fill(&self, write: impl FnOnce(&mut Filling)) -> bool {
+        let bytes = self.bytes;
+        let all = |to| {
+            write(&mut Filling { to, bytes });
+            memory_barrier();
+        };
+        self.slab.slab(self.start, bytes, all).is_ok()
+    }
+}
+
+/// Writes to a part of the ring.
+pub struct Filling {
+    to: *mut u8,
+    bytes: usize,
+}
+
+impl Filling {
+    fn place(&mut self, at: usize, bytes: usize) -> *mut u8 {
+        let end = at.checked_add(bytes);
+        assert!(end.is_some_and(|end| end <= self.bytes), "no room for that");
+        // SAFETY: the range is in the part, which is mapped as long as this is here.
+        unsafe { self.to.add(at) }
+    }
+    pub fn put(&mut self, at: usize, src: &[u8]) {
+        let to = self.place(at, src.len());
+        // SAFETY: nobody else writes to the part.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), to, src.len()) };
+    }
+    /// `count` numbers with 16 bits. What the list does not have becomes zero.
+    pub fn put_numbers(&mut self, at: usize, count: usize, list: impl Iterator<Item = u16>) {
+        assert!(at.is_multiple_of(2));
+        let to = self.place(at, 2 * count).cast::<u16>();
+        let all = list.map(u16::to_le).chain(std::iter::repeat(0));
+        for (i, number) in all.take(count).enumerate() {
+            // SAFETY: as above, and the part begins at a multiple of 64 bytes.
+            unsafe { to.add(i).write(number) };
+        }
+    }
+}
+
 impl UploadRing {
     pub fn alloc_write(&mut self, device: &Device, src: &[u8]) -> Option<(Buffer, u64)> {
-        let need = (src.len() as u64).next_multiple_of(64);
-        if device.is_lost() || src.is_empty() || need > MAX_UPLOAD_SLAB {
+        let (slab, start) = self.take(device, src.len())?;
+        slab.write_arena_slice(start, src).ok()?;
+        Some((slab, start))
+    }
+
+    /// Memory for data that come later.
+    pub fn reserve(&mut self, device: &Device, bytes: usize) -> Option<Reserved> {
+        let (slab, start) = self.take(device, bytes)?;
+        Some(Reserved { slab, start, bytes })
+    }
+
+    /// Whether the next data may come into this slab.
+    pub fn is_active(&self, slab: &Buffer) -> bool {
+        let active = self.active.as_ref();
+        active.is_some_and(|(bo, _)| bo.handle() == slab.handle())
+    }
+
+    /// The next `bytes` of the present slab, or the first ones of another.
+    fn take(&mut self, device: &Device, bytes: usize) -> Option<(Buffer, u64)> {
+        let need = (bytes as u64).next_multiple_of(64);
+        if device.is_lost() || bytes == 0 || need > MAX_UPLOAD_SLAB {
             return None;
         }
         self.belong_to(device);
@@ -1571,7 +1657,6 @@ impl UploadRing {
             && cursor.checked_add(need).is_some_and(|end| end <= bo.size())
         {
             let start = *cursor;
-            bo.write_arena_slice(start, src).ok()?;
             *cursor = start + need;
             return Some((bo.clone(), start));
         }
@@ -1592,7 +1677,6 @@ impl UploadRing {
             }
             fresh
         };
-        bo.write_arena_slice(0, src).ok()?;
         self.active = Some((bo.clone(), need));
         self.turns += 1;
         Some((bo, 0))

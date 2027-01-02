@@ -1597,6 +1597,52 @@ impl DirectMesh {
         }
         reach
     }
+
+    /// What `part` is a list of. None if the buffers do not have all of it.
+    fn list_of(&self, part: &MeshPart) -> Option<PartList> {
+        let (list, kind) = match part.indices {
+            Some(indices) => (indices.count, self.layout.index_type),
+            None => (part.vertices, IndexType::None),
+        };
+        let corners = part.primitive.vertices();
+        let primitives = part.primitive.count(list);
+        let from = i64::from(part.by);
+        let to = from + part.vertices as i64;
+        let reach = self.reach.get_or_init(|| self.find_reach());
+        if from < reach.start
+            || to > reach.end
+            || !(corners..=kind.most_vertices()).contains(&part.vertices)
+            || primitives * corners != list
+            || primitives > MAX_MESH_PASS_TRIANGLES
+        {
+            return None;
+        }
+        let Some(indices) = part.indices else {
+            return Some(PartList {
+                primitives,
+                index_bias: 0,
+                index_off: 0,
+            });
+        };
+        let width = kind.byte_width() as u64;
+        let bytes = (indices.count as u64).checked_mul(width)?;
+        let end = indices.offset.checked_add(bytes)?;
+        if bytes == 0 || indices.offset & (width - 1) != 0 || end > self.bos[0].as_ref()?.size() {
+            return None;
+        }
+        Some(PartList {
+            primitives,
+            index_bias: i32::try_from(indices.first).ok()?.checked_neg()?,
+            index_off: indices.offset,
+        })
+    }
+}
+
+/// The primitives of a part, and where it has its indices.
+struct PartList {
+    primitives: usize,
+    index_bias: i32,
+    index_off: u64,
 }
 
 impl GeneralMesh {
@@ -2241,59 +2287,56 @@ impl GeneralMesh {
         if of.instances != 1 || dm.first_head.is_some() {
             return None;
         }
-        let MeshPart {
-            primitive,
-            by,
-            vertices,
-            indices,
-        } = part;
-        let mut shifted = ShiftedMesh {
-            of: of.clone(),
-            by,
-            index_bias: 0,
-            index_off: 0,
-        };
-        let (list, kind) = match indices {
-            Some(indices) => {
-                let kind = dm.layout.index_type;
-                let width = kind.byte_width() as u64;
-                let bytes = (indices.count as u64).checked_mul(width)?;
-                let end = indices.offset.checked_add(bytes)?;
-                if bytes == 0
-                    || indices.offset & (width - 1) != 0
-                    || end > dm.bos[0].as_ref()?.size()
-                {
-                    return None;
-                }
-                shifted.index_off = indices.offset;
-                shifted.index_bias = i32::try_from(indices.first).ok()?.checked_neg()?;
-                (indices.count, kind)
-            }
-            None => (vertices, IndexType::None),
-        };
-        let corners = primitive.vertices();
-        let primitives = primitive.count(list);
-        let (from, to) = (i64::from(by), i64::from(by) + vertices as i64);
-        let reach = dm.reach.get_or_init(|| dm.find_reach());
-        if from < reach.start
-            || to > reach.end
-            || !(corners..=kind.most_vertices()).contains(&vertices)
-            || primitives * corners != list
-            || primitives > MAX_MESH_PASS_TRIANGLES
-        {
-            return None;
-        }
+        let list = dm.list_of(&part)?;
         Some(Self {
-            primitive,
-            vertices,
+            primitive: part.primitive,
+            vertices: part.vertices,
             instances: 1,
             attrs: of.attrs,
             inst_mask: 0,
-            indices_len: indices.map_or(0, |i| i.count),
-            primitives,
+            indices_len: part.indices.map_or(0, |i| i.count),
+            primitives: list.primitives,
             input_bytes: 0,
-            storage: MeshStorage::Shifted(shifted),
+            storage: MeshStorage::Shifted(ShiftedMesh {
+                of: of.clone(),
+                by: part.by,
+                index_bias: list.index_bias,
+                index_off: list.index_off,
+            }),
         })
+    }
+
+    /// Where the vertices of `of` are that this is a part of, and its indices.
+    pub fn place_in(&self, of: &Arc<Self>) -> Option<(Range<i64>, Range<u64>)> {
+        let MeshStorage::Shifted(shifted) = &self.storage else {
+            return None;
+        };
+        let bytes = (self.indices_len * self.index_type().byte_width()) as u64;
+        let (by, at) = (i64::from(shifted.by), shifted.index_off);
+        Arc::ptr_eq(&shifted.of, of).then(|| (by..by + self.vertices as i64, at..at + bytes))
+    }
+
+    /// The part goes on with `vertices` more, which lie behind its own. `indices` are
+    /// then those of all primitives. False if the buffers do not have all of it.
+    pub fn go_on(&mut self, vertices: usize, indices: Option<PartIndices>) -> bool {
+        let MeshStorage::Shifted(shifted) = &mut self.storage else {
+            return false;
+        };
+        let part = MeshPart {
+            primitive: self.primitive,
+            by: shifted.by,
+            vertices: self.vertices + vertices,
+            indices,
+        };
+        let Some(list) = shifted.of.direct().and_then(|dm| dm.list_of(&part)) else {
+            return false;
+        };
+        shifted.index_bias = list.index_bias;
+        shifted.index_off = list.index_off;
+        self.vertices = part.vertices;
+        self.indices_len = indices.map_or(0, |i| i.count);
+        self.primitives = list.primitives;
+        true
     }
 
     /// Where the buffers and the layout are, if the GPU reads the vertices in

@@ -6184,6 +6184,7 @@ fn submit_default_async_single(
     });
     if end_frame {
         c.inputs.upload_ring.end_frame();
+        c.inputs.rooms.end_frame(&c.inputs.upload_ring);
         c.inputs.vaos.sweep_meshes();
     }
     Some(0)
