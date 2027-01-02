@@ -1219,10 +1219,6 @@ impl GeneralMeshLayout {
         {
             return Err(Error::InvalidTarget);
         }
-        let vert_attrs = (0..attrs).filter(|s| inst_mask & (1 << s) == 0).count();
-        if vert_attrs == 0 {
-            return Err(Error::InvalidTarget);
-        }
         let max_tris = super::native::MAX_TRIANGLES;
         let corners = primitive.vertices();
         let list = if indices > 0 { indices } else { vertices };

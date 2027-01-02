@@ -1,8 +1,7 @@
-//! Restrict single-sample color LOAD writeback to complete tiles. A full
-//! viewport is independent of the draw scissors. The preload must cover every
-//! selected tile, including partial edges and gaps between draws.
+//! Passes that keep what their images have. The GPU has to read it back only where draws
+//! leave something of it, and has nothing to do in tiles that none of them reaches.
 use super::draws::PreparedDraw;
-use super::{ColorLoad, ListSubmitOpts, Primitive, Program, XyPair, preload};
+use super::{BlendMode, Primitive, Program, XyPair, preload, two_tris_cover_unit_square};
 use g31_linux::{Buffer, RawAttrFmt, RawMesh};
 
 #[derive(Clone, Copy)]
@@ -78,9 +77,13 @@ pub(super) fn reach(
     draw: &PreparedDraw<'_>,
     quiet: impl Fn(&Buffer) -> bool,
 ) -> Option<[i32; 4]> {
-    let (window, primitive) = (draw.window(), draw.primitive());
-    let mesh = draw.mesh.filter(|_| primitive == Primitive::Triangles);
-    let Some(bounds) = mesh.and_then(|m| m.bounds(draw.shader, draw.uniforms, quiet)) else {
+    let (place, primitive) = (draw.place, draw.primitive());
+    let window = [place.viewport, place.scissor];
+    let bounds = match primitive {
+        Primitive::Triangles => draw.mesh.bounds(draw.shader, draw.uniforms, quiet),
+        Primitive::Points | Primitive::Lines => None,
+    };
+    let Some(bounds) = bounds else {
         return draw_bounds(size, window, primitive, draw.shader, draw.coverage);
     };
     let full = [0, 0, size[0] as i32, size[1] as i32];
@@ -133,34 +136,69 @@ pub(super) fn draw_bounds(
     Some(rect)
 }
 
-pub(super) fn eligible(load: ColorLoad<'_>, msaa: bool, depth: bool) -> bool {
-    matches!(load, ColorLoad::Keep) && !msaa && !depth
-}
-
-pub(super) fn options(
+/// The tiles with these parts of the images, the first and the last one of each side. None for
+/// all of them.
+pub(super) fn tiles(
     size: [u32; 2],
-    scissors: impl Iterator<Item = Option<[i32; 4]>>,
-) -> ListSubmitOpts {
+    parts: impl Iterator<Item = Option<[i32; 4]>>,
+) -> Option<[u32; 4]> {
     let mut bounds = [i32::MAX, i32::MAX, 0, 0];
-    let mut opts = ListSubmitOpts {
-        store_zs: false,
-        allow_crc: false,
-        tile_bounds: None,
-    };
-    for scissor in scissors {
-        let Some([x, y, width, height]) = scissor else {
-            return opts;
-        };
+    for part in parts {
+        let [x, y, width, height] = part?;
         if x < 0 || y < 0 || width <= 0 || height <= 0 {
-            return opts;
+            return None;
         }
         bounds[0] = bounds[0].min(x);
         bounds[1] = bounds[1].min(y);
         bounds[2] = bounds[2].max(x.saturating_add(width));
         bounds[3] = bounds[3].max(y.saturating_add(height));
     }
-    opts.tile_bounds = preload::tile_bounds(size, bounds);
-    opts
+    preload::tile_bounds(size, bounds)
+}
+
+/// Whether a draw gives every pixel of the first `count` colors a new value, as far as the
+/// CPU finds out. Nobody has to read what they have then.
+pub(super) fn replaces(draw: &PreparedDraw<'_>, size: [u32; 2], count: usize) -> bool {
+    let (program, state) = (draw.shader, &draw.variant.raster);
+    let slots = ((1u16 << count) - 1) as u8;
+    let (blends, masks) = (&draw.variant.blends, &draw.variant.masks);
+    if program.may_discard()
+        || program.restores_depth()
+        || program.writes_depth()
+        || program.reads_tile()
+        || program.output_mask() & slots != slots
+        || state.primitive != Primitive::Triangles
+        || state.depth.is_some()
+        || state.stencil.is_some()
+        || state.cull_front
+        || state.cull_back
+        || state.alpha_to_coverage
+        || state.sample_mask & 15 != 15
+        || blends[..count].iter().any(|b| *b != BlendMode::Replace)
+        || masks[..count].iter().any(|mask| mask & 15 != 15)
+    {
+        return false;
+    }
+    let full = [0, 0, size[0] as i32, size[1] as i32];
+    let inside = |s: [i32; 4]| s[0] > 0 || s[1] > 0 || s[2] < full[2] || s[3] < full[3];
+    if draw.place.viewport.is_some_and(|v| v != full) || draw.place.scissor.is_some_and(inside) {
+        return false;
+    }
+    let (Some(Coverage::Pair(pair)), Some(place)) = (draw.coverage, program.affine_pos2d()) else {
+        return false;
+    };
+    let depth = place.z.eval(draw.uniforms);
+    if !depth.is_some_and(|z| (z * place.inv_w).abs() <= 1.) {
+        return false;
+    }
+    let mut points = [[[0.; 2]; 3]; 2];
+    for (to, from) in points.iter_mut().flatten().zip(pair.iter().flatten()) {
+        match place.eval(*from, draw.uniforms) {
+            Some(point) => *to = point,
+            None => return false,
+        }
+    }
+    two_tris_cover_unit_square(points)
 }
 
 #[cfg(test)]
@@ -257,36 +295,15 @@ mod tests {
     }
 
     #[test]
-    fn clearing_or_restoring_another_plane_never_uses_partial_color_writeback() {
-        assert!(eligible(ColorLoad::Keep, false, false));
-        assert!(!eligible(ColorLoad::Keep, true, false));
-        assert!(!eligible(ColorLoad::Keep, false, true));
-        assert!(!eligible(ColorLoad::Clear([0; 4].into()), false, false));
-        assert!(!eligible(
-            ColorLoad::Clear([8, 9, 1, 2].into()),
-            false,
-            false
-        ));
-    }
-
-    #[test]
     fn load_keeps_edge_tiles_and_every_gap_between_draws() {
         let size = [141, 101];
         let a = Some([33, 47, 2, 3]);
         let b = Some([138, 99, 3, 2]);
-        let opts = options(size, [a, b].into_iter());
-        assert!(!opts.allow_crc && !opts.store_zs);
-        assert_eq!(opts.tile_bounds, Some([2, 2, 8, 6]));
-        assert_eq!(
-            options(size, [b, a].into_iter()).tile_bounds,
-            opts.tile_bounds
-        );
-        assert_eq!(
-            options(size, [a].into_iter()).tile_bounds,
-            Some([2, 2, 3, 3])
-        );
+        assert_eq!(tiles(size, [a, b].into_iter()), Some([2, 2, 8, 6]));
+        assert_eq!(tiles(size, [b, a].into_iter()), Some([2, 2, 8, 6]));
+        assert_eq!(tiles(size, [a].into_iter()), Some([2, 2, 3, 3]));
         for other in [None, Some([0, 0, 141, 101]), Some([-1, 4, 40, 40])] {
-            assert_eq!(options(size, [a, other].into_iter()).tile_bounds, None);
+            assert_eq!(tiles(size, [a, other].into_iter()), None);
         }
     }
 }

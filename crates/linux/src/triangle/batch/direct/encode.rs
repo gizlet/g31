@@ -1,9 +1,10 @@
 //! Write a draw.
 use super::*;
+use crate::memory::Later;
 use draw::{
     DEPENDENCIES, Draw, INDEXED_JOB_BYTES, Invocation, JOB_PAIR_BYTES, NEXT, VERTEX_JOB_BYTES,
 };
-use memory::Later;
+use std::sync::OnceLock;
 use vertices::Placed;
 
 const CONTEXT_BYTES: usize = triangle::VS_PUSH - triangle::CONTEXT;
@@ -12,7 +13,8 @@ pub(super) const STORAGE_BYTES: usize = 64;
 pub(super) const VECTOR: usize = 16;
 
 /// Room for what is in front of the draws.
-pub(super) const FIXED: usize = CONTEXT_BYTES + STORAGE_BYTES + frame::MAX_BYTES;
+pub(super) const FIXED: usize = CONTEXT_BYTES + STORAGE_BYTES + frame::MAX_BYTES + FLUSH_BYTES;
+const FLUSH_BYTES: usize = 64;
 /// Jobs of a draw.
 pub(super) const JOBS: usize = 2;
 /// Room for the table of outputs and the jobs of a draw.
@@ -29,6 +31,8 @@ pub(super) struct Start {
     /// Where threads have memory of their own.
     pub storage: Later,
     pub frame: Later,
+    /// Room for a job behind that of the frame.
+    pub flush: Later,
 }
 
 impl Start {
@@ -37,6 +41,7 @@ impl Start {
             tiler: memory.leave(CONTEXT_BYTES, 64),
             storage: memory.leave(STORAGE_BYTES, 64),
             frame: memory.leave(frame, 64),
+            flush: memory.leave(FLUSH_BYTES, 64),
         }
     }
 }
@@ -122,11 +127,10 @@ impl<'a, S: Supply> Encoder<'_, 'a, S> {
             return Ok(false);
         };
         self.primitives += primitives;
-        self.draws += 1;
-        if call.uniforms.len() != facts.words
-            || self.draws > MAX_DRAWS
-            || self.primitives > packed::MAX_MESH_PASS_TRIANGLES
-        {
+        if self.pass.waits.is_some() {
+            self.measure(call, primitives);
+        }
+        if call.uniforms.len() != facts.words {
             return Ok(false);
         }
         if call.place.is_some_and(|place| !place.is_valid()) {
@@ -198,6 +202,67 @@ impl<'a, S: Supply> Encoder<'_, 'a, S> {
         (last.textures, last.stream) = (textures, stream);
         self.write_jobs(&shape)?;
         Ok(true)
+    }
+
+    /// Add what a draw takes of a heap, and of the time of the GPU if its shader has no branch.
+    fn measure(&mut self, call: &Call<'a>, primitives: usize) {
+        let scissor = call.place.map_or(call.state.scissor, |place| place.scissor);
+        self.load.add(scissor, primitives);
+        let all = self.pass.frame.area();
+        let area = scissor.map_or(all, |[_, _, w, h]| {
+            all.min(w.max(0) as u64 * h.max(0) as u64)
+        });
+        self.work += area * call.program.fragment_tuples() as u64;
+    }
+
+    /// Have the hardware draw what the only target has, in front of each tile that a draw
+    /// reaches.
+    pub(super) fn load_picture(
+        &mut self,
+        program: &'a Program,
+        image: &'a SampledImage,
+    ) -> io::Result<()> {
+        use g31_bifrost::PRE_FRAME_BYTES;
+        /// No program has this number.
+        const CODE: u64 = u64::MAX - 1;
+        static SHADER: OnceLock<g31_bifrost::PreFrameColorShader> = OnceLock::new();
+        let shader = match SHADER.get() {
+            Some(shader) => shader,
+            None => {
+                let made = g31_bifrost::pre_frame_color_shader().map_err(io::Error::other)?;
+                SHADER.get_or_init(|| made)
+            }
+        };
+        let found = self.textures(program, Some(image))?;
+        let Some(textures::Found {
+            tables: [texture, sampler],
+            ..
+        }) = found
+        else {
+            return Err(invalid("a picture for another program"));
+        };
+        let code = self.code(CODE, &shader.bytes)?;
+        self.reserve(PRE_FRAME_BYTES + 64)?;
+        let Frame { size, .. } = self.pass.frame;
+        let format = self.pass.frame.format(0);
+        let mut draw = [0; PRE_FRAME_BYTES];
+        let place = self.memory.leave(PRE_FRAME_BYTES, 64);
+        g31_bifrost::encode_pre_frame_color(
+            &mut draw,
+            place.gpu,
+            size,
+            code,
+            shader.wait_6,
+            shader.wait_7,
+            texture,
+            sampler,
+            format,
+        )
+        .map_err(io::Error::other)?;
+        // SAFETY: the supply has the memory until the pass is submitted.
+        unsafe { place.write(&draw) };
+        self.preload = Some(place.gpu);
+        Ok(())
     }
 
     /// Write the window and the constants of a draw, as far as the one before does not have

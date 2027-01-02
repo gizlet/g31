@@ -125,13 +125,35 @@ fn copy_integers(signed: bool) -> io::Result<&'static Program> {
     Ok(cell.get_or_init(|| program))
 }
 
-const REPLACE: [BlendMode; 8] = [BlendMode::Replace; 8];
+/// Triangles that read an image at these places.
+pub(super) fn triangles<'a>(
+    program: &'a Program,
+    image: &'a SampledImage,
+    state: RasterState,
+    points: &'a [[[f32; 2]; 3]],
+    places: &'a [[[f32; 2]; 3]],
+) -> ListDraw<'a> {
+    ListDraw::arrays(TriangleArrays {
+        program,
+        uniforms: &[],
+        texture: Some(image),
+        state: state.into(),
+        per_instance: points.len(),
+        points,
+        z: None,
+        uv: Some(places),
+        colors: None,
+        extra: None,
+    })
+}
 
-/// A blit to an image in one of the other formats.
+/// A blit to an image.
 pub(super) struct Blit<'a> {
     pub device: &'a Device,
     pub view: &'a SampledImage,
     pub color: MrtColor<'a>,
+    /// Those that it changes, if the others stay, as `keep::tiles` says.
+    pub tiles: Option<[u32; 4]>,
     pub waits: &'a [&'a Fence],
     pub writes: &'a [ImageWrite],
 }
@@ -148,27 +170,8 @@ impl Blit<'_> {
     ) -> io::Result<Fence> {
         let class = self.color.format.class();
         if class == TexelClass::Float {
-            let program = copy_uv_shader()?;
-            let draw = ListDraw::arrays(TriangleArrays {
-                program,
-                uniforms: &[],
-                texture: Some(self.view),
-                state: RasterState::default().into(),
-                per_instance: points.len(),
-                points,
-                z: None,
-                uv: Some(places),
-                colors: None,
-                extra: None,
-            });
-            let single = points.iter().zip(places).map(|(&points, &uv)| {
-                let state = RasterState {
-                    uv: Some(uv),
-                    ..RasterState::default()
-                };
-                (program, &[][..], points, state)
-            });
-            return self.submit([draw].into_iter(), single);
+            let (program, state) = (copy_uv_shader()?, RasterState::default());
+            return self.submit(&[triangles(program, self.view, state, points, places)]);
         }
         let program = copy_integers(class == TexelClass::Sint)?;
         let parts: Vec<_> = rects.iter().map(|rect| part(rect, source)).collect();
@@ -181,80 +184,42 @@ impl Blit<'_> {
         program: &Program,
         parts: &[([f32; N], RasterState)],
     ) -> io::Result<Fence> {
-        const COVER: [[f32; 2]; 3] = [[-1., -1.], [3., -1.], [-1., 3.]];
-        let draws = parts
-            .iter()
-            .map(|(map, state)| whole::cover(program, map, Some(self.view), state));
-        let single = parts
-            .iter()
-            .map(|(map, state)| (program, &map[..], COVER, *state));
-        self.submit(draws, single)
+        const POINTS: [[[f32; 2]; 3]; 1] = [[[-1., -1.], [3., -1.], [-1., 3.]]];
+        const PLACES: [[[f32; 2]; 3]; 1] = [[[0., 0.], [2., 0.], [0., 2.]]];
+        let draws = parts.iter().map(|(map, state)| {
+            ListDraw::arrays(TriangleArrays {
+                program,
+                uniforms: map,
+                texture: Some(self.view),
+                state: state.into(),
+                per_instance: 1,
+                points: &POINTS,
+                z: None,
+                uv: Some(&PLACES),
+                colors: None,
+                extra: None,
+            })
+        });
+        self.submit(&draws.collect::<Vec<_>>())
     }
 
-    /// Submit the draws, or the triangles one by one where the encoder for whole passes is
-    /// off.
-    fn submit<'b>(
-        &self,
-        draws: impl Iterator<Item = ListDraw<'b>>,
-        single: impl Iterator<Item = (&'b Program, &'b [f32], [[f32; 2]; 3], RasterState)>,
-    ) -> io::Result<Fence> {
-        let colors = [Some(self.color)];
-        let whole = Whole {
-            device: self.device,
-            waits: self.waits,
-            writes: self.writes,
-            queries: &[],
-            buffers: &[],
-        };
+    pub fn submit(&self, draws: &[ListDraw<'_>]) -> io::Result<Fence> {
         let targets = DrawTargets {
-            colors: &colors,
-            depth: None,
-            restore: false,
-            samples: 0,
-        };
-        let masks = [15; 8];
-        let blend = &REPLACE;
-        let draws: Vec<_> = draws
-            .map(|draw| RoutedDraw { draw, blend, masks })
-            .collect();
-        if let Some(result) = whole.ops(&targets, &draws[..], &[]) {
-            return result;
-        }
-        let triangle = |points| Triangle {
             size: self.color.target.size,
-            stride: self.color.target.stride,
-            clear: ClearColor::default(),
-            points,
-            color: [0; 4],
+            colors: &[Some(self.color)],
+            opts: ListSubmitOpts {
+                tile_bounds: self.tiles,
+                ..ListSubmitOpts::default()
+            },
+            ..DrawTargets::default()
         };
-        let ops: Vec<_> = single
-            .map(|(program, uniforms, points, state)| MrtOp::Draw {
-                draw: RasterDraw {
-                    extra: None,
-                    occlusion: None,
-                    draw: BatchDraw {
-                        program,
-                        uniforms,
-                        triangle: triangle(points),
-                    },
-                    state,
-                    texture: Some(self.view),
-                },
-                blend,
-                masks,
-            })
-            .collect();
-        self.device.render_pass_streamed_mrt_ordered_chained(
-            &colors,
-            &ops,
-            None,
-            false,
-            0,
-            &[],
-            &[],
-            self.waits,
-            self.writes,
-        )
+        let waits = g31_linux::PassWaits {
+            fragment: self.waits,
+            writes: self.writes,
+            ..Default::default()
+        };
+        let fence = self.device.try_submit_ops(&targets, draws, &[], waits)?;
+        fence.ok_or_else(|| unsupported!())
     }
 }
 

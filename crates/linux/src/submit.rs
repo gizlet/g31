@@ -2834,26 +2834,6 @@ impl Device {
         )
     }
 
-    /// The same for a small pass, which can wait for others.
-    pub(super) fn submit_small_pass(
-        &self,
-        place: &chain::Place<'_>,
-        [(vertex, vertex_buffers), (fragment, fragment_buffers)]: [(u64, &[u32]); 2],
-        buffers: Vec<Buffer>,
-        samples: SampleReads,
-        [vertex_waits, fragment_waits]: [&[&Fence]; 2],
-    ) -> io::Result<Fence> {
-        let jobs = chain::Jobs {
-            vertex,
-            vertex_buffers: vertex_buffers.to_vec(),
-            fragment,
-            fragment_buffers: fragment_buffers.to_vec(),
-            buffers,
-            samples,
-        };
-        self.join_chain(place, jobs, vertex_waits, fragment_waits)
-    }
-
     fn submit_jobs(
         &self,
         jobs: chain::Jobs,

@@ -114,13 +114,15 @@ impl<'a> Shaders<'a> {
     /// Both descriptors, built by the functions that encode whole records.
     fn encode(
         &self,
-        frame: &Frame,
+        frame: &Frame<'_>,
+        state: &RasterState,
+        colors: &[Option<ColorState>; 8],
         features: u64,
     ) -> io::Result<([u8; VERTEX_STATE], [u8; FRAGMENT_STATE])> {
         // Any address and any heap that the functions accept. Nothing here keeps them.
         const GEOMETRY: u64 = 32 << 20;
         const HEAP: u32 = 1 << 20;
-        let Self { program, state, .. } = *self;
+        let program = self.program;
         let mut record = [0u8; GEOMETRY_BYTES];
         let zeros = [0u32; 64];
         let entry = self.code;
@@ -129,7 +131,7 @@ impl<'a> Shaders<'a> {
             stride: 0,
             points: [[0.; 2]; 3],
             color: [0; 4],
-            clear: ClearColor::default(),
+            clear: Default::default(),
         }
         .encode_linked_geometry_into_opt(
             &mut record,
@@ -172,6 +174,7 @@ impl<'a> Shaders<'a> {
             }
         }
         // The rest of the window belongs to a draw, as do the sizes of points.
+        let whole = state;
         let state = RasterState {
             viewport: None,
             scissor: None,
@@ -179,15 +182,14 @@ impl<'a> Shaders<'a> {
             ..*state
         };
         let has_depth = frame.depth.is_some();
-        let colors = frame.colors(self);
         let targets = frame.targets(program);
-        if targets == 1 && self.route.is_none() && colors[0].is_some() {
+        if targets == 1 && colors[0].is_some() {
             state.apply_linked_trusted_target_format(
                 &mut record,
                 frame.size,
                 has_depth,
                 &links,
-                frame.formats[0],
+                frame.format(0),
             )
         } else {
             state.apply_mrt_linked_target_formats(
@@ -196,20 +198,14 @@ impl<'a> Shaders<'a> {
                 has_depth,
                 &colors[..targets],
                 &links,
-                &frame.formats,
+                &frame.formats(),
             )
         }
         .map_err(io::Error::other)?;
         if program.restores_depth() {
             RasterState::apply_depth_restore(&mut record);
         }
-        forward::apply(
-            self.policy,
-            self.state,
-            &mut record,
-            program,
-            frame.formats[0],
-        )?;
+        forward::apply(self.policy, whole, &mut record, program, frame.format(0))?;
         program.fragment_config().apply(&mut record);
 
         let (vs, fs) = (triangle::VS, triangle::FS);
@@ -249,15 +245,17 @@ impl<'a> Shaders<'a> {
         Ok(out)
     }
 
-    /// Write the descriptors for a pass with this frame. `memory` has the room
-    /// that `bytes` says.
+    /// Write the descriptors for a pass with this frame. The state has the blending of a
+    /// single target. `memory` has the room that `bytes` says.
     pub fn write(
         &self,
         memory: &mut Memory<'_>,
-        frame: &Frame,
+        frame: &Frame<'_>,
+        state: &RasterState,
+        colors: &[Option<ColorState>; 8],
         features: u64,
     ) -> io::Result<Placed> {
-        let (vertex, fragment) = self.encode(frame, features)?;
+        let (vertex, fragment) = self.encode(frame, state, colors, features)?;
         let count = self.program.interpolator_count();
         let targets = frame.targets(self.program);
         // Positions, varyings of a vertex side by side, sizes of points.

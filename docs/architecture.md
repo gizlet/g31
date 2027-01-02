@@ -90,16 +90,25 @@ uses the original row path.
 
 ### Whole passes in one buffer
 
-Release builds hand most passes to one [encoder](../crates/linux/src/triangle/batch/direct.rs).
-It writes every draw once, straight into the memory that the GPU reads.
-Shader states, windows and texture tables that several draws have in common
-are there once. Vertices and indices stay in the buffers of the application
-where the shader can read them there. A pass can have 4,096 draws and about a
-million triangles, one or eight color targets and one or four samples, clears
-between the draws and sample queries. Larger recordings are
-[submitted in parts](../crates/core/src/gl/vertex/parts.rs). OpenGL passes of
-up to three draws and Vulkan passes of up to two take a shorter path. What the
-encoder does not take, such as a D16 attachment, goes the older ways that the
+Release builds hand most passes to one
+[encoder](../crates/linux/src/triangle/batch/direct.rs). It writes every draw once,
+straight into the memory that the GPU reads. Shader states, windows and texture
+tables that several draws have in common are there once. Vertices and indices stay
+in the buffers of the application where the shader can read them there. A pass can
+have up to eight color targets, depths and stencils, one or four samples and where
+to resolve them, clears between the draws and sample queries.
+
+The encoder gets [the images, the clears and the
+draws](../crates/linux/src/triangle/batch/direct/ops.rs) of a pass. The draws come
+one after the other from where they were recorded, and nobody makes a list of them
+in between. Vulkan has [one way](../crates/core/src/graphics/vk_fast/pass.rs) for
+all its render passes and blits. The encoder brings the old contents of the images
+into the tiles, and leaves out the tiles that no draw can reach. Passes with more
+than 4,096 draws or about a million triangles become several. Each of them goes on
+with what the one before it has stored.
+
+OpenGL passes of up to three draws take a shorter path. What the encoder does not
+take, such as vertices that a geometry shader makes, goes the older ways that the
 other sections describe.
 
 A handheld draws hundreds of small meshes in a frame, and what the driver does

@@ -117,11 +117,8 @@ fn run(session: &VkSession, mix: &abi::Mix) -> io::Result<()> {
     let result = (|| {
         st.ensure_write(to_bo, true)?;
         st.try_hold_rt(from_bo);
-        let mut waits = Vec::new();
-        st.collect_waits(&[from_res], &[to_res], &mut waits);
-        let waits: Vec<_> = waits.iter().collect();
         let blit = targets::Blit {
-            device: &session.pooled,
+            device: &session.pooled_fpk,
             view: &view,
             color: MrtColor {
                 target: ColorAttachment {
@@ -138,7 +135,8 @@ fn run(session: &VkSession, mix: &abi::Mix) -> io::Result<()> {
                     false => ColorLoad::Keep,
                 },
             },
-            waits: &waits,
+            tiles: preload::tile_bounds(size, mix.rect),
+            waits: &st.last_of([from_res, to_res]),
             writes: &st.active_writes,
         };
         blit.cover(program, &[(map, state)])

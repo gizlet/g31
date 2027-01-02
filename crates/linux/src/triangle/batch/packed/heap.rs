@@ -24,39 +24,68 @@ const START_BYTES: u64 = 16 << 10;
 /// as the first piece is full.
 const PART_BIN_BYTES: u64 = 640;
 
-/// A part of a heap that is large enough for a few draws, each with its scissor and the number
-/// of its triangles. Parts cost memory even if a pass leaves most of them empty, because other
-/// passes use the rest of the heap.
-pub(in crate::triangle::batch) fn part_bytes(
+/// What a few draws take of a heap. Parts cost memory even if a pass leaves most of them empty,
+/// because other passes use the rest of the heap.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::triangle::batch) struct HeapLoad {
     size: [u32; 2],
-    cores: u32,
-    draws: impl Iterator<Item = (Option<[i32; 4]>, usize)>,
-) -> u32 {
-    let all: u64 = size.map(|n| u64::from(n.div_ceil(BIN))).iter().product();
-    let mut bins = 0;
-    let mut triangles = 0;
-    for (scissor, count) in draws {
-        let own = scissor.map_or(all, |[x, y, w, h]| {
-            let side = |from: i32, len: i32, most: u32| {
-                let to = from.saturating_add(len).clamp(0, most as i32) as u64;
-                let from = from.clamp(0, most as i32) as u64;
-                let bins = to
-                    .div_ceil(BIN.into())
-                    .saturating_sub(from / u64::from(BIN));
-                // One more in case that the place counts from the other end.
-                (bins + 1).min(u64::from(most.div_ceil(BIN)))
-            };
-            side(x, w, size[0]) * side(y, h, size[1])
-        });
-        bins += own;
-        triangles += own * count as u64;
+    /// Bins that draws reach, each draw for itself, and triangles times these.
+    bins: u64,
+    triangles: u64,
+}
+
+impl HeapLoad {
+    pub fn new(size: [u32; 2]) -> Self {
+        Self {
+            size,
+            bins: 0,
+            triangles: 0,
+        }
     }
-    let bytes = START_BYTES
-        + 8 * all
-        + PART_BIN_BYTES * bins.min(all)
-        + 20 * triangles
-        + SPARE_BYTES * u64::from(cores.max(1));
-    u32::try_from(bytes.next_multiple_of(4096)).unwrap_or(!4095)
+
+    fn all(&self) -> u64 {
+        self.size
+            .map(|n| u64::from(n.div_ceil(BIN)))
+            .iter()
+            .product()
+    }
+
+    /// Add a draw with so many triangles.
+    pub fn add(&mut self, scissor: Option<[i32; 4]>, triangles: usize) {
+        let own = match scissor {
+            None => self.all(),
+            Some([x, y, w, h]) => {
+                let side = |from: i32, len: i32, most: u32| {
+                    let to = from.saturating_add(len).clamp(0, most as i32) as u64;
+                    let from = from.clamp(0, most as i32) as u64;
+                    let bins = to
+                        .div_ceil(BIN.into())
+                        .saturating_sub(from / u64::from(BIN));
+                    // One more in case that the place counts from the other end.
+                    (bins + 1).min(u64::from(most.div_ceil(BIN)))
+                };
+                side(x, w, self.size[0]) * side(y, h, self.size[1])
+            }
+        };
+        self.bins += own;
+        self.triangles += own * triangles as u64;
+    }
+
+    pub fn add_all(&mut self, other: &Self) {
+        self.bins += other.bins;
+        self.triangles += other.triangles;
+    }
+
+    /// A part of a heap that is large enough for them.
+    pub fn bytes(&self, cores: u32) -> u32 {
+        let all = self.all();
+        let bytes = START_BYTES
+            + 8 * all
+            + PART_BIN_BYTES * self.bins.min(all)
+            + 20 * self.triangles
+            + SPARE_BYTES * u64::from(cores.max(1));
+        u32::try_from(bytes.next_multiple_of(4096)).unwrap_or(!4095)
+    }
 }
 
 /// Room for triangles that may each cover the whole target. Few sizes, so
@@ -176,6 +205,14 @@ mod tests {
         }
     }
 
+    fn part_bytes(size: [u32; 2], cores: u32, draws: &[(Option<[i32; 4]>, usize)]) -> u32 {
+        let mut load = HeapLoad::new(size);
+        for &(scissor, triangles) in draws {
+            load.add(scissor, triangles);
+        }
+        load.bytes(cores)
+    }
+
     #[test]
     fn passes_that_share_a_heap_have_enough_of_it() {
         let some = Some([300, 200, 16, 16]);
@@ -194,16 +231,16 @@ mod tests {
             ([640, 480], None, 2 * 32, 500),
             ([640, 480], None, 2 * 64, 652),
         ] {
-            let part = part_bytes(size, 1, [(scissor, triangles)].into_iter());
+            let part = part_bytes(size, 1, &[(scissor, triangles)]);
             let used = part as usize / 1024;
             assert!((needs..2 * needs).contains(&used), "{used} KiB, {size:?}");
             assert!(part.is_multiple_of(4096));
         }
         // No part is larger than all.
-        let most = part_bytes([1 << 16; 2], 8, [(None, 1 << 30); 3].into_iter());
+        let most = part_bytes([1 << 16; 2], 8, &[(None, 1 << 30); 3]);
         assert!(most.is_multiple_of(4096));
         // Each core takes its own, and draws that reach the same bins share them.
-        let of = |cores, draws: &[_]| part_bytes([640, 480], cores, draws.iter().copied());
+        let of = |cores, draws: &[_]| part_bytes([640, 480], cores, draws);
         assert_eq!(of(3, &[(None, 2)]) - of(1, &[(None, 2)]), (2 * 148) << 10);
         assert!(of(1, &[(some, 2), (None, 2)]) < of(1, &[(None, 4)]) + 4096);
         assert!(of(1, &[(Some([-50, 700, 9, 9]), 2)]) < of(1, &[(some, 2)]) + 4096);

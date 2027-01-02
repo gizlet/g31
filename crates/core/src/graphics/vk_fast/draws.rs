@@ -42,8 +42,6 @@ pub(super) struct Targets<'a> {
     pub size: [u32; 2],
     pub colors: &'a [abi::ColorAttachment],
     pub depth: Option<&'a abi::DepthAttachment>,
-    /// The color is one of the driver that nobody sees.
-    pub depth_only: bool,
 }
 
 /// What draws with the same state have in common.
@@ -64,15 +62,11 @@ pub(super) struct Variant {
     /// The numbers of the state and of what it takes from there.
     state: u32,
     dynamic: u32,
-    /// Without the place, unless the pass has only a few draws.
-    raster: RasterState,
+    /// Without the place.
+    pub raster: RasterState,
     pub blends: [BlendMode; 8],
     pub masks: [u8; 8],
 }
-
-/// Passes with more draws than this keep the places of these apart. The ways for short ones
-/// know only whole states.
-const SHORT: usize = 4;
 
 /// Variants that a draw is compared with, as programs take turns between a few.
 const RECENT: usize = 8;
@@ -178,13 +172,12 @@ struct Listed {
     variant: u32,
     view: u32,
     mesh: u32,
-    /// `NONE` if its state has it.
     place: u32,
     /// Where its uniforms are, and how many words.
     words: [u32; 2],
 }
 
-/// Stands for no mesh, and for other things that are not there.
+/// Stands for what is not there.
 const NONE: u32 = u32::MAX;
 
 /// Lists that are long for a pass with many draws.
@@ -232,6 +225,10 @@ pub(super) struct Draws<'a> {
     pub uses: Uses,
 }
 
+/// A clear of a rectangle in front of the draw with this number, and the slot
+/// of the color that it clears.
+pub(super) type InlineClear = (u32, Option<u8>, RectClear);
+
 /// What the draws of a pass do besides drawing to its images.
 #[derive(Default)]
 pub(super) struct Uses {
@@ -245,8 +242,6 @@ pub(super) struct Uses {
     pub read: Vec<u64>,
     pub tests_depth: bool,
     pub writes_depth: bool,
-    /// Whether some draw has no mesh, so that only its primitives can be drawn.
-    lacks_mesh: bool,
 }
 
 impl Uses {
@@ -273,7 +268,6 @@ impl Uses {
         self.sampled.dedup();
         self.tests_depth |= other.tests_depth;
         self.writes_depth |= other.writes_depth;
-        self.lacks_mesh |= other.lacks_mesh;
     }
 }
 
@@ -297,70 +291,31 @@ unsafe impl Sync for Stretch<'_> {}
 
 /// A draw with references to all that it needs.
 pub(super) struct PreparedDraw<'a> {
-    pub ordinal: u32,
-    pub step: &'a abi::Step,
-    /// Without the numbers.
-    pub desc: &'a abi::DrawDesc,
     pub shader: &'a Program,
     pub uniforms: &'a [f32],
     pub texture: Option<&'a SampledImage>,
     pub variant: &'a Variant,
-    /// None if the state has it.
-    place: Option<&'a DrawPlace>,
-    pub mesh: Option<&'a GeneralMesh>,
+    pub place: &'a DrawPlace,
+    pub mesh: &'a GeneralMesh,
     pub coverage: Option<&'a keep::Coverage>,
-    shared: &'a Shared<'a>,
 }
 
 impl<'a> PreparedDraw<'a> {
-    /// The state for an encoder, which can have the place `apart`.
-    pub fn state(&self, apart: bool) -> DrawState<'a> {
-        match self.place {
-            Some(place) if apart => DrawState::At(&self.variant.raster, place),
-            Some(_) => self.whole_state().into(),
-            None => DrawState::Shared(&self.variant.raster),
-        }
-    }
-
-    pub fn whole_state(&self) -> RasterState {
-        let raster = &self.variant.raster;
-        self.place.map_or(*raster, |place| place.with(raster))
-    }
-
-    /// The same draw for an encoder that takes one after the other, with what happens to the
-    /// colors of several targets or not. None if it has no mesh.
-    fn call(self, routed: bool) -> Option<Call<'a>> {
+    /// The same draw for the encoder.
+    fn call(self) -> Call<'a> {
         let Variant {
             raster,
             blends,
             masks,
             ..
         } = self.variant;
-        let (image, place) = (self.texture, self.place);
-        let call = Call::mesh(self.mesh?, self.shader, self.uniforms, image, raster, place);
-        Some(match routed {
-            true => call.to(blends, *masks),
-            false => call,
-        })
+        let (image, place) = (self.texture, Some(self.place));
+        let call = Call::mesh(self.mesh, self.shader, self.uniforms, image, raster, place);
+        call.to(blends, *masks)
     }
 
     pub fn primitive(&self) -> Primitive {
         self.variant.raster.primitive
-    }
-
-    /// The viewport and the scissor.
-    pub fn window(&self) -> [Option<[i32; 4]>; 2] {
-        let raster = &self.variant.raster;
-        let own = || [raster.viewport, raster.scissor];
-        self.place
-            .map_or_else(own, |place| [place.viewport, place.scissor])
-    }
-}
-
-impl<'a> std::ops::Deref for PreparedDraw<'a> {
-    type Target = Shared<'a>;
-    fn deref(&self) -> &Shared<'a> {
-        self.shared
     }
 }
 
@@ -391,7 +346,7 @@ fn numbers(step: &abi::Step) -> [u32; 5] {
 ///
 /// # Safety
 /// They are there, unless there is none.
-unsafe fn lent<'a, T>(items: *const T, count: u32) -> io::Result<&'a [T]> {
+pub(super) unsafe fn lent<'a, T>(items: *const T, count: u32) -> io::Result<&'a [T]> {
     match count {
         0 => Ok(&[]),
         _ if items.is_null() || !items.is_aligned() => Err(refused!()),
@@ -473,10 +428,10 @@ impl Variant {
             (front, stencil(desc.stencil_back, back))
         });
         let mut blends = [BlendMode::Replace; 8];
-        let mut masks = [if targets.depth_only { 0 } else { 0xf }; 8];
+        let mut masks = [0xf; 8];
         for i in 0..(desc.blend_count as usize).min(8) {
             let target = targets.colors.get(i).filter(|c| !c.bo.is_null());
-            let Some(format) = target.filter(|_| !targets.depth_only).map(|c| c.format) else {
+            let Some(format) = target.map(|c| c.format) else {
                 masks[i] = 0;
                 continue;
             };
@@ -551,14 +506,12 @@ impl Variant {
     }
 }
 
-/// Whether draws with one or the other numbers have the same state, which may have the place.
-fn same_numbers(a: &abi::Dynamic, b: &abi::Dynamic, with_place: bool) -> bool {
+/// Whether draws with one or the other numbers have the same state apart from their places.
+fn same_numbers(a: &abi::Dynamic, b: &abi::Dynamic) -> bool {
     a.stencil == b.stencil
         && a.depth_bias == b.depth_bias
         && a.line_width == b.line_width
         && a.blend_constants == b.blend_constants
-        && (!with_place
-            || a.scissor == b.scissor && a.viewport == b.viewport && a.depth_range == b.depth_range)
 }
 
 /// Fill in the words of a program that come from push constants. Those that
@@ -651,10 +604,8 @@ struct Job<'a, 's> {
     session: &'s VkSession,
     pass: &'a Pass<'a>,
     targets: Targets<'a>,
-    /// Whether the encoder for whole passes is in use.
-    whole: bool,
-    /// Whether another encoder can take meshes, as far as the targets go.
-    packs: bool,
+    /// Whether the pass keeps some color that is there.
+    keeps: bool,
 }
 
 // SAFETY: the same as for `Pass`.
@@ -681,25 +632,17 @@ pub(super) fn collect<'a>(
     targets: Targets<'a>,
     again: bool,
 ) -> io::Result<Draws<'a>> {
-    let one = matches!(targets.colors, [c] if c.format != VK_FMT_R16G16_SFLOAT);
-    let packs = pass.clears.is_empty()
-        && one
-        && (pass.coverage.is_none()
-            || (targets.colors[0].load_op != abi::LOAD_OP_LOAD
-                && targets.depth.is_none_or(|d| {
-                    d.load_op != abi::LOAD_OP_LOAD && d.stencil_load_op != abi::LOAD_OP_LOAD
-                })));
+    let kept = |c: &abi::ColorAttachment| !c.bo.is_null() && c.load_op == abi::LOAD_OP_LOAD;
     let job = Job {
         session,
         pass,
+        keeps: targets.colors.iter().any(kept),
         targets,
-        whole: Whole::enabled(&session.pooled_fpk),
-        packs,
     };
     let count = pass.steps.len();
-    let parts = match job.whole && !again {
-        true => crew::parts(count, SHARE),
-        false => 1,
+    let parts = match again {
+        true => 1,
+        false => crew::parts(count, SHARE),
     };
     let parts = if parts == 1 {
         vec![Collector::new(&job, Lent::Whole(st), 0..count).run(0..count, again)?]
@@ -803,25 +746,18 @@ impl<'a, 's> Collector<'a, 's> {
                 None => return Ok(()),
             },
         };
-        let &Job { whole, packs, .. } = self.job;
-        let mesh = if whole || packs && desc.topology >= 3 && !self.starts_cleared() {
-            match like {
-                Some((last, old)) if numbers(old) == numbers(step) => last.mesh,
-                _ => self.mesh(step, desc)?,
-            }
-        } else {
-            NONE
+        let mesh = match like {
+            Some((last, old)) if numbers(old) == numbers(step) => last.mesh,
+            _ => self.mesh(step, desc)?,
         };
         // The hardware counts the instances of a mesh from zero.
         let reads = self.out.views[view as usize].shader.reads_instance_id();
         let first = if reads { step.first_instance } else { 0 };
         let variant = self.variant(like.map(|(last, _)| last.variant), step, desc, first)?;
         let place = match before {
-            _ if !self.places_apart() => NONE,
             Some((last, old)) if old.dynamic == step.dynamic => last.place,
             _ => self.place(step)?,
         };
-        self.out.uses.lacks_mesh |= mesh == NONE;
         self.out.long.listed.push(Listed {
             ordinal,
             variant,
@@ -831,11 +767,6 @@ impl<'a, 's> Collector<'a, 's> {
             words: [start, len],
         });
         Ok(())
-    }
-
-    /// Whether the places of the draws are not in their states.
-    fn places_apart(&self) -> bool {
-        self.job.pass.steps.len() > SHORT
     }
 
     /// The number of the place of a draw that is somewhere else than the one before.
@@ -861,13 +792,12 @@ impl<'a, 's> Collector<'a, 's> {
         let dynamics = self.out.pass.dynamics;
         let numbers = dynamics.get(step.dynamic as usize);
         let numbers = numbers.ok_or_else(|| refused!())?;
-        let with_place = !self.places_apart();
         let variants = &mut self.out.long.variants;
         let same = |v: &Variant| {
             v.state == step.state
                 && v.raster.instance_id == first_instance
                 && (v.dynamic == step.dynamic
-                    || same_numbers(&dynamics[v.dynamic as usize], numbers, with_place))
+                    || same_numbers(&dynamics[v.dynamic as usize], numbers))
         };
         if let Some(last) = last.filter(|&last| same(&variants[last as usize])) {
             return Ok(last);
@@ -883,21 +813,12 @@ impl<'a, 's> Collector<'a, 's> {
         let targets = &self.job.targets;
         let mut new = Variant::of(desc, shared, targets, which, numbers);
         new.raster.instance_id = first_instance;
-        if with_place {
-            new.raster = place_of(numbers, targets.size).with(&new.raster);
-        }
         let (depth, stencil) = (new.raster.depth, new.raster.stencil);
         let uses = &mut self.out.uses;
         uses.tests_depth |= depth.is_some() || stencil.is_some();
         uses.writes_depth |= depth.is_some_and(|depth| depth.write) || new.writes_stencil();
         variants.push(new);
         Ok(variants.len() as u32 - 1)
-    }
-
-    /// Whether a pass with several samples has had a clear already, for which
-    /// it needs another way.
-    fn starts_cleared(&self) -> bool {
-        self.out.pass.coverage.is_some() && !self.out.uses.clears.is_empty()
     }
 
     fn clear(&mut self, ordinal: u32, desc: &abi::DrawDesc) {
@@ -1083,10 +1004,10 @@ impl<'a, 's> Collector<'a, 's> {
         Ok(())
     }
 
-    /// The number of the mesh of a draw, `NONE` if it cannot have one.
+    /// The number of the mesh of a draw.
     fn mesh(&mut self, step: &abi::Step, desc: &'a abi::DrawDesc) -> io::Result<u32> {
         let Entry::Known(shared) = &mut self.out.states[step.state as usize] else {
-            return Ok(NONE);
+            return Err(refused!());
         };
         let numbers = numbers(step);
         if let Some((_, mesh)) = shared.last.filter(|(last, _)| *last == numbers) {
@@ -1105,21 +1026,17 @@ impl<'a, 's> Collector<'a, 's> {
             // The first draw may cover all of a picture that would be read back,
             // or tell which part of it is drawn at all. To find that out takes a
             // look at the vertices, which pays for a few of a flat drawing.
-            let covers = self.job.packs
-                && self.out.pass.coverage.is_none()
+            let covers = self.job.keeps
                 && desc.topology >= 3
                 && self.first == 0
                 && self.out.long.listed.is_empty()
-                && self.job.targets.colors[0].load_op == abi::LOAD_OP_LOAD
                 && step.count <= 96
                 && shared.prog.inner.program.affine_pos2d().is_some();
             let (device, id) = (&self.job.session.device, self.out.pass.desc.submit_id);
             let whole = Drawn::new(desc, step, shared.sources);
             let (st, prog) = (&mut self.st, shared.prog);
             let found = st.with(|st| build_or_get_mesh(st, device, id, prog, &whole, covers))?;
-            let Some((mesh, coverage)) = found else {
-                return Ok(NONE);
-            };
+            let (mesh, coverage) = found.ok_or_else(|| unsupported!())?;
             if shared.base.is_none() && mesh.is_direct() && step.instances == 1 {
                 let vertex = match desc.ib_bo.is_null() {
                     true => i64::from(step.first),
@@ -1141,66 +1058,45 @@ impl<'a, 's> Collector<'a, 's> {
 
 impl Stretch<'_> {
     fn prepared(&self, draw: &Listed) -> PreparedDraw<'_> {
-        let step = &self.pass.steps[draw.ordinal as usize];
-        let variant = &self.long.variants[draw.variant as usize];
-        let Entry::Known(shared) = &self.states[variant.state as usize] else {
-            unreachable!("a draw has its state");
-        };
         let view = &self.views[draw.view as usize];
-        let mesh = self.meshes.get(draw.mesh as usize);
+        let mesh = &self.meshes[draw.mesh as usize];
         let [start, len] = draw.words.map(|n| n as usize);
         PreparedDraw {
-            ordinal: draw.ordinal,
-            step,
-            desc: &self.pass.states[variant.state as usize],
             shader: view.shader,
             uniforms: &self.long.words[start..start + len],
             texture: view.texture.as_ref(),
-            variant,
-            place: self.long.places.get(draw.place as usize),
-            mesh: mesh.map(|m| &*m.mesh),
-            coverage: mesh.and_then(|m| m.coverage.as_ref()),
-            shared,
+            variant: &self.long.variants[draw.variant as usize],
+            place: &self.long.places[draw.place as usize],
+            mesh: &mesh.mesh,
+            coverage: mesh.coverage.as_ref(),
         }
     }
 }
 
-/// The draws of a pass for the encoder that takes one after the other.
-pub(super) struct Sequence<'d> {
-    parts: &'d [Stretch<'d>],
-    /// One in front of them that reads every pixel of the earlier picture, so that the store
-    /// keeps those that no draw touches.
-    first: Option<&'d ListDraw<'d>>,
-    /// Whether the pass has several targets or samples.
-    routed: bool,
-}
+/// The draws of a pass for the encoder.
+pub(super) struct Sequence<'d, 'a>(&'d [Stretch<'a>]);
 
-impl Calls for Sequence<'_> {
+impl Calls for Sequence<'_, '_> {
     fn count(&self) -> usize {
-        let draws = self.parts.iter().map(|part| part.long.listed.len());
-        usize::from(self.first.is_some()) + draws.sum::<usize>()
+        self.0.iter().map(|part| part.long.listed.len()).sum()
     }
 
     fn range(&self, range: Range<usize>) -> impl Iterator<Item = Call<'_>> {
-        let first = self.first.filter(|_| range.start == 0 && range.end != 0);
-        let behind = usize::from(self.first.is_some());
-        let [from, to] = [range.start, range.end].map(|n| n.saturating_sub(behind));
         let mut before = 0;
-        let draws = self.parts.iter().flat_map(move |part| {
+        self.0.iter().flat_map(move |part| {
             let all = &part.long.listed[..];
-            let [from, to] = [from, to].map(|n| n.saturating_sub(before).min(all.len()));
+            let [from, to] =
+                [range.start, range.end].map(|n| n.saturating_sub(before).min(all.len()));
             before += all.len();
-            all[from..to].iter().map(move |draw| part.prepared(draw))
-        });
-        let routed = self.routed;
-        let draws = draws.filter_map(move |draw| draw.call(routed));
-        first.map(Call::new).into_iter().chain(draws)
+            all[from..to].iter().map(|draw| part.prepared(draw).call())
+        })
     }
 }
 
-impl Draws<'_> {
-    pub fn len(&self) -> usize {
-        self.parts.iter().map(|part| part.long.listed.len()).sum()
+impl<'a> Draws<'a> {
+    /// All of them in their order.
+    pub fn sequence(&self) -> Sequence<'_, 'a> {
+        Sequence(&self.parts)
     }
 
     /// The draws in front of the step with this number.
@@ -1213,8 +1109,8 @@ impl Draws<'_> {
     }
 
     /// Where the samples of some draws are counted.
-    pub fn counters(&self) -> Vec<&Occlusion> {
-        let mut all: Vec<&Occlusion> = Vec::new();
+    pub fn counters(&self) -> Vec<&'a Occlusion> {
+        let mut all: Vec<&'a Occlusion> = Vec::new();
         for state in self.parts.iter().flat_map(|part| &part.states) {
             if let Entry::Known(Shared {
                 counter: Some(counter),
@@ -1228,28 +1124,24 @@ impl Draws<'_> {
         all
     }
 
-    /// All of them in their order, behind `first`. None if some cannot be drawn so.
-    pub fn sequence<'d>(
-        &'d self,
-        first: Option<&'d ListDraw<'d>>,
-        routed: bool,
-    ) -> Option<Sequence<'d>> {
-        (!self.uses.lacks_mesh).then_some(Sequence {
-            parts: &self.parts,
-            first,
-            routed,
-        })
-    }
-
     pub fn iter(&self) -> impl Iterator<Item = PreparedDraw<'_>> {
         let parts = self.parts.iter();
         parts.flat_map(|part| part.long.listed.iter().map(|draw| part.prepared(draw)))
     }
 
-    pub fn prepared(&self) -> Vec<PreparedDraw<'_>> {
-        let mut all = Vec::with_capacity(self.len());
-        all.extend(self.iter());
-        all
+    /// Leave out the others, and say how many these are.
+    pub fn retain(&mut self, fits: impl Fn(Call<'_>) -> bool) -> usize {
+        let mut others = 0;
+        for part in &mut self.parts {
+            let listed = std::mem::take(&mut part.long.listed);
+            let fitting = listed
+                .iter()
+                .filter(|draw| fits(part.prepared(draw).call()));
+            let fitting: Vec<Listed> = fitting.copied().collect();
+            others += listed.len() - fitting.len();
+            part.long.listed = fitting;
+        }
+        others
     }
 }
 

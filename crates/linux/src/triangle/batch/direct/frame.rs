@@ -1,107 +1,118 @@
 //! What a pass draws into.
 use super::*;
-use crate::ClearColor;
 use crate::triangle::mrt;
+use crate::{ColorLoad, MrtColor, TargetFormat};
 use g31_bifrost::raster::ForwardPixels;
+use g31_bifrost::{Color, MrtPass, Surface, Target};
 
 pub(super) const MAX_BYTES: usize = g31_bifrost::MAX_CLEAR_BYTES;
+const SLOTS: usize = 8;
 
-pub(super) struct Frame {
+/// The images of a pass, once they have been checked.
+pub(super) struct Frame<'a> {
+    targets: &'a DrawTargets<'a>,
     pub size: [u32; 2],
     pub mode: SampleMode,
-    /// Color targets, those without an image included.
-    pub count: usize,
-    pub formats: [crate::TargetFormat; 8],
     pub depth: Option<DepthInfo>,
-    opts: packed::ListSubmitOpts,
-    /// Where the first color is in its buffer.
-    offset: u32,
-    /// Nobody stores the color, see `MemoryKind::Unseen`.
-    unseen: bool,
-    kind: Kind,
 }
 
-enum Kind {
-    One {
-        stride: u32,
-        clear: ClearColor,
-        order: StoreOrder,
-        layout: crate::StorageLayout,
-        bytes: u64,
-    },
-    Several(Box<mrt::Frame>),
-}
-
-impl Frame {
-    pub fn one(device: &Device, target: &DrawTarget<'_>) -> io::Result<Self> {
-        let color = target.color;
-        let size = color.size;
-        let offset =
-            u32::try_from(target.offset).map_err(|_| invalid("packed color offset overflow"))?;
-        color.validate(device, offset)?;
-        if let Some(d) = target.depth {
-            fast_pass::check_depth(device, color, offset, size, d)?;
-        }
-        let layout = color.buffer.storage_layout();
-        let bytes = if layout.is_afbc() {
-            let layout = g31_bifrost::afbc_tiled_layout(size, 4).map_err(io::Error::other)?;
-            u64::from(layout.total_bytes)
-        } else {
-            u64::from(color.stride) * u64::from(size[1])
+impl<'a> Frame<'a> {
+    pub fn new(device: &Device, targets: &'a DrawTargets<'a>) -> io::Result<Self> {
+        let DrawTargets {
+            size,
+            colors,
+            depth,
+            ..
+        } = *targets;
+        let mode = match targets.samples {
+            0 => SampleMode::Single,
+            4 => SampleMode::Layered4,
+            _ => return Err(invalid("a pass with so many samples")),
         };
-        if u64::from(offset)
-            .checked_add(bytes)
-            .is_none_or(|end| end > color.buffer.size())
+        let side = 1..=16384;
+        if !size.iter().all(|n| side.contains(n))
+            || colors.len() > SLOTS
+            || targets.restore && depth.is_none()
         {
-            return Err(invalid("invalid triangle destination"));
+            return Err(invalid("a pass with images that it cannot have"));
+        }
+        // They can share a buffer, but none of its bytes.
+        let mut known = [const { None::<mrt::Span<'_>> }; SLOTS + 2];
+        let mut count = 0;
+        let mut add = |span: mrt::Span<'a>| {
+            if known.iter().flatten().any(|old| old.meets(&span)) {
+                return Err(invalid("images of a pass overlap"));
+            }
+            known[count] = Some(span);
+            count += 1;
+            Ok(())
+        };
+        for color in colors.iter().flatten() {
+            if color.target.size != size {
+                return Err(invalid("images of a pass differ in size"));
+            }
+            let texel = color.format.bytes_per_pixel();
+            add(mrt::check(device, color.target, color.offset, texel, mode)?)?;
+        }
+        if let Some(z) = depth {
+            if !(0.0..=1.0).contains(&z.clear_depth) {
+                return Err(invalid("a depth outside of its range"));
+            }
+            if z.format != crate::DepthFormat::D24S8 {
+                crate::triangle::pass::depths::validate(device, z, size)?;
+            }
+            let plane = ColorAttachment {
+                buffer: z.buffer,
+                stride: z.stride,
+                size,
+                bgra: false,
+            };
+            add(mrt::check(
+                device,
+                plane,
+                z.offset.into(),
+                z.format.bytes(),
+                mode,
+            )?)?;
+        }
+        if let Some((target, offset)) = targets.resolve {
+            let fits = matches!(colors, [Some(c)] if c.format == TargetFormat::Rgba8);
+            if !fits || mode == SampleMode::Single || target.size != size {
+                return Err(invalid("samples that the tiles cannot resolve"));
+            }
+            add(mrt::check(device, target, offset, 4, SampleMode::Single)?)?;
         }
         Ok(Self {
+            targets,
             size,
-            mode: SampleMode::Single,
-            count: 1,
-            formats: [color.buffer.target_format(); 8],
-            depth: target.depth.map(DepthInfo::from),
-            opts: target.opts,
-            offset,
-            unseen: color.buffer.is_unseen(),
-            kind: Kind::One {
-                stride: color.stride,
-                clear: target.clear,
-                order: if color.bgra {
-                    StoreOrder::Bgra
-                } else {
-                    StoreOrder::Rgba
-                },
-                layout,
-                bytes,
-            },
+            mode,
+            depth: depth.map(DepthInfo::from),
         })
     }
 
-    pub fn several(pass: &mrt::Pass<'_>) -> Self {
-        Self {
-            size: pass.frame.extent,
-            mode: pass.mode,
-            count: pass.frame.count,
-            formats: pass.frame.formats(),
-            depth: pass.depth.map(DepthInfo::from),
-            opts: packed::ListSubmitOpts {
-                allow_crc: false,
-                ..Default::default()
-            },
-            offset: pass.primary.offset as u32,
-            unseen: pass.primary.target.buffer.is_unseen(),
-            kind: Kind::Several(Box::new(pass.frame)),
+    fn target(&self, slot: usize) -> Option<&'a MrtColor<'a>> {
+        self.targets.colors.get(slot)?.as_ref()
+    }
+
+    /// The only image, if the pass has a single one with one sample.
+    fn single(&self) -> Option<&'a MrtColor<'a>> {
+        match self.targets.colors {
+            [Some(color)] if self.mode == SampleMode::Single => Some(color),
+            _ => None,
         }
     }
 
+    /// Slots for colors, those without an image included.
+    pub fn count(&self) -> usize {
+        self.targets.colors.len()
+    }
+
     /// Fail if a draw with this program and this state cannot go here.
-    pub fn check(&self, program: &Program, state: &RasterState, routed: bool) -> io::Result<()> {
+    pub fn check(&self, program: &Program, state: &RasterState) -> io::Result<()> {
         let stencil = state.stencil.or(state.stencil_back).is_some();
         let format = self.depth.map(|z| z.format);
         let packed = format == Some(crate::DepthFormat::D24S8);
-        if routed != matches!(self.kind, Kind::Several(_))
-            || program.restores_depth() && !packed
+        if program.restores_depth() && !packed
             || stencil && format.is_some_and(|format| !format.has_stencil())
         {
             return Err(invalid("a draw for other targets"));
@@ -112,118 +123,163 @@ impl Frame {
     /// Targets that the state of a fragment shader has to describe. It looks
     /// at the description of all its outputs.
     pub fn targets(&self, program: &Program) -> usize {
-        let outputs = 8 - program.output_mask().leading_zeros() as usize;
-        self.count.max(outputs)
+        let outputs = SLOTS - program.output_mask().leading_zeros() as usize;
+        self.count().max(outputs).max(1)
     }
 
-    pub fn format(&self, slot: usize) -> crate::TargetFormat {
-        self.formats[slot]
+    pub fn format(&self, slot: usize) -> TargetFormat {
+        self.target(slot).map_or(TargetFormat::Rgba8, |c| c.format)
+    }
+
+    pub fn formats(&self) -> [TargetFormat; SLOTS] {
+        std::array::from_fn(|slot| self.format(slot))
+    }
+
+    /// The channels of a color with this mask that get into the target.
+    pub fn writes(&self, slot: usize, mask: u8) -> u8 {
+        match self.target(slot) {
+            Some(color) if color.opaque => mask & 7,
+            Some(_) => mask,
+            None => 0,
+        }
     }
 
     /// What the targets do with the colors of a draw.
-    pub fn colors(&self, s: &Shaders<'_>) -> [Option<ColorState>; 8] {
-        match (&self.kind, s.route) {
-            (Kind::Several(frame), Some(route)) => {
-                frame.routes(s.program.output_mask(), route.masks, *route.blend)
-            }
-            _ if s.program.output_mask() & 1 == 0 => [None; 8],
-            _ => blends::single(s.state),
-        }
+    pub fn colors(&self, s: &Shaders<'_>) -> [Option<ColorState>; SLOTS] {
+        let outputs = s.program.output_mask();
+        std::array::from_fn(|slot| {
+            let (blend, mask) = match s.route {
+                Some(route) => (route.blend[slot], route.masks[slot]),
+                None if slot == 0 => (s.state.blend, s.state.color_mask),
+                None => return None,
+            };
+            let mask = self.writes(slot, mask);
+            (outputs >> slot & 1 != 0 && mask != 0).then_some(ColorState { blend, mask })
+        })
     }
 
-    /// Whether anything of a color with this mask gets into the target.
-    pub fn writes(&self, slot: usize, mask: u8) -> bool {
-        match &self.kind {
-            Kind::One { .. } => slot == 0 && mask != 0,
-            Kind::Several(frame) => frame.writes(slot, mask),
-        }
+    /// Whether pixels that later ones hide can go without their shader.
+    pub fn policy(&self, enabled: bool, program: &Program, state: &RasterState) -> ForwardPixels {
+        use TargetFormat::{R8, Rg8, Rgb565, Rgba8, Srgb8Alpha8};
+        let knows = |c: &MrtColor<'_>| matches!(c.format, Rgba8 | Srgb8Alpha8 | R8 | Rg8 | Rgb565);
+        let fits = self.single().is_some_and(knows);
+        forward::forward_pixels_single(enabled && fits, program, state, false)
     }
 
-    pub fn policy(&self, enabled: bool, s: &Shaders<'_>) -> ForwardPixels {
-        let one = matches!(self.kind, Kind::One { .. });
-        forward::forward_pixels_single(enabled && one, s.program, s.state, false)
+    /// All images that the pass writes.
+    pub fn images(&self) -> impl Iterator<Item = &'a Buffer> {
+        let resolved = self.targets.resolve.map(|(target, _)| target.buffer);
+        let colors = self.targets.colors.iter().flatten();
+        let colors = colors.map(|c| c.target.buffer);
+        let colors = colors.filter(move |b| resolved.is_none() && !b.is_unseen());
+        let depth = self.targets.depth.filter(|_| self.stores_depth());
+        colors.chain(depth.map(|z| z.buffer)).chain(resolved)
+    }
+
+    /// Addresses of colors without memory.
+    pub fn unseen(&self) -> impl Iterator<Item = &'a Buffer> {
+        let colors = self.targets.colors.iter().flatten();
+        let colors = colors.map(|c| c.target.buffer);
+        colors.filter(|b| b.is_unseen())
+    }
+
+    /// Pixels in the tiles that the pass goes through.
+    pub fn area(&self) -> u64 {
+        let [width, height] = self.size.map(u64::from);
+        let tiles = self.targets.opts.tile_bounds;
+        tiles.map_or(width * height, |[left, top, right, bottom]| {
+            let side = |from: u32, to: u32| 16 * u64::from((to + 1).saturating_sub(from));
+            (side(left, right) * side(top, bottom)).min(width * height)
+        })
+    }
+
+    /// The depth is in memory afterwards.
+    fn stores_depth(&self) -> bool {
+        let DrawTargets { opts, resolve, .. } = self.targets;
+        self.depth.is_some() && opts.store_zs && resolve.is_none()
     }
 
     pub fn bytes(&self) -> usize {
-        let depth = self.depth.is_some() && self.opts.store_zs;
-        CLEAR_BYTES + 64 * (usize::from(depth) + self.count - 1)
+        CLEAR_BYTES + 64 * (usize::from(self.stores_depth()) + self.count().max(1) - 1)
     }
 
-    pub fn encode(&self, addresses: Addresses, out: &mut [u8]) -> io::Result<()> {
-        self.encode_all(addresses, out)?;
-        if self.unseen {
+    /// Write the job that will be at `job`, for what the tiler with the context at `tiler` leaves.
+    pub fn encode(&self, job: u64, tiler: u64, out: &mut [u8]) -> io::Result<()> {
+        let size = self.size;
+        let mut colors = [None; SLOTS];
+        for (slot, color) in self.targets.colors.iter().enumerate() {
+            let Some(color) = color else {
+                continue;
+            };
+            let clear = match color.load {
+                ColorLoad::Clear(value) if color.opaque => value.opaque(),
+                ColorLoad::Clear(value) => value,
+                _ => Default::default(),
+            };
+            let (target, offset, planes) = match self.targets.resolve {
+                Some((target, offset)) => (target, offset, 1),
+                None => (color.target, color.offset, self.mode.color_planes()),
+            };
+            let layout = target.buffer.storage_layout();
+            let bytes = match layout.is_afbc() {
+                true => {
+                    let layout = g31_bifrost::afbc_tiled_layout(size, 4);
+                    layout.map_err(io::Error::other)?.total_bytes.into()
+                }
+                false => u64::from(target.stride) * u64::from(size[1]) * u64::from(planes),
+            };
+            colors[slot] = Some(Target {
+                surface: Surface {
+                    gpu: target.buffer.gpu_va() + offset,
+                    bytes,
+                    layout: layout.to_bifrost(target.stride),
+                },
+                clear: Color::of(color.format, target.bgra, clear),
+                resolve: self.targets.resolve.is_some(),
+            });
+        }
+        let pass = MrtPass {
+            extent: size,
+            samples: self.mode.samples(),
+            colors: &colors[..self.count()],
+            depth: self.depth.map(DepthInfo::attachment).transpose()?,
+        };
+        let stored = self.stores_depth() || self.depth.is_none();
+        let bytes = match stored {
+            true => pass.encode_for_tiler(job, tiler, out),
+            false => pass.encode_for_tiler_transient_depth(job, tiler, out),
+        };
+        if bytes.map_err(io::Error::other)? != out.len() {
+            return Err(invalid("a frame of another size"));
+        }
+        if let Some([left, top, right, bottom]) = self.targets.opts.tile_bounds {
+            g31_bifrost::set_fragment_tile_bounds(out, size, [left, top], [right, bottom])
+                .map_err(io::Error::other)?;
+        }
+        if self.unseen().next().is_some() {
             g31_bifrost::leave_out_colors(out).map_err(io::Error::other)?;
         }
         Ok(())
     }
 
-    fn encode_all(&self, addresses: Addresses, out: &mut [u8]) -> io::Result<()> {
-        // These functions look for the context of the tiler inside a record.
-        let addresses = Addresses {
-            geometry: addresses.geometry.wrapping_sub(triangle::CONTEXT as u64),
-            target: addresses.target + u64::from(self.offset),
-            ..addresses
-        };
-        let Kind::One {
-            stride,
-            clear,
-            order,
-            layout,
-            bytes,
-        } = self.kind
-        else {
-            let Kind::Several(frame) = &self.kind else {
-                unreachable!()
-            };
-            return frame.encode(addresses, self.depth, self.mode, out);
-        };
-        let whole = Triangle {
-            size: self.size,
-            stride,
-            points: [[0.; 2]; 3],
-            color: [0; 4],
-            clear,
-        };
-        let format = self.formats[0];
-        if let Some(depth) = self.depth {
-            depth.frame_with_store_bytes_format(
-                whole,
-                order,
-                self.mode,
-                layout,
-                format,
-                bytes,
-                addresses,
-                out,
-                self.opts.store_zs,
-            )?;
-        } else {
-            raster::encode_color_frame_bytes_format(
-                whole, order, self.mode, layout, format, bytes, addresses, out,
-            )?;
-        }
-        if let Some([left, top, right, bottom]) = self.opts.tile_bounds {
-            g31_bifrost::set_fragment_tile_bounds(out, self.size, [left, top], [right, bottom])
-                .map_err(io::Error::other)?;
-        }
-        Ok(())
-    }
-
     /// Checksums of tiles, if this pass can use and leave some.
-    pub fn checksums(&self, color: ColorAttachment<'_>) -> Option<Checksums> {
-        let Kind::One { clear, order, .. } = self.kind else {
+    pub fn checksums(&self) -> Option<Checksums> {
+        let color = self.single()?;
+        let opts = self.targets.opts;
+        let ColorLoad::Clear(clear) = color.load else {
             return None;
         };
-        if !crc_enabled()
-            || self.depth.is_none()
-            || !self.opts.allow_crc
-            || self.opts.tile_bounds.is_some()
-            || !self.opts.store_zs
-            || self.unseen
-            || order != StoreOrder::Rgba
+        if !opts.allow_crc
+            || opts.tile_bounds.is_some()
+            || !self.stores_depth()
+            || self.targets.restore
+            || color.target.bgra
+            || color.target.buffer.is_unseen()
+            || !crc_enabled()
         {
             return None;
         }
-        Checksums::new(color, self.formats[0], self.offset, clear)
+        let offset = u32::try_from(color.offset).ok()?;
+        Checksums::new(color.target, color.format, offset, clear)
     }
 }

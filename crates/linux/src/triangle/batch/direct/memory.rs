@@ -1,6 +1,7 @@
 //! The memory of a pass while the CPU fills it. The CPU does not cache it, so
 //! that each byte should be written once and in order.
 use super::*;
+use crate::memory::Later;
 use std::{marker::PhantomData, ptr::NonNull, sync::Arc};
 use store::Store;
 
@@ -65,11 +66,7 @@ impl<'m> Memory<'m> {
     /// The same for what follows at the end.
     pub fn leave(&mut self, len: usize, align: usize) -> Later {
         let (bytes, gpu) = self.fill(len, align);
-        Later {
-            len,
-            bytes: NonNull::from(bytes).cast(),
-            gpu,
-        }
+        Later::new(bytes, gpu)
     }
 
     /// The next lines of the cache, to be filled in place.
@@ -109,52 +106,6 @@ impl<'m> Memory<'m> {
 // this value writes there.
 unsafe impl Send for Memory<'_> {}
 
-/// Memory of a pass that gets its contents only when others are known.
-#[derive(Clone, Copy)]
-pub(super) struct Later {
-    bytes: NonNull<u8>,
-    len: usize,
-    pub gpu: u64,
-}
-
-// SAFETY: this is only an address. Who writes there promises that nobody else does.
-unsafe impl Send for Later {}
-// SAFETY: the same.
-unsafe impl Sync for Later {}
-
-impl Later {
-    /// A part of it.
-    pub fn from(self, at: usize, len: usize) -> Self {
-        assert!(at + len <= self.len, "a part behind the end");
-        Self {
-            // SAFETY: inside of the same memory.
-            bytes: unsafe { self.bytes.add(at) },
-            len,
-            gpu: self.gpu + at as u64,
-        }
-    }
-
-    /// Its first bytes, to be filled in place.
-    ///
-    /// # Safety
-    /// The memory is still there, and nobody else uses it yet.
-    pub unsafe fn first<'m, const N: usize>(self) -> &'m mut [u8; N] {
-        assert!(N <= self.len, "more than what was left");
-        // SAFETY: as the caller promises, and bytes have no alignment.
-        unsafe { &mut *self.bytes.as_ptr().cast() }
-    }
-
-    /// # Safety
-    /// The memory is still there, and no job reads it yet.
-    pub unsafe fn write(self, data: &[u8]) {
-        assert!(data.len() <= self.len, "more than what was left");
-        // SAFETY: as the caller promises, with room for all of it.
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), self.bytes.as_ptr(), data.len());
-        }
-    }
-}
-
 /// Jobs that run one after the other.
 #[derive(Default)]
 pub(super) struct Jobs {
@@ -166,11 +117,8 @@ pub(super) struct Jobs {
 
 impl Jobs {
     /// Where the last one has the address of the next. None if there is no job.
-    pub fn end(&self) -> Option<crate::submit::row::Link> {
-        // SAFETY: the memory of the jobs is ours alone until the GPU has them, and stays as
-        // long as its buffer does.
+    pub fn end(&self) -> Option<Later> {
         self.link
-            .map(|link| unsafe { crate::submit::row::Link::new(link.bytes) })
     }
 
     /// Put a job behind all others. `next` is where it has the address of the

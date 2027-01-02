@@ -1988,11 +1988,20 @@ fn send_fbo_work(mut work: FboWorkBox) -> std::result::Result<(), FboWorkBox> {
     }
 }
 
+/// The only image that a list of draws goes to. They bring what it has into the tiles.
+pub(super) struct ListTarget<'a> {
+    pub color: g31_linux::ColorAttachment<'a>,
+    pub offset: u64,
+    pub clear: g31_linux::ClearColor,
+    pub depth: Option<g31_linux::DepthStencil<'a>>,
+    pub opts: g31_linux::ListSubmitOpts,
+}
+
 /// Draw a pass with one target, on the shortest path that can.
 pub(super) fn submit_list(
     device: &g31_linux::Device,
     layout: &stream::Layout,
-    target: &g31_linux::DrawTarget<'_>,
+    target: &ListTarget<'_>,
     draws: &[g31_linux::ListDraw<'_>],
     waits: g31_linux::PassWaits<'_>,
 ) -> io::Result<g31_linux::Fence> {
@@ -2017,7 +2026,22 @@ pub(super) fn submit_list(
     {
         return Ok(fence);
     }
-    if let Some(fence) = device.try_submit_draws(target, draws, waits)? {
+    let targets = g31_linux::DrawTargets {
+        size: color.size,
+        colors: &[Some(g31_linux::MrtColor {
+            target: color,
+            opaque: false,
+            format: color.buffer.target_format(),
+            offset: target.offset,
+            load: g31_linux::ColorLoad::Clear(target.clear),
+        })],
+        depth: target.depth,
+        opts: target.opts,
+        ..Default::default()
+    };
+    if !super::audited()
+        && let Some(fence) = device.try_submit_ops(&targets, draws, &[], waits)?
+    {
         return Ok(fence);
     }
     let batch = layout
@@ -2190,7 +2214,7 @@ fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedRea
     let submit_res = submit_list(
         &pooled,
         &work.layout,
-        &g31_linux::DrawTarget {
+        &ListTarget {
             color: target,
             offset: u64::from(work.dst.offset),
             clear: work.clear_rgba,
@@ -2320,12 +2344,15 @@ fn execute_mrt_work(work: &MrtWork) -> io::Result<(g31_linux::Fence, PreparedRea
         .ops(dst, &work.pending, &work.clears, list, &rasters)
         .map_err(|e| attempt::refused(e))?;
     let all = g31_linux::DrawTargets {
+        size: dst.size,
         colors: targets,
         depth: ds,
         restore: work.restore,
         samples: dst.samples,
+        ..Default::default()
     };
-    let submit_res = if let Some(ops) = ops.filter(|ops| pooled.accepts_ops(&all, &ops.draws)) {
+    let fits = |ops: &stream::Ops<'_>| pooled.accepts_ops(&all, &ops.draws[..]);
+    let submit_res = if let Some(ops) = ops.filter(fits) {
         let _hook = SubmittedHookGuard::arm(&work.worker_slot);
         let waits = g31_linux::PassWaits {
             inputs: &server_refs,
@@ -2336,7 +2363,7 @@ fn execute_mrt_work(work: &MrtWork) -> io::Result<(g31_linux::Fence, PreparedRea
             queries: &[],
             buffers: &[],
         };
-        pooled.submit_ops(&all, &ops.draws, &ops.clears, waits)
+        pooled.submit_ops(&all, &ops.draws[..], &ops.clears, waits)
     } else {
         let expanded = polygon::Prepared::default();
         let stream::Commands { mrt, .. } = work

@@ -252,6 +252,10 @@ impl Reader<'_> {
         let has_shader = !seen.lacks_shader();
         code(&mut seen.fragment_state[0]);
         for blend in seen.fragment_state[16..].as_chunks_mut::<4>().0 {
+            if blend[2] & 3 == 3 {
+                // The rest has no meaning for a target without blending and colors.
+                *blend = [0, 0, 3, 0];
+            }
             if blend[2] & 3 == 0 {
                 // Where its shader is, and where that returns to.
                 blend[2..].iter_mut().for_each(code);
@@ -916,10 +920,41 @@ struct Encoded {
     code: Vec<u8>,
 }
 
+/// The only image of a pass.
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    color: ColorAttachment<'a>,
+    clear: crate::ClearColor,
+    depth: Option<DepthStencil<'a>>,
+    opts: packed::ListSubmitOpts,
+}
+
+impl<'a> Target<'a> {
+    fn colors(&self) -> [Option<MrtColor<'a>>; 1] {
+        [Some(MrtColor {
+            target: self.color,
+            opaque: false,
+            format: self.color.buffer.target_format(),
+            offset: 0,
+            load: crate::ColorLoad::Clear(self.clear),
+        })]
+    }
+
+    fn with<'b>(&self, colors: &'b [Option<MrtColor<'a>>; 1]) -> DrawTargets<'b> {
+        DrawTargets {
+            size: self.color.size,
+            colors,
+            depth: self.depth,
+            opts: self.opts,
+            ..DrawTargets::default()
+        }
+    }
+}
+
 /// The pass as the general path writes it.
 fn old(
     device: &Device,
-    target: &DrawTarget<'_>,
+    target: &Target<'_>,
     draws: &[ListDraw<'_>],
     addresses: Addresses,
     scratch: Option<[u8; 32]>,
@@ -1157,10 +1192,11 @@ fn end(
     scratch: Option<[u8; 32]>,
     label: &str,
 ) -> (u64, Vec<Part>) {
-    let heap_bytes = pass.heap_bytes(parts).unwrap();
-    pass.finish((HEAP, heap_bytes), scratch)
+    let all = parts.iter().map(|part| part.primitives).sum();
+    let heap = packed::heap_bytes(pass.frame.size, std::iter::once((true, all))).unwrap();
+    pass.finish((HEAP, heap.next_power_of_two()), None, scratch)
         .unwrap_or_else(|e| panic!("{label}: {e}"));
-    let first = join(parts).unwrap().first;
+    let first = join(parts).first;
     let blocks = parts.iter().flat_map(|part| &part.supply.blocks);
     let code = parts.iter().flat_map(|part| &part.supply.code);
     let all = blocks.chain(code.map(|(_, part)| part));
@@ -1168,27 +1204,21 @@ fn end(
 }
 
 /// Compare `pass` with what the other encoder made of `draws`.
-#[allow(clippy::too_many_arguments)]
 fn compare(
     device: &Device,
     (pass, parts): (&Pass<'_>, Vec<Written<'_, '_>>),
     draws: &[ListDraw<'_>],
     reference: Encoded,
-    target: u64,
     scratch: Option<[u8; 32]>,
     shared: &Memory,
     label: &str,
 ) {
     let context = CONTEXT;
-    let addresses = Addresses {
-        geometry: context,
-        target,
-        ..ADDRESSES
-    };
     let external = external(device, draws.iter());
     let (first, memory) = end(pass, &parts, scratch, label);
     let mut frame = vec![0u8; pass.frame.bytes()];
-    pass.frame.encode(addresses, &mut frame).unwrap();
+    let job = ADDRESSES.fragment;
+    pass.frame.encode(job, context, &mut frame).unwrap();
     assert_eq!(frame, reference.frame, "{label}: frame");
     let tiler = triangle::CONTEXT..triangle::VS_PUSH;
     assert_eq!(
@@ -1208,7 +1238,7 @@ fn compare(
     code.resize(code.len() + 64, 0);
     let other = [(start, reference.memory), (CODE, code)];
     let other = with(other.map(|(gpu, bytes)| Part { gpu, bytes }).to_vec());
-    let targets = pass.frame.count;
+    let targets = pass.frame.count();
     let (mut written, new) = follow(&own, first, context, draws, targets);
     let (_, mut old) = follow(&other, start, context, draws, targets);
     // The other encoder has four lanes for each varying in any case.
@@ -1247,8 +1277,12 @@ fn compare(
 }
 
 /// A pass without draws, and the memory for the first ones.
-fn start(device: &Device, frame: Frame) -> (Pass<'_>, (super::Memory<'_>, Host)) {
+fn start<'a>(
+    device: &'a Device,
+    targets: &'a DrawTargets<'a>,
+) -> (Pass<'a>, (super::Memory<'a>, Host)) {
     let mut host = Host::default();
+    let frame = Frame::new(device, targets).unwrap();
     let (pass, memory) = Pass::new(device, frame, &[], &mut host).unwrap();
     (pass, (memory, host))
 }
@@ -1454,14 +1488,13 @@ fn compare_random_passes() {
                 state: state.into(),
             });
         }
-        let target = DrawTarget {
+        let target = Target {
             color: ColorAttachment {
                 buffer: &color_buffer,
                 size: SIZE,
                 stride: 1024,
                 bgra: false,
             },
-            offset: 0,
             clear: [1, 2, 3, 4].into(),
             depth: has_depth.then_some(depth),
             opts: packed::ListSubmitOpts {
@@ -1470,10 +1503,11 @@ fn compare_random_passes() {
             },
         };
         let label = format!("pass {round}");
-        let frame = Frame::one(&device, &target).unwrap();
+        let colors = target.colors();
+        let targets = target.with(&colors);
         SMALL_CHUNKS.set([None, Some(4096), Some(1024)][round % 3]);
         let count = 1 + random.next(4);
-        let (pass, first) = start(&device, frame);
+        let (pass, first) = start(&device, &targets);
         let parts = write(&pass, first, &draws, &[], count, &label);
         for part in &parts {
             pieces += part.supply.pieces.len();
@@ -1486,11 +1520,8 @@ fn compare_random_passes() {
         };
         let scratch = scratch(&pass, &parts, color_buffer.mapping());
         let reference = old(&device, &target, &draws, addresses, scratch);
-        let to = addresses.target;
         let pass = (&pass, parts);
-        compare(
-            &device, pass, &draws, reference, to, scratch, &memory, &label,
-        );
+        compare(&device, pass, &draws, reference, scratch, &memory, &label);
     }
     assert!(indexed > 20, "jobs of both kinds: {indexed}");
     assert!(pieces > 400, "outputs in pieces: {pieces}");
@@ -1514,14 +1545,13 @@ fn several_threads_write_the_same_pass_as_one() {
         .collect();
     let states = states();
     let color = Buffer::batch_fixture(&device, 10, MemoryKind::Data, 256 * 128 * 4);
-    let target = DrawTarget {
+    let target = Target {
         color: ColorAttachment {
             buffer: &color,
             size: SIZE,
             stride: 1024,
             bgra: false,
         },
-        offset: 0,
         clear: [1, 2, 3, 4].into(),
         depth: None,
         opts: Default::default(),
@@ -1535,8 +1565,10 @@ fn several_threads_write_the_same_pass_as_one() {
         state: [&states[0], &states[3], &states[6]][random.next(3)].into(),
     };
     let draws: Vec<ListDraw<'_>> = (0..3 * SHARE).map(draw).collect();
+    let colors = target.colors();
+    let targets = target.with(&colors);
     let found = |parts: usize| {
-        let (pass, first) = start(&device, Frame::one(&device, &target).unwrap());
+        let (pass, first) = start(&device, &targets);
         let written = if parts == 1 {
             write(&pass, first, &draws, &[], 1, "one thread")
         } else {
@@ -1545,7 +1577,10 @@ fn several_threads_write_the_same_pass_as_one() {
                 part: number.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 ..Host::default()
             };
-            encode(&pass, first, more, &draws[..]).unwrap().unwrap()
+            let Tried::Done(written) = encode(&pass, first, more, &draws[..]).unwrap() else {
+                panic!("the encoder does not want them");
+            };
+            written
         };
         assert_eq!(written.len(), parts);
         let (first, mut all) = end(&pass, &written, None, "both");
@@ -1785,20 +1820,20 @@ fn compare_meshes_of_all_primitives() {
             texture: None,
             state: state.into(),
         }];
-        let target = DrawTarget {
+        let target = Target {
             color: ColorAttachment {
                 buffer: &color,
                 size: SIZE,
                 stride: 1024,
                 bgra: false,
             },
-            offset: 0,
             clear: [0; 4].into(),
             depth: None,
             opts: Default::default(),
         };
-        let frame = Frame::one(&device, &target).unwrap();
-        let (pass, first) = start(&device, frame);
+        let colors = target.colors();
+        let targets = target.with(&colors);
+        let (pass, first) = start(&device, &targets);
         let written = write(&pass, first, &draws, &[], 1, "a mesh");
         let (first, mut parts) = end(&pass, &written, None, "a mesh");
         parts.extend(shared.parts.iter().cloned());
@@ -1939,7 +1974,9 @@ fn compare_random_primitives() {
         let has_stencil = samples == 4 || random.next(3) != 0;
         let format = if has_stencil { depth } else { depth16 };
         let depth = has_depth.then_some(format);
-        let count = 1 + random.next(4);
+        // Pixels that others hide go without their shader where there is just one image.
+        let least = if several && samples == 0 { 2 } else { 1 };
+        let count = least + random.next(3);
         let colors: Vec<Option<MrtColor<'_>>> = (0..count)
             .map(|slot| {
                 let used = slot + 1 == count || random.next(4) != 0;
@@ -2018,27 +2055,28 @@ fn compare_random_primitives() {
             mrt::Pass::new(&device, &colors, depth, false, samples, &[])
                 .unwrap_or_else(|e| panic!("pass {round}: {e}"))
         });
-        let frame = match &checked {
-            Some(pass) => Frame::several(pass),
-            None => {
-                let target = DrawTarget {
-                    color: ColorAttachment {
-                        buffer: &images[0],
-                        size: SIZE,
-                        stride: 1024,
-                        bgra: false,
-                    },
-                    offset: 0,
-                    clear: [1, 2, 3, 4].into(),
-                    depth,
-                    opts: Default::default(),
-                };
-                Frame::one(&device, &target).unwrap()
-            }
+        let one = [Some(MrtColor {
+            target: ColorAttachment {
+                buffer: &images[0],
+                size: SIZE,
+                stride: 1024,
+                bgra: false,
+            },
+            opaque: false,
+            format: rgba8,
+            offset: 0,
+            load: crate::ColorLoad::Clear([1, 2, 3, 4].into()),
+        })];
+        let targets = DrawTargets {
+            size: SIZE,
+            colors: if several { &colors } else { &one },
+            depth,
+            samples,
+            ..DrawTargets::default()
         };
         let label = format!("pass {round}, several {several}, samples {samples}");
         let routes = if several { &routes[..] } else { &[] };
-        let (pass, first) = start(&device, frame);
+        let (pass, first) = start(&device, &targets);
         let parts = write(&pass, first, &draws, routes, 1 + random.next(2), &label);
         let first = checked
             .as_ref()
@@ -2050,9 +2088,8 @@ fn compare_random_primitives() {
         let mode = pass.frame.mode;
         let several = checked.as_ref().map(|pass| (pass, routes));
         let reference = old_primitives(&device, &draws, addresses, depth, mode, several);
-        let to = addresses.target;
         let pass = (&pass, parts);
-        compare(&device, pass, &draws, reference, to, None, &memory, &label);
+        compare(&device, pass, &draws, reference, None, &memory, &label);
     }
 }
 
@@ -2061,14 +2098,13 @@ fn draws_that_need_a_stencil_do_not_go_where_there_is_none() {
     let device = faults::fixture_with(|info| info.tiler_features = FEATURES);
     let image = |id, bytes| Buffer::batch_fixture(&device, id, MemoryKind::Data, bytes);
     let (color, zs) = (image(10, 256 * 128 * 4), image(20, 256 * 128 * 4));
-    let target = |format, stride| DrawTarget {
+    let target = |format, stride| Target {
         color: ColorAttachment {
             buffer: &color,
             size: SIZE,
             stride: 1024,
             bgra: false,
         },
-        offset: 0,
         clear: [0; 4].into(),
         depth: Some(DepthStencil {
             format,
@@ -2093,13 +2129,15 @@ fn draws_that_need_a_stencil_do_not_go_where_there_is_none() {
         (DepthFormat::D16, 512, false),
         (DepthFormat::D32F, 1024, false),
     ] {
-        let frame = Frame::one(&device, &target(format, stride)).unwrap();
-        assert_eq!(frame.check(restore, &both, false).is_ok(), stencil);
-        assert_eq!(frame.check(restore16, &both, false).is_ok(), stencil);
-        assert!(frame.check(restore16, &depth, false).is_ok());
-        assert!(frame.check(restore16, &depth, true).is_err());
+        let target = target(format, stride);
+        let colors = target.colors();
+        let targets = target.with(&colors);
+        let frame = Frame::new(&device, &targets).unwrap();
+        assert_eq!(frame.check(restore, &both).is_ok(), stencil);
+        assert_eq!(frame.check(restore16, &both).is_ok(), stencil);
+        assert!(frame.check(restore16, &depth).is_ok());
         // Both images can be in one buffer, but not in the same place.
-        let mut same = target(format, stride);
+        let mut same = target;
         let shared = image(30, 2 * 256 * 128 * 4);
         same.color.buffer = &shared;
         for (offset, disjoint) in [(1024 * 100, false), (1024 * 128, true)] {
@@ -2108,7 +2146,8 @@ fn draws_that_need_a_stencil_do_not_go_where_there_is_none() {
                 offset,
                 ..z
             });
-            assert_eq!(Frame::one(&device, &same).is_ok(), disjoint);
+            let colors = same.colors();
+            assert_eq!(Frame::new(&device, &same.with(&colors)).is_ok(), disjoint);
         }
     }
 }
