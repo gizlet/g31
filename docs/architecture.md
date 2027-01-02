@@ -224,6 +224,11 @@ mesh for the GPU. A draw that differs from the one before only in its vertices g
 on with the same job. The checks `clients-*` of `glcheck` mix such draws with
 others.
 
+A draw that asks for the same as the last one with its array object, such as the
+rectangle of a filter in every frame, [gets the same
+mesh](../crates/core/src/gl/vertex/vao/again.rs) without a look at the arrays, as
+long as no buffer has changed.
+
 In OpenGL ES 3.1 an attribute can name a
 [binding](../crates/core/src/gl/vertex/vao/bindings.rs), which has the buffer,
 its offset, the stride and the divisor. An array object gets its bindings when

@@ -662,6 +662,8 @@ impl Layout {
 
 #[derive(Clone, Copy)]
 pub(super) enum ImageList<'a> {
+    /// So many draws without any.
+    None(usize),
     Slice(&'a [Option<Prepared>]),
     Unique(&'a [Prepared], &'a [Option<usize>]),
 }
@@ -670,6 +672,7 @@ impl<'a> ImageList<'a> {
     #[inline]
     fn len(self) -> usize {
         match self {
+            Self::None(draws) => draws,
             Self::Slice(s) => s.len(),
             Self::Unique(_, m) => m.len(),
         }
@@ -678,6 +681,7 @@ impl<'a> ImageList<'a> {
     #[inline]
     fn get(self, idx: usize) -> Option<&'a g31_linux::SampledImage> {
         match self {
+            Self::None(_) => None,
             Self::Slice(s) => s[idx].as_ref().map(|t| &t.image),
             Self::Unique(items, m) => m[idx].map(|i| &items[i].image),
         }

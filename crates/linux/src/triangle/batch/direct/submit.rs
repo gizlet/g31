@@ -47,45 +47,58 @@ impl Uses {
     }
 }
 
-/// Memory for the lists of the tiler: a part of a heap, or all of it.
-struct Heap {
-    heap: Arc<SharedHeap>,
-    /// The size that the context of the tiler is made for.
-    bytes: u32,
-    /// Where the part starts and how long it is.
-    part: Option<[u32; 2]>,
+/// Memory for the lists of the tiler.
+enum Heap {
+    /// Nobody else uses it.
+    Own(Buffer),
+    /// The pass has the part that starts here, and of this length.
+    Part(Arc<SharedHeap>, [u32; 2]),
+}
+
+impl Heap {
+    fn buffer(&self) -> &Buffer {
+        match self {
+            Self::Own(buffer) => buffer,
+            Self::Part(heap, _) => heap.buffer(),
+        }
+    }
+
+    /// Jobs with this fence use it. Others can have it later.
+    fn used_by(self, device: &Device, fence: &Fence) {
+        match self {
+            Self::Own(buffer) => pool::retire_heap(device, buffer, fence),
+            Self::Part(heap, _) => heap.used_by(fence),
+        }
+    }
 }
 
 impl Pass<'_> {
-    /// The heap for the draws of all parts. A pass that waits for others `shares` theirs.
-    fn heap<S>(&self, parts: &[Encoder<'_, '_, S>], shares: bool) -> io::Result<Heap> {
+    /// The heap for the draws of all parts, and the size that the context of the tiler is made
+    /// for. A pass that waits for others `shares` theirs.
+    fn heap<S>(&self, parts: &[Encoder<'_, '_, S>], shares: bool) -> io::Result<(Heap, u32)> {
         let device = self.device;
         // These are only addresses, but the GPU has to wait for each piece of
         // memory that it writes to in a new heap. Few sizes keep that rare.
         let all = parts.iter().map(|part| part.primitives).sum();
         let bytes = packed::heap_bytes(self.frame.size, std::iter::once((true, all)))?;
         let bytes = bytes.next_power_of_two();
-        let own = |used: Option<u32>| {
-            let buffer = pool::heap(device, bytes)?;
-            let used = used.filter(|&used| u64::from(used) <= buffer.size());
-            let heap = SharedHeap::new(device, buffer, used.unwrap_or(u32::MAX));
-            let part = used.map(|used| [0, used]);
-            Ok(Heap { heap, bytes, part })
-        };
         if !shares {
-            return own(None);
+            return Ok((Heap::Own(pool::heap(device, bytes)?), bytes));
         }
         let mut load = packed::HeapLoad::new(self.frame.size);
         parts.iter().for_each(|part| load.add_all(&part.load));
         let part = load.bytes(device.info().shader_count());
-        match device.part_of_heap(part) {
-            Some((heap, start)) => Ok(Heap {
-                heap,
-                bytes,
-                part: Some([start, part]),
-            }),
-            None => own(Some(part)),
-        }
+        let heap = match device.part_of_heap(part) {
+            Some((heap, start)) => Heap::Part(heap, [start, part]),
+            None => {
+                let buffer = pool::heap(device, bytes)?;
+                match u64::from(part) <= buffer.size() {
+                    true => Heap::Part(SharedHeap::new(device, buffer, part), [0, part]),
+                    false => Heap::Own(buffer),
+                }
+            }
+        };
+        Ok((heap, bytes))
     }
 
     /// The memory that threads need, if some shader does.
@@ -248,7 +261,7 @@ impl Pass<'_> {
                 // There is memory for the threads of a few passes only.
                 waiting = None;
             }
-            let own = self.heap(parts, waiting.is_some())?;
+            let (own, bytes) = self.heap(parts, waiting.is_some())?;
             let scratch = match scratch {
                 Some(layout) => {
                     let bytes = layout.tls_bytes();
@@ -264,10 +277,13 @@ impl Pass<'_> {
                 }
                 None => None,
             };
-            let buffer = own.heap.buffer();
-            self.finish((buffer.gpu_va(), own.bytes), own.part, scratch)?;
-            uses.add(buffer.clone(), 0);
-            heap = Some(own.heap);
+            let part = match &own {
+                Heap::Own(_) => None,
+                Heap::Part(_, part) => Some(*part),
+            };
+            self.finish((own.buffer().gpu_va(), bytes), part, scratch)?;
+            uses.add(own.buffer().clone(), 0);
+            heap = Some(own);
         }
         let mut frame = [0u8; frame::MAX_BYTES];
         let frame = &mut frame[..self.frame.bytes()];
@@ -321,7 +337,11 @@ impl Pass<'_> {
             inputs.extend(&before);
         }
         // A new heap needs the GPU for itself once.
-        let warm = heap.as_ref().is_none_or(|h| h.buffer().is_heap_warm());
+        let (shared, warm) = match &heap {
+            None => (None, true),
+            Some(Heap::Own(_)) => (None, false),
+            Some(Heap::Part(heap, _)) => (Some(heap.clone()), heap.buffer().is_heap_warm()),
+        };
         let chained = waiting.filter(|_| warm);
         let finish = if let Some(first) = chained {
             let place = chain::Place {
@@ -331,7 +351,7 @@ impl Pass<'_> {
                 end: self.start.end,
                 first,
                 written: &written,
-                heap,
+                heap: shared,
                 work: parts.iter().map(|part| part.work).sum(),
             };
             let [vertex, fragment] = names;
@@ -364,7 +384,7 @@ impl Pass<'_> {
                 crate::OwnJobs::ends_with(&finish, end);
             }
             if let Some(heap) = heap {
-                heap.used_by(&finish);
+                heap.used_by(device, &finish);
             }
             finish
         };

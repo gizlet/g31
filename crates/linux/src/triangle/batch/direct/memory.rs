@@ -186,7 +186,8 @@ impl<'d> Shared<'d> {
         Self {
             device,
             store: pool.map_or_else(Arc::default, |pool| pool.store().clone()),
-            kept: Vec::with_capacity(2),
+            // To grow takes as long as all the rest.
+            kept: Vec::with_capacity(8),
             pieces: Vec::new(),
             end: 0,
         }

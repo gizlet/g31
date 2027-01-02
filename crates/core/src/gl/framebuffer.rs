@@ -744,9 +744,11 @@ impl Plane {
             initialized: Arc::default(),
         })
     }
+    /// The pixels of a rectangle, and where it is among them. `device` is for those that have to
+    /// be copied first.
     pub fn read_rect(
         &self,
-        device: Option<&Device>,
+        device: impl FnOnce() -> Option<Device>,
         rect: [i32; 4],
     ) -> Result<(ReadView, [i32; 4])> {
         if !self.buffer.is_afbc() {
@@ -804,14 +806,9 @@ impl Plane {
                 shifted,
             ));
         }
-        let owner;
-        let dev = match device {
-            Some(d) if d.id() == self.buffer.file_id() => d,
-            _ => {
-                owner = self.buffer.owner_device();
-                &owner
-            }
-        };
+        let own = |device: &Device| device.id() == self.buffer.file_id();
+        let dev = device().filter(own);
+        let dev = dev.unwrap_or_else(|| self.buffer.owner_device());
         let src = g31_linux::ColorAttachment {
             buffer: &self.buffer,
             size: self.size,
@@ -2207,8 +2204,7 @@ unsafe extern "C" fn read(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, 
             .buffer
             .image_read_waiting()
             .map_err(|_| INVALID_OPERATION)?;
-        let dev = pooled_device(c);
-        let (view, rect) = plane.read_rect(dev.as_ref(), request.rect)?;
+        let (view, rect) = plane.read_rect(|| pooled_device(c), request.rect)?;
         let request = g31_abi::pixel::Request { rect, ..request };
         let source = g31_abi::pixel::Source {
             size: view.size(),

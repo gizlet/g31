@@ -495,3 +495,51 @@ fn a_mesh_is_found_again_beside_indices_that_it_does_not_read() {
     arrays.zero.element = None;
     assert!(look(&arrays, 0).is_some_and(|found| Arc::ptr_eq(&found, &mesh)));
 }
+
+#[test]
+fn the_same_draw_finds_its_mesh_until_something_changes() {
+    let mut arrays = Arrays::default();
+    let position = attribute(0);
+    let store = position.buffer.clone().unwrap();
+    lock(&store).data = vec![0; 6 * 16];
+    arrays.zero.attrs[0] = position;
+    let loc = crate::gl::locations([0]);
+    let look = |arrays: &Arrays, first| {
+        // SAFETY: the vertices are in a buffer.
+        let hit = unsafe {
+            arrays.cached_general_mesh(
+                1, loc, None, first, 3, 1, TRIANGLES, None, 0, None, true, false, None,
+            )
+        };
+        let known = arrays.zero.again.borrow().is_known();
+        (hit.unwrap().map(|(mesh, ..)| Arc::as_ptr(&mesh)), known)
+    };
+    let keep = |arrays: &Arrays| {
+        let order = order(3, vec![0, 1, 2], 1);
+        let mesh = arrays.general_mesh(1, loc, &order, None, 0, 3, TRIANGLES, None, 0);
+        Some(Arc::as_ptr(&mesh.unwrap().unwrap()))
+    };
+    let mesh = keep(&arrays);
+    assert_eq!(look(&arrays, 0), (mesh, false));
+    assert_eq!(look(&arrays, 0), (mesh, true));
+    assert_eq!(look(&arrays, 0), (mesh, true));
+    // Another part of the buffer, and the first one again.
+    assert!(!look(&arrays, 3).1);
+    assert_eq!(look(&arrays, 0), (mesh, false));
+    assert_eq!(look(&arrays, 0), (mesh, true));
+    // The array object may have changed.
+    arrays.active_mut().unwrap();
+    assert_eq!(look(&arrays, 0), (mesh, false));
+    assert_eq!(look(&arrays, 0), (mesh, true));
+    // The buffer has other data.
+    lock(&store).bump();
+    assert_ne!(look(&arrays, 0).0, mesh);
+    let mesh = keep(&arrays);
+    look(&arrays, 0);
+    assert_eq!(look(&arrays, 0), (mesh, true));
+    // A value of the application is not in the array object.
+    arrays.active_mut().unwrap().attrs[0].enabled = false;
+    keep(&arrays);
+    look(&arrays, 0);
+    assert!(!look(&arrays, 0).1);
+}
