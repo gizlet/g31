@@ -39,7 +39,7 @@ pub(super) fn create(
     }
 }
 
-fn selected(app: &App, fb: vk::Framebuffer, views: &[vk::ImageView]) -> Result<Scope> {
+fn selected(app: &App, fb: vk::Framebuffer, views: &[vk::ImageView]) -> Result<Box<Scope>> {
     let mut selection = Selection::default().attachments(views);
     let begin = app
         .begin()

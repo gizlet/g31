@@ -490,7 +490,7 @@ pub(super) struct Scope {
     blits: Vec<graphics::vk_fast::RecordedBlit>,
     pub(super) vk: Option<graphics::vk_fast::ScopeData>,
     // Fully captured at begin, so vkCmdNextSubpass borrows no caller arrays.
-    pub(super) remaining: std::collections::VecDeque<Scope>,
+    pub(super) remaining: std::collections::VecDeque<Box<Scope>>,
 }
 
 /// Where the commands of a pass go.
@@ -572,13 +572,13 @@ impl Scope {
         Ok(self.target.as_ref().ok_or(UNSUPPORTED)?.1.clone())
     }
     /// What comes behind the draws.
-    pub fn end(self, stream: &queue::Buffer) -> Result {
+    pub fn end(&mut self, stream: &queue::Buffer) -> Result {
         let area = self.partial().then_some(self.area);
-        for [from, to] in self.resolves {
+        for [from, to] in std::mem::take(&mut self.resolves) {
             let resolve = graphics::Recorded::resolve_color(from, to, area);
             stream.graphics(resolve).map_err(error)?;
         }
-        for resolve in self.blits {
+        for resolve in std::mem::take(&mut self.blits) {
             stream.vk_blit(resolve).map_err(error)?;
         }
         Ok(())
@@ -588,7 +588,7 @@ impl Scope {
 unsafe fn dynamic_scope(
     cmd: vk::CommandBuffer,
     info: *const vk::RenderingInfo<'_>,
-) -> Result<Scope> {
+) -> Result<Box<Scope>> {
     let cmd = unsafe { cmd.get()? };
     let device = unsafe { cmd.device.get()? };
     if !cmd.dynamic_rendering || !device.dynamic_rendering {
@@ -646,7 +646,7 @@ unsafe fn dynamic_scope(
         _ => return Err(UNSUPPORTED),
     };
     let clear = initial_color(a.load_op, || Ok(a.clear_value))?;
-    Ok(Scope {
+    Ok(Box::new(Scope {
         area,
         size: target.size,
         samples: target.samples,
@@ -657,7 +657,7 @@ unsafe fn dynamic_scope(
         blits: Vec::new(),
         vk: None,
         remaining: Default::default(),
-    })
+    }))
 }
 
 unsafe extern "system" fn begin_dynamic(

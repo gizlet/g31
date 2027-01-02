@@ -280,7 +280,7 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                         return Err(INVALID);
                     }
                     for li in 0..count {
-                        ops.push(graphics::vk_fast::RecordedCopy {
+                        ops.push(Box::new(graphics::vk_fast::RecordedCopy {
                             upload: UPLOAD,
                             bpp: copy_bpp,
                             buffer: Arc::downgrade(binding),
@@ -298,7 +298,7 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                             width,
                             height,
                             format: i.format.as_raw() as u32,
-                        });
+                        }));
                     }
                 }
                 for op in ops {

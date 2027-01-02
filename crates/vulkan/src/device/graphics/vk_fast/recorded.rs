@@ -754,14 +754,28 @@ impl ScopeData {
     }
 
     #[cfg(test)]
-    pub(in crate::device) fn finish_one(self) -> RecordedPass {
-        let mut passes = self.finish().unwrap();
+    pub(in crate::device) fn finish_one(mut self) -> RecordedPass {
+        let mut passes = self.finish_all();
         assert_eq!(passes.len(), 1);
         passes.remove(0)
     }
 
-    /// A pass for each layer that has something to do.
-    pub(in crate::device) fn finish(mut self) -> Result<Vec<RecordedPass>> {
+    #[cfg(test)]
+    pub(in crate::device) fn finish_all(&mut self) -> Vec<RecordedPass> {
+        let mut passes = Vec::new();
+        let take = &mut |pass: Box<_>| {
+            passes.push(*pass);
+            Ok(())
+        };
+        self.finish(take).unwrap();
+        passes
+    }
+
+    /// Hands out a pass for each layer that has something to do. Nothing is left.
+    pub(in crate::device) fn finish(
+        &mut self,
+        take: &mut dyn FnMut(Box<RecordedPass>) -> Result,
+    ) -> Result {
         let others = std::mem::take(&mut self.inside.others);
         let clears = |op: u32| op == abi::LOAD_OP_CLEAR;
         let colors = self.colors.iter().flatten();
@@ -771,7 +785,6 @@ impl ScopeData {
         if all && self.inside.slot.reads() {
             self.inside.drawn.splits.insert(0, Split::START);
         }
-        let mut passes = Vec::new();
         for layer in 1..self.layers {
             let own = || others.iter().filter(|(of, _)| *of == layer);
             if !all && own().next().is_none() {
@@ -791,7 +804,7 @@ impl ScopeData {
                 ..*d
             };
             let colors = self.colors.iter().map(|c| c.as_ref().map(color));
-            passes.push(RecordedPass {
+            take(Box::new(RecordedPass {
                 inputs: Vec::new(),
                 size: self.size,
                 samples: inside.samples,
@@ -801,21 +814,20 @@ impl ScopeData {
                 depth_clears: inside.depth_clears,
                 drawn: Arc::new(inside.drawn),
                 queries: Vec::new(),
-            });
+            }))?;
         }
-        let inside = self.inside;
-        passes.push(RecordedPass {
-            inputs: self.inputs,
+        let inside = &mut self.inside;
+        take(Box::new(RecordedPass {
+            inputs: std::mem::take(&mut self.inputs),
             size: self.size,
             samples: inside.samples,
             tile_resolve: self.tile_resolve,
-            colors: self.colors,
-            depth: self.depth,
-            depth_clears: inside.depth_clears,
-            drawn: Arc::new(inside.drawn),
-            queries: inside.queries,
-        });
-        Ok(passes)
+            colors: std::mem::take(&mut self.colors),
+            depth: self.depth.take(),
+            depth_clears: std::mem::take(&mut inside.depth_clears),
+            drawn: Arc::new(std::mem::take(&mut inside.drawn)),
+            queries: std::mem::take(&mut inside.queries),
+        }))
     }
 }
 

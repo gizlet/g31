@@ -159,7 +159,7 @@ impl RecordedPass {
     }
 
     /// What a submission needs. Without `uses` the draws count nothing.
-    pub(crate) fn resolve(&self, mut uses: Option<&mut Uses>) -> Resolve<ResolvedPass> {
+    pub(crate) fn resolve(&self, mut uses: Option<&mut Uses>) -> Resolve<Box<ResolvedPass>> {
         let mut colors = SmallList::with_capacity(self.colors.len());
         for c in &self.colors {
             colors.push(match c {
@@ -279,7 +279,7 @@ impl RecordedPass {
                 None => return Err(Error::StaleObject),
             }
         }
-        Ok(ResolvedPass {
+        Ok(Box::new(ResolvedPass {
             tile_resolve: self.tile_resolve,
             size: self.size,
             samples,
@@ -293,7 +293,7 @@ impl RecordedPass {
             textures,
             indirect,
             queries,
-        })
+        }))
     }
 }
 

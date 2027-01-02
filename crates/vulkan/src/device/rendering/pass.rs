@@ -411,7 +411,7 @@ pub(super) unsafe fn scope(
     d: vk::Device,
     info: *const vk::RenderPassBeginInfo<'_>,
     contents: vk::SubpassContents,
-) -> Result<Scope> {
+) -> Result<Box<Scope>> {
     let info = unsafe { &items(info, 1)?[0] };
     if info.s_type != vk::StructureType::RENDER_PASS_BEGIN_INFO {
         return Err(INVALID);
@@ -452,7 +452,7 @@ fn prepare_scope(
     area: vk::Rect2D,
     values: &[vk::ClearValue],
     index: usize,
-) -> Result<Scope> {
+) -> Result<Box<Scope>> {
     let slot = render_pass.slot(index)?;
     let pass = &render_pass.subpasses[index];
     let size = fb.size;
@@ -519,7 +519,7 @@ fn prepare_scope(
         .vk_fast
         .then(|| bound.scope(target, value))
         .transpose()?;
-    Ok(Scope {
+    Ok(Box::new(Scope {
         area,
         size,
         samples: pass.samples,
@@ -530,7 +530,7 @@ fn prepare_scope(
         blits,
         vk,
         remaining: Default::default(),
-    })
+    }))
 }
 
 /// A subpass with the images that it draws into.
