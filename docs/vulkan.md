@@ -169,17 +169,16 @@ of it, which saves waking a thread. If a program always waits for its submission
 once, the same thread also follows the GPU. A present belongs to the second part. It
 waits for the picture and does not hold back later submissions.
 
-Only passes, blits, clears and image copies of the general graphics path,
-[transfers between buffers](#copies-updates-and-fills-of-buffers) and
-[dispatches of the general compiler](#compute-shaders) stay in flight, at most 32
-of them. The [session](../crates/core/src/graphics/vk_fast.rs) in the core keeps
-the last fence of every image and has the GPU wait where commands depend on each
-other, no matter which submission they come from. For buffers the kernel does
-that: it runs jobs that name the same buffer one after the other.
-Everything else waits for the whole session first: compute shaders of a special
-form, timestamps and events.
-[Queries that count samples](#queries-that-count-samples) wait only when a
-command copies their results.
+Only passes, blits, clears and image copies of the general graphics path, [transfers
+between buffers](#copies-updates-and-fills-of-buffers) and [dispatches of the
+general compiler](#compute-shaders) stay in flight, at most 32 of them. The
+[session](../crates/core/src/graphics/vk_fast.rs) in the core keeps the last fence
+of every image and has the GPU wait where commands depend on each other, no matter
+which submission they come from. Buffers have
+[notes](architecture.md#the-order-of-jobs) of the jobs that use them. Everything
+else waits for the whole session first: compute shaders of a special form,
+timestamps and events. [Queries that count samples](#queries-that-count-samples)
+wait only when a command copies their results.
 
 Barriers outside of render passes
 [do nothing](../crates/vulkan/src/device/command.rs), since the core knows these

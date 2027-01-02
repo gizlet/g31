@@ -155,7 +155,7 @@ impl Device {
 
         let fence = self.submit_compute_batch_fast(
             job.gpu_va(),
-            (&[&job, &code], Vec::new()),
+            (&[], vec![job.clone(), code]),
             &writers,
             crate::submit::Readers {
                 images: &readers,

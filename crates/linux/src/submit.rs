@@ -26,10 +26,12 @@ const SYNC_FILE: u32 = 1;
 const TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) mod chain;
 mod credits;
+pub(crate) mod order;
 mod own;
 pub(crate) mod row;
 mod staged;
 mod streams;
+use order::{Lane, Named, Syncs, Use, Uses};
 pub use own::OwnJobs;
 pub(super) use staged::{Continuation, resume_graphics};
 pub(crate) use streams::SINGLE;
@@ -502,17 +504,38 @@ struct Signal {
     id: u64,
     render: Arc<Render>,
     handle: u32,
-    /// Non-VT fragment BO handles attached to this submission's `PANFROST_SUBMIT(FS)`
-    /// `bo_handles`. Any subsequent `FS` on the same `render` whose `fs_handles`
-    /// overlaps one of these handles is already strictly ordered by Panfrost's
-    /// implicit `dma_resv` fences (`panfrost_attach_object_fences` +
-    /// `drm_sched_job_add_implicit_dependencies`).
-    covered_handles: [u32; 8],
+    /// Where its last job runs, if that is known.
+    lane: Option<Lane>,
+    /// The kernel has the jobs. Before, the syncobj can have the fence of others.
+    given: AtomicBool,
     deferred: AtomicBool,
     audit_requested: AtomicBool,
     status_fast: AtomicU8,
     state: Mutex<SignalState>,
     wake: Bell,
+}
+
+impl Signal {
+    fn new(render: Arc<Render>, handle: u32, lane: Option<Lane>, ended: bool) -> io::Result<Self> {
+        Ok(Self {
+            id: next_id()?,
+            render,
+            handle,
+            lane,
+            given: AtomicBool::new(ended),
+            deferred: AtomicBool::new(false),
+            audit_requested: AtomicBool::new(false),
+            status_fast: AtomicU8::new(u8::from(ended)),
+            state: Mutex::new(SignalState {
+                status: match ended {
+                    true => Status::Success,
+                    false => Status::Active,
+                },
+                on_complete: None,
+            }),
+            wake: Bell::new(),
+        })
+    }
 }
 
 impl std::fmt::Debug for Signal {
@@ -564,46 +587,26 @@ impl Fence {
     }
 
     fn create(device: &Device, signaled: bool) -> io::Result<Self> {
-        Self::create_covered(device, signaled, [0; 8])
+        if !signaled {
+            return Self::create_in(device, None);
+        }
+        let mut arg = drm::Handle {
+            handle: 0,
+            flags: 1,
+        };
+        drm::SYNC_CREATE.call(&device.0.fd, &mut arg)?;
+        if arg.handle == 0 {
+            return Err(io::Error::other("invalid DRM syncobj"));
+        }
+        let signal = Signal::new(device.0.clone(), arg.handle, None, true)?;
+        Ok(Self(Arc::new(signal)))
     }
 
-    fn create_covered(
-        device: &Device,
-        signaled: bool,
-        covered_handles: [u32; 8],
-    ) -> io::Result<Self> {
-        let id = next_id()?;
-        let handle = if signaled {
-            let mut arg = drm::Handle {
-                handle: 0,
-                flags: 1,
-            };
-            drm::SYNC_CREATE.call(&device.0.fd, &mut arg)?;
-            if arg.handle == 0 {
-                return Err(io::Error::other("invalid DRM syncobj"));
-            }
-            arg.handle
-        } else {
-            acquire_syncobj(device)?
-        };
-        Ok(Self(Arc::new(Signal {
-            id,
-            render: device.0.clone(),
-            handle,
-            covered_handles,
-            deferred: AtomicBool::new(false),
-            audit_requested: AtomicBool::new(false),
-            status_fast: AtomicU8::new(u8::from(signaled)),
-            state: Mutex::new(SignalState {
-                status: if signaled {
-                    Status::Success
-                } else {
-                    Status::Active
-                },
-                on_complete: None,
-            }),
-            wake: Bell::new(),
-        })))
+    /// For jobs whose last one runs in this lane.
+    fn create_in(device: &Device, lane: Option<Lane>) -> io::Result<Self> {
+        let handle = acquire_syncobj(device)?;
+        let signal = Signal::new(device.0.clone(), handle, lane, false)?;
+        Ok(Self(Arc::new(signal)))
     }
 
     pub fn id(&self) -> u64 {
@@ -711,6 +714,9 @@ impl Fence {
     /// is independent of the predecessor diagnostics aggregated by wait().
     pub fn export(&self) -> io::Result<OwnedFd> {
         self.require_attached()?;
+        if !self.is_given() {
+            self.0.render.submit_for(self)?;
+        }
         let mut req = drm::SyncHandle {
             handle: self.0.handle,
             flags: SYNC_FILE,
@@ -778,15 +784,6 @@ impl Reservation {
         })
     }
 
-    /// For a job that can also retire without a descriptor.
-    fn plain(device: &Device, permit: Permit) -> io::Result<Self> {
-        Ok(Self {
-            permit,
-            fence: Fence::create(device, false)?,
-            spare: None,
-        })
-    }
-
     fn pair(
         service: &Progress,
         mut prepare: impl FnMut(Permit) -> io::Result<Self>,
@@ -802,6 +799,7 @@ impl Reservation {
             fence: self.fence,
             deps,
             buffers,
+            kept: Vec::new(),
             leases: Leases::default(),
             file: None,
             vt_sync: None,
@@ -811,6 +809,16 @@ impl Reservation {
         };
         (pending, self.spare)
     }
+}
+
+/// The jobs of a pass on their way to the kernel.
+struct Pair {
+    /// The first one is 0 if there are no vertices.
+    jobs: [u64; 2],
+    deps: Vec<Fence>,
+    named: Named,
+    samples: SampleReads,
+    hook: bool,
 }
 
 // JS1 may already be reading an exclusive destination for a Keep load
@@ -1185,7 +1193,10 @@ struct Pending {
     /// Released before the buffers. The last user of a buffer can only pass
     /// it on when nobody has a lease any more.
     leases: Leases,
+    /// Those that have notes of the job.
     buffers: Vec<Buffer>,
+    /// Others that it needs.
+    kept: Vec<Buffer>,
     file: Option<OwnedFd>,
     vt_sync: Option<RecycledSync>,
     observed: Status,
@@ -1195,6 +1206,11 @@ struct Pending {
 }
 
 impl Pending {
+    /// Whether this is only a fence from elsewhere.
+    fn is_import(&self) -> bool {
+        self.buffers.is_empty() && self.kept.is_empty()
+    }
+
     fn advance(&mut self) -> bool {
         // A second job reads what this one wrote, or a check will. Neither
         // may use an incomplete result. A trace is to show the failure.
@@ -1205,7 +1221,7 @@ impl Pending {
             && self.observed == Status::Active
             && self.export_attempts > 0
             && self.file.is_none()
-            && !self.buffers.is_empty()
+            && !self.is_import()
             && !render.lost.load(Ordering::Acquire)
         {
             // The program has no file descriptor left to read the result
@@ -1236,7 +1252,7 @@ impl Pending {
             self.fail(Status::Failed(libc::ENODEV));
         }
         // Abandoned imported sync_files have no local submission to retire.
-        if self.buffers.is_empty() && Arc::strong_count(&self.fence.0) == 1 {
+        if self.is_import() && Arc::strong_count(&self.fence.0) == 1 {
             return true;
         }
         if self.observed == Status::Active {
@@ -1271,7 +1287,7 @@ impl Pending {
                 return false;
             }
             self.file.take();
-            if !self.buffers.is_empty()
+            if !self.is_import()
                 && matches!(self.observed, Status::Failed(libc::ENODEV | libc::EIO))
             {
                 render.lost.store(true, Ordering::Release);
@@ -1310,12 +1326,13 @@ impl Pending {
         leases.release(result == Status::Success && self.fence.status() == Status::Active);
         if result == Status::Success {
             let job = self.fence.0.id;
-            self.buffers.iter().for_each(|bo| bo.mark_ended(job));
+            self.buffers.iter().for_each(|bo| bo.users().ended(job));
         }
         // Drop this job's BO pins before publishing completion as well. A
         // following draw may immediately need the same texture budget.
         // Other active jobs retain their own Arc for any shared storage.
         put_buffer_vec(std::mem::take(&mut self.buffers));
+        put_buffer_vec(std::mem::take(&mut self.kept));
         put_fence_vec(std::mem::take(&mut self.deps));
         if let Some(vt) = self.vt_sync.take() {
             vt.release(result == Status::Success);
@@ -1357,7 +1374,7 @@ impl Accepted {
         job.file.is_none()
             || job.observed != Status::Active
             || job.fence.0.render.lost.load(Ordering::Acquire)
-            || (job.buffers.is_empty() && Arc::strong_count(&job.fence.0) == 1)
+            || (job.is_import() && Arc::strong_count(&job.fence.0) == 1)
     }
 
     fn advance(&mut self) -> bool {
@@ -1381,7 +1398,7 @@ impl Drop for Accepted {
         };
         job.fence.0.render.lost.store(true, Ordering::Release);
         job.fail(Status::Unknown);
-        if !job.buffers.is_empty() {
+        if !job.is_import() {
             self.quarantine
                 .0
                 .lock()
@@ -1851,7 +1868,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>, ro
         if let Some(job) = accepted.job.as_mut()
             && job.observed == Status::Active
             && !job.fence.0.render.lost.load(Ordering::Acquire)
-            && !(job.buffers.is_empty() && Arc::strong_count(&job.fence.0) == 1)
+            && !(job.is_import() && Arc::strong_count(&job.fence.0) == 1)
         {
             if let Some(fd) = job.file.as_ref() {
                 if ep_add(epfd, fd.as_raw_fd(), idx) {
@@ -1973,7 +1990,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>, ro
                 if job.file.is_some()
                     || job.fence.0.deferred.load(Ordering::Acquire)
                     || job.fence.0.render.lost.load(Ordering::Acquire)
-                    || (job.buffers.is_empty() && Arc::strong_count(&job.fence.0) == 1)
+                    || (job.is_import() && Arc::strong_count(&job.fence.0) == 1)
                     || wait_count >= wait_items.len()
                 {
                     can_sync_wait = false;
@@ -2233,7 +2250,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>, ro
                     for &(_, _, idx) in &wait_items[..wait_count] {
                         if let Some(j) = slots[idx].as_ref().and_then(|s| s.accepted.job.as_ref())
                             && (j.fence.0.render.lost.load(Ordering::Acquire)
-                                || (j.buffers.is_empty() && Arc::strong_count(&j.fence.0) == 1))
+                                || (j.is_import() && Arc::strong_count(&j.fence.0) == 1))
                         {
                             check.push(idx);
                         }
@@ -2330,7 +2347,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>, ro
                             || s.accepted.job.as_ref().is_some_and(|j| {
                                 j.file.is_none()
                                     || j.fence.0.render.lost.load(Ordering::Acquire)
-                                    || (j.buffers.is_empty() && Arc::strong_count(&j.fence.0) == 1)
+                                    || (j.is_import() && Arc::strong_count(&j.fence.0) == 1)
                             }))
                     {
                         check.push(idx);
@@ -2346,7 +2363,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>, ro
                             j.file.is_none()
                                 || j.observed != Status::Active
                                 || j.fence.0.render.lost.load(Ordering::Acquire)
-                                || (j.buffers.is_empty() && Arc::strong_count(&j.fence.0) == 1)
+                                || (j.is_import() && Arc::strong_count(&j.fence.0) == 1)
                         }))
                 {
                     check.push(idx);
@@ -2565,12 +2582,14 @@ impl Device {
             ..Default::default()
         };
         drm::SYNC_IMPORT.call(&self.0.fd, &mut arg)?;
+        fence.give();
         progress.enqueue(Pending {
             _permit: permit,
             trace: None,
             fence: fence.clone(),
             deps: vec![],
             buffers: vec![],
+            kept: vec![],
             leases: Leases::default(),
             file: Some(fd.try_clone_to_owned()?),
             vt_sync: None,
@@ -2615,127 +2634,14 @@ impl Device {
         )
     }
 
-    /// Unchecked fast path for release JS1 buffer transfers: skips `AddressSpace`
-    /// graph verification, uses stack arrays for handles/locks and pooled `Vec`s,
-    /// and avoids saturating the graphics `SlotGate` with tiny memcpy jobs.
-    pub(super) fn submit_transfer_fast(
-        &self,
-        jc: u64,
-        job: &Buffer,
-        code: &Buffer,
-        dst: &Buffer,
-        src: Option<&Buffer>,
-        inputs: &[&Fence],
-    ) -> io::Result<Fence> {
-        if self.is_lost() {
-            return Err(io::Error::from_raw_os_error(libc::ENODEV));
-        }
-        let mut in_syncs = [0u32; 8];
-        let mut in_count = 0usize;
-        let mut deps = if inputs.is_empty() {
-            Vec::new()
-        } else {
-            take_fence_vec(inputs.len())
-        };
-        for &f in inputs {
-            if f.0.render.id != self.id() {
-                return Err(invalid("foreign syncobj"));
-            }
-            f.require_attached()?;
-            let status = f.status();
-            if status != Status::Active {
-                status.result()?;
-            } else if !in_syncs[..in_count].contains(&f.0.handle) {
-                if in_count >= in_syncs.len() {
-                    f.wait(TIMEOUT)?;
-                    continue;
-                }
-                in_syncs[in_count] = f.0.handle;
-                in_count += 1;
-                deps.push(f.clone());
-            }
-        }
-        let mut buffers = take_buffer_vec(4);
-        buffers.push(job.clone());
-        buffers.push(code.clone());
-        buffers.push(dst.clone());
-        if let Some(s) = src {
-            buffers.push(s.clone());
-        }
-        // Small insertion sort (3-4 BOs) for AB-BA lock order.
-        for i in 1..buffers.len() {
-            let mut j = i;
-            while j > 0 && buffers[j - 1].handle() > buffers[j].handle() {
-                buffers.swap(j - 1, j);
-                j -= 1;
-            }
-        }
-        let mut handles = [0u32; 4];
-        let bo_count = buffers.len();
-        for (slot, bo) in handles.iter_mut().zip(&buffers) {
-            *slot = bo.handle();
-        }
-        let progress = self.progress()?;
-        let reservation = Reservation::plain(self, progress.take_waiting()?)?;
-        let (mut pending, _) = reservation.pending(deps, buffers);
-        let fence = pending.fence.clone();
-        let mut req = drm::Submit {
-            jc,
-            in_syncs: if in_count > 0 {
-                in_syncs.as_ptr() as u64
-            } else {
-                0
-            },
-            in_sync_count: in_count as u32,
-            out_sync: fence.0.handle,
-            bo_handles: handles.as_ptr() as u64,
-            bo_handle_count: bo_count as u32,
-            requirements: 0,
-            ..Default::default()
-        };
-        let _fault_read = self.0.pass_gate();
-        let mut locks: [Option<_>; 4] = std::array::from_fn(|_| None);
-        for (slot, bo) in locks.iter_mut().zip(&pending.buffers) {
-            if bo.is_heap() || bo.is_sealed() || bo.is_client_ordered() {
-                continue;
-            }
-            *slot = Some(bo.lock()?);
-        }
-        if self.is_lost() {
-            return Err(io::Error::from_raw_os_error(libc::ENODEV));
-        }
-        pending.leases = ImageUse::Transfer(dst, src).reserve_after(inputs)?;
-        pending.leases.tag(&fence);
-        for bo in &pending.buffers {
-            bo.mark_submitted(&fence);
-        }
-        memory::memory_barrier();
-        if let Err(error) = issue(&self.0, &mut req) {
-            std::mem::take(&mut pending.leases).release(true);
-            return Err(error);
-        }
-        pending.leases.accepted();
-        pending.fence.0.deferred.store(false, Ordering::Release);
-        drop(locks);
-        pending.file = None;
-        pending.fast_retire = !cfg!(any(test, debug_assertions));
-        progress.enqueue_quiet(pending)?;
-        drop(_fault_read);
-        Ok(fence)
-    }
-
-    /// Unchecked fast path for multi-BO chained JS1 compute batches (mip
-    /// downsampling, batched buffer transfers and dispatches). Dedupes/sorts
-    /// BO handles, skips `begin_image_write` for any BO already held in
-    /// `owned_writes`, chains `image_read_after(inputs)` for distinct read-only
-    /// sources, and submits everything in a single JS1 ioctl without touching
-    /// `SlotGate`. The jobs also use `named`, such as vertices, and `kept`, which
-    /// the kernel does not have to know: the jobs, their code.
-    #[allow(clippy::too_many_arguments)]
+    /// Submit compute jobs that follow each other, such as copies, the levels of a texture or
+    /// dispatches. They may write everything in `changed` and `writers`, of which the second ones
+    /// need a lease unless `owned_writes` has it, and read `readers`. The GPU uses `kept` as well,
+    /// but nobody else does: the jobs, their code.
     pub(super) fn submit_compute_batch_fast(
         &self,
         jc: u64,
-        (named, mut kept): (&[&Buffer], Vec<Buffer>),
+        (changed, kept): (&[&Buffer], Vec<Buffer>),
         writers: &[&Buffer],
         readers: Readers<'_>,
         owned_writes: &[crate::ImageWrite],
@@ -2745,23 +2651,20 @@ impl Device {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
         let permit = self.progress()?.take_waiting()?;
-        let fence = Fence::create(self, false)?;
+        let fence = Fence::create_in(self, Some(Lane::Vertex))?;
         let mut work = row::Work::new(jc, fence.clone(), permit);
         work.wait_for(self, inputs)?;
         work.lease(writers, readers, owned_writes, inputs)?;
-        work.name(named.iter().chain(writers).chain(readers.images).copied());
-        work.keep(std::mem::take(&mut kept));
+        work.uses(changed.iter().chain(writers).copied(), Use::VERTEX_WRITE);
+        work.uses(readers.images.iter().copied(), Use::VERTEX_READ);
+        work.keep(kept);
         let gate = self.0.pass_gate();
         self.submit_work(work, &gate)?;
         Ok(fence)
     }
 
-    /// Fast paired JS1 (Vertex/Tiler) + JS0 (Fragment) graphics submission:
-    /// submits JS1 and JS0 under one BO lock pass, uses a pooled internal
-    /// syncobj for JS1 -> JS0 handoff, and retires both with a single sync_file
-    /// export and one completion wakeup on JS0. An optional `fs_wait` fence
-    /// serializes only JS0 (fragment writeback) after an earlier pass on the
-    /// same target while allowing JS1 (vertex/tiler) to run immediately.
+    /// The jobs of a pass, for encoders with lists of the handles that each of them uses. The
+    /// fragment job waits for `fs_wait`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn submit_graphics_pair(
         &self,
@@ -2773,15 +2676,7 @@ impl Device {
         samples: SampleReads,
         fs_wait: Option<&Fence>,
     ) -> io::Result<Fence> {
-        let one;
-        let waits: &[&Fence] = match fs_wait {
-            Some(f) => {
-                one = [f];
-                &one
-            }
-            None => &[],
-        };
-        self.submit_graphics_pair_waits(
+        self.submit_graphics_pair_waits_opt(
             vt_jc,
             vt_handles,
             fs_jc,
@@ -2789,24 +2684,8 @@ impl Device {
             buffers,
             samples,
             &[],
-            waits,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn submit_graphics_pair_waits(
-        &self,
-        vt_jc: u64,
-        vt_handles: &[u32],
-        fs_jc: u64,
-        fs_handles: &[u32],
-        buffers: Vec<Buffer>,
-        samples: SampleReads,
-        vt_waits: &[&Fence],
-        fs_waits: &[&Fence],
-    ) -> io::Result<Fence> {
-        self.submit_graphics_pair_waits_opt(
-            vt_jc, vt_handles, fs_jc, fs_handles, buffers, samples, vt_waits, fs_waits, false,
+            fs_wait.as_slice(),
+            false,
         )
     }
 
@@ -2823,361 +2702,264 @@ impl Device {
         fs_waits: &[&Fence],
         defer_submitted_hook: bool,
     ) -> io::Result<Fence> {
-        self.submit_chain()?;
-        self.submit_pair(
-            vt_jc,
-            vt_handles,
-            fs_jc,
-            fs_handles,
-            buffers,
+        let mut uses = Uses::default();
+        for buffer in buffers {
+            let handle = buffer.handle();
+            // The lists do not say which images a fragment job only reads.
+            let what = match [vt_handles, fs_handles].map(|list| list.contains(&handle)) {
+                [true, true] => Use::VERTEX_READ | Use::FRAGMENT_WRITE,
+                [true, false] => Use::VERTEX_READ,
+                [false, true] => Use::FRAGMENT_WRITE,
+                [false, false] => {
+                    uses.keep([buffer]);
+                    continue;
+                }
+            };
+            uses.add([buffer], what);
+        }
+        let jobs = chain::Jobs {
+            vertex: vt_jc,
+            fragment: fs_jc,
+            uses,
             samples,
-            vt_waits,
-            fs_waits,
-            defer_submitted_hook,
-            None,
-        )
+        };
+        self.submit_pass(jobs, [vt_waits, fs_waits], !defer_submitted_hook)
     }
 
-    fn submit_jobs(
+    /// Give a pass to the kernel. Its vertex job waits for the first fences, and its fragment job
+    /// for the others. The hook of the thread runs once the kernel has both, or the caller sees
+    /// to that.
+    pub(super) fn submit_pass(
         &self,
         jobs: chain::Jobs,
-        vertex_waits: &[&Fence],
-        fragment_waits: &[&Fence],
-        ready: Option<(Fence, Permit)>,
+        waits: [&[&Fence]; 2],
+        hook: bool,
     ) -> io::Result<Fence> {
-        self.submit_pair(
-            jobs.vertex,
-            &jobs.vertex_buffers,
-            jobs.fragment,
-            &jobs.fragment_buffers,
-            jobs.buffers,
-            jobs.samples,
-            vertex_waits,
-            fragment_waits,
-            true,
-            ready,
-        )
+        self.submit_chain()?;
+        self.submit_pair(jobs, waits, None, hook)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// The same for jobs that were `noted` already.
     fn submit_pair(
         &self,
-        vt_jc: u64,
-        vt_handles: &[u32],
-        fs_jc: u64,
-        fs_handles: &[u32],
-        buffers: Vec<Buffer>,
-        samples: SampleReads,
-        vt_waits: &[&Fence],
-        fs_waits: &[&Fence],
-        defer_submitted_hook: bool,
-        ready: Option<(Fence, Permit)>,
+        jobs: chain::Jobs,
+        waits: [&[&Fence]; 2],
+        noted: Option<chain::Noted>,
+        hook: bool,
     ) -> io::Result<Fence> {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
+        let chain::Jobs {
+            vertex,
+            fragment,
+            uses,
+            samples,
+        } = jobs;
         // A pass that only clears has no vertices, and its only job waits for all.
-        let alone = vt_jc == 0;
-        let (vt_waits, more_waits) = match alone {
-            true => (&[][..], vt_waits),
-            false => (vt_waits, &[][..]),
+        let alone = vertex == 0;
+        let lanes = match alone {
+            true => [Lane::Fragment; 2],
+            false => [Lane::Vertex, Lane::Fragment],
         };
-        // In release builds, when VT and FS share a BO (e.g. `geometry`),
-        // Panfrost's `panfrost_attach_object_fences` +
-        // `drm_sched_job_add_implicit_dependencies` strictly orders FS after
-        // VT via `dma_resv`, eliminating per-pass `vt_sync` syncobj overhead.
-        let shared = |first: &u32| fs_handles.contains(first);
-        let implicit_vt_fs =
-            alone || !cfg!(any(test, debug_assertions)) && vt_handles.first().is_some_and(shared);
-        let fs_sync_start = usize::from(!implicit_vt_fs);
-        let mut vt_in_syncs = [0u32; 9];
-        let mut vt_in_count = 0usize;
-        let mut fs_in_syncs = [0u32; 12];
-        let mut fs_in_count = fs_sync_start;
-        let max_deps = vt_waits.len() + fs_waits.len() + more_waits.len();
-        let mut deps = if max_deps == 0 {
-            Vec::new()
-        } else {
-            take_fence_vec(max_deps)
+        let mut syncs = [Syncs::default(); 2];
+        let mut deps = match waits[0].len() + waits[1].len() {
+            0 => Vec::new(),
+            most => take_fence_vec(most),
         };
-        for &prev in vt_waits {
-            if prev.0.render.id != self.id() {
-                return Err(invalid("foreign syncobj"));
-            }
-            prev.require_attached()?;
-            let status = prev.status();
-            if status != Status::Active {
-                status.result()?;
-            } else if !vt_in_syncs[..vt_in_count].contains(&prev.0.handle) {
-                if vt_in_count + 1 >= vt_in_syncs.len() {
-                    prev.wait(TIMEOUT)?;
-                    continue;
+        for (list, lane) in waits.into_iter().zip(lanes) {
+            for &fence in list {
+                if fence.0.render.id != self.id() {
+                    return Err(invalid("foreign syncobj"));
                 }
-                vt_in_syncs[vt_in_count] = prev.0.handle;
-                vt_in_count += 1;
-                deps.push(prev.clone());
-            }
-        }
-        for &prev in fs_waits.iter().chain(more_waits) {
-            if prev.0.render.id != self.id() {
-                return Err(invalid("foreign syncobj"));
-            }
-            prev.require_attached()?;
-            let status = prev.status();
-            if status != Status::Active {
-                status.result()?;
-            } else {
-                // Skip redundant explicit `fs_in_sync` when Panfrost's
-                // implicit `dma_resv` on a shared non-VT BO in `fs_handles`
-                // already orders this FS job after `prev`.
-                let covered_by_resv = !cfg!(any(test, debug_assertions))
-                    && prev
-                        .0
-                        .covered_handles
-                        .iter()
-                        .any(|&h| h != 0 && fs_handles.contains(&h));
-                if covered_by_resv {
-                    if !deps.iter().any(|d| d.0.id == prev.0.id) {
-                        deps.push(prev.clone());
+                fence.require_attached()?;
+                let status = fence.status();
+                if status != Status::Active {
+                    status.result()?;
+                } else if !fence.is_given() {
+                    fence.wait(TIMEOUT)?;
+                } else {
+                    if !fence.is_ahead_of(lane, !alone) {
+                        syncs[lane as usize].add(fence)?;
                     }
-                } else if !fs_in_syncs[fs_sync_start..fs_in_count].contains(&prev.0.handle) {
-                    if fs_in_count >= fs_in_syncs.len() {
-                        prev.wait(TIMEOUT)?;
-                        continue;
+                    if !deps.iter().any(|known| known.0.id == fence.0.id) {
+                        deps.push(fence.clone());
                     }
-                    fs_in_syncs[fs_in_count] = prev.0.handle;
-                    fs_in_count += 1;
-                    deps.push(prev.clone());
                 }
             }
         }
-        let fs_in_count = fs_in_count as u32;
+        let chain::Noted {
+            fence,
+            permit,
+            before,
+        } = match noted {
+            Some(noted) => noted,
+            None => {
+                let permit = self.service()?.take_waiting()?;
+                let fence = Fence::create_in(self, Some(Lane::Fragment))?;
+                let mut before = Default::default();
+                uses.note(&fence, &mut before);
+                chain::Noted {
+                    fence,
+                    permit,
+                    before,
+                }
+            }
+        };
+        // The second list is for fragment jobs without vertices.
+        let lists = before.iter().zip(lanes).take(1 + usize::from(alone));
+        let open = lists.flat_map(|(list, lane)| list.iter().map(move |fence| (fence, lane)));
+        let mut open = open.filter(|(f, lane)| f.is_given() && !f.is_ahead_of(*lane, !alone));
+        let pair = Pair {
+            jobs: [vertex, fragment],
+            deps,
+            named: uses.finish(),
+            samples,
+            hook,
+        };
+        let given = open
+            .try_for_each(|(fence, lane)| syncs[lane as usize].add(fence))
+            .and_then(|()| self.give_pair(&fence, permit, pair, syncs));
+        if let Err(e) = given {
+            self.refuse(&fence, &e);
+            return Err(e);
+        }
+        Ok(fence)
+    }
+
+    fn give_pair(
+        &self,
+        fence: &Fence,
+        permit: Permit,
+        pair: Pair,
+        mut syncs: [Syncs; 2],
+    ) -> io::Result<()> {
+        let Pair {
+            jobs: [vertex, fragment],
+            deps,
+            named: Named { names, used, kept },
+            samples,
+            hook,
+        } = pair;
+        let alone = vertex == 0;
         let progress = self.service()?;
-        let (ready, permit) = match ready {
-            Some((fence, permit)) => (Some(fence), permit),
-            None => (None, progress.take_waiting()?),
+        // The fragment job waits for the vertex job.
+        let mut between = match alone {
+            true => None,
+            false => Some(RecycledSync {
+                handle: acquire_syncobj(self)?,
+                render: self.0.clone(),
+            }),
         };
-        let vt_sync = if implicit_vt_fs {
-            0
-        } else {
-            let h = acquire_syncobj(self)?;
-            fs_in_syncs[0] = h;
-            h
-        };
-        let mut covered_handles = [0u32; 8];
-        let mut covered_len = 0usize;
-        for &h in fs_handles {
-            if h != 0 && !vt_handles.contains(&h) && covered_len < covered_handles.len() {
-                covered_handles[covered_len] = h;
-                covered_len += 1;
-            }
+        if let Some(sync) = &between {
+            syncs[1].add_handle(sync.handle);
         }
-        let made = ready.map_or_else(|| Fence::create_covered(self, false, covered_handles), Ok);
-        let fence = match made {
-            Ok(f) => f,
-            Err(e) => {
-                release_syncobj(&self.0, vt_sync, true);
-                return Err(e);
-            }
-        };
-        let mut vt_req = drm::Submit {
-            jc: vt_jc,
-            in_syncs: 0,
-            in_sync_count: 0,
-            out_sync: vt_sync,
-            bo_handles: vt_handles.as_ptr() as u64,
-            bo_handle_count: vt_handles.len() as u32,
-            requirements: 0,
-            ..Default::default()
-        };
-        let mut fs_req = drm::Submit {
-            jc: fs_jc,
-            in_syncs: if fs_in_count > 0 {
-                fs_in_syncs.as_ptr() as u64
-            } else {
-                0
-            },
-            in_sync_count: fs_in_count,
-            out_sync: fence.0.handle,
-            bo_handles: fs_handles.as_ptr() as u64,
-            bo_handle_count: fs_handles.len() as u32,
-            requirements: 1,
-            ..Default::default()
-        };
-        let fresh_heap = buffers
-            .iter()
-            .find(|b| b.is_heap() && !b.is_heap_warm())
-            .cloned();
-        let (_fault_read, _fault_write) = if fresh_heap.is_some() {
-            let w = self.0.close_gate();
+        let mut heaps = kept.iter().chain(&used).filter(|b| b.is_heap());
+        let fresh_heap = heaps.find(|b| !b.is_heap_warm()).cloned();
+        let (_open, _closed) = if fresh_heap.is_some() {
+            let closed = self.0.close_gate();
             self.0.slot_gate.drain();
-            (None, Some(w))
+            (None, Some(closed))
         } else {
             (Some(self.0.pass_gate()), None)
         };
-        let mut stack_locks: [Option<_>; 16] = std::array::from_fn(|_| None);
-        let mut heap_locks = Vec::new();
-        if buffers.len() <= stack_locks.len() {
-            for (slot, bo) in stack_locks.iter_mut().zip(&buffers) {
-                if bo.is_heap() || bo.is_sealed() || bo.is_client_ordered() {
-                    continue;
-                }
-                match bo.lock() {
-                    Ok(g) => *slot = Some(g),
-                    Err(e) => {
-                        drop(stack_locks);
-                        release_syncobj(&self.0, vt_sync, true);
-                        return Err(e);
-                    }
-                }
-            }
-        } else {
-            heap_locks
-                .try_reserve_exact(buffers.len())
-                .map_err(io::Error::other)?;
-            for bo in &buffers {
-                if bo.is_heap() || bo.is_sealed() || bo.is_client_ordered() {
-                    continue;
-                }
-                match bo.lock() {
-                    Ok(g) => heap_locks.push(g),
-                    Err(e) => {
-                        drop(heap_locks);
-                        release_syncobj(&self.0, vt_sync, true);
-                        return Err(e);
-                    }
-                }
+        // The CPU looks at the users of a buffer under the same lock.
+        let mut few: [Option<_>; 16] = std::array::from_fn(|_| None);
+        let mut more = Vec::new();
+        let locked = |b: &&Buffer| !(b.is_heap() || b.is_sealed() || b.is_client_ordered());
+        for (i, buffer) in used.iter().filter(locked).enumerate() {
+            let lock = buffer.lock()?;
+            match few.get_mut(i) {
+                Some(place) => *place = Some(lock),
+                None => more.push(lock),
             }
         }
         if self.is_lost() {
-            drop((stack_locks, heap_locks));
-            release_syncobj(&self.0, vt_sync, true);
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
-        for bo in &buffers {
-            bo.mark_submitted(&fence);
-        }
         memory::memory_barrier();
-        let gate_dep = self.0.slot_gate.acquire_pair();
-        let limits = gate_dep.as_ref().map(|f| f.0.handle);
-        if let Some(handle) = limits.filter(|_| !alone)
-            && !vt_in_syncs[..vt_in_count].contains(&handle)
-        {
-            vt_in_syncs[vt_in_count] = handle;
-            vt_in_count += 1;
+        let oldest = self.0.slot_gate.acquire_pair();
+        if let Some(oldest) = &oldest {
+            syncs[usize::from(alone)].add_handle(oldest.0.handle);
         }
-        let used = fs_in_count as usize;
-        if let Some(handle) = limits.filter(|_| alone)
-            && !fs_in_syncs[..used].contains(&handle)
-            && let Some(slot) = fs_in_syncs.get_mut(used)
-        {
-            *slot = handle;
-            fs_req.in_syncs = fs_in_syncs.as_ptr() as u64;
-            fs_req.in_sync_count = fs_in_count + 1;
-        }
-        if vt_in_count > 0 {
-            vt_req.in_syncs = vt_in_syncs.as_ptr() as u64;
-            vt_req.in_sync_count = vt_in_count as u32;
-        }
-        if !alone && let Err(e) = issue(&self.0, &mut vt_req) {
-            self.0.slot_gate.abort(gate_dep);
-            drop((stack_locks, heap_locks));
-            release_syncobj(&self.0, vt_sync, true);
-            return Err(e);
-        }
-        if let Err(e) = issue(&self.0, &mut fs_req) {
-            self.0.slot_gate.abort(gate_dep.filter(|_| alone));
-            drop((stack_locks, heap_locks));
-            if alone {
-                return Err(e);
-            }
-            // JS1 was accepted by the kernel; keep its BOs pinned until JS1 finishes.
-            if vt_sync == 0 {
-                if let Some(&geo) = vt_handles.first() {
-                    let mut wait = drm::WaitBo {
-                        handle: geo,
-                        timeout_ns: 5_000_000_000,
-                        ..Default::default()
-                    };
-                    let _ = drm::WAIT_BO.call(&self.0.fd, &mut wait);
+        let give = |job: u64, lane: Lane, out_sync: u32| {
+            fn list(numbers: &[u32]) -> u64 {
+                match numbers {
+                    [] => 0,
+                    some => some.as_ptr() as u64,
                 }
-            } else if let Ok(id) = next_id() {
-                let vt_fence = Fence(Arc::new(Signal {
-                    id,
-                    render: self.0.clone(),
-                    handle: vt_sync,
-                    covered_handles: [0; 8],
-                    deferred: AtomicBool::new(false),
-                    audit_requested: AtomicBool::new(false),
-                    status_fast: AtomicU8::new(0),
-                    state: Mutex::new(SignalState {
-                        status: Status::Active,
-                        on_complete: None,
-                    }),
-                    wake: Bell::new(),
-                }));
-                let _ = progress.enqueue(Pending {
-                    _permit: permit,
-                    trace: None,
-                    fence: vt_fence,
-                    deps: Vec::new(),
-                    buffers,
-                    leases: Leases {
-                        _samples: samples,
-                        ..Leases::default()
-                    },
-                    file: None,
-                    vt_sync: None,
-                    observed: Status::Active,
-                    export_attempts: 0,
-                    fast_retire: false,
-                });
-            } else {
-                release_syncobj(&self.0, vt_sync, false);
             }
+            let (names, syncs) = (&names[lane as usize][..], syncs[lane as usize].list());
+            let mut request = drm::Submit {
+                jc: job,
+                in_syncs: list(syncs),
+                in_sync_count: syncs.len() as u32,
+                out_sync,
+                bo_handles: list(names),
+                bo_handle_count: names.len() as u32,
+                requirements: u32::from(lane == Lane::Fragment),
+                ..Default::default()
+            };
+            issue(&self.0, &mut request)
+        };
+        if let Some(sync) = &between
+            && let Err(e) = give(vertex, Lane::Vertex, sync.handle)
+        {
+            self.0.slot_gate.abort(oldest);
             return Err(e);
         }
-        self.0.slot_gate.finish(fence.clone());
-        drop(gate_dep);
-        drop((stack_locks, heap_locks));
-        if !defer_submitted_hook {
-            run_submitted_hook(&fence);
+        let given = give(fragment, Lane::Fragment, fence.0.handle);
+        if given.is_ok() {
+            fence.give();
         }
-        // Offload sync_file export (DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD) to the
-        // g31-retire background thread; Pending::advance() exports it before polling.
-        let file = None;
-        let pending = Pending {
+        drop((few, more));
+        let mut pending = Pending {
             _permit: permit,
             trace: None,
             fence: fence.clone(),
             deps,
-            buffers,
+            buffers: used,
+            kept,
             leases: Leases {
                 _samples: samples,
                 ..Leases::default()
             },
-            file,
-            vt_sync: (vt_sync != 0).then(|| RecycledSync {
-                render: self.0.clone(),
-                handle: vt_sync,
-            }),
+            file: None,
+            vt_sync: None,
             observed: Status::Active,
             export_attempts: 0,
-            fast_retire: !cfg!(any(test, debug_assertions)),
+            fast_retire: false,
         };
+        if let Err(e) = given {
+            self.0.slot_gate.abort(oldest.filter(|_| alone));
+            if let Some(sync) = &mut between {
+                // The vertex job still uses the buffers.
+                let handle = std::mem::take(&mut sync.handle);
+                let vertices = Signal::new(self.0.clone(), handle, Some(Lane::Vertex), false)?;
+                pending.fence = Fence(Arc::new(vertices));
+                pending.fence.give();
+                pending.deps.clear();
+                progress.enqueue(pending)?;
+            }
+            return Err(e);
+        }
+        self.0.slot_gate.finish(fence.clone());
+        drop(oldest);
+        if hook {
+            run_submitted_hook(fence);
+        }
+        pending.vt_sync = between;
+        pending.fast_retire = !cfg!(any(test, debug_assertions));
         progress.enqueue_quiet(pending)?;
-        if let Some(heap_bo) = fresh_heap {
-            // Complete this brand-new `PANFROST_BO_HEAP`'s one-time 2 MiB MMU
-            // page fault while holding `_fault_write` so concurrent submits,
-            // CREATE_BO maps, and worker GEM_CLOSE unmaps cannot race with
-            // `panfrost_mmu_map_fault_addr`.
+        if let Some(heap) = fresh_heap {
+            // Complete this brand-new `PANFROST_BO_HEAP`'s one-time 2 MiB MMU page fault while
+            // the gate is closed, so that concurrent submits, CREATE_BO maps, and GEM_CLOSE
+            // unmaps cannot race with `panfrost_mmu_map_fault_addr`.
             if fence.wait(Duration::from_secs(5)).is_ok() {
-                heap_bo.mark_heap_warm();
+                heap.mark_heap_warm();
             }
         }
-        drop(_fault_write);
-        drop(_fault_read);
-        Ok(fence)
+        Ok(())
     }
 
     pub(super) fn submit_inner(
@@ -3306,9 +3088,25 @@ impl Device {
         pending.leases = usage.reserve_after(inputs)?;
         pending.leases.tag(&fence);
         pending.leases.check = check;
-        for bo in &pending.buffers {
-            bo.mark_submitted(&fence);
+        // Nobody says here what the job does with each of them.
+        let (what, lane) = match stage {
+            Stage::VertexTiler => (Use::VERTEX_WRITE, 0),
+            Stage::Fragment => (Use::FRAGMENT_WRITE, 1),
+        };
+        let mut uses = Uses::default();
+        uses.add(pending.buffers.iter().cloned(), what);
+        let mut before = Default::default();
+        uses.note(&fence, &mut before);
+        for job in before[lane].iter().filter(|job| job.is_given()) {
+            if !in_syncs.contains(&job.0.handle) {
+                in_syncs.push(job.0.handle);
+            }
         }
+        req.in_syncs = match in_syncs[..] {
+            [] => 0,
+            _ => in_syncs.as_ptr() as u64,
+        };
+        req.in_sync_count = in_syncs.len() as u32;
         memory::memory_barrier();
         let mut gate_guard = if trace.is_none() {
             let (dep, replaced) = self.0.slot_gate.acquire_stage(stage, inputs);
@@ -3338,6 +3136,9 @@ impl Device {
             // Cancel only this ioctl's reservations. A visibility write
             // accepted by an earlier job retains its unpublished state.
             std::mem::take(&mut pending.leases).release(true);
+            drop(locks);
+            drop(pending);
+            self.refuse(&fence, &error);
             return Err(error);
         }
         if let Some((dep, replaced)) = gate_guard.take() {
@@ -3346,7 +3147,8 @@ impl Device {
             drop(replaced);
         }
         pending.leases.accepted();
-        pending.fence.0.deferred.store(false, Ordering::Release);
+        fence.give();
+        fence.0.deferred.store(false, Ordering::Release);
         drop(locks);
         drop(spare);
         pending.file = fence.export().ok();
@@ -3643,26 +3445,16 @@ pub(crate) mod faults {
     }
     fn pending(device: &Device, deps: Vec<Fence>) -> Pending {
         let id = next_id().unwrap();
-        let fence = Fence(Arc::new(Signal {
-            id,
-            render: device.0.clone(),
-            handle: id as u32,
-            covered_handles: [0; 8],
-            deferred: AtomicBool::new(false),
-            audit_requested: AtomicBool::new(false),
-            status_fast: AtomicU8::new(0),
-            state: Mutex::new(SignalState {
-                status: Status::Active,
-                on_complete: None,
-            }),
-            wake: Bell::new(),
-        }));
+        let signal = Signal::new(device.0.clone(), id as u32, None, false);
+        let fence = Fence(Arc::new(signal.unwrap()));
+        fence.give();
         Pending {
             _permit: Permit::take(&Arc::new(AtomicUsize::new(0))).unwrap(),
             trace: None,
             fence,
             deps,
             buffers: vec![Buffer::retirement_fixture(device)],
+            kept: vec![],
             leases: Leases::default(),
             file: None,
             vt_sync: None,
@@ -3697,13 +3489,15 @@ pub(crate) mod faults {
             let jobs = statuses.map(|status| {
                 let mut job = pending(&device, vec![]);
                 job.buffers = vec![buffer.clone()];
-                buffer.mark_submitted(&job.fence);
+                let mut uses = Uses::default();
+                uses.add([buffer.clone()], Use::VERTEX_READ);
+                uses.note(&job.fence, &mut Default::default());
                 (job, status)
             });
-            assert!(buffer.has_user());
+            assert!(!buffer.users().is_empty());
             jobs.map(|(mut job, status)| {
                 assert!(job.advance_with(export, |_| Ok(status), ready));
-                buffer.has_user()
+                !buffer.users().is_empty()
             })
         };
         let failed = Status::Failed(libc::EINVAL);

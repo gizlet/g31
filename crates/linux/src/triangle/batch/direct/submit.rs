@@ -1,51 +1,13 @@
 //! What belongs to a pass as a whole, and its way to the GPU.
 use super::*;
-use crate::submit::chain::{self, SharedHeap};
+use crate::submit::{
+    chain::{self, SharedHeap},
+    order::{Use, Uses},
+};
 use std::sync::Arc;
 
 /// A pass with so many draws can wait for others, to go to the kernel together with them.
 const SMALL: usize = chain::JOBS / encode::JOBS;
-const VERTEX: u8 = 1;
-const FRAGMENT: u8 = 2;
-
-/// The buffers of a pass. The kernel puts jobs that name the same buffer in order, so it gets
-/// to know those that others can use as well. The rest only has to stay.
-#[derive(Default)]
-struct Uses(Vec<(u32, u8, Buffer)>);
-
-impl Uses {
-    /// `jobs` are those that name it.
-    fn add(&mut self, buffer: Buffer, jobs: u8) {
-        self.0.push((buffer.handle(), jobs, buffer));
-    }
-
-    fn all(&mut self, buffers: impl IntoIterator<Item = Buffer>, jobs: u8) {
-        for buffer in buffers {
-            self.add(buffer, jobs);
-        }
-    }
-
-    /// The names for both jobs, and each buffer once.
-    fn finish(mut self) -> ([Vec<u32>; 2], Vec<Buffer>) {
-        self.0.sort_unstable_by_key(|&(handle, ..)| handle);
-        let mut names = [VERTEX, FRAGMENT].map(|_| Vec::with_capacity(self.0.len()));
-        let mut buffers = crate::submit::take_buffer_vec(self.0.len());
-        for (handle, jobs, buffer) in self.0 {
-            for (list, job) in names.iter_mut().zip([VERTEX, FRAGMENT]) {
-                if jobs & job != 0 && list.last() != Some(&handle) {
-                    list.push(handle);
-                }
-            }
-            if buffers
-                .last()
-                .is_none_or(|last: &Buffer| last.handle() != handle)
-            {
-                buffers.push(buffer);
-            }
-        }
-        (names, buffers)
-    }
-}
 
 /// Memory for the lists of the tiler.
 enum Heap {
@@ -236,24 +198,20 @@ impl Device {
         &self,
         first: Fence,
         frames: &[crate::memory::Later],
-        names: &[u32],
-        (buffers, leases): (Vec<Buffer>, crate::submit::SampleReads),
+        uses: Uses,
+        leases: crate::submit::SampleReads,
     ) -> io::Result<Fence> {
         let mut finish = first;
         let mut leases = Some(leases);
         for (at, place) in frames.iter().enumerate() {
             let last = at + 1 == frames.len();
-            let next = self.submit_graphics_pair_waits_opt(
-                0,
-                &[],
-                place.gpu,
-                names,
-                buffers.clone(),
-                leases.take_if(|_| last).unwrap_or_default(),
-                &[],
-                &[&finish],
-                false,
-            );
+            let jobs = chain::Jobs {
+                vertex: 0,
+                fragment: place.gpu,
+                uses: uses.clone(),
+                samples: leases.take_if(|_| last).unwrap_or_default(),
+            };
+            let next = self.submit_pass(jobs, [&[], &[&finish]], true);
             finish = match next {
                 Ok(next) => next,
                 Err(e) => {
@@ -285,12 +243,11 @@ impl Pass<'_> {
         }
         // All that looks at the whole pass at once is for those with a single job.
         let checksums = checksums.filter(|_| bands.is_none());
-        let mut uses = Uses(Vec::with_capacity(16));
+        let mut uses = Uses::with_room();
         let mut pieces = Vec::new();
         for part in &mut *parts {
-            uses.all(part.vertices.drain(..), VERTEX);
-            // What only passes of this driver have does not need a name.
-            uses.all(part.supply.kept.drain(..), 0);
+            uses.add(part.vertices.drain(..), Use::VERTEX_READ);
+            uses.keep(part.supply.kept.drain(..));
             pieces.append(&mut part.supply.pieces);
         }
         let written: Vec<&Buffer> = self.frame.images().collect();
@@ -319,7 +276,7 @@ impl Pass<'_> {
                     };
                     let place = Some((buffer.mapping(), at));
                     let words = layout.encode_direct(buffer.mapping(), place)?;
-                    uses.add(buffer, 0);
+                    uses.keep([buffer]);
                     Some(words.1)
                 }
                 None => None,
@@ -329,7 +286,7 @@ impl Pass<'_> {
                 Heap::Part(_, part) => Some(*part),
             };
             self.finish((own.buffer().gpu_va(), bytes), part, scratch)?;
-            uses.add(own.buffer().clone(), 0);
+            uses.keep([own.buffer().clone()]);
             heap = Some(own);
         }
         let mut frame = [0u8; frame::MAX_BYTES];
@@ -357,14 +314,23 @@ impl Pass<'_> {
         encode(job, first, frame)?;
 
         let claims = self.queries.begin()?;
-        uses.all(sources, if samples { VERTEX | FRAGMENT } else { FRAGMENT });
+        let sampled = match samples {
+            true => Use::VERTEX_READ | Use::FRAGMENT_READ,
+            false => Use::FRAGMENT_READ,
+        };
+        uses.add(sources, sampled);
         for read in waits.buffers {
-            let jobs = u8::from(read.vertex) * VERTEX + u8::from(read.fragment) * FRAGMENT;
-            uses.add(read.buffer.clone(), jobs);
+            let what = [
+                (read.vertex, Use::VERTEX_READ),
+                (read.fragment, Use::FRAGMENT_READ),
+            ];
+            for (_, what) in what.into_iter().filter(|(does, _)| *does) {
+                uses.add([read.buffer.clone()], what);
+            }
         }
-        uses.all(written.iter().map(|&b| b.clone()), FRAGMENT);
-        uses.all(self.frame.unseen().cloned(), 0);
-        uses.all(self.queries.buffers().cloned(), FRAGMENT);
+        uses.add(written.iter().map(|&b| b.clone()), Use::FRAGMENT_WRITE);
+        uses.keep(self.frame.unseen().cloned());
+        uses.add(self.queries.buffers().cloned(), Use::FRAGMENT_WRITE);
 
         let deferred = match waits.deferred {
             Some(resolve) => resolve()?,
@@ -373,15 +339,14 @@ impl Pass<'_> {
         // Look at the checksums only now. After the deferred waits, the passes
         // before this one have recorded what they wrote.
         if let Some(checksums) = &checksums {
-            uses.add(checksums.bind(device, frame)?, FRAGMENT);
+            uses.add([checksums.bind(device, frame)?], Use::FRAGMENT_WRITE);
         } else {
             drop_checksums(written.iter().copied());
         }
         // SAFETY: as in `finish`.
         unsafe { self.start.frame.write(frame) };
         crate::memory::memory_barrier();
-        uses.all(pieces.iter().cloned(), 0);
-        let (names, buffers) = uses.finish();
+        uses.keep(pieces.iter().cloned());
         let guard = waits.reads;
         let guard = guard.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         let extra = guard.as_deref().map_or(&[][..], Vec::as_slice);
@@ -413,13 +378,10 @@ impl Pass<'_> {
                 heap: shared,
                 work: parts.iter().map(|part| part.work).sum(),
             };
-            let [vertex, fragment] = names;
             let jobs = chain::Jobs {
                 vertex: jobs.first,
-                vertex_buffers: vertex,
                 fragment: job,
-                fragment_buffers: fragment,
-                buffers,
+                uses,
                 samples: leases,
             };
             device.join_chain(place, jobs, &inputs, &before)?
@@ -432,24 +394,20 @@ impl Pass<'_> {
             // The last frame has what nobody may change before all of them have ended.
             let (leases, others) = match frames.is_empty() {
                 true => (leases, None),
-                false => (Default::default(), Some((buffers.clone(), leases))),
+                false => (Default::default(), Some((uses.clone(), leases))),
             };
-            let finish = device.submit_graphics_pair_waits_opt(
-                jobs.first,
-                &names[0],
-                job,
-                &names[1],
-                buffers,
-                leases,
-                &inputs,
-                &before,
-                checksums.is_some(),
-            )?;
+            let jobs = chain::Jobs {
+                vertex: jobs.first,
+                fragment: job,
+                uses,
+                samples: leases,
+            };
+            let finish = device.submit_pass(jobs, [&inputs, &before], checksums.is_none())?;
             if let Some(end) = end {
                 crate::OwnJobs::ends_with(&finish, end);
             }
             let finish = match others {
-                Some(kept) => device.submit_frames(finish, &frames, &names[1], kept)?,
+                Some((uses, leases)) => device.submit_frames(finish, &frames, uses, leases)?,
                 None => finish,
             };
             if let Some(heap) = heap {

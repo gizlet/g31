@@ -451,7 +451,7 @@ impl Buffer {
     /// Neither imported nor exported via PRIME. Shared GL contexts must
     /// still separately account for their common texture namespace.
     pub fn private_image(&self) -> bool {
-        !self.is_imported() && self.0.image.pin.get().is_none()
+        !self.is_shared()
     }
 
     /// Something other than a pass with tile checksums writes this image under

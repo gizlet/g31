@@ -6,6 +6,7 @@ mod later;
 mod meshes;
 mod rows;
 use super::{Device, Render, drm, invalid, next_id, unsupported};
+use crate::submit::order::Users;
 pub(crate) use cache::Cache;
 use cache::Idle;
 pub(crate) use image::CrcShape;
@@ -20,10 +21,12 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
 };
 
+/// The kernel ends a job after half a second.
+const JOBS: std::time::Duration = std::time::Duration::from_secs(5);
 const NOEXEC: u32 = 1;
 const HEAP: u32 = 2;
 const WB: u32 = 4;
@@ -253,10 +256,11 @@ pub(super) struct Storage {
     // The final owner may be an accepted/unknown GPU job. Storage::drop
     // closes GEM before Rust drops this field. Buffer clones stay one Arc.
     texture_charge: OnceLock<Arc<TextureCharge>>,
-    // The last job that may still use this BO, by the number of its fence, or 0 if there is none.
-    // Jobs that name a BO run one after the other, so the others have ended with it. Saves a
-    // WAIT_BO ioctl. Imported memory has users that nobody knows.
-    user: AtomicU64,
+    // The last jobs that may still use this BO.
+    users: Mutex<Users>,
+    // Others than this render file can use it. Each job names it to the kernel, which knows all
+    // users.
+    shared: AtomicBool,
     // Set for client memory whose host and device access the client API
     // orders explicitly (Vulkan fences and barriers). GPU reads of it in
     // place never make internal CPU accesses wait for or refuse it.
@@ -304,7 +308,8 @@ impl Storage {
             size: a.size,
             va: a.va,
             flags: a.flags,
-            user: AtomicU64::new(if a.dma_buf.is_some() { u64::MAX } else { 0 }),
+            users: Mutex::default(),
+            shared: AtomicBool::new(a.dma_buf.is_some()),
             dma_buf: a.dma_buf,
             map: Mutex::new(map),
             client_map: Mutex::new(None),
@@ -489,6 +494,7 @@ impl Device {
             // error Storage::drop must be free to lock the handle table.
             drop(table);
             buffer.0.image.attach(dma_buf)?;
+            buffer.share()?;
             return Ok(buffer);
         }
         let mut address = drm::MapBo {
@@ -666,29 +672,22 @@ impl Buffer {
         let storage = Storage::new(device.0.clone(), a, generation, None, Arc::default());
         Self(Arc::new(storage))
     }
-    /// The job with this fence is going to use it.
-    pub(crate) fn mark_submitted(&self, job: &crate::Fence) {
-        if !self.0.client_ordered.load(Ordering::Acquire) {
-            self.0.user.store(job.id(), Ordering::Release);
-        }
+    /// The jobs that may still use it.
+    pub(crate) fn users(&self) -> MutexGuard<'_, Users> {
+        self.0.users.lock().unwrap_or_else(|e| e.into_inner())
     }
-    /// Whether a job may still use it, as far as this process knows.
-    #[cfg(test)]
-    pub(crate) fn has_user(&self) -> bool {
-        self.0.user.load(Ordering::Acquire) != 0
+    /// Whether others than this render file can use it.
+    pub(crate) fn is_shared(&self) -> bool {
+        self.0.shared.load(Ordering::Acquire)
     }
-    /// The job with this number has ended, as all those that used it before.
-    pub(crate) fn mark_ended(&self, job: u64) {
-        if self.0.user.load(Ordering::Relaxed) == job {
-            self.forget_user(job);
+    /// From now on others can use it. They only know of jobs that name it, so let those end that
+    /// have not.
+    pub(crate) fn share(&self) -> io::Result<()> {
+        if self.0.shared.swap(true, Ordering::AcqRel) {
+            return Ok(());
         }
-    }
-    fn forget_user(&self, job: u64) {
-        let user = &self.0.user;
-        if self.0.dma_buf.is_none() {
-            // Another job may have got it meanwhile.
-            let _ = user.compare_exchange(job, 0, Ordering::AcqRel, Ordering::Relaxed);
-        }
+        let jobs: Vec<_> = self.users().all().cloned().collect();
+        jobs.iter().try_for_each(|job| job.wait(JOBS))
     }
     /// Data that never change.
     pub fn with_bytes(device: &Device, bytes: &[u8]) -> Option<Self> {
@@ -737,9 +736,7 @@ impl Buffer {
     /// The caller knows from their fences that all jobs with it have ended, and that nobody
     /// hands over others meanwhile. So nobody has to ask the kernel.
     pub fn mark_retired(&self) {
-        if self.0.dma_buf.is_none() {
-            self.0.user.store(0, Ordering::Release);
-        }
+        self.users().clear();
     }
     pub fn handle(&self) -> u32 {
         self.0.handle
@@ -1084,6 +1081,7 @@ impl Buffer {
         // SAFETY: PRIME_HANDLE_TO_FD transferred a new fd on success.
         let file = unsafe { File::from_raw_fd(req.fd) };
         self.0.image.attach(Arc::new(file.try_clone()?))?;
+        self.share()?;
         Ok(file.into())
     }
 
@@ -1221,14 +1219,28 @@ impl Buffer {
 
     /// Whether no job uses it, also if somebody else orders the accesses.
     pub fn is_idle(&self) -> bool {
-        if self.0.device.submit_users(self.handle()).is_err() {
-            return false;
+        self.0.device.submit_users(self.handle()).is_ok() && self.check_users(true).is_ok()
+    }
+
+    /// An error if a job may still use it, or may still write it if the CPU does not want to
+    /// `change` it. Jobs that wait for company have gone to the kernel.
+    fn check_users(&self, change: bool) -> io::Result<()> {
+        if self.is_shared() {
+            let mut wait = drm::WaitBo {
+                handle: self.handle(),
+                ..Default::default()
+            };
+            return drm::WAIT_BO.call(&self.0.device.fd, &mut wait);
         }
-        let mut wait = drm::WaitBo {
-            handle: self.handle(),
-            ..Default::default()
-        };
-        drm::WAIT_BO.call(&self.0.device.fd, &mut wait).is_ok()
+        match self.users().block(change) {
+            true => Err(io::Error::from_raw_os_error(libc::EBUSY)),
+            false => Ok(()),
+        }
+    }
+
+    /// Whether nobody has to be asked.
+    fn has_no_users(&self) -> bool {
+        !self.is_shared() && self.users().is_empty()
     }
 
     /// Whether there are no more than `handles` of it, and no job uses it.
@@ -1236,21 +1248,7 @@ impl Buffer {
         if Arc::strong_count(&self.0) > handles || self.is_imported() {
             return false;
         }
-        let user = self.0.user.load(Ordering::Acquire);
-        if user != 0 {
-            if self.0.device.submit_users(self.handle()).is_err() {
-                return false;
-            }
-            let mut wait = drm::WaitBo {
-                handle: self.handle(),
-                ..Default::default()
-            };
-            if drm::WAIT_BO.call(&self.0.device.fd, &mut wait).is_err() {
-                return false;
-            }
-            self.forget_user(user);
-        }
-        true
+        self.has_no_users() || self.is_idle()
     }
 
     /// Change private data. The caller knows from `is_free` that nobody reads
@@ -1319,22 +1317,14 @@ impl Buffer {
         if len == 0 {
             return Ok(());
         }
-        let asks = self.0.dma_buf.is_some()
-            || (self.0.user.load(Ordering::Acquire) != 0
-                && !self.0.client_ordered.load(Ordering::Acquire));
+        let asks = !self.is_client_ordered() && !self.has_no_users();
         if asks {
             self.0.device.submit_users(self.handle())?;
         }
         let mut guard = self.lock()?;
         if asks {
-            let mut wait = drm::WaitBo {
-                handle: self.handle(),
-                ..Default::default()
-            };
             // No job can get it as long as the lock is held.
-            let user = self.0.user.load(Ordering::Acquire);
-            drm::WAIT_BO.call(&self.0.device.fd, &mut wait)?;
-            self.forget_user(user);
+            self.check_users(write)?;
         }
         let map = match &*guard {
             Some(map) => map,
