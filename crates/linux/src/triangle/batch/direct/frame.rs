@@ -194,14 +194,19 @@ impl<'a> Frame<'a> {
         colors.filter(|b| b.is_unseen())
     }
 
-    /// Pixels in the tiles that the pass goes through.
+    /// The tiles that the pass goes through: the first and the last in each direction.
+    pub fn tiles(&self) -> [u32; 4] {
+        let [right, bottom] = self.size.map(|n| (n - 1) / 16);
+        let tiles = self.targets.opts.tile_bounds;
+        tiles.unwrap_or([0, 0, right, bottom])
+    }
+
+    /// Pixels in these tiles.
     pub fn area(&self) -> u64 {
         let [width, height] = self.size.map(u64::from);
-        let tiles = self.targets.opts.tile_bounds;
-        tiles.map_or(width * height, |[left, top, right, bottom]| {
-            let side = |from: u32, to: u32| 16 * u64::from((to + 1).saturating_sub(from));
-            (side(left, right) * side(top, bottom)).min(width * height)
-        })
+        let [left, top, right, bottom] = self.tiles();
+        let side = |from: u32, to: u32| 16 * u64::from((to + 1).saturating_sub(from));
+        (side(left, right) * side(top, bottom)).min(width * height)
     }
 
     /// The depth is in memory afterwards.
@@ -215,7 +220,14 @@ impl<'a> Frame<'a> {
     }
 
     /// Write the job that will be at `job`, for what the tiler with the context at `tiler` leaves.
-    pub fn encode(&self, job: u64, tiler: u64, out: &mut [u8]) -> io::Result<()> {
+    /// It goes only through these `rows` of tiles if there are some.
+    pub fn encode(
+        &self,
+        job: u64,
+        tiler: u64,
+        rows: Option<[u32; 2]>,
+        out: &mut [u8],
+    ) -> io::Result<()> {
         let size = self.size;
         let mut colors = [None; SLOTS];
         for (slot, color) in self.targets.colors.iter().enumerate() {
@@ -263,7 +275,9 @@ impl<'a> Frame<'a> {
         if bytes.map_err(io::Error::other)? != out.len() {
             return Err(invalid("a frame of another size"));
         }
-        if let Some([left, top, right, bottom]) = self.targets.opts.tile_bounds {
+        if rows.is_some() || self.targets.opts.tile_bounds.is_some() {
+            let [left, top, right, bottom] = self.tiles();
+            let [top, bottom] = rows.unwrap_or([top, bottom]);
             g31_bifrost::set_fragment_tile_bounds(out, size, [left, top], [right, bottom])
                 .map_err(io::Error::other)?;
         }

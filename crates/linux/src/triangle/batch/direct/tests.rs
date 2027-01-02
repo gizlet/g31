@@ -1236,7 +1236,7 @@ fn compare(
     let (first, memory) = end(pass, &parts, scratch, label);
     let mut frame = vec![0u8; pass.frame.bytes()];
     let job = ADDRESSES.fragment;
-    pass.frame.encode(job, context, &mut frame).unwrap();
+    pass.frame.encode(job, context, None, &mut frame).unwrap();
     assert_eq!(frame, reference.frame, "{label}: frame");
     let tiler = triangle::CONTEXT..triangle::VS_PUSH;
     assert_eq!(

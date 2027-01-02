@@ -97,6 +97,10 @@ fn same_constants(a: &[f32], b: &[f32]) -> bool {
             || a.len() <= FEW && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits()))
 }
 
+fn scissor_of(call: &Call<'_>) -> Option<[i32; 4]> {
+    call.place.map_or(call.state.scissor, |place| place.scissor)
+}
+
 /// Bytes that all vertices of a draw store: positions, varyings and sizes.
 fn outputs(shape: &Shape, strides: [u16; 3]) -> [usize; 3] {
     let vertices = shape.stored as usize;
@@ -134,6 +138,11 @@ impl<'a, S: Supply> Encoder<'_, 'a, S> {
         self.primitives += primitives;
         if self.pass.waits.is_some() {
             self.measure(call, primitives);
+        }
+        if facts.long != 0 {
+            let size = self.pass.frame.size;
+            let scissor = scissor_of(call);
+            self.long.add(size, scissor, primitives, facts.long);
         }
         if call.uniforms.len() != facts.words {
             return Ok(false);
@@ -211,7 +220,7 @@ impl<'a, S: Supply> Encoder<'_, 'a, S> {
 
     /// Add what a draw takes of a heap, and of the time of the GPU if its shader has no branch.
     fn measure(&mut self, call: &Call<'a>, primitives: usize) {
-        let scissor = call.place.map_or(call.state.scissor, |place| place.scissor);
+        let scissor = scissor_of(call);
         self.load.add(scissor, primitives);
         let all = self.pass.frame.area();
         let area = scissor.map_or(all, |[_, _, w, h]| {
