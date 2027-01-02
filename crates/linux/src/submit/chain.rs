@@ -163,6 +163,22 @@ impl Chains {
     }
 }
 
+impl Render {
+    /// Jobs that wait for company go to the kernel if one of them uses this buffer.
+    pub(crate) fn submit_users(&self, buffer: u32) -> io::Result<()> {
+        self.row.submit_users(buffer)?;
+        self.chains.submit_users(buffer)
+    }
+
+    /// The same before a wait for `fence`, if it is theirs.
+    pub(super) fn submit_for(&self, fence: &Fence) -> io::Result<()> {
+        if self.row.fence() == fence.id() {
+            self.row.submit()?;
+        }
+        self.chains.submit_for(fence)
+    }
+}
+
 impl Device {
     /// From here to the matching `submit_collected`, small passes wait for others.
     pub fn collect_passes(&self) {
@@ -175,9 +191,10 @@ impl Device {
         self.submit_chain()
     }
 
-    /// Give the passes that wait to the kernel. Work that takes the CPU longer begins with this,
-    /// so that the GPU has something to do meanwhile.
+    /// Give all that waits for company to the kernel. Work that takes the CPU longer begins with
+    /// this, so that the GPU has something to do meanwhile.
     pub fn submit_chain(&self) -> io::Result<()> {
+        self.0.row.submit()?;
         self.0.chains.submit()
     }
 

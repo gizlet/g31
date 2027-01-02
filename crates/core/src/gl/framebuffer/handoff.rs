@@ -171,6 +171,11 @@ fn transition(c: &mut Binding, target: u32, name: u32) -> Result<i32> {
         }
         if target == g31_abi::FRAME_FLUSH_ASYNC {
             vertex::handoff::dispatch_batches(c)?;
+            // Jobs that wait for others have to start now. If they cannot, those who need
+            // them find out.
+            if let Some(device) = &c.frames.device {
+                let _ = device.submit_chain();
+            }
             if c.frames.draw == 0 {
                 if !vertex::has_work(c) && !vertex::lost(c) && vertex::handoff::storage_ready(c)? {
                     let _ = vertex::handoff::dispatch_batches(c);

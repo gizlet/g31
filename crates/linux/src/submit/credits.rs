@@ -30,6 +30,11 @@ impl Drop for Scope<'_> {
 }
 
 impl Progress {
+    /// Whether the GPU has at most one job besides those that wait for company.
+    pub(super) fn has_room(&self) -> bool {
+        self.count.load(Ordering::SeqCst) <= 2
+    }
+
     /// Whether any job is on its way, as far as the CPU knows.
     pub(super) fn is_busy(&self) -> bool {
         self.count.load(Ordering::Acquire) != 0

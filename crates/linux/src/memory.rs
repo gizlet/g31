@@ -1193,7 +1193,7 @@ impl Buffer {
 
     /// Whether no job uses it, also if somebody else orders the accesses.
     pub fn is_idle(&self) -> bool {
-        if self.0.device.chains.submit_users(self.handle()).is_err() {
+        if self.0.device.submit_users(self.handle()).is_err() {
             return false;
         }
         let mut wait = drm::WaitBo {
@@ -1209,7 +1209,7 @@ impl Buffer {
             return false;
         }
         if self.0.submitted.load(Ordering::Acquire) {
-            if self.0.device.chains.submit_users(self.handle()).is_err() {
+            if self.0.device.submit_users(self.handle()).is_err() {
                 return false;
             }
             let mut wait = drm::WaitBo {
@@ -1294,7 +1294,7 @@ impl Buffer {
             || (self.0.submitted.load(Ordering::Acquire)
                 && !self.0.client_ordered.load(Ordering::Acquire));
         if asks {
-            self.0.device.chains.submit_users(self.handle())?;
+            self.0.device.submit_users(self.handle())?;
         }
         let mut guard = self.lock()?;
         if asks {

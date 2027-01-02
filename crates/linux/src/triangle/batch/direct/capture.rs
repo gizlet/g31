@@ -102,7 +102,8 @@ impl Device {
             }
         }
         let code = supply.code(program.id() | FORM, form.code())?;
-        let first = {
+        let number = u32::from(self.job_numbers(jobs));
+        let all = {
             let to = &mut block(&mut supply, used)?;
             let storage = to.put(&storage, 64);
             let [textures, samplers] = match image {
@@ -193,7 +194,7 @@ impl Device {
                 let invocation = Invocation::new(layout.vertices as u32, layout.instances as u32);
                 let mut job = [0u8; VERTEX_JOB_BYTES];
                 let count = layout.vertices as u32;
-                draw::vertex_job(&mut job, i as u32 + 1, 0, invocation, count, &vertex);
+                draw::vertex_job(&mut job, number + i as u32, 0, invocation, count, &vertex);
                 let place = to.leave(VERTEX_JOB_BYTES, 64);
                 // SAFETY: the supply has the memory, and the GPU no job yet.
                 unsafe {
@@ -202,7 +203,7 @@ impl Device {
                 }
             }
             supply.end(to.used());
-            all.first
+            all
         };
 
         // Vertices can come from an earlier capture. The kernel orders jobs
@@ -217,6 +218,16 @@ impl Device {
             beside_others: true,
         };
         let kept = supply.kept;
-        self.submit_compute_batch_fast(first, (&read, kept), targets, readers, owned, waits)
+        let link = all.end().ok_or_else(unfit)?;
+        self.join_row(crate::submit::row::Joining {
+            first: all.first,
+            link,
+            read: &read,
+            written: targets,
+            readers,
+            kept,
+            owned,
+            waits,
+        })
     }
 }
