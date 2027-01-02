@@ -96,7 +96,22 @@ pub(super) struct Bound {
     deltas: [u32; layout::DYNAMIC + 1],
 }
 
+/// Stir a number into a hash.
+pub(super) fn mix(hash: u64, number: u64) -> u64 {
+    let hash = (hash ^ number).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    hash ^ hash >> 32
+}
+
 impl Bound {
+    /// The same for two that are the `same`.
+    pub(super) fn hash(&self, start: u64) -> u64 {
+        let set = self.set.as_ref().map_or(0, |set| Arc::as_ptr(set) as u64);
+        let hash = mix(mix(start, set), Arc::as_ptr(&self.layout) as u64);
+        let pairs = self.deltas.chunks(2);
+        let pairs = pairs.map(|pair| pair.iter().fold(0, |all, &d| all << 32 | u64::from(d)));
+        pairs.fold(mix(hash, self.revision), mix)
+    }
+
     /// Whether both are one set, bound with the same layout and offsets.
     pub(super) fn same(&self, other: &Self) -> bool {
         let set = |bound: &Self| bound.set.as_ref().map(Arc::as_ptr);

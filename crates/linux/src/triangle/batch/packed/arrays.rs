@@ -11,6 +11,47 @@ use crate::SampledImage;
 pub enum DrawState<'a> {
     Shared(&'a RasterState),
     Own(Box<RasterState>),
+    /// A state without its place. Only the encoder for whole passes takes these.
+    At(&'a RasterState, &'a DrawPlace),
+}
+
+/// Where a draw goes in its images, for draws that have all the rest of their
+/// state in common.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawPlace {
+    pub viewport: Option<[i32; 4]>,
+    pub scissor: Option<[i32; 4]>,
+    pub depth_range: [f32; 2],
+}
+
+impl DrawPlace {
+    /// Whether the GPU can have a window like that.
+    pub(in crate::triangle::batch) fn is_valid(&self) -> bool {
+        let sides = self.viewport.iter().flat_map(|v| &v[2..]);
+        self.depth_range.iter().all(|z| (0.0..=1.0).contains(z))
+            && sides.into_iter().all(|n| (0..=65536).contains(n))
+            && self.scissor.is_none_or(|r| r[2] >= 0 && r[3] >= 0)
+    }
+
+    /// The same state at this place.
+    pub fn with(&self, state: &RasterState) -> RasterState {
+        RasterState {
+            viewport: self.viewport,
+            scissor: self.scissor,
+            depth_range: self.depth_range,
+            ..*state
+        }
+    }
+}
+
+impl DrawState<'_> {
+    /// The place of a draw whose state does not have it.
+    pub(in crate::triangle::batch) fn place(&self) -> Option<&DrawPlace> {
+        match self {
+            Self::At(_, place) => Some(place),
+            _ => None,
+        }
+    }
 }
 
 impl std::ops::Deref for DrawState<'_> {
@@ -18,7 +59,7 @@ impl std::ops::Deref for DrawState<'_> {
     #[inline]
     fn deref(&self) -> &RasterState {
         match self {
-            Self::Shared(state) => state,
+            Self::Shared(state) | Self::At(state, _) => state,
             Self::Own(state) => state,
         }
     }
@@ -26,12 +67,14 @@ impl std::ops::Deref for DrawState<'_> {
 
 impl std::ops::DerefMut for DrawState<'_> {
     fn deref_mut(&mut self) -> &mut RasterState {
-        if let Self::Shared(state) = self {
-            *self = Self::Own(Box::new(**state));
+        match self {
+            Self::Shared(state) => *self = Self::Own(Box::new(**state)),
+            Self::At(state, place) => *self = Self::Own(Box::new(place.with(state))),
+            Self::Own(_) => (),
         }
         match self {
             Self::Own(state) => state,
-            Self::Shared(_) => unreachable!(),
+            _ => unreachable!(),
         }
     }
 }

@@ -9,6 +9,8 @@ pub(super) struct Test {
     layout: vk::PipelineLayout,
     memory: vk::DeviceMemory,
     pub buffers: [vk::Buffer; 3],
+    /// For each draw of the last pass the number of what commands can change.
+    numbers: std::cell::RefCell<Vec<u32>>,
 }
 impl Test {
     pub fn new() -> Self {
@@ -37,6 +39,7 @@ impl Test {
                 layout,
                 memory,
                 buffers,
+                numbers: Default::default(),
             }
         }
     }
@@ -91,6 +94,7 @@ impl Test {
             let draws = unsafe { std::slice::from_raw_parts(pass.draws, pass.draw_count as usize) };
             Ok(draws.to_vec())
         });
+        self.numbers.replace(pass.numbers());
         (draws.unwrap(), pass.parts())
     }
 }
@@ -174,7 +178,9 @@ fn a_change_of_the_state_makes_another_one() {
             t.draw([3, 1, 6, 0]);
             t.draw([3, 1, 9, 0]);
         });
-        assert_eq!(states(&parts), [0, 0, 1, 1], "{name}");
+        let other = if name == "scissor" { [0, 1] } else { [1, 0] };
+        assert_eq!(states(&parts), [0, 0, other[0], other[0]], "{name}");
+        assert_eq!(*t.numbers.borrow(), [0, 0, other[1], other[1]], "{name}");
         let first: Vec<_> = draws.iter().map(|d| d.first).collect();
         assert_eq!(first, [0, 3, 6, 9], "{name}");
         // The new state is that of the last two only. The pipelines are twins.
@@ -393,7 +399,7 @@ fn draws_that_differ_in_descriptors_share_the_state() {
             t.draw([3, 1, 0, 0]);
         }
         // Another state with the same pipeline reads the same.
-        t.scissor(5);
+        t.vertices(1, 0);
         t.draw([3, 1, 0, 0]);
     });
     let lists = [0, 1, 1, 0, 2].map(|lists| [0, lists, 0]);
@@ -404,5 +410,25 @@ fn draws_that_differ_in_descriptors_share_the_state() {
     assert_ne!(ubos[0], ubos[1]);
     assert_eq!(ubos[5], ubos[4]);
     assert!(ubos.iter().all(|(_, count)| *count == 1));
+    tinted.destroy(&t);
+}
+
+#[test]
+fn descriptors_are_found_after_many_others() {
+    let t = Test::new();
+    let tinted = Tinted::new(&t);
+    for count in [3, 8, 9, 16, 17, 100] {
+        let (_, parts) = t.record(|| {
+            tinted.use_it(&t);
+            tinted.push(&t, 0, &[1.0; 6]);
+            for number in (0..count).chain(0..count).chain([count - 1, 0]) {
+                tinted.tint(&t, 8 * number);
+                t.draw([3, 1, 0, 0]);
+            }
+        });
+        let lists: Vec<_> = parts.iter().map(|[_, lists, _]| *lists).collect();
+        let all: Vec<_> = (0..count).chain(0..count).chain([count - 1, 0]).collect();
+        assert_eq!(lists, all);
+    }
     tinted.destroy(&t);
 }

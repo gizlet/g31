@@ -378,12 +378,12 @@ unsafe extern "system" fn bind_pipeline(
         record(cmd, |_, state| {
             let d = cmd.get()?.device;
             let pipeline = pipeline.get()?;
-            state.graphics.changes.state += 1;
             match (point, pipeline) {
                 (vk::PipelineBindPoint::COMPUTE, _) if pipeline.for_dispatches() == Some(d) => {
                     state.compute = Some(pipeline.clone());
                 }
                 (vk::PipelineBindPoint::GRAPHICS, Pipeline::Graphics(p)) if p.device == d => {
+                    state.graphics.changes.state += 1;
                     state.graphics.bind(p)
                 }
                 (vk::PipelineBindPoint::GRAPHICS, Pipeline::VkGraphics(p)) if p.device == d => {

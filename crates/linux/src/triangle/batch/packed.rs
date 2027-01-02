@@ -531,7 +531,7 @@ use triangle::list::{Layout, Vertex};
 mod addresses;
 mod arrays;
 use arrays::Group;
-pub use arrays::{DrawState, PreparedLists, TriangleArrays};
+pub use arrays::{DrawPlace, DrawState, PreparedLists, TriangleArrays};
 mod general;
 pub(in crate::triangle::batch) use general::InBuffers;
 pub use general::{

@@ -9,6 +9,8 @@ pub(super) struct Pass<'a> {
     pub desc: &'a abi::PassDesc,
     /// What the steps refer to: draws and clears without numbers.
     pub states: &'a [abi::DrawDesc],
+    /// What commands can change between draws with the same state.
+    pub dynamics: &'a [abi::Dynamic],
     pub steps: &'a [abi::Step],
     pub lists: &'a [abi::Lists],
     /// The push constants of all draws.
@@ -24,8 +26,6 @@ pub(super) struct Pass<'a> {
     /// One for each state if some of them have more buffers or attributes than their
     /// description, else none at all.
     pub vertices: &'a [abi::VertexLists],
-    /// One for each state, or none at all.
-    pub more: &'a [abi::StateMore],
 }
 
 /// What the draws go to.
@@ -41,15 +41,30 @@ pub(super) struct Targets<'a> {
 pub(super) struct Shared<'a> {
     pub prog: &'a VkProgram,
     pub sources: Sources<'a>,
-    pub blends: [BlendMode; 8],
-    pub masks: [u8; 8],
     /// Where the samples are counted.
     pub counter: Option<&'a Occlusion>,
-    /// The number of its raster state.
-    raster: u32,
+    coverage: Option<abi::Coverage4>,
     /// The mesh of the first draw, if the GPU reads its vertices in place.
     base: Option<Base>,
 }
+
+/// A state together with the numbers that commands can change.
+pub(super) struct Variant {
+    /// The numbers of the state and of what it takes from there.
+    state: u32,
+    dynamic: u32,
+    /// Without the place, unless the pass has only a few draws.
+    raster: RasterState,
+    pub blends: [BlendMode; 8],
+    pub masks: [u8; 8],
+}
+
+/// Passes with more draws than this keep the places of these apart. The ways for short ones
+/// know only whole states.
+const SHORT: usize = 4;
+
+/// Variants that a draw is compared with, as programs take turns between a few.
+const RECENT: usize = 8;
 
 /// The buffers that the vertices come from, and what an element of them has.
 #[derive(Clone, Copy)]
@@ -147,8 +162,7 @@ struct Mesh {
 struct Listed {
     /// The number of its step.
     ordinal: u32,
-    state: u32,
-    raster: u32,
+    variant: u32,
     view: u32,
     mesh: u32,
     /// Where its uniforms are, and how many words.
@@ -163,7 +177,9 @@ pub(super) struct Draws<'a> {
     pass: &'a Pass<'a>,
     states: Vec<Entry<Shared<'a>>>,
     tables: Vec<Entry<Table<'a>>>,
-    raster: Vec<RasterState>,
+    variants: Vec<Variant>,
+    /// One for each entry of the numbers that change, or none at all.
+    places: Vec<DrawPlace>,
     views: Vec<View<'a>>,
     meshes: Vec<Mesh>,
     words: Vec<f32>,
@@ -189,10 +205,40 @@ pub(super) struct PreparedDraw<'a> {
     pub shader: &'a Program,
     pub uniforms: &'a [f32],
     pub texture: Option<&'a SampledImage>,
-    pub state: &'a RasterState,
+    pub variant: &'a Variant,
+    /// None if the state has it.
+    place: Option<&'a DrawPlace>,
     pub mesh: Option<&'a GeneralMesh>,
     pub coverage: Option<&'a keep::Coverage>,
     shared: &'a Shared<'a>,
+}
+
+impl<'a> PreparedDraw<'a> {
+    /// The state for an encoder, which can have the place `apart`.
+    pub fn state(&self, apart: bool) -> DrawState<'a> {
+        match self.place {
+            Some(place) if apart => DrawState::At(&self.variant.raster, place),
+            Some(_) => self.whole_state().into(),
+            None => DrawState::Shared(&self.variant.raster),
+        }
+    }
+
+    pub fn whole_state(&self) -> RasterState {
+        let raster = &self.variant.raster;
+        self.place.map_or(*raster, |place| place.with(raster))
+    }
+
+    pub fn primitive(&self) -> Primitive {
+        self.variant.raster.primitive
+    }
+
+    /// The viewport and the scissor.
+    pub fn window(&self) -> [Option<[i32; 4]>; 2] {
+        let raster = &self.variant.raster;
+        let own = || [raster.viewport, raster.scissor];
+        self.place
+            .map_or_else(own, |place| [place.viewport, place.scissor])
+    }
 }
 
 impl<'a> std::ops::Deref for PreparedDraw<'a> {
@@ -249,37 +295,71 @@ const _: () = assert!(
 );
 
 impl<'a> Shared<'a> {
-    /// The state of `desc` without the number of the first instance.
     fn of(
-        desc: &'a abi::DrawDesc,
+        desc: &abi::DrawDesc,
         sources: Sources<'a>,
-        targets: &Targets<'_>,
-        sample: Option<abi::Coverage4>,
+        coverage: Option<abi::Coverage4>,
         counter: Option<&'a Occlusion>,
-        raster: u32,
-        more: abi::StateMore,
-    ) -> io::Result<(Self, RasterState)> {
+    ) -> io::Result<Self> {
         if desc.program.is_null() || !desc.program.cast::<VkProgram>().is_aligned() {
             return Err(refused!());
         }
-        // SAFETY: the caller keeps its programs for the time of the call.
-        let prog = unsafe { &*desc.program.cast::<VkProgram>() };
+        Ok(Self {
+            // SAFETY: the caller keeps its programs for the time of the call.
+            prog: unsafe { &*desc.program.cast::<VkProgram>() },
+            sources,
+            counter,
+            coverage,
+            base: None,
+        })
+    }
+}
+
+/// Where draws with these numbers go in images of this size.
+fn place_of(of: &abi::Dynamic, size: [u32; 2]) -> DrawPlace {
+    let viewport = of.viewport.map(|v| v.round() as i32);
+    let full = [0, 0, size[0] as i32, size[1] as i32];
+    let scissor = of.scissor.map(|v| v.max(0));
+    let inside = scissor[0] > 0
+        || scissor[1] > 0
+        || scissor[0] + scissor[2] < full[2]
+        || scissor[1] + scissor[3] < full[3];
+    DrawPlace {
+        viewport: (viewport != full).then_some(viewport),
+        scissor: inside.then_some(scissor),
+        depth_range: of.depth_range.map(|z| z.clamp(0.0, 1.0)),
+    }
+}
+
+impl Variant {
+    /// What `desc` says with these numbers, for instances that start at zero.
+    fn of(
+        desc: &abi::DrawDesc,
+        shared: &Shared<'_>,
+        targets: &Targets<'_>,
+        (state, dynamic): (u32, u32),
+        numbers: &abi::Dynamic,
+    ) -> Self {
+        let program = &shared.prog.inner.program;
         let with_depth = targets.depth.is_some();
         let depth = (with_depth && desc.depth_test != 0).then(|| DepthTest {
             compare: map_compare(desc.depth_compare),
             write: desc.depth_write != 0,
         });
-        let stencil = |s: abi::StencilDesc| StencilTest {
+        let stencil = |s: abi::StencilDesc, numbers: abi::StencilNumbers| StencilTest {
             compare: map_compare(s.compare),
-            reference: s.reference,
-            compare_mask: s.compare_mask,
-            write_mask: s.write_mask,
+            reference: numbers.reference,
+            compare_mask: numbers.compare_mask,
+            write_mask: numbers.write_mask,
             fail: map_stencil_op(s.fail),
             depth_fail: map_stencil_op(s.depth_fail),
             pass: map_stencil_op(s.pass),
         };
-        let stencils = (with_depth && desc.stencil_test != 0)
-            .then(|| (stencil(desc.stencil), stencil(desc.stencil_back)));
+        let [front, back] = numbers.stencil;
+        let stencils = (with_depth && desc.stencil_test != 0).then(|| {
+            let front = stencil(desc.stencil, front);
+            (front, stencil(desc.stencil_back, back))
+        });
         let mut blends = [BlendMode::Replace; 8];
         let mut masks = [if targets.depth_only { 0 } else { 0xf }; 8];
         for i in 0..(desc.blend_count as usize).min(8) {
@@ -288,10 +368,10 @@ impl<'a> Shared<'a> {
                 masks[i] = 0;
                 continue;
             };
-            let state = color_state(desc.blends[i], desc.blend_constants, format);
+            let state = color_state(desc.blends[i], numbers.blend_constants, format);
             (blends[i], masks[i]) = (state.blend, state.mask);
             // The blend unit has one constant for all targets.
-            let constants = desc.blend_constants.map(|v| v.clamp(0.0, 1.0));
+            let constants = numbers.blend_constants.map(|v| v.clamp(0.0, 1.0));
             if let Some(constant) = state.blend.unit_constant()
                 && let Some(first) = blends[..i].iter().find_map(|b| b.unit_constant())
                 && first != constant
@@ -301,44 +381,32 @@ impl<'a> Shared<'a> {
                 blends[i] = BlendMode::Arithmetic(if opaque { a.for_opaque_target() } else { a });
             }
         }
-        if prog.inner.program.written_colors() == 0 {
+        if program.written_colors() == 0 {
             masks = [0; 8];
         }
-        let viewport = desc.viewport.map(|v| v.round() as i32);
-        let full = [0, 0, targets.size[0] as i32, targets.size[1] as i32];
-        let scissor = desc.scissor.map(|v| v.max(0));
-        let inside = scissor[0] > 0
-            || scissor[1] > 0
-            || scissor[0] + scissor[2] < full[2]
-            || scissor[1] + scissor[3] < full[3];
         let primitive = primitive_of(desc.topology);
-        let state = RasterState {
+        let [constant, slope, clamp] = numbers.depth_bias;
+        let sample = shared.coverage;
+        let raster = RasterState {
             primitive,
             primitive_size: match primitive {
-                Primitive::Lines => more.line_width.clamp(1., abi::MAX_LINE_WIDTH),
+                Primitive::Lines => numbers.line_width.clamp(1., abi::MAX_LINE_WIDTH),
                 Primitive::Points | Primitive::Triangles => 1.,
             },
-            programmable_point_size: primitive == Primitive::Points
-                && prog.inner.program.writes_point_size(),
+            programmable_point_size: primitive == Primitive::Points && program.writes_point_size(),
             // The first row of an image is the top in Vulkan.
             point_coord_lower_left: true,
-            counter: counter.map_or(0, Occlusion::address),
+            counter: shared.counter.map_or(0, Occlusion::address),
             flip_y: false,
             front_ccw: desc.front_face == 0,
             cull_front: (desc.cull_mode & 1) != 0,
             cull_back: (desc.cull_mode & 2) != 0,
-            viewport: (viewport != full).then_some(viewport),
-            scissor: inside.then_some(scissor),
-            depth_range: [
-                desc.depth_range[0].clamp(0.0, 1.0),
-                desc.depth_range[1].clamp(0.0, 1.0),
-            ],
             // It is only for polygons.
             depth_bias: (desc.depth_bias_enable != 0 && desc.topology >= 3).then_some(DepthBias {
-                factor: desc.depth_bias[1],
+                factor: slope,
                 // OpenGL's units are two steps of the depths, those of Vulkan one.
-                units: desc.depth_bias[0] / 2.,
-                clamp: more.depth_bias_clamp,
+                units: constant / 2.,
+                clamp,
             }),
             blend: blends[0],
             color_mask: masks[0],
@@ -351,17 +419,34 @@ impl<'a> Shared<'a> {
             rectangular_lines: true,
             ..RasterState::default()
         };
-        let shared = Self {
-            prog,
-            sources,
+        Self {
+            state,
+            dynamic,
+            raster,
             blends,
             masks,
-            counter,
-            raster,
-            base: None,
-        };
-        Ok((shared, state))
+        }
     }
+
+    /// Whether a draw changes the stencil if it changes anything at all.
+    fn writes_stencil(&self) -> bool {
+        let front = self.raster.stencil;
+        let back = self.raster.stencil_back;
+        let keeps = |s: &StencilTest| {
+            [s.fail, s.depth_fail, s.pass] == [StencilOp::Keep; 3] || s.write_mask == 0
+        };
+        front.iter().chain(&back).any(|s| !keeps(s))
+    }
+}
+
+/// Whether draws with one or the other numbers have the same state, which may have the place.
+fn same_numbers(a: &abi::Dynamic, b: &abi::Dynamic, with_place: bool) -> bool {
+    a.stencil == b.stencil
+        && a.depth_bias == b.depth_bias
+        && a.line_width == b.line_width
+        && a.blend_constants == b.blend_constants
+        && (!with_place
+            || a.scissor == b.scissor && a.viewport == b.viewport && a.depth_range == b.depth_range)
 }
 
 /// Fill in the words of a program that come from push constants. Those that
@@ -409,6 +494,13 @@ pub(super) fn collect<'a>(
                     d.load_op != abi::LOAD_OP_LOAD && d.stencil_load_op != abi::LOAD_OP_LOAD
                 })));
     let whole = Whole::enabled(&session.pooled_fpk);
+    let places = match pass.steps.len() <= SHORT {
+        true => Vec::new(),
+        false => {
+            let place = |numbers| place_of(numbers, targets.size);
+            pass.dynamics.iter().map(place).collect()
+        }
+    };
     let mut collector = Collector {
         session,
         st,
@@ -419,7 +511,8 @@ pub(super) fn collect<'a>(
             pass,
             states: pass.states.iter().map(|_| Entry::New).collect(),
             tables: pass.lists.iter().map(|_| Entry::New).collect(),
-            raster: Vec::with_capacity(pass.states.len()),
+            variants: Vec::with_capacity(pass.states.len()),
+            places,
             views: Vec::with_capacity(pass.lists.len()),
             meshes: Vec::new(),
             words: Vec::new(),
@@ -461,10 +554,9 @@ impl<'a> Collector<'a, '_> {
         if like.is_none() && !self.state(step, desc)? {
             return Ok(());
         }
-        let Entry::Known(shared) = &self.out.states[step.state as usize] else {
+        let Entry::Known(Shared { prog, .. }) = self.out.states[step.state as usize] else {
             return Ok(());
         };
-        let (prog, raster) = (shared.prog, shared.raster);
         let [view, start, len] = match like {
             Some((last, old))
                 if old.lists == step.lists && (old.push == step.push || prog.push.is_empty()) =>
@@ -487,30 +579,58 @@ impl<'a> Collector<'a, '_> {
         // The hardware counts the instances of a mesh from zero.
         let reads = self.out.views[view as usize].shader.reads_instance_id();
         let first = if reads { step.first_instance } else { 0 };
-        let states = &mut self.out.raster;
-        let mut same = like
-            .map(|(last, _)| last.raster)
-            .into_iter()
-            .chain([raster]);
-        let raster = match same.find(|&n| states[n as usize].instance_id == first) {
-            Some(number) => number,
-            None => {
-                states.push(RasterState {
-                    instance_id: first,
-                    ..states[raster as usize]
-                });
-                states.len() as u32 - 1
-            }
-        };
+        let variant = self.variant(like.map(|(last, _)| last.variant), step, desc, first)?;
         self.out.listed.push(Listed {
             ordinal,
-            state: step.state,
-            raster,
+            variant,
             view,
             mesh,
             words: [start, len],
         });
         Ok(())
+    }
+
+    /// The number of the state of a draw with its numbers. `last` is that of the draw
+    /// before, if this one has the same state.
+    fn variant(
+        &mut self,
+        last: Option<u32>,
+        step: &abi::Step,
+        desc: &abi::DrawDesc,
+        first_instance: u32,
+    ) -> io::Result<u32> {
+        let dynamics = self.out.pass.dynamics;
+        let numbers = dynamics.get(step.dynamic as usize);
+        let numbers = numbers.ok_or_else(|| refused!())?;
+        let with_place = self.out.places.is_empty();
+        let variants = &mut self.out.variants;
+        let same = |v: &Variant| {
+            v.state == step.state
+                && v.raster.instance_id == first_instance
+                && (v.dynamic == step.dynamic
+                    || same_numbers(&dynamics[v.dynamic as usize], numbers, with_place))
+        };
+        if let Some(last) = last.filter(|&last| same(&variants[last as usize])) {
+            return Ok(last);
+        }
+        let mut recent = variants.iter().enumerate().rev().take(RECENT);
+        if let Some((number, _)) = recent.find(|(_, v)| same(v)) {
+            return Ok(number as u32);
+        }
+        let Entry::Known(shared) = &self.out.states[step.state as usize] else {
+            return Err(refused!());
+        };
+        let which = (step.state, step.dynamic);
+        let mut new = Variant::of(desc, shared, &self.targets, which, numbers);
+        new.raster.instance_id = first_instance;
+        if with_place {
+            new.raster = place_of(numbers, self.targets.size).with(&new.raster);
+        }
+        let (depth, stencil) = (new.raster.depth, new.raster.stencil);
+        self.out.tests_depth |= depth.is_some() || stencil.is_some();
+        self.out.writes_depth |= depth.is_some_and(|depth| depth.write) || new.writes_stencil();
+        variants.push(new);
+        Ok(variants.len() as u32 - 1)
     }
 
     /// Whether a pass with several samples has had a clear already, for which
@@ -567,23 +687,13 @@ impl<'a> Collector<'a, '_> {
             return Ok(false);
         }
         let counter = pass.counters.get(number).copied().flatten();
-        let raster = self.out.raster.len() as u32;
         let lists = match pass.vertices {
             [] => None,
             all => Some(all.get(number).ok_or_else(|| refused!())?),
         };
         // SAFETY: the caller lends them for the time of the call.
         let sources = unsafe { Sources::of(desc, lists)? };
-        let more = pass.more.get(number).copied().unwrap_or_default();
-        let (shared, state) =
-            Shared::of(desc, sources, &self.targets, sample, counter, raster, more)?;
-        self.out.tests_depth |= state.depth.is_some() || state.stencil.is_some();
-        self.out.writes_depth |= state.depth.is_some_and(|depth| depth.write)
-            || state.stencil.is_some()
-                && [desc.stencil, desc.stencil_back].iter().any(|s| {
-                    s.write_mask != 0 && (s.fail != 0 || s.depth_fail != 0 || s.pass != 0)
-                });
-        self.out.raster.push(state);
+        let shared = Shared::of(desc, sources, sample, counter)?;
         self.out.states[number] = Entry::Known(shared);
         Ok(true)
     }
@@ -762,7 +872,8 @@ impl Draws<'_> {
     pub fn prepared(&self) -> Vec<PreparedDraw<'_>> {
         let prepared = |draw: &Listed| {
             let step = &self.pass.steps[draw.ordinal as usize];
-            let Entry::Known(shared) = &self.states[draw.state as usize] else {
+            let variant = &self.variants[draw.variant as usize];
+            let Entry::Known(shared) = &self.states[variant.state as usize] else {
                 unreachable!("a draw has its state");
             };
             let view = &self.views[draw.view as usize];
@@ -771,11 +882,12 @@ impl Draws<'_> {
             PreparedDraw {
                 ordinal: draw.ordinal,
                 step,
-                desc: &self.pass.states[draw.state as usize],
+                desc: &self.pass.states[variant.state as usize],
                 shader: view.shader,
                 uniforms: &self.words[start..start + len],
                 texture: view.texture.as_ref(),
-                state: &self.raster[draw.raster as usize],
+                variant,
+                place: self.places.get(step.dynamic as usize),
                 mesh: mesh.map(|m| &*m.mesh),
                 coverage: mesh.and_then(|m| m.coverage.as_ref()),
                 shared,

@@ -16,7 +16,7 @@ use fast_pass::BlendEntry;
 use frame::Frame;
 use g31_bifrost::raster::{ColorState, Window};
 use g31_bifrost::triangle::list::{GeneralMeshLayout, MAX_ATTRIBUTES, MAX_INPUT_BUFFERS_BYTES};
-use packed::ListDraw;
+use packed::{DrawPlace, ListDraw};
 use shaders::Shaders;
 use vertices::{Stream, Vertices};
 
@@ -39,6 +39,10 @@ pub use ops::{DrawTargets, PassOp};
 
 pub(super) const MAX_DRAWS: usize = 4096;
 const TEXTURE: usize = 32;
+/// References to images that a pass remembers.
+const SEEN: usize = 64;
+/// States that a draw is compared with first.
+const FEW: usize = 8;
 /// What the vertex shaders of a pass store goes into pieces of memory of this
 /// size, unless all of it fits into one together with the descriptors. For new
 /// memory the kernel takes more than 2 ms per MiB. A pass that needs a little
@@ -92,6 +96,7 @@ struct Item<'a> {
     program: &'a Program,
     uniforms: &'a [f32],
     state: &'a RasterState,
+    place: Option<&'a DrawPlace>,
     image: Option<&'a SampledImage>,
     route: Option<Route<'a>>,
     shape: Shape,
@@ -119,11 +124,15 @@ impl Item<'_> {
             && std::ptr::eq(self.state, common.state)
             && self.indexed == indexed
             && self.shape.inputs == inputs
-            && match (&self.route, route) {
-                (None, None) => true,
-                (Some(a), Some(b)) => a.masks == b.masks && std::ptr::eq(a.blend, b.blend),
-                _ => false,
-            }
+            && same_route(&self.route, route)
+    }
+}
+
+fn same_route(a: &Option<Route<'_>>, b: &Option<Route<'_>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.masks == b.masks && std::ptr::eq(a.blend, b.blend),
+        _ => false,
     }
 }
 
@@ -142,6 +151,8 @@ pub(super) struct DirectPass<'a> {
     queries: crate::triangle::occlusion::Batch<'a>,
     /// Numbers of items by the hash of what they have in common with others.
     recent: [u16; 32],
+    /// Addresses of images by their hash, with the numbers of their tables.
+    seen: [(usize, u16); SEEN],
     forward_pixels: bool,
     features: u64,
     texture_features: [u64; 4],
@@ -402,6 +413,7 @@ impl<'a> DirectPass<'a> {
             frame,
             queries: crate::triangle::occlusion::Batch::of(device, queries)?,
             recent: [0; 32],
+            seen: [(0, 0); SEEN],
             // A draw must not hide what another one counts.
             forward_pixels: device.1.forward_pixels && queries.is_empty(),
             features: info.tiler_features,
@@ -473,6 +485,10 @@ impl<'a> DirectPass<'a> {
         inputs: &mut usize,
     ) -> io::Result<usize> {
         let (program, uniforms, image, state) = parts(draw);
+        let place = draw.place();
+        if place.is_some_and(|place| !place.is_valid()) {
+            return Err(invalid("invalid viewport or scissor"));
+        }
         let (shape, stream) = self.vertices(draw, program, state, inputs)?;
         let common = Common {
             program,
@@ -482,7 +498,7 @@ impl<'a> DirectPass<'a> {
         let indexed = in_halves(program, state, &shape);
         let like = |b: &&Item<'a>| b.like(&common, &route, indexed, shape.inputs);
         let (shaders, textures, repeats) = if let Some(b) = self.items.last().filter(like) {
-            let repeats = same_constants(b.uniforms, uniforms);
+            let repeats = b.place == place && same_constants(b.uniforms, uniforms);
             let (shaders, textures) = (b.shaders, b.textures);
             // Programs mostly change the texture from draw to draw.
             let same = address(b.image) == address(image);
@@ -509,6 +525,7 @@ impl<'a> DirectPass<'a> {
             program,
             uniforms,
             state,
+            place,
             image,
             route,
             shape,
@@ -550,6 +567,26 @@ impl<'a> DirectPass<'a> {
         if let Some(b) = before {
             return Ok((b.shaders, b.textures));
         }
+        let (textures, counts) = match image {
+            None => (None, 0),
+            Some(image) => {
+                let (slot, counts) = self.textures(device, image, program)?;
+                (Some(slot), counts)
+            }
+        };
+        // Programs take turns between a few states, and each time with other textures.
+        let known = |s: &Shaders<'_>| {
+            std::ptr::eq(s.program, program)
+                && std::ptr::eq(s.state, state)
+                && s.textures == counts
+                && s.indexed == indexed
+                && s.attributes == inputs
+                && same_route(&s.route, &route)
+        };
+        let mut recent = self.shaders.iter().enumerate().rev().take(FEW);
+        if let Some((slot, _)) = recent.find(|(_, s)| known(s)) {
+            return Ok((slot as u16, textures));
+        }
         self.frame.check(program, state, route.is_some())?;
         if state.counter != 0
             && (!self.queries.counts_at(state.counter) || program.restores_depth())
@@ -560,13 +597,6 @@ impl<'a> DirectPass<'a> {
         state
             .validate_raster(self.frame.size, has_depth)
             .map_err(io::Error::other)?;
-        let (textures, counts) = match image {
-            None => (None, 0),
-            Some(image) => {
-                let (slot, counts) = self.textures(device, image, program)?;
-                (Some(slot), counts)
-            }
-        };
         let key = Shaders {
             attributes: inputs,
             textures: counts,
@@ -596,10 +626,13 @@ impl<'a> DirectPass<'a> {
         } else {
             (views as u32) << 16 | views as u32
         };
-        // Draws with the same images have the same reference most of the time.
-        let recent = self.textures.iter().enumerate().rev().take(16);
-        if let Some((slot, _)) = recent.clone().find(|(_, old)| std::ptr::eq(**old, image)) {
-            return Ok((slot as u16, counts));
+        // Draws with the same images have the same reference most of the time. These are
+        // beside each other, and have a few hundred bytes each.
+        let address = address(Some(image));
+        let seen = (address as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58;
+        let seen = &mut self.seen[seen as usize % SEEN];
+        if seen.0 == address {
+            return Ok((seen.1, counts));
         }
         let same = |old: &SampledImage| {
             old.view_count() == views
@@ -610,7 +643,9 @@ impl<'a> DirectPass<'a> {
                         && a.info.params == b.info.params
                 })
         };
+        let recent = self.textures.iter().enumerate().rev().take(16);
         if let Some((slot, _)) = recent.into_iter().find(|(_, old)| same(old)) {
+            *seen = (address, slot as u16);
             return Ok((slot as u16, counts));
         }
         image.validate(device)?;
@@ -619,6 +654,7 @@ impl<'a> DirectPass<'a> {
             self.bytes += 2 * TEXTURE * views + 32;
         }
         let slot = u16::try_from(self.textures.len() - 1).map_err(io::Error::other)?;
+        *seen = (address, slot);
         Ok((slot, counts))
     }
 

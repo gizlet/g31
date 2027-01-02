@@ -115,10 +115,7 @@ unsafe fn submit_steps(session: Handle, all: &abi::Steps) -> Option<i32> {
                 true => &[],
                 false => items(all.vertices, states)?,
             },
-            more: match all.more.is_null() {
-                true => &[],
-                false => items(all.more, states)?,
-            },
+            dynamics: items(all.dynamics, all.dynamic_count)?,
         }))
     }
 }
@@ -157,6 +154,7 @@ fn submit_apart(lent: &Lent<'_>, more: &More<'_>) -> i32 {
         }
         steps.push(abi::Step {
             state: number,
+            dynamic: number,
             lists: number,
             push: start,
             count: draw.count,
@@ -166,6 +164,7 @@ fn submit_apart(lent: &Lent<'_>, more: &More<'_>) -> i32 {
             first_instance: draw.first_instance,
         });
     }
+    let dynamics: Vec<abi::Dynamic> = lent.draws.iter().map(Into::into).collect();
     let mut st = lent.session.state.lock().unwrap_or_else(|e| e.into_inner());
     let colors = st.clear_words.take();
     drop(st);
@@ -181,7 +180,7 @@ fn submit_apart(lent: &Lent<'_>, more: &More<'_>) -> i32 {
         colors,
         resolve: more.resolve,
         vertices: &[],
-        more: &[],
+        dynamics: &dynamics,
     })
 }
 

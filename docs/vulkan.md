@@ -240,13 +240,16 @@ of up to 4,096 draws, with the [encoder that OpenGL uses](architecture.md#whole-
 Vertices and indices stay where the application has them if a draw has a list
 of triangles, or a strip or fan without indices.
 
-A draw in a command buffer is [a few numbers](../crates/vulkan/src/device/graphics/vk_fast/recorded.rs):
-those of its command, and the places of its state, its descriptors and its push
-constants in tables of the pass. The command buffer counts its changes, so that a
-draw knows whether it has to look at more than new push constants. If it does,
-the last eight entries of a table may already have what it needs. This is the
-case if an application binds the same things again, or takes turns between a few
-pipelines or materials.
+A draw in a command buffer is [a few
+numbers](../crates/vulkan/src/device/graphics/vk_fast/recorded.rs): those of its
+command, and the places of its state, its numbers, its descriptors and its push
+constants in tables of the pass. The numbers are what a command can change between
+draws with the same pipeline, such as the viewport, the scissor, the depth bias and
+the blend constants. The command buffer counts its changes, so that a draw knows
+whether it has to look at more than new push constants. If it does, the last eight
+entries of a table may already have what it needs. This is the case if an
+application binds the same things again, or takes turns between a few pipelines or
+materials. `vkcheck states-` changes all of this at random.
 
 The submission passes these tables on. The
 [core](../crates/core/src/graphics/vk_fast/draws.rs) looks at each entry once: at a

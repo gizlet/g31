@@ -9,12 +9,26 @@ use super::*;
 pub(in crate::device) struct Changes {
     /// Of anything that is not named here.
     pub(in crate::device) state: u64,
+    /// Of what a pipeline can leave to commands.
+    pub(in crate::device) numbers: u64,
     pub(in crate::device) sets: u64,
+}
+
+impl Changes {
+    /// Programs often set the same number again.
+    pub(in crate::device) fn number<T: PartialEq>(&mut self, old: &mut T, new: T) {
+        if *old != new {
+            *old = new;
+            self.numbers += 1;
+        }
+    }
 }
 
 /// Entries of a table that a draw is compared with, so that programs can take
 /// turns between a few states.
 const RECENT: usize = 8;
+/// The same for numbers, which are often new for each draw.
+const RECENT_NUMBERS: usize = 4;
 
 pub(in crate::device) struct ColorTarget {
     pub target: rendering::Target,
@@ -37,19 +51,12 @@ pub(super) struct RecordedVb {
     pub end: u64,
 }
 
-/// All that a draw has besides its numbers, push constants and descriptors.
+/// All that a draw has besides numbers, push constants and descriptors.
 #[derive(Clone)]
 pub(super) struct RecordedState {
     pub pipeline: Weak<VkPipeline>,
     pub vbs: [Option<RecordedVb>; abi::MAX_VERTEX_INPUTS],
     pub index: Option<(Weak<memory::Backing>, u64, u64, u32)>,
-    pub viewport: ([f32; 4], [f32; 2]),
-    pub scissor: [i32; 4],
-    pub depth_bias: Option<[f32; 3]>,
-    pub line_width: f32,
-    pub blend_constants: [f32; 4],
-    pub stencil: abi::StencilDesc,
-    pub stencil_back: abi::StencilDesc,
     pub query: Option<Arc<Begun>>,
 }
 
@@ -66,6 +73,59 @@ pub(super) struct RecordedLists {
     pub state: u32,
     /// Where its sets are in the list of all.
     pub sets: std::ops::Range<u32>,
+    hash: u64,
+}
+
+/// Finds entries of a table by their hashes. Programs draw with the same sets again after
+/// many others.
+#[derive(Default)]
+struct Index {
+    /// The numbers of entries plus one, with the upper halves of their hashes. The first
+    /// free place behind the one for the lower half is where a search ends.
+    places: Vec<[u32; 2]>,
+}
+
+impl Index {
+    fn find(&self, hash: u64, same: impl Fn(u32) -> bool) -> Option<u32> {
+        let most = self.places.len().checked_sub(1)?;
+        let mut at = hash as usize & most;
+        loop {
+            match self.places[at] {
+                [_, 0] => return None,
+                [upper, number] if upper == (hash >> 32) as u32 && same(number - 1) => {
+                    return Some(number - 1);
+                }
+                _ => at = (at + 1) & most,
+            }
+        }
+    }
+
+    fn put(&mut self, hash: u64, number: u32) {
+        let most = self.places.len() - 1;
+        let mut at = hash as usize & most;
+        while self.places[at][1] != 0 {
+            at = (at + 1) & most;
+        }
+        self.places[at] = [(hash >> 32) as u32, number + 1];
+    }
+
+    /// Add the last one of these. At most half of the places are in use, and none as long as
+    /// the table is short.
+    fn add(&mut self, all: &[RecordedLists]) {
+        let Some(last) = all.len().checked_sub(1).filter(|&last| last >= RECENT) else {
+            return;
+        };
+        let mut from = last;
+        if 2 * all.len() > self.places.len() {
+            self.places.clear();
+            self.places
+                .resize((4 * all.len()).next_power_of_two(), [0; 2]);
+            from = 0;
+        }
+        for (number, lists) in all.iter().enumerate().skip(from) {
+            self.put(lists.hash, number as u32);
+        }
+    }
 }
 
 /// The draws and clears of a pass in their order.
@@ -73,7 +133,10 @@ pub(super) struct RecordedLists {
 pub(super) struct Drawn {
     pub steps: Vec<abi::Step>,
     pub states: Vec<Entry>,
+    /// What commands can change between draws with the same state.
+    pub numbers: Vec<abi::Dynamic>,
     pub lists: Vec<RecordedLists>,
+    found: Index,
     /// Sets with their numbers in the layout.
     pub sets: Vec<(u32, binding::Bound)>,
     pub push: Vec<u8>,
@@ -113,32 +176,16 @@ struct Captured<'a> {
     pipeline: &'a Arc<VkPipeline>,
     vbs: [Option<&'a Input>; abi::MAX_VERTEX_INPUTS],
     index: Option<&'a (Input, u32)>,
-    viewport: ([f32; 4], [f32; 2]),
-    scissor: [i32; 4],
-    depth_bias: Option<[f32; 3]>,
-    line_width: f32,
-    blend_constants: [f32; 4],
-    stencil: abi::StencilDesc,
-    stencil_back: abi::StencilDesc,
     query: Option<&'a Arc<Begun>>,
 }
 
 impl Captured<'_> {
     fn is(&self, state: &RecordedState) -> bool {
-        let buffer = |a: &Input, b: &RecordedVb| {
-            a.binding.ptr_eq(&b.binding) && (a.offset, a.end) == (b.offset, b.end)
-        };
+        let buffer = |a: &Input, b: &RecordedVb| a.is(b.binding.as_ptr(), b.offset, b.end);
         let index = |(input, width): &(Input, u32), b: &(Weak<memory::Backing>, u64, u64, u32)| {
-            input.binding.ptr_eq(&b.0) && (input.offset, input.end, *width) == (b.1, b.2, b.3)
+            input.is(b.0.as_ptr(), b.1, b.2) && *width == b.3
         };
         std::ptr::eq(Arc::as_ptr(self.pipeline), state.pipeline.as_ptr())
-            && self.viewport == state.viewport
-            && self.scissor == state.scissor
-            && self.depth_bias == state.depth_bias
-            && self.line_width == state.line_width
-            && self.blend_constants == state.blend_constants
-            && self.stencil == state.stencil
-            && self.stencil_back == state.stencil_back
             && both(&self.query, &state.query, |a, b| Arc::ptr_eq(a, b))
             && both(&self.index, &state.index, |a, b| index(a, b))
             && (self.vbs.iter().zip(&state.vbs)).all(|(a, b)| both(a, b, |a, b| buffer(a, b)))
@@ -157,13 +204,6 @@ impl Captured<'_> {
             index: self
                 .index
                 .map(|(input, width)| (input.binding.clone(), input.offset, input.end, *width)),
-            viewport: self.viewport,
-            scissor: self.scissor,
-            depth_bias: self.depth_bias,
-            line_width: self.line_width,
-            blend_constants: self.blend_constants,
-            stencil: self.stencil,
-            stencil_back: self.stencil_back,
             query: self.query.cloned(),
         }
     }
@@ -194,26 +234,43 @@ impl Drawn {
         self.states.len() as u32 - 1
     }
 
+    fn numbers(&mut self, now: abi::Dynamic) -> u32 {
+        // Most often it is the scissor that differs.
+        let same = |old: &abi::Dynamic| old.scissor == now.scissor && *old == now;
+        let recent = self.numbers.iter().enumerate().rev().take(RECENT_NUMBERS);
+        if let Some((number, _)) = recent.into_iter().find(|(_, old)| same(old)) {
+            return number as u32;
+        }
+        self.numbers.push(now);
+        self.numbers.len() as u32 - 1
+    }
+
     /// The number of the sets that a pipeline reads.
     fn lists(&mut self, p: &Arc<VkPipeline>, state: u32, sets: &[Option<binding::Bound>]) -> u32 {
         let used = || {
             let used = (0u32..).zip(sets).filter(|(i, _)| p.sets & 1 << i != 0);
             used.filter_map(|(i, set)| Some((i, set.as_ref()?)))
         };
+        let start = binding::mix(0, Arc::as_ptr(p) as u64);
+        let hash = used().fold(start, |hash, (i, set)| set.hash(hash ^ u64::from(i)));
         let pipeline = |lists: &RecordedLists| match &self.states[lists.state as usize] {
             Entry::Draws(state) => std::ptr::eq(state.pipeline.as_ptr(), Arc::as_ptr(p)),
             Entry::Clear(_) => false,
         };
-        let recent = self.lists.iter().enumerate().rev().take(RECENT);
-        let same = |(_, lists): &(usize, &RecordedLists)| {
+        let same = |lists: &RecordedLists| {
             let own = &self.sets[lists.sets.start as usize..lists.sets.end as usize];
             let mut own = own.iter();
-            pipeline(lists)
+            lists.hash == hash
+                && pipeline(lists)
                 && used().all(|(i, set)| own.next().is_some_and(|(j, b)| i == *j && set.same(b)))
                 && own.next().is_none()
         };
-        if let Some((number, _)) = recent.into_iter().find(same) {
-            return number as u32;
+        let known = match self.lists.len() <= RECENT {
+            true => self.lists.iter().position(same).map(|number| number as u32),
+            false => (self.found).find(hash, |number| same(&self.lists[number as usize])),
+        };
+        if let Some(number) = known {
+            return number;
         }
         let start = self.sets.len() as u32;
         let used: Vec<_> = used().map(|(i, set)| (i, set.clone())).collect();
@@ -222,7 +279,9 @@ impl Drawn {
         self.lists.push(RecordedLists {
             state,
             sets: start..end,
+            hash,
         });
+        self.found.add(&self.lists);
         self.lists.len() as u32 - 1
     }
 
@@ -322,39 +381,42 @@ impl Inside {
             let inner = draw::intersection(rect, area) == rect;
             inner.then_some(()).ok_or(INVALID)
         };
-        // The numbers that their states get here, and none if the draws are
-        // outside.
-        let mut states = Vec::with_capacity(theirs.states.len());
         for entry in &theirs.states {
-            let entry = match entry {
-                Entry::Clear(clear) => {
-                    within(clear.rect)?;
-                    entry.clone()
-                }
-                Entry::Draws(state) => {
-                    let part = draw::intersection(state.scissor.map(|v| v as u32), area);
-                    if part[2] == 0 || part[3] == 0 {
-                        states.push(None);
-                        continue;
-                    }
-                    let mut state = state.clone();
-                    state.scissor = part.map(|v| v as i32);
-                    Entry::Draws(state)
-                }
-            };
-            states.push(Some(drawn.states.len() as u32));
-            drawn.states.push(entry);
+            if let Entry::Clear(clear) = entry {
+                within(clear.rect)?;
+            }
         }
-        let first = [drawn.lists.len(), drawn.sets.len(), drawn.push.len()].map(|n| n as u32);
+        let first = [
+            drawn.states.len(),
+            drawn.numbers.len(),
+            drawn.lists.len(),
+            drawn.sets.len(),
+            drawn.push.len(),
+        ];
+        let [
+            first_state,
+            first_numbers,
+            first_lists,
+            first_set,
+            first_push,
+        ] = first.map(|n| n as u32);
+        drawn.states.extend(theirs.states.iter().cloned());
+        drawn.numbers.extend(theirs.numbers.iter().map(|numbers| {
+            let part = draw::intersection(numbers.scissor.map(|v| v as u32), area);
+            abi::Dynamic {
+                scissor: part.map(|v| v as i32),
+                ..*numbers
+            }
+        }));
         drawn.sets.extend(theirs.sets.iter().cloned());
         drawn.push.extend_from_slice(&theirs.push);
         for lists in &theirs.lists {
-            // Nobody names those of a pipeline without any draw that is left.
-            let state = states[lists.state as usize].unwrap_or(u32::MAX);
             drawn.lists.push(RecordedLists {
-                state,
-                sets: lists.sets.start + first[1]..lists.sets.end + first[1],
+                state: lists.state + first_state,
+                sets: lists.sets.start + first_set..lists.sets.end + first_set,
+                hash: lists.hash,
             });
+            drawn.found.add(&drawn.lists);
         }
         let mut clears = (0..).zip(&other.depth_clears).peekable();
         let mut indirect = theirs.indirect.iter().peekable();
@@ -385,17 +447,25 @@ impl Inside {
             let Some(step) = theirs.steps.get(place as usize) else {
                 break;
             };
-            let Some(state) = states[step.state as usize] else {
-                continue;
+            let clears = matches!(theirs.states[step.state as usize], Entry::Clear(_));
+            let dynamic = match clears {
+                true => 0,
+                false => step.dynamic + first_numbers,
             };
+            // Draws outside of the area are left out.
+            let at = drawn.numbers.get(dynamic as usize).map(|n| n.scissor);
+            if !clears && at.is_none_or(|[_, _, width, height]| width == 0 || height == 0) {
+                continue;
+            }
             if let Some((_, place)) = numbers {
                 let number = drawn.steps.len() as u32;
                 drawn.indirect.push((number, place.clone()));
             }
             drawn.steps.push(abi::Step {
-                state,
-                lists: step.lists + first[0],
-                push: step.push + first[2],
+                state: step.state + first_state,
+                dynamic,
+                lists: step.lists + first_lists,
+                push: step.push + first_push,
                 ..*step
             });
         }
@@ -720,18 +790,23 @@ pub(in crate::device::graphics) fn record_draw(
     {
         return Err(INVALID);
     }
-    if p.discards {
+    // Without any sample the attachment load and resolve still run.
+    if p.discards || p.coverage.mask == 0 {
         return Ok(());
     }
     let last = inside.drawn.last;
-    // Often only the sets are other ones.
+    // Often only the numbers or the sets are other ones.
     let same = last.filter(|l| l.changes.state == state.changes.state && l.indexed == indexed);
-    let number = match same {
-        Some(last) => last.step.state,
-        None => match capture(p, state, area, indexed)? {
-            Some(captured) => inside.drawn.state(captured),
+    let dynamic = match same.filter(|l| l.changes.numbers == state.changes.numbers) {
+        Some(last) => last.step.dynamic,
+        None => match numbers(p, state, area)? {
+            Some(numbers) => inside.drawn.numbers(numbers),
             None => return Ok(()),
         },
+    };
+    let number = match same {
+        Some(last) => last.step.state,
+        None => inside.drawn.state(capture(p, state, indexed)?),
     };
     let pinfo = &p.program.info;
     let ubos = &pinfo.ubos[..pinfo.ubo_count as usize];
@@ -743,6 +818,7 @@ pub(in crate::device::graphics) fn record_draw(
         bytes: if pushes { Push::reach(&p.layout) } else { 0 },
         step: abi::Step {
             state: number,
+            dynamic,
             lists: inside.drawn.lists(p, number, &state.sets),
             ..abi::Step::default()
         },
@@ -759,25 +835,11 @@ pub(in crate::device::graphics) fn record_draw(
     Ok(())
 }
 
-/// The state for a draw with this pipeline. None if nothing of it can be seen.
-fn capture<'a>(
-    p: &'a Arc<VkPipeline>,
-    state: &'a State,
-    area: [u32; 4],
-    indexed: bool,
-) -> Result<Option<Captured<'a>>> {
-    let viewport = p.static_viewport.or(state.vk_viewport).ok_or(INVALID)?;
-    // Keep the application viewport and therefore the interpolation domain.
-    // Only the effective scissor limits rasterization to the active region.
-    let rect = draw::intersection(p.static_scissor.or(state.scissor).ok_or(INVALID)?, area);
-    if rect[2] == 0 || rect[3] == 0 {
-        return Ok(None);
-    }
-    let scissor = rect.map(|v| v as i32);
-    let index = if indexed {
-        Some(state.index.as_ref().ok_or(INVALID)?)
-    } else {
-        None
+/// The state for a draw with this pipeline.
+fn capture<'a>(p: &'a Arc<VkPipeline>, state: &'a State, indexed: bool) -> Result<Captured<'a>> {
+    let index = match indexed {
+        true => Some(state.index.as_ref().ok_or(INVALID)?),
+        false => None,
     };
     let mut vbs = [None; abi::MAX_VERTEX_INPUTS];
     for bi in &p.bindings {
@@ -786,63 +848,68 @@ fn capture<'a>(
             vbs[slot] = state.inputs[slot].as_ref();
         }
     }
-    if p.coverage.mask == 0 {
-        // The attachment load and resolve still run for an empty pass.
-        return Ok(None);
-    }
-    let depth_bias = match p.depth_bias {
-        Bias::None => None,
-        Bias::Fixed(factors) => Some(factors),
-        Bias::Dynamic => Some(state.dyn_depth_bias.unwrap_or_default()),
-    };
-    // It is nothing for other primitives, which may leave any number there.
-    let line_width = match p.topology {
-        1 | 2 => p.line_width.or(state.dyn_line_width).unwrap_or(1.),
-        _ => 1.,
-    };
-    let blend_constants = if p.dyn_blend_constants {
-        state.dyn_blend_constants.unwrap_or(p.blend_constants)
-    } else {
-        p.blend_constants
-    };
-    let mut stencil = p.stencil;
-    let mut stencil_back = p.stencil_back;
-    if p.dyn_stencil_compare {
-        if let Some(m) = state.dyn_stencil_compare_mask[0] {
-            stencil.compare_mask = m;
-        }
-        if let Some(m) = state.dyn_stencil_compare_mask[1] {
-            stencil_back.compare_mask = m;
-        }
-    }
-    if p.dyn_stencil_write {
-        if let Some(m) = state.dyn_stencil_write_mask[0] {
-            stencil.write_mask = m;
-        }
-        if let Some(m) = state.dyn_stencil_write_mask[1] {
-            stencil_back.write_mask = m;
-        }
-    }
-    if p.dyn_stencil_reference {
-        if let Some(r) = state.dyn_stencil_reference[0] {
-            stencil.reference = r;
-        }
-        if let Some(r) = state.dyn_stencil_reference[1] {
-            stencil_back.reference = r;
-        }
-    }
-    Ok(Some(Captured {
+    Ok(Captured {
         pipeline: p,
         vbs,
         index,
-        viewport,
-        scissor,
-        depth_bias,
-        line_width,
-        blend_constants,
-        stencil,
-        stencil_back,
         query: state.query.as_ref().map(|Active { begun, .. }| begun),
+    })
+}
+
+/// The numbers for a draw with this pipeline, whether or not they come from commands. None if
+/// nothing of it can be seen.
+fn numbers(p: &VkPipeline, state: &State, area: [u32; 4]) -> Result<Option<abi::Dynamic>> {
+    let (viewport, depth_range) = p.static_viewport.or(state.vk_viewport).ok_or(INVALID)?;
+    // Keep the application viewport and therefore the interpolation domain.
+    // Only the effective scissor limits rasterization to the active region.
+    let rect = draw::intersection(p.static_scissor.or(state.scissor).ok_or(INVALID)?, area);
+    if rect[2] == 0 || rect[3] == 0 {
+        return Ok(None);
+    }
+    let pick = |dynamic: bool, from: [Option<u8>; 2], fixed: [u8; 2]| match dynamic {
+        true => [0, 1].map(|side| from[side].unwrap_or(fixed[side])),
+        false => fixed,
+    };
+    let sides = [&p.stencil, &p.stencil_back];
+    let compare = pick(
+        p.dyn_stencil_compare,
+        state.dyn_stencil_compare_mask,
+        sides.map(|s| s.compare_mask),
+    );
+    let write = pick(
+        p.dyn_stencil_write,
+        state.dyn_stencil_write_mask,
+        sides.map(|s| s.write_mask),
+    );
+    let reference = pick(
+        p.dyn_stencil_reference,
+        state.dyn_stencil_reference,
+        sides.map(|s| s.reference),
+    );
+    Ok(Some(abi::Dynamic {
+        viewport,
+        depth_range,
+        scissor: rect.map(|v| v as i32),
+        depth_bias: match p.depth_bias {
+            Bias::None => [0.; 3],
+            Bias::Fixed(factors) => factors,
+            Bias::Dynamic => state.dyn_depth_bias.unwrap_or_default(),
+        },
+        // It is nothing for other primitives, which may leave any number there.
+        line_width: match p.topology {
+            1 | 2 => p.line_width.or(state.dyn_line_width).unwrap_or(1.),
+            _ => 1.,
+        },
+        blend_constants: match p.dyn_blend_constants {
+            true => state.dyn_blend_constants.unwrap_or(p.blend_constants),
+            false => p.blend_constants,
+        },
+        stencil: [0, 1].map(|side| abi::StencilNumbers {
+            compare_mask: compare[side],
+            write_mask: write[side],
+            reference: reference[side],
+            reserved: 0,
+        }),
     }))
 }
 

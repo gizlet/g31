@@ -84,6 +84,7 @@ struct Places {
 /// What a draw leaves for others that are like it.
 struct State<'a> {
     of: &'a RasterState,
+    place: Option<&'a DrawPlace>,
     window: Window,
     viewport: u64,
     /// The constants of the vertex shader and of the fragment shader.
@@ -224,14 +225,20 @@ impl DirectPass<'_> {
         let Item {
             program,
             state,
+            place,
             uniforms,
             ..
         } = *item;
         let size = self.frame.size;
         let (window, viewport) = match &before {
-            Some(before) if std::ptr::eq(before.of, state) => (before.window, before.viewport),
+            Some(before) if std::ptr::eq(before.of, state) && before.place == place => {
+                (before.window, before.viewport)
+            }
             _ => {
-                let window = state.window(size);
+                let window = match place {
+                    Some(place) => place.with(state).window(size),
+                    None => state.window(size),
+                };
                 let viewport = match &before {
                     Some(before) if before.window.descriptor == window.descriptor => {
                         before.viewport
@@ -285,6 +292,7 @@ impl DirectPass<'_> {
         };
         Ok(State {
             of: state,
+            place,
             window,
             viewport,
             push: [vertex, fragment],

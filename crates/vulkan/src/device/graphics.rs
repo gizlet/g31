@@ -267,8 +267,12 @@ impl State {
     }
 
     pub(super) fn bind_vk(&mut self, pipeline: &Arc<vk_fast::VkPipeline>) {
-        self.vk_pipeline = Arc::downgrade(pipeline);
-        self.pipeline = Weak::new();
+        // Programs often bind the same one again.
+        if !std::ptr::eq(self.vk_pipeline.as_ptr(), Arc::as_ptr(pipeline)) {
+            self.changes.state += 1;
+            self.vk_pipeline = Arc::downgrade(pipeline);
+            self.pipeline = Weak::new();
+        }
     }
 
     fn stride(&self, pipeline: &Pipeline) -> Result<u32> {
@@ -295,6 +299,12 @@ pub(super) struct Input {
     binding: Weak<memory::Backing>,
     offset: u64,
     end: u64,
+}
+impl Input {
+    /// Whether it is this part of a buffer.
+    fn is(&self, binding: *const memory::Backing, offset: u64, end: u64) -> bool {
+        std::ptr::eq(self.binding.as_ptr(), binding) && (self.offset, self.end) == (offset, end)
+    }
 }
 struct Vertices<M, P> {
     indices: Option<indexed::Source<M>>,
@@ -957,7 +967,7 @@ unsafe extern "system" fn set_viewport(
     values: *const vk::Viewport,
 ) {
     unsafe {
-        command::record_graphics(cmd, |_, s, _| {
+        command::record_draw(cmd, |_, s, _| {
             if first != 0 || count != 1 {
                 return Err(UNSUPPORTED);
             }
@@ -974,7 +984,8 @@ unsafe extern "system" fn set_viewport(
                 {
                     return Err(UNSUPPORTED);
                 }
-                s.vk_viewport = Some(([v.x, v.y, v.width, v.height], [v.min_depth, v.max_depth]));
+                let new = ([v.x, v.y, v.width, v.height], [v.min_depth, v.max_depth]);
+                s.changes.number(&mut s.vk_viewport, Some(new));
                 s.viewport = viewport(v).ok();
             } else {
                 s.viewport = Some(viewport(v)?);
@@ -990,20 +1001,21 @@ unsafe extern "system" fn set_scissor(
     values: *const vk::Rect2D,
 ) {
     unsafe {
-        command::record_graphics(cmd, |_, s, _| {
+        command::record_draw(cmd, |_, s, _| {
             if first != 0 || count != 1 {
                 return Err(UNSUPPORTED);
             }
-            s.scissor = Some(scissor(&items(values, 1)?[0])?);
+            let new = scissor(&items(values, 1)?[0])?;
+            s.changes.number(&mut s.scissor, Some(new));
             Ok(())
         })
     }
 }
 unsafe extern "system" fn set_blend_constants(cmd: vk::CommandBuffer, constants: *const [f32; 4]) {
     unsafe {
-        command::record_graphics(cmd, |_, s, _| {
-            let vals = items(constants.cast::<f32>(), 4)?;
-            s.dyn_blend_constants = Some([vals[0], vals[1], vals[2], vals[3]]);
+        command::record_draw(cmd, |_, s, _| {
+            let new = items(constants, 1)?[0];
+            s.changes.number(&mut s.dyn_blend_constants, Some(new));
             Ok(())
         })
     }
@@ -1015,35 +1027,39 @@ unsafe extern "system" fn set_depth_bias(
     slope: f32,
 ) {
     unsafe {
-        command::record_graphics(cmd, |_, s, _| {
-            s.dyn_depth_bias = Some([constant, slope, clamp]);
+        command::record_draw(cmd, |_, s, _| {
+            let new = [constant, slope, clamp];
+            s.changes.number(&mut s.dyn_depth_bias, Some(new));
             Ok(())
         })
     }
 }
 unsafe extern "system" fn set_line_width(cmd: vk::CommandBuffer, width: f32) {
     unsafe {
-        command::record_graphics(cmd, |_, s, _| {
-            s.dyn_line_width = Some(width);
+        command::record_draw(cmd, |_, s, _| {
+            s.changes.number(&mut s.dyn_line_width, Some(width));
             Ok(())
         })
     }
 }
 /// No pipeline can ask for that test.
 unsafe extern "system" fn set_depth_bounds(cmd: vk::CommandBuffer, _: f32, _: f32) {
-    unsafe { command::record_graphics(cmd, |_, _, _| Ok(())) }
+    unsafe { command::record_draw(cmd, |_, _, _| Ok(())) }
 }
-fn apply_stencil_face(dst: &mut [Option<u8>; 2], face: vk::StencilFaceFlags, value: u32) -> Result {
-    let valid = vk::StencilFaceFlags::FRONT | vk::StencilFaceFlags::BACK;
-    if face.is_empty() || !valid.contains(face) {
+fn apply_stencil_face(
+    changes: &mut vk_fast::Changes,
+    old: &mut [Option<u8>; 2],
+    face: vk::StencilFaceFlags,
+    value: u32,
+) -> Result {
+    let sides = [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK];
+    if face.is_empty() || !(sides[0] | sides[1]).contains(face) {
         return Err(INVALID);
     }
-    let byte = value as u8;
-    if face.contains(vk::StencilFaceFlags::FRONT) {
-        dst[0] = Some(byte);
-    }
-    if face.contains(vk::StencilFaceFlags::BACK) {
-        dst[1] = Some(byte);
+    for (old, side) in old.iter_mut().zip(sides) {
+        if face.contains(side) {
+            changes.number(old, Some(value as u8));
+        }
     }
     Ok(())
 }
@@ -1053,8 +1069,9 @@ unsafe extern "system" fn set_stencil_compare_mask(
     compare_mask: u32,
 ) {
     unsafe {
-        command::record_graphics(cmd, |_, s, _| {
-            apply_stencil_face(&mut s.dyn_stencil_compare_mask, face, compare_mask)
+        command::record_draw(cmd, |_, s, _| {
+            let old = &mut s.dyn_stencil_compare_mask;
+            apply_stencil_face(&mut s.changes, old, face, compare_mask)
         })
     }
 }
@@ -1064,8 +1081,9 @@ unsafe extern "system" fn set_stencil_write_mask(
     write_mask: u32,
 ) {
     unsafe {
-        command::record_graphics(cmd, |_, s, _| {
-            apply_stencil_face(&mut s.dyn_stencil_write_mask, face, write_mask)
+        command::record_draw(cmd, |_, s, _| {
+            let old = &mut s.dyn_stencil_write_mask;
+            apply_stencil_face(&mut s.changes, old, face, write_mask)
         })
     }
 }
@@ -1075,8 +1093,9 @@ unsafe extern "system" fn set_stencil_reference(
     reference: u32,
 ) {
     unsafe {
-        command::record_graphics(cmd, |_, s, _| {
-            apply_stencil_face(&mut s.dyn_stencil_reference, face, reference)
+        command::record_draw(cmd, |_, s, _| {
+            let old = &mut s.dyn_stencil_reference;
+            apply_stencil_face(&mut s.changes, old, face, reference)
         })
     }
 }
@@ -1102,7 +1121,7 @@ unsafe extern "system" fn bind2(
     strides: *const u64,
 ) {
     unsafe {
-        command::record_graphics(cmd, |_, state, _| {
+        command::record_draw(cmd, |_, state, _| {
             let vk_fast = cmd.get()?.device.get()?.vk_fast;
             if !vk_fast && (first != 0 || n > 1) {
                 return Err(UNSUPPORTED);
@@ -1162,6 +1181,12 @@ unsafe extern "system" fn bind2(
                         state.dynamic_stride = Some(stride as u32);
                     }
                 }
+                // Programs often bind the same buffer again.
+                let old = state.inputs.get(slot).and_then(Option::as_ref);
+                if old.is_some_and(|old| old.is(Arc::as_ptr(backing), offset, end)) {
+                    continue;
+                }
+                state.changes.state += 1;
                 let inp = Input {
                     binding: Arc::downgrade(backing),
                     offset,
