@@ -1520,6 +1520,20 @@ pub(in crate::triangle::batch) struct InBuffers<'a> {
     pub first: i32,
     pub index_address: u64,
     pub index_bias: i32,
+    of_all: &'a DirectMesh,
+}
+
+impl InBuffers<'_> {
+    /// All vertices that are in the buffers, counted like `first`. Other draws can read
+    /// any of them. Only those of the mesh if it has instances.
+    pub fn reach(&self) -> Range<i64> {
+        match self.layout.instances {
+            1 => (self.of_all.reach)
+                .get_or_init(|| self.of_all.find_reach())
+                .clone(),
+            _ => 0..self.layout.vertices as i64,
+        }
+    }
 }
 
 /// Other vertices in the buffers of a mesh that the GPU reads in place.
@@ -2305,6 +2319,7 @@ impl GeneralMesh {
             first,
             index_address,
             index_bias,
+            of_all: dm,
         })
     }
 

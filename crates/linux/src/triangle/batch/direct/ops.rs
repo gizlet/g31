@@ -177,27 +177,26 @@ pub(super) fn nothing() -> io::Result<ListDraw<'static>> {
     Ok(cover(program(0, false)?, &[0.; 4], None, state))
 }
 
-/// The draws of a pass and where their colors go.
-#[derive(Default)]
-struct Draws<'a> {
-    list: Vec<ListDraw<'a>>,
-    routes: Vec<Route<'a>>,
+/// A draw of the driver in a pass with several targets.
+struct Cover<'a> {
+    draw: ListDraw<'a>,
+    blend: &'static [BlendMode; 8],
+    masks: [u8; 8],
 }
 
-impl<'a> Draws<'a> {
-    fn push(&mut self, draw: ListDraw<'a>, blend: &'a [BlendMode; 8], masks: [u8; 8]) {
-        self.list.push(draw);
-        self.routes.push(Route { blend, masks });
+impl<'a> Cover<'a> {
+    fn call(&'a self) -> Call<'a> {
+        Call::new(&self.draw).to(self.blend, self.masks)
     }
 
-    /// One draw for each target, as a shader writes the color to one of them.
-    /// The first one takes care of depth and stencil.
+    /// One draw for each target that a clear writes, as a shader writes the
+    /// color to one of them. The first one takes care of depth and stencil.
     fn clear(
-        &mut self,
         frame: &Frame,
         clear: &RectClear,
         masks: [u8; 8],
         color: &'a [f32; 4],
+        all: &mut Vec<Self>,
     ) -> io::Result<()> {
         let mut clear = RectClear {
             color_mask: 15,
@@ -205,17 +204,22 @@ impl<'a> Draws<'a> {
         };
         let has_depth = frame.depth.is_some();
         for slot in (0..frame.count).filter(|&slot| frame.writes(slot, masks[slot])) {
-            let draw = cover(program(slot, false)?, color, None, clear.state(has_depth)?);
-            let blend = match clear.blend(slot, masks[slot]) {
-                BlendMode::Replace => &REPLACE,
-                _ => &BY_SHADER,
-            };
-            self.push(draw, blend, masks);
+            all.push(Self {
+                draw: cover(program(slot, false)?, color, None, clear.state(has_depth)?),
+                blend: match clear.blend(slot, masks[slot]) {
+                    BlendMode::Replace => &REPLACE,
+                    _ => &BY_SHADER,
+                },
+                masks,
+            });
             (clear.depth, clear.stencil) = (None, None);
         }
         if clear.depth.is_some() || clear.stencil.is_some() {
-            let draw = cover(program(0, false)?, color, None, clear.state(true)?);
-            self.push(draw, &REPLACE, [0; 8]);
+            all.push(Self {
+                draw: cover(program(0, false)?, color, None, clear.state(true)?),
+                blend: &REPLACE,
+                masks: [0; 8],
+            });
         }
         Ok(())
     }
@@ -227,18 +231,33 @@ impl Device {
         self.direct()
             && targets.loads_directly()
             && accepts(ops.iter().filter_map(|op| match op {
-                PassOp::Draw { draw, .. } => Some(draw),
+                PassOp::Draw { draw, .. } => Some(Call::new(draw)),
                 PassOp::Clear { .. } => None,
             }))
     }
 
-    /// Do `ops` with `targets`.
+    /// Do `ops`, which `accepts_ops` has seen, with `targets`.
     pub fn submit_ops(
         &self,
         targets: &DrawTargets<'_>,
         ops: &[PassOp<'_>],
         waits: PassWaits<'_>,
     ) -> io::Result<Fence> {
+        let found = self.try_submit_ops(targets, ops, waits)?;
+        found.ok_or_else(|| invalid("operations for another encoder"))
+    }
+
+    /// The same for some that nobody has looked at. None if they need another
+    /// path.
+    pub fn try_submit_ops(
+        &self,
+        targets: &DrawTargets<'_>,
+        ops: &[PassOp<'_>],
+        waits: PassWaits<'_>,
+    ) -> io::Result<Option<Fence>> {
+        if !self.direct() || !targets.loads_directly() {
+            return Ok(None);
+        }
         let checked = mrt::Pass::new(
             self,
             targets.colors,
@@ -249,30 +268,66 @@ impl Device {
         )?;
         let frame = Frame::several(&checked);
         let loads = loads(self, targets, &frame)?;
-        let clears: Vec<[f32; 4]> = ops
+        let colors: Vec<[f32; 4]> = ops
             .iter()
-            .map(|op| match op {
-                PassOp::Clear { clear, .. } => clear.color.to_floats(),
-                PassOp::Draw { .. } => [0.; 4],
+            .filter_map(|op| match op {
+                PassOp::Clear { clear, .. } => Some(clear.color.to_floats()),
+                PassOp::Draw { .. } => None,
             })
             .collect();
-        let mut draws = Draws::default();
+        let mut start = Vec::with_capacity(loads.len());
         for load in &loads {
-            let draw = cover(load.program, &[], Some(&load.image), load.state);
-            draws.push(draw, &REPLACE, load.masks);
+            start.push(Cover {
+                draw: cover(load.program, &[], Some(&load.image), load.state),
+                blend: &REPLACE,
+                masks: load.masks,
+            });
         }
-        for (op, color) in ops.iter().zip(&clears) {
-            match op {
-                PassOp::Draw { draw, blend, masks } => draws.push(draw.clone(), blend, *masks),
-                PassOp::Clear { clear, masks } => draws.clear(&frame, clear, *masks, color)?,
+        // The draws of all clears, and how many each of them has.
+        let (mut clears, mut ends) = (Vec::new(), Vec::new());
+        let each = ops.iter().filter_map(|op| match op {
+            PassOp::Clear { clear, masks } => Some((clear, *masks)),
+            PassOp::Draw { .. } => None,
+        });
+        for ((clear, masks), color) in each.zip(&colors) {
+            Cover::clear(&frame, clear, masks, color, &mut clears)?;
+            ends.push(clears.len());
+        }
+        let nothing = Cover {
+            draw: nothing()?,
+            blend: &REPLACE,
+            masks: [0; 8],
+        };
+        let all = || {
+            let mut from = 0;
+            let mut ends = ends.iter();
+            let (clears, start) = (&clears, &start);
+            let ops = ops.iter().flat_map(move |op| {
+                let (draw, of_clear) = match op {
+                    PassOp::Draw { draw, blend, masks } => {
+                        (Some(Call::new(draw).to(blend, *masks)), 0..0)
+                    }
+                    PassOp::Clear { .. } => {
+                        let end = ends.next().copied().unwrap_or(from);
+                        (None, std::mem::replace(&mut from, end)..end)
+                    }
+                };
+                let of_clear = clears[of_clear].iter().map(Cover::call);
+                draw.into_iter().chain(of_clear)
+            });
+            start.iter().map(Cover::call).chain(ops)
+        };
+        let empty = all().next().is_none();
+        let all = || all().chain(empty.then(|| nothing.call()));
+        let room = expected(all());
+        let mut pass = Encoder::new(self, frame, waits.queries, room, Pooled::new(self))?;
+        for call in all() {
+            if !pass.draw(&call)? {
+                return Ok(None);
             }
         }
-        if draws.list.is_empty() {
-            draws.push(nothing()?, &REPLACE, [0; 8]);
-        }
-        let pass = DirectPass::new(self, frame, &draws.list, &draws.routes, waits.queries)?;
         let colors = targets.colors.iter().flatten().map(|c| c.target.buffer);
         let written: Vec<&Buffer> = colors.chain(targets.depth.map(|z| z.buffer)).collect();
-        self.submit_direct(&pass, &written, None, waits)
+        pass.submit(&written, None, waits).map(Some)
     }
 }

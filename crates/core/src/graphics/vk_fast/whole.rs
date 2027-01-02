@@ -43,14 +43,14 @@ impl Whole<'_> {
         target: &DrawTarget<'_>,
         draws: &[ListDraw<'_>],
     ) -> Option<io::Result<Fence>> {
-        let accepted = self.device.accepts_draws(draws);
-        accepted.then(|| self.device.submit_draws(target, draws, self.waits()))
+        let found = self.device.try_submit_draws(target, draws, self.waits());
+        found.transpose()
     }
 
     /// The same for several images, or for one with four samples.
     pub fn ops(&self, targets: &DrawTargets<'_>, ops: &[PassOp<'_>]) -> Option<io::Result<Fence>> {
-        let accepted = self.device.accepts_ops(targets, ops);
-        accepted.then(|| self.device.submit_ops(targets, ops, self.waits()))
+        let found = self.device.try_submit_ops(targets, ops, self.waits());
+        found.transpose()
     }
 }
 

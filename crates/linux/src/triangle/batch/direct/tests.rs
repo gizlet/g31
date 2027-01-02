@@ -25,6 +25,8 @@ thread_local! {
     /// Another size for the pieces of memory with the outputs.
     pub(super) static SMALL_PIECES: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+    /// Let an encoder expect nothing, so that it has to ask for memory again.
+    static SURPRISED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 const FIRST_PIECE: u64 = 0x4000_0000;
 
@@ -40,7 +42,7 @@ impl Part {
     }
 }
 
-/// Memory as the GPU sees it. The pass itself comes first.
+/// Memory as the GPU sees it. The pass itself comes first, and then its code.
 #[derive(Default)]
 struct Memory {
     parts: Vec<Part>,
@@ -158,7 +160,9 @@ impl Reader<'_> {
         let mut out = Vec::new();
         for (i, &word) in words.iter().enumerate() {
             let address = u64::from(word);
-            let inside = self.memory.parts[0].contains(address);
+            // What belongs to the pass is in front of the code.
+            let mut own = self.memory.parts.iter().take_while(|p| p.gpu != CODE);
+            let inside = own.any(|part| part.contains(address));
             if self.program.uses_uniform_buffer() && inside && words.get(i + 1) == Some(&0) {
                 assert!(address.is_multiple_of(16));
                 let Contents(_, hash) =
@@ -1054,23 +1058,93 @@ const ADDRESSES: Addresses = Addresses {
     target: 0,
 };
 
+/// Memory of the host in place of buffers, with addresses for the GPU.
+#[derive(Default)]
+struct Host {
+    blocks: Vec<(u64, Vec<u8>)>,
+    pieces: Vec<(u64, usize)>,
+}
+
+/// The same address for the context of the tiler lets it be compared.
+const CONTEXT: u64 = ADDRESSES.geometry + triangle::CONTEXT as u64;
+
+impl Supply for Host {
+    fn block(&mut self, bytes: usize) -> io::Result<(std::ptr::NonNull<[u8]>, u64)> {
+        let gpu = match self.blocks.len() as u64 {
+            0 => CONTEXT,
+            n => 0x0600_0000 + 0x10_0000 * n,
+        };
+        // Whatever the encoder leaves alone has to be harmless.
+        let mut block = vec![0xa5u8; bytes];
+        let found = std::ptr::NonNull::from(&mut block[..]);
+        self.blocks.push((gpu, block));
+        Ok((found, gpu))
+    }
+    fn outputs(&mut self, bytes: usize) -> io::Result<u64> {
+        let gpu = FIRST_PIECE + 0x100_0000 * self.pieces.len() as u64;
+        self.pieces.push((gpu, bytes));
+        Ok(gpu)
+    }
+}
+
+type Written<'a> = Encoder<'a, Host>;
+
 /// Storage of threads for the shaders of a pass that need some.
-fn scratch(pass: &DirectPass<'_>, any: Mapping) -> Option<[u8; 32]> {
+fn scratch(pass: &Written<'_>, any: Mapping) -> Option<[u8; 32]> {
     let ring = Mapping {
         gpu_va: STACK,
         size: 1 << 24,
         bda: false,
         ..any
     };
-    let layout = pass.scratch?;
+    let layout = pass.scratch().unwrap()?;
     Some(layout.encode_direct(ring, Some((ring, 0))).unwrap().1)
 }
 
-/// Encode `pass` and compare it with what the other encoder made of `draws`.
+/// The memory of meshes that have some of their own.
+fn external<'a>(device: &Device, draws: impl Iterator<Item = &'a ListDraw<'a>>) -> Vec<Part> {
+    let meshes = draws.filter_map(|draw| match draw {
+        ListDraw::GeneralMesh { mesh, .. } if !mesh.is_inline() && !mesh.is_direct() => Some(mesh),
+        _ => None,
+    });
+    let part = |mesh: &&GeneralMesh| {
+        let (buffer, offset) = mesh.gpu_slice(device).unwrap();
+        Part {
+            gpu: buffer.gpu_va() + offset,
+            bytes: mesh.staged().to_vec(),
+        }
+    };
+    meshes.map(part).collect()
+}
+
+/// Write the end of a pass. Returns all that it has in memory, the code last.
+fn end(pass: &mut Written<'_>, scratch: Option<[u8; 32]>, label: &str) -> Vec<Part> {
+    let code = pass.code().unwrap();
+    let heap_bytes = pass.heap_bytes().unwrap();
+    pass.finish(CODE, (HEAP, heap_bytes), scratch)
+        .unwrap_or_else(|e| panic!("{label}: {e}"));
+    let mut bytes = Vec::new();
+    pass.each_code(&code, |part| {
+        bytes.extend_from_slice(part);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(bytes.len(), code.bytes);
+    bytes.resize(bytes.len() + 64, 0);
+    let block = |(gpu, bytes): &(u64, Vec<u8>)| Part {
+        gpu: *gpu,
+        bytes: bytes.clone(),
+    };
+    let mut parts: Vec<Part> = pass.supply.blocks.iter().map(block).collect();
+    parts.push(Part { gpu: CODE, bytes });
+    parts
+}
+
+/// Compare `pass` with what the other encoder made of `draws`.
 #[allow(clippy::too_many_arguments)]
 fn compare(
     device: &Device,
-    pass: &DirectPass<'_>,
+    mut pass: Written<'_>,
     draws: &[ListDraw<'_>],
     reference: Encoded,
     target: u64,
@@ -1078,70 +1152,36 @@ fn compare(
     shared: &Memory,
     label: &str,
 ) {
-    // The same address for the context of the tiler lets it be compared.
-    let context = ADDRESSES.geometry + triangle::CONTEXT as u64;
+    let context = CONTEXT;
     let addresses = Addresses {
         geometry: context,
         target,
         ..ADDRESSES
     };
-    let mut meshes = vec![0; pass.streams.len()];
-    let mut external = Vec::new();
-    for (stream, address) in pass.streams.iter().zip(&mut meshes) {
-        if let Vertices::Mesh(mesh) = stream.vertices
-            && !mesh.is_inline()
-        {
-            let (buffer, offset) = mesh.gpu_slice(device).unwrap();
-            *address = buffer.gpu_va() + offset;
-            if !mesh.is_direct() {
-                external.push(Part {
-                    gpu: *address,
-                    bytes: mesh.staged().to_vec(),
-                });
-            }
-        }
-    }
-    // Whatever the encoder leaves alone has to be harmless.
-    let mut bytes = vec![0xa5u8; pass.bytes];
-    let place = |number: usize| FIRST_PIECE + 0x100_0000 * number as u64;
-    let pieces: Vec<u64> = (0..pass.pieces.len()).map(place).collect();
-    let first = pass
-        .encode(&mut bytes, addresses, &meshes, &pieces, scratch)
-        .unwrap_or_else(|e| panic!("{label}: {e}"));
+    let external = external(device, draws.iter());
+    let parts = end(&mut pass, scratch, label);
+    let first = pass.jobs.first;
     let mut frame = vec![0u8; pass.frame.bytes()];
     pass.frame.encode(addresses, &mut frame).unwrap();
     assert_eq!(frame, reference.frame, "{label}: frame");
     let tiler = triangle::CONTEXT..triangle::VS_PUSH;
     assert_eq!(
-        bytes[..tiler.len()],
+        parts[0].bytes[..tiler.len()],
         reference.memory[tiler],
         "{label}: tiler"
     );
 
-    let with = |gpu: u64, own: Vec<u8>, mut code: Vec<u8>| {
-        code.resize(code.len() + 64, 0);
-        let mut parts = vec![
-            Part { gpu, bytes: own },
-            Part {
-                gpu: CODE,
-                bytes: code,
-            },
-        ];
+    let with = |mut parts: Vec<Part>| {
         parts.extend(shared.parts.iter().cloned());
         parts.extend(external.iter().cloned());
         Memory { parts }
     };
-    let mut code = Vec::new();
-    for program in &pass.programs {
-        code.extend_from_slice(program.code());
-    }
-    for (_, blend) in &pass.blends {
-        code.extend_from_slice(blend);
-    }
-    assert_eq!(code.len(), pass.code_bytes);
-    let own = with(context, bytes, code);
+    let own = with(parts);
     let start = ADDRESSES.geometry;
-    let other = with(start, reference.memory, reference.code);
+    let mut code = reference.code;
+    code.resize(code.len() + 64, 0);
+    let other = [(start, reference.memory), (CODE, code)];
+    let other = with(other.map(|(gpu, bytes)| Part { gpu, bytes }).to_vec());
     let targets = pass.frame.count;
     let (mut written, new) = follow(&own, first, context, draws, targets);
     let (_, mut old) = follow(&other, start, context, draws, targets);
@@ -1170,11 +1210,9 @@ fn compare(
     for pair in written.windows(2) {
         assert!(pair[0][1] <= pair[1][0], "{label}: outputs overlap");
     }
-    let used = pieces.iter().zip(&pass.pieces);
-    let mut bounds: Vec<_> = used.map(|(at, bytes)| (*at, *bytes)).collect();
-    if bounds.is_empty() {
-        bounds.push((context, pass.bytes));
-    }
+    let blocks = pass.supply.blocks.iter();
+    let blocks = blocks.map(|(gpu, bytes)| (*gpu, bytes.len()));
+    let bounds: Vec<_> = blocks.chain(pass.supply.pieces.iter().copied()).collect();
     for [start, end] in written {
         let inside = |(at, bytes): &(u64, usize)| *at <= start && end <= at + *bytes as u64;
         assert!(bounds.iter().any(inside), "{label}: outputs elsewhere");
@@ -1183,17 +1221,29 @@ fn compare(
 
 /// The pass, or a message that says which draw it cannot have.
 fn pass<'a>(
-    device: &Device,
-    frame: impl Fn() -> Frame,
+    device: &'a Device,
+    frame: Frame,
     draws: &'a [ListDraw<'a>],
     routes: &[Route<'a>],
     label: &str,
-) -> DirectPass<'a> {
-    if accepts(draws.iter()) {
-        return DirectPass::new(device, frame(), draws, routes, &[])
-            .unwrap_or_else(|e| panic!("{label}: {e}"));
+) -> Written<'a> {
+    let call = |i: usize| Call {
+        route: routes.get(i).copied(),
+        ..Call::new(&draws[i])
+    };
+    if accepts((0..draws.len()).map(call)) {
+        let room = match SURPRISED.get() {
+            true => [0; 2],
+            false => expected((0..draws.len()).map(call)),
+        };
+        let mut pass = Encoder::new(device, frame, &[], room, Host::default()).unwrap();
+        for i in 0..draws.len() {
+            let drawn = pass.draw(&call(i));
+            assert!(drawn.unwrap_or_else(|e| panic!("{label}: draw {i}: {e}")));
+        }
+        return pass;
     }
-    let refused = |i: &usize| !accepts(draws[*i..*i + 1].iter());
+    let refused = |i: &usize| !accepts(std::iter::once(call(*i)));
     let first = (0..draws.len()).find(refused).map(|i| match &draws[i] {
         ListDraw::GeneralMesh {
             program,
@@ -1267,7 +1317,7 @@ fn compare_random_passes() {
     assert_eq!(programs.iter().filter(spills).count(), 1);
     let mut random = Random(7);
     let mut indexed = 0;
-    let mut pieces = 0;
+    let (mut pieces, mut blocks) = (0, 0);
     for round in 0..600 {
         let count = 1 + random.next(if round < 300 { 3 } else { 14 });
         let mut draws = Vec::new();
@@ -1376,10 +1426,13 @@ fn compare_random_passes() {
             },
         };
         let label = format!("pass {round}");
-        let frame = || Frame::one(&device, &target).unwrap();
+        let frame = Frame::one(&device, &target).unwrap();
         SMALL_PIECES.set([None, Some(4096), Some(1024)][round % 3]);
+        SURPRISED.set(round % 5 == 0);
         let pass = pass(&device, frame, &draws, &[], &label);
-        pieces += pass.pieces.len();
+        pieces += pass.supply.pieces.len();
+        blocks += pass.supply.blocks.len() - 1;
+        indexed += pass.shaders.iter().filter(|(s, _)| s.indexed).count();
         let addresses = Addresses {
             target: color_buffer.gpu_va(),
             ..ADDRESSES
@@ -1388,12 +1441,12 @@ fn compare_random_passes() {
         let reference = old(&device, &target, &draws, addresses, scratch);
         let to = addresses.target;
         compare(
-            &device, &pass, &draws, reference, to, scratch, &memory, &label,
+            &device, pass, &draws, reference, to, scratch, &memory, &label,
         );
-        indexed += pass.shaders.iter().filter(|s| s.indexed).count();
     }
     assert!(indexed > 20, "jobs of both kinds: {indexed}");
     assert!(pieces > 400, "outputs in pieces: {pieces}");
+    assert!(blocks > 40, "more blocks than one: {blocks}");
 }
 
 #[test]
@@ -1636,33 +1689,13 @@ fn compare_meshes_of_all_primitives() {
             depth: None,
             opts: Default::default(),
         };
-        let frame = || Frame::one(&device, &target).unwrap();
-        let pass = pass(&device, frame, &draws, &[], "a mesh");
-        let mut meshes = [0];
-        let mut parts = shared.parts.clone();
-        if !mesh.is_inline() {
-            let (buffer, offset) = mesh.gpu_slice(&device).unwrap();
-            meshes[0] = buffer.gpu_va() + offset;
-            if !mesh.is_direct() {
-                parts.push(Part {
-                    gpu: meshes[0],
-                    bytes: mesh.staged().to_vec(),
-                });
-            }
-        }
-        let addresses = Addresses {
-            target: color.gpu_va(),
-            ..ADDRESSES
-        };
-        let mut bytes = vec![0; pass.bytes];
-        let first = pass
-            .encode(&mut bytes, addresses, &meshes, &[], None)
-            .unwrap();
-        let mut code = program.code().to_vec();
-        code.resize(code.len() + 64, 0);
-        let own = [(ADDRESSES.geometry, bytes), (CODE, code)];
-        parts.splice(0..0, own.map(|(gpu, bytes)| Part { gpu, bytes }));
-        let (_, mut seen) = follow(&Memory { parts }, first, addresses.geometry, &draws, 1);
+        let frame = Frame::one(&device, &target).unwrap();
+        let mut pass = pass(&device, frame, &draws, &[], "a mesh");
+        let mut parts = end(&mut pass, None, "a mesh");
+        parts.extend(shared.parts.iter().cloned());
+        parts.extend(external(&device, draws.iter()));
+        let first = pass.jobs.first;
+        let (_, mut seen) = follow(&Memory { parts }, first, CONTEXT, &draws, 1);
         (seen.remove(0), mesh.primitives())
     };
     let triangles = make(TRIANGLES);
@@ -1705,9 +1738,9 @@ fn compare_meshes_of_all_primitives() {
                     state: state.into(),
                 }]
             };
-            assert!(accepts(draw(mesh, sized).iter()));
-            assert!(!accepts(draw(mesh, state).iter()));
-            assert!(!accepts(draw(triangles, sized).iter()));
+            assert!(accepts(draw(mesh, sized).iter().map(Call::new)));
+            assert!(!accepts(draw(mesh, state).iter().map(Call::new)));
+            assert!(!accepts(draw(triangles, sized).iter().map(Call::new)));
             for (mesh, state) in [(mesh, sized), (mesh, state), (triangles, sized)] {
                 let lists = packed::PreparedLists::prepare_draws(
                     SIZE,
@@ -1877,7 +1910,7 @@ fn compare_random_primitives() {
             mrt::Pass::new(&device, &colors, depth, false, samples, &[])
                 .unwrap_or_else(|e| panic!("pass {round}: {e}"))
         });
-        let frame = || match &checked {
+        let frame = match &checked {
             Some(pass) => Frame::several(pass),
             None => {
                 let target = DrawTarget {
@@ -1909,7 +1942,7 @@ fn compare_random_primitives() {
         let several = checked.as_ref().map(|pass| (pass, routes));
         let reference = old_primitives(&device, &draws, addresses, depth, mode, several);
         let to = addresses.target;
-        compare(&device, &pass, &draws, reference, to, None, &memory, &label);
+        compare(&device, pass, &draws, reference, to, None, &memory, &label);
     }
 }
 

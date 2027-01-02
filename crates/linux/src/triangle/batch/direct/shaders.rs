@@ -2,6 +2,7 @@
 use super::*;
 use g31_bifrost::blend::{BlendLink, Links};
 use g31_bifrost::raster::ForwardPixels;
+use memory::Later;
 
 const VERTEX_STATE: usize = 64;
 /// A state and what each color target does with the color.
@@ -32,18 +33,35 @@ pub(super) struct Shaders<'a> {
     pub varyings: u8,
 }
 
-/// Where the descriptors are.
-#[derive(Clone, Copy, Default)]
+/// Where the descriptors are. Their contents need the address of the code, which
+/// is known only when all shaders of a pass are.
+#[derive(Clone, Copy)]
 pub(super) struct Placed {
-    pub vertex: u64,
-    pub fragment: u64,
-    pub varyings: u64,
+    pub vertex: Later,
+    pub fragment: Later,
+    pub varyings: Later,
+}
+
+impl Placed {
+    /// For a program that describes this many targets.
+    pub fn take(memory: &mut Memory<'_>, program: &Program, targets: usize) -> Self {
+        Self {
+            vertex: memory.leave(VERTEX_STATE, 64),
+            fragment: memory.leave(fragment_bytes(targets), 64),
+            varyings: memory.leave(8 * outputs(program), 64),
+        }
+    }
+}
+
+/// What the vertex shader stores: the position, varyings and the size of a point.
+fn outputs(program: &Program) -> usize {
+    1 + program.interpolator_count() + usize::from(program.writes_point_size())
 }
 
 /// Room for the descriptors of one program that describe this many targets.
 pub(super) fn bytes(program: &Program, targets: usize) -> usize {
-    let outputs = 1 + program.interpolator_count() + usize::from(program.writes_point_size());
-    VERTEX_STATE + fragment_bytes(targets).next_multiple_of(64) + (8 * outputs).next_multiple_of(64)
+    let varyings = 8 * outputs(program);
+    VERTEX_STATE + fragment_bytes(targets).next_multiple_of(64) + varyings.next_multiple_of(64)
 }
 
 fn fragment_bytes(targets: usize) -> usize {
@@ -107,15 +125,11 @@ impl<'a> Shaders<'a> {
     }
 
     /// Both descriptors, built by the functions that encode whole records.
-    fn encode(
-        &self,
-        pass: &DirectPass<'_>,
-        code: u64,
-    ) -> io::Result<([u8; VERTEX_STATE], [u8; FRAGMENT_STATE])> {
+    fn encode(&self, pass: &Whole<'_>) -> io::Result<([u8; VERTEX_STATE], [u8; FRAGMENT_STATE])> {
         // Any address that the functions accept. Nothing here keeps it.
         const GEOMETRY: u64 = 32 << 20;
         let Self { program, state, .. } = *self;
-        let frame = &pass.frame;
+        let &Whole { frame, code, .. } = pass;
         let mut record = [0u8; GEOMETRY_BYTES];
         let zeros = [0u32; 64];
         let entry = code + self.code;
@@ -244,34 +258,45 @@ impl<'a> Shaders<'a> {
         Ok(out)
     }
 
-    pub fn place(
-        &self,
-        pass: &DirectPass<'_>,
-        memory: &mut encode::Memory<'_>,
-        code: u64,
-    ) -> io::Result<Placed> {
-        let (vertex, fragment) = self.encode(pass, code)?;
+    /// Write the descriptors to their place.
+    ///
+    /// # Safety
+    /// The memory is still there, and no job reads it yet.
+    pub unsafe fn write(&self, to: &Placed, pass: &Whole<'_>) -> io::Result<()> {
+        let (vertex, fragment) = self.encode(pass)?;
         let count = self.program.interpolator_count();
         let targets = pass.frame.targets(self.program);
         // Positions, varyings of a vertex side by side, sizes of points.
-        let mut outputs = [0u32; 2 * (2 + MAX_VARYINGS)];
-        outputs[0] = SNAP4;
-        for i in 0..count {
+        let mut outputs = [[0u32; 2]; 2 + MAX_VARYINGS];
+        outputs[0][0] = SNAP4;
+        for (i, output) in outputs[1..=count].iter_mut().enumerate() {
             let varying = self.program.stored_varying(i);
-            outputs[2 + 2 * i] = varying.format() | 1;
-            outputs[3 + 2 * i] = varying.offset.into();
+            *output = [varying.format() | 1, varying.offset.into()];
         }
-        let mut used = 2 + 2 * count;
-        if self.program.writes_point_size() {
-            outputs[used] = R16F | 2;
-            used += 2;
+        outputs[1 + count][0] = R16F | 2;
+        let outputs = &outputs[..self::outputs(self.program)];
+        let words = outputs.iter().flatten().flat_map(|word| word.to_le_bytes());
+        let mut bytes = [0; 8 * (2 + MAX_VARYINGS)];
+        for (out, byte) in bytes.iter_mut().zip(words) {
+            *out = byte;
         }
-        Ok(Placed {
-            vertex: memory.put(&vertex, 64),
-            fragment: memory.put(&fragment[..fragment_bytes(targets)], 64),
-            varyings: memory.words(&outputs[..used], 64),
-        })
+        // SAFETY: as the caller promises.
+        unsafe {
+            to.vertex.write(&vertex);
+            to.fragment.write(&fragment[..fragment_bytes(targets)]);
+            to.varyings.write(&bytes[..8 * outputs.len()]);
+        }
+        Ok(())
     }
+}
+
+/// What the descriptors take from the pass.
+pub(super) struct Whole<'p> {
+    pub frame: &'p Frame,
+    pub features: u64,
+    pub heap_bytes: u32,
+    /// The address of all code.
+    pub code: u64,
 }
 
 const MAX_VARYINGS: usize = g31_compiler::graphics::MAX_VARYINGS;

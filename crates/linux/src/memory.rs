@@ -1142,23 +1142,37 @@ impl Buffer {
         len: u32,
         encode: impl FnOnce(&mut [u8]),
     ) -> io::Result<()> {
-        if !self.transfer_data()
-            || self.is_imported()
-            || Arc::strong_count(&self.0) != 1
-            || self
-                .0
-                .client_map
-                .lock()
-                .map_err(|_| io::Error::other("client mapping poisoned"))?
-                .is_some()
-        {
-            return Err(invalid("expected private data allocation"));
-        }
+        self.check_private_data()?;
         self.access(0, len as usize, true, None, |ptr| {
             // SAFETY: access bounds and exclusively locks the mapped range.
             // The private data BO has not escaped to any client.
             encode(unsafe { std::slice::from_raw_parts_mut(ptr, len as usize) })
         })
+    }
+
+    fn check_private_data(&mut self) -> io::Result<()> {
+        let map = self.0.client_map.lock();
+        let map = map.map_err(|_| io::Error::other("client mapping poisoned"))?;
+        if !self.transfer_data()
+            || self.is_imported()
+            || Arc::strong_count(&self.0) != 1
+            || map.is_some()
+        {
+            return Err(invalid("expected private data allocation"));
+        }
+        Ok(())
+    }
+
+    /// All bytes of such an allocation. They stay mapped as long as somebody
+    /// has the buffer. The caller is the only one to write there, and no longer
+    /// once a job can read them.
+    pub(super) fn private_bytes(&mut self) -> io::Result<NonNull<[u8]>> {
+        self.check_private_data()?;
+        let size = self.size() as usize;
+        let mut start = None;
+        self.access(0, size, true, None, |ptr| start = NonNull::new(ptr))?;
+        let start = start.ok_or_else(|| invalid("a buffer without a mapping"))?;
+        Ok(NonNull::slice_from_raw_parts(start, size))
     }
 
     /// Whether no job uses it, also if somebody else orders the accesses.
