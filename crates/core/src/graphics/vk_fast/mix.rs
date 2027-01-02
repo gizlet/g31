@@ -102,7 +102,7 @@ fn run(session: &VkSession, mix: &abi::Mix) -> io::Result<()> {
     };
 
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
-    st.flush_pending_work(&session.pooled)?;
+    st.flush_pending_work(session)?;
     st.throttle()?;
     let (from_res, to_res) = (from_bo.mapping().reservation, to_bo.mapping().reservation);
     st.wait_pending_transfer(from_res)?;

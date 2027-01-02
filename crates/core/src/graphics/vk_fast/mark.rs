@@ -6,6 +6,8 @@ use std::ffi::c_void;
 /// The passes and copies in flight at one place in the stream of commands.
 pub(crate) struct Mark {
     fences: Vec<Fence>,
+    /// Small copies that come behind all of that.
+    asked: VecDeque<Arc<Asked>>,
     failed: bool,
 }
 
@@ -28,6 +30,7 @@ impl SessionState {
         self.inflight.retain(active);
         self.pending_transfers.retain(|(_, f)| active(f));
         self.kernels.retain(|(_, f)| active(f));
+        self.marked.retain(|asked| asked.waits());
         for i in (0..self.active_writes.len()).rev() {
             // The last command on an image follows all earlier ones on it.
             let status = self.active_writes[i]
@@ -87,10 +90,13 @@ pub(crate) unsafe extern "C" fn mark_vk_session(session: Handle) -> Handle {
     let s = unsafe { &*session.cast::<VkSession>() };
     let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
     st.buffers_changed();
-    let flushed = st.flush_pending_work(&s.pooled);
+    let flushed = st.flush_but_asked(s);
     st.retire();
+    let asked = std::mem::take(&mut st.asked);
+    st.marked.extend(asked.iter().cloned());
     let mark = Mark {
         fences: st.inflight.iter().cloned().collect(),
+        asked: asked.into(),
         failed: false,
     };
     drop(st);
@@ -115,20 +121,31 @@ pub(crate) unsafe extern "C" fn poll_vk_mark(
     }
     // SAFETY: the caller owns the mark and keeps the session.
     let (s, mark) = unsafe { (&*session.cast::<VkSession>(), &mut *mark.cast::<Mark>()) };
-    mark.fences.retain(|f| {
-        let status = f.status();
-        mark.failed |= !matches!(status, Status::Active | Status::Success);
-        status == Status::Active
-    });
-    // The last one mostly ends last.
-    if let Some(last) = mark.fences.last() {
-        let argument = Argument(argument);
-        last.on_complete(move |_| {
-            let Argument(argument) = { argument };
-            // SAFETY: called once, as announced by the result below.
-            unsafe { wake(argument) }
+    loop {
+        mark.fences.retain(|f| {
+            let status = f.status();
+            mark.failed |= !matches!(status, Status::Active | Status::Success);
+            status == Status::Active
         });
-        return 0;
+        // The last one mostly ends last.
+        if let Some(last) = mark.fences.last() {
+            let argument = Argument(argument);
+            last.on_complete(move |_| {
+                let Argument(argument) = { argument };
+                // SAFETY: called once, as announced by the result below.
+                unsafe { wake(argument) }
+            });
+            return 0;
+        }
+        let Some(asked) = mark.asked.pop_front().filter(|_| !mark.failed) else {
+            break;
+        };
+        match asked.finish(s) {
+            Ok(fence) => mark.fences.extend(fence),
+            Err(e) => {
+                s.outcome("a small copy", Err::<(), _>(e));
+            }
+        }
     }
     // Commands that are being encoded right now see to this themselves.
     if let Ok(mut st) = s.state.try_lock() {

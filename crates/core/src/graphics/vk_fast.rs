@@ -638,6 +638,9 @@ struct SessionState {
     pending_copies: Vec<PendingCopy>,
     /// The uploads since the last mark that have been submitted.
     staged: Vec<PendingCopy>,
+    /// Small copies since the last mark that nobody has made yet, and those before it.
+    asked: Vec<Arc<Asked>>,
+    marked: Vec<Arc<Asked>>,
     /// Tracks exact uniform `(clear_depth_bits, clear_stencil)` for depth BOs
     /// when no draw has modified depth/stencil since the clear.
     depth_uniform: HashMap<u64, (u32, u8)>,
@@ -683,7 +686,7 @@ struct VkSession {
 impl Drop for VkSession {
     fn drop(&mut self) {
         if let Ok(mut st) = self.state.lock() {
-            let _ = st.flush_pending_work(&self.pooled);
+            let _ = st.flush_pending_work(self);
             let _ = st.drain_all();
         }
     }
@@ -1136,9 +1139,16 @@ impl SessionState {
         Ok(())
     }
 
-    fn flush_pending_work(&mut self, pooled: &Device) -> io::Result<()> {
-        self.flush_pending_copies(pooled)?;
-        self.flush_pending_mips(pooled)
+    /// Everything that was left for later goes to the GPU, before another command.
+    fn flush_pending_work(&mut self, session: &VkSession) -> io::Result<()> {
+        self.flush_but_asked(session)?;
+        self.settle_asked(session)
+    }
+
+    /// The same without the small copies.
+    fn flush_but_asked(&mut self, session: &VkSession) -> io::Result<()> {
+        self.flush_pending_copies(&session.pooled)?;
+        self.flush_pending_mips(&session.pooled)
     }
 
     fn drain_all(&mut self) -> io::Result<()> {
@@ -1779,6 +1789,7 @@ pub(super) use steps::{
     set_vk_clear_words, submit_vk_counted_pass, submit_vk_depth_clears, submit_vk_pass,
     submit_vk_pass_msaa4, submit_vk_steps, submit_vk_tile_resolve4,
 };
+use transfers::Asked;
 pub(super) use transfers::transfer_vk;
 use whole::Whole;
 
@@ -3427,6 +3438,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
 
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
     st.settling.next_pass();
+    st.settle_asked(session)?;
     if !st.pending_copies.is_empty() || !st.pending_mips.is_empty() {
         let mut pass_handles = [0u32; 48];
         let mut ph_len = 0usize;
@@ -3465,7 +3477,7 @@ fn submit_pass_inner(session: &VkSession, all: &draws::Pass<'_>, again: bool) ->
         }
         drop(push_h);
         if overflow {
-            st.flush_pending_work(&session.pooled)?;
+            st.flush_pending_work(session)?;
         } else {
             let hs = &pass_handles[..ph_len];
             st.flush_pending_copies_if_touched(&session.pooled, hs)?;
@@ -4564,6 +4576,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
             let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
             let sh = src_bo.handle();
             let dh = dst_bo.handle();
+            st.settle_asked(session)?;
             st.flush_pending_copies_if_touched(&session.pooled, &[sh, dh])?;
             let len = st.pending_mips.len();
             let touches = |m: &PendingMip| {
@@ -4612,7 +4625,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         // scratch plane fully pipelined on GPU.
         let (tmp_bo, tmp_stride) = {
             let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.flush_pending_work(&session.pooled)?;
+            st.flush_pending_work(session)?;
             let words = vk_target_format(b.dst_format).bytes_per_pixel().div_ceil(4);
             st.blit_tmp_target(&session.device, [b.src_width * words, b.src_height])?
         };
@@ -4765,7 +4778,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
     };
 
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
-    st.flush_pending_work(&session.pooled)?;
+    st.flush_pending_work(session)?;
     let src_off_u32 = u32::try_from(b.src_offset).map_err(|_| refused!())?;
     let rt_key = RtViewKey {
         bo_gen: src_bo.generation(),
@@ -5064,6 +5077,7 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
     {
         let sh = buf_bo.handle();
         let dh = img_bo.handle();
+        st.settle_asked(session)?;
         st.flush_pending_mips_if_touched(&session.pooled, &[sh, dh])?;
         let conflict = st.pending_copies.len() >= 16
             || st
@@ -5082,7 +5096,7 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
         });
         return Ok(());
     }
-    st.flush_pending_work(&session.pooled)?;
+    st.flush_pending_work(session)?;
     // GPU-pipelined contiguous buffer-to-linear-image upload via JS1 compute transfer:
     // avoids CPU stall (`f.wait`) AND avoids slow CPU reads from uncached WC staging memory.
     if by_gpu && !owned_active {
@@ -5349,6 +5363,8 @@ pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
             pending_mips: Vec::new(),
             pending_copies: Vec::new(),
             staged: Vec::new(),
+            asked: Vec::new(),
+            marked: Vec::new(),
             depth_uniform: HashMap::new(),
             depth_only_color: None,
             blit_tmp: Vec::new(),
@@ -5399,8 +5415,13 @@ pub(super) unsafe extern "C" fn wait_vk_session(session: Handle) -> i32 {
     let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
     // Transfers and compute jobs follow.
     st.buffers_changed();
-    let flushed = st.flush_pending_work(&s.pooled);
-    let drained = st.drain_all();
+    let flushed = st.flush_but_asked(s);
+    let mut drained = st.drain_all();
+    // The CPU can make these now, if nobody else uses their buffers.
+    let flushed = flushed.and(st.settle_asked(s));
+    if !st.inflight.is_empty() {
+        drained = drained.and(st.drain_all());
+    }
     drop(st);
     s.outcome("a copy", flushed);
     s.outcome("part of a render pass", drained)

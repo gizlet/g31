@@ -35,7 +35,7 @@ typedef float color[4];
     X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdDrawIndirect) \
     X(vkCmdDrawIndexedIndirect) X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyBuffer) \
     X(vkCmdUpdateBuffer) X(vkCmdFillBuffer) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdClearColorImage) X(vkCmdBlitImage) \
-    X(vkCmdClearAttachments) X(vkCmdSetDepthBias) X(vkCmdSetDepthBounds) X(vkCmdSetLineWidth) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdCopyImage) X(vkDeviceWaitIdle) \
+    X(vkCmdClearAttachments) X(vkCmdSetDepthBias) X(vkCmdSetDepthBounds) X(vkCmdSetLineWidth) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdCopyImage) X(vkDeviceWaitIdle) X(vkQueueWaitIdle) \
     X(vkGetFenceStatus) X(vkCreateSemaphore) X(vkDestroyImage) X(vkDestroyImageView)
 #define DECLARE(name) static PFN_##name name;
 INSTANCE_CALLS(DECLARE)
@@ -3619,6 +3619,7 @@ static void lanes(int small) {
 #include "settled_vk.h"
 #include "shadows_vk.h"
 #include "states_vk.h"
+#include "tails_vk.h"
 
 // The limits that Vulkan 1.0 asks of every device. Optional features that the
 // device does not have need no limit.
@@ -3752,6 +3753,7 @@ int main(int argc, char **argv) {
     add_settled();
     add_shadows();
     add_states();
+    add_tails();
     add(many_indirect, 65, "indirect-65");
     add(many_indirect, 1500, "indirect-1500");
     add(many_indirect, 12000, "indirect-12000");

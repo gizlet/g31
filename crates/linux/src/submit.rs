@@ -3,7 +3,7 @@
 use super::{
     Buffer, Device, Render, countdown::Countdown, drm, invalid, memory, next_id, unsupported,
 };
-use g31_execution::{CheckedChain, Mapping};
+use g31_execution::{Bell, CheckedChain, Mapping};
 #[cfg(not(target_os = "linux"))]
 use std::io::Write;
 #[cfg(test)]
@@ -281,7 +281,6 @@ fn put_fence_vec(mut v: Vec<Fence>) {
 struct SlotGateState {
     active: std::collections::VecDeque<Fence>,
     submitting: usize,
-    waiting: usize,
 }
 
 /// Limits concurrent un-chained fragment tips to `MAX_SLOT_CHAINS` without
@@ -290,7 +289,7 @@ struct SlotGateState {
 #[derive(Debug, Default)]
 pub(crate) struct SlotGate {
     state: Mutex<SlotGateState>,
-    wake: Condvar,
+    wake: Bell,
 }
 
 impl SlotGate {
@@ -306,9 +305,7 @@ impl SlotGate {
                 s.submitting += 1;
                 return Some(dep);
             }
-            s.waiting += 1;
             s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner());
-            s.waiting -= 1;
         }
     }
 
@@ -334,9 +331,7 @@ impl SlotGate {
                 s.submitting += 1;
                 return (Some(dep), None);
             }
-            s.waiting += 1;
             s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner());
-            s.waiting -= 1;
         }
     }
 
@@ -344,10 +339,8 @@ impl SlotGate {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.submitting -= 1;
         s.active.push_back(fence);
-        if s.waiting != 0 {
-            drop(s);
-            self.wake.notify_one();
-        }
+        drop(s);
+        self.wake.ring_once();
     }
 
     fn abort(&self, restore: Option<Fence>) {
@@ -356,10 +349,8 @@ impl SlotGate {
         if let Some(dep) = restore {
             s.active.push_front(dep);
         }
-        if s.waiting != 0 {
-            drop(s);
-            self.wake.notify_one();
-        }
+        drop(s);
+        self.wake.ring_once();
     }
 
     /// Wait for all previously submitted GPU work tracked by `SlotGate` to
@@ -371,9 +362,7 @@ impl SlotGate {
             let pending: Vec<Fence> = {
                 let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 while s.submitting > 0 {
-                    s.waiting += 1;
                     s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner());
-                    s.waiting -= 1;
                 }
                 s.active.retain(|f| f.status() == Status::Active);
                 if s.active.is_empty() {
@@ -523,7 +512,7 @@ struct Signal {
     audit_requested: AtomicBool,
     status_fast: AtomicU8,
     state: Mutex<SignalState>,
-    wake: Condvar,
+    wake: Bell,
 }
 
 impl std::fmt::Debug for Signal {
@@ -613,7 +602,7 @@ impl Fence {
                 },
                 on_complete: None,
             }),
-            wake: Condvar::new(),
+            wake: Bell::new(),
         })))
     }
 
@@ -678,7 +667,7 @@ impl Fence {
                 };
                 self.0.status_fast.store(fast, Ordering::Release);
                 let cb = guard.on_complete.take();
-                self.0.wake.notify_all();
+                self.0.wake.ring();
                 cb
             } else {
                 None
@@ -3141,7 +3130,7 @@ impl Device {
                         status: Status::Active,
                         on_complete: None,
                     }),
-                    wake: Condvar::new(),
+                    wake: Bell::new(),
                 }));
                 let _ = progress.enqueue(Pending {
                     _permit: permit,
@@ -3682,7 +3671,7 @@ pub(crate) mod faults {
                 status: Status::Active,
                 on_complete: None,
             }),
-            wake: Condvar::new(),
+            wake: Bell::new(),
         }));
         Pending {
             _permit: Permit::take(&Arc::new(AtomicUsize::new(0))).unwrap(),

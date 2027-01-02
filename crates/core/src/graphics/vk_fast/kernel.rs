@@ -350,7 +350,7 @@ impl Batch<'_> {
 unsafe fn dispatch_all(session: &VkSession, descs: &[abi::DispatchDesc]) -> io::Result<()> {
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
     // Copies and passes that nobody has waited for yet come first.
-    st.flush_pending_work(&session.pooled)?;
+    st.flush_pending_work(session)?;
     session.pooled.submit_chain()?;
     let mut batch = Batch::default();
     let mut failure = Ok(());
@@ -438,7 +438,7 @@ pub(crate) unsafe extern "C" fn read_vk_buffer(
     };
     let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
     let read = st
-        .flush_pending_work(&s.pooled)
+        .flush_pending_work(s)
         .and_then(|()| st.read_bo(bo, offset, out));
     match read {
         Ok(()) => 0,
