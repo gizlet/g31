@@ -347,10 +347,11 @@ impl<'a, S: Supply> Encoder<'_, 'a, S> {
 
     /// The jobs of the draw that `last` describes.
     fn write_jobs(&mut self, shape: &Shape) -> io::Result<()> {
-        let strides = match &self.last {
-            Some(last) => self.shaders[usize::from(last.shaders)].0.strides,
-            None => [0; 3],
+        let Some(last) = &self.last else {
+            return Err(invalid("a draw without its state"));
         };
+        let placed = self.shaders[usize::from(last.shaders)].placed;
+        let strides = placed.strides;
         // Descriptors name the second and the third buffer by their numbers, so
         // that one without any use is an empty buffer.
         let bytes = outputs(shape, strides);
@@ -358,7 +359,6 @@ impl<'a, S: Supply> Encoder<'_, 'a, S> {
         let Some(last) = &self.last else {
             return Err(invalid("a draw without its state"));
         };
-        let (shaders, placed) = &self.shaders[usize::from(last.shaders)];
         let Call { program, state, .. } = last.call;
         let mut starts = [0u64; 3];
         let mut buffers = [0u64; 8];
@@ -383,7 +383,7 @@ impl<'a, S: Supply> Encoder<'_, 'a, S> {
                 0
             }
         };
-        let vectors = shaders.varyings != 0;
+        let vectors = placed.count != 0;
         let line = state.primitive == Primitive::Lines;
         let counts = if state.counter == 0 {
             0

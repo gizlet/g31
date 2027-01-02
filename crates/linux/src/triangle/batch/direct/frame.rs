@@ -127,6 +127,11 @@ impl<'a> Frame<'a> {
         self.count().max(outputs).max(1)
     }
 
+    /// What a target has, and whether that is without alpha. None if there is none.
+    pub fn image(&self, slot: usize) -> Option<(TargetFormat, bool)> {
+        self.target(slot).map(|c| (c.format, c.opaque))
+    }
+
     pub fn format(&self, slot: usize) -> TargetFormat {
         self.target(slot).map_or(TargetFormat::Rgba8, |c| c.format)
     }

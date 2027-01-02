@@ -1,11 +1,13 @@
 //! Memory that all passes of some contexts have in common: a ring for what the CPU writes for
-//! each of them, and the code of their shaders.
+//! each of them, and the shaders with their descriptors, which are there once for all.
 //!
 //! No job names these buffers. For each one that a job names, the kernel takes about 8 µs, and
 //! the job waits for all others that name it. Whoever submits a job has to keep them until it
 //! has ended.
+use super::direct::{Descriptors, Key, Memory, Mix, Placed};
 use crate::{Buffer, Device, MemoryKind, invalid};
 use std::collections::{HashMap, VecDeque};
+use std::hash::BuildHasherDefault;
 use std::io;
 use std::ptr::NonNull;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -14,7 +16,7 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub(super) struct Store {
     ring: Mutex<Ring>,
-    code: Mutex<Code>,
+    sheets: Mutex<Sheets>,
     /// For the threads of compute jobs, of which only one runs at a time.
     scratch: Mutex<Option<Buffer>>,
 }
@@ -161,18 +163,47 @@ const SHEET: usize = 256 << 10;
 /// still in use comes back.
 const MOST_CODE: usize = 8 << 20;
 
-/// The code of shaders by their identities.
-#[derive(Default)]
-struct Code {
-    places: HashMap<u64, (u64, Buffer)>,
-    /// The last buffer, and how many bytes of it are taken.
-    sheet: Option<(Buffer, usize)>,
-    /// Bytes of all buffers.
-    all: usize,
+/// Bytes of a buffer with descriptors, and of all of them. Programs can have a new state for each
+/// draw.
+const DESCRIPTORS: usize = 64 << 10;
+const MOST_DESCRIPTORS: usize = 1 << 20;
+
+/// Descriptors, and the buffers that have them and the code.
+struct State {
+    placed: Placed,
+    keeps: Vec<Buffer>,
 }
 
-impl Code {
-    fn add(&mut self, device: &Device, id: u64, code: &[u8]) -> io::Result<(u64, Buffer)> {
+/// What is written once for all passes.
+#[derive(Default)]
+struct Sheets {
+    /// The device that has the buffers.
+    device: u64,
+    /// The code of shaders by their identities.
+    code: HashMap<u64, (u64, Buffer)>,
+    /// The last buffer, and how many bytes of it are taken.
+    sheet: Option<(Buffer, usize)>,
+    /// Bytes of all buffers with code.
+    all: usize,
+    shaders: HashMap<Key, State, BuildHasherDefault<Mix>>,
+    descriptors: Option<(Block, usize)>,
+    /// Bytes of all buffers with descriptors.
+    described: usize,
+}
+
+impl Sheets {
+    /// Forget all that belongs to another device.
+    fn of(&mut self, device: &Device) -> &mut Self {
+        if self.device != device.id() {
+            *self = Self {
+                device: device.id(),
+                ..Self::default()
+            };
+        }
+        self
+    }
+
+    fn add(&mut self, device: &Device, id: u64, code: &[u8]) -> io::Result<&(u64, Buffer)> {
         // No line of the cache has the code of two shaders. The GPU could have one from before
         // the second of them was there.
         let bytes = code.len().next_multiple_of(64);
@@ -181,7 +212,11 @@ impl Code {
             Some(found) => found,
             None => {
                 if self.all >= MOST_CODE {
-                    *self = Self::default();
+                    // The descriptors keep the code that they refer to.
+                    *self = Self {
+                        device: self.device,
+                        ..Self::default()
+                    };
                 }
                 let size = u32::try_from(bytes.max(SHEET)).map_err(io::Error::other)?;
                 let sheet = device.allocate(size, MemoryKind::Code)?;
@@ -193,8 +228,43 @@ impl Code {
         sheet.write_code(used as u64, code)?;
         let place = (sheet.gpu_va() + used as u64, sheet.clone());
         self.sheet = Some((sheet, used + bytes));
-        self.places.insert(id, place.clone());
-        Ok(place)
+        Ok(self.code.entry(id).insert_entry(place).into_mut())
+    }
+
+    /// Write descriptors. Returns the buffer that has them as well.
+    fn describe(&mut self, device: &Device, new: &Descriptors) -> io::Result<(Placed, Buffer)> {
+        let bytes = new.bytes();
+        let room = |(block, used): &(Block, usize)| used + bytes <= block.bytes.len();
+        let (block, used) = match self.descriptors.take().filter(room) {
+            Some(found) => found,
+            None => {
+                if self.described >= MOST_DESCRIPTORS {
+                    self.shaders.clear();
+                    self.described = 0;
+                }
+                let block = Block::new(device, bytes.max(DESCRIPTORS))?;
+                self.described += block.bytes.len();
+                (block, 0)
+            }
+        };
+        // SAFETY: a part of the block that nobody else has, and which stays with it.
+        let placed = unsafe {
+            let start = block.bytes.cast::<u8>().add(used);
+            let part = NonNull::slice_from_raw_parts(start, bytes);
+            new.write(&mut Memory::block(part, block.gpu + used as u64))
+        };
+        let buffer = block.buffer.clone();
+        self.descriptors = Some((block, used + bytes));
+        Ok((placed, buffer))
+    }
+}
+
+/// Keep a buffer, once.
+pub(super) fn keep(kept: &mut Vec<Buffer>, buffer: &Buffer) {
+    // The last one is nearly always the same.
+    let same = |known: &Buffer| known.handle() == buffer.handle();
+    if !kept.iter().rev().any(same) {
+        kept.push(buffer.clone());
     }
 }
 
@@ -225,17 +295,58 @@ impl Store {
         }
     }
 
-    /// Where the code of a shader is, and the buffer with it.
-    pub fn code(&self, device: &Device, id: u64, code: &[u8]) -> io::Result<(u64, Buffer)> {
-        let mut known = lock(&self.code);
-        match known.places.get(&id) {
-            Some((gpu, sheet)) if sheet.file_id() == device.id() => Ok((*gpu, sheet.clone())),
-            Some(_) => {
-                *known = Code::default();
-                known.add(device, id, code)
-            }
-            None => known.add(device, id, code),
+    /// Where the code of a shader is. The buffer with it is among those that are `kept` then.
+    pub fn code(
+        &self,
+        device: &Device,
+        id: u64,
+        code: &[u8],
+        kept: &mut Vec<Buffer>,
+    ) -> io::Result<u64> {
+        let mut sheets = lock(&self.sheets);
+        let sheets = sheets.of(device);
+        let (gpu, sheet) = match sheets.code.contains_key(&id) {
+            true => &sheets.code[&id],
+            false => sheets.add(device, id, code)?,
+        };
+        keep(kept, sheet);
+        Ok(*gpu)
+    }
+
+    /// The descriptors of shaders that a pass has had before.
+    pub fn shaders(&self, device: &Device, key: &Key, kept: &mut Vec<Buffer>) -> Option<Placed> {
+        let mut sheets = lock(&self.sheets);
+        let state = sheets.of(device).shaders.get(key)?;
+        for buffer in &state.keeps {
+            keep(kept, buffer);
         }
+        Some(state.placed)
+    }
+
+    /// Write descriptors for this pass and all that follow. It has asked for the code with these
+    /// identities, and keeps it.
+    pub fn add_shaders(
+        &self,
+        device: &Device,
+        key: &Key,
+        new: &Descriptors,
+        code: &[u64],
+        kept: &mut Vec<Buffer>,
+    ) -> io::Result<Placed> {
+        let mut sheets = lock(&self.sheets);
+        let sheets = sheets.of(device);
+        let (placed, buffer) = sheets.describe(device, new)?;
+        keep(kept, &buffer);
+        let mut keeps = vec![buffer];
+        for id in code {
+            // Another thread may have had to throw it away meanwhile.
+            let Some((_, sheet)) = sheets.code.get(id) else {
+                return Ok(placed);
+            };
+            keep(&mut keeps, sheet);
+        }
+        sheets.shaders.insert(key.clone(), State { placed, keeps });
+        Ok(placed)
     }
 
     /// Memory for the threads of a job without triangles, `bytes` of it at least.
@@ -331,6 +442,57 @@ mod tests {
         drop((first, second, third, whole));
         let _rest = store.take(&device, 4032).unwrap();
         assert_eq!(store.take(&device, 64).unwrap().block.handle(), handle);
+    }
+
+    #[test]
+    fn descriptors_are_written_once_and_keep_the_code_that_they_name() {
+        let device = faults::fixture();
+        let sheet = Buffer::batch_fixture(&device, 60, MemoryKind::Code, 4096);
+        let sheets = Sheets {
+            device: device.id(),
+            code: [7, 8].map(|id| (id, (64 * id, sheet.clone()))).into(),
+            descriptors: Some((block(&device, 61, 1024), 0)),
+            ..Sheets::default()
+        };
+        let store = Store {
+            sheets: Mutex::new(sheets),
+            ..Store::default()
+        };
+        // Their hashes are the same.
+        let [first, second] = [2, 4].map(Key::fixture);
+        let handles = |kept: &[Buffer]| kept.iter().map(Buffer::handle).collect::<Vec<_>>();
+        let mut kept = Vec::new();
+        assert!(store.shaders(&device, &first, &mut kept).is_none());
+        let mut add = |key: &Key, byte: u8, code: &[u64]| {
+            let new = Descriptors::fixture(byte);
+            store.add_shaders(&device, key, &new, code, &mut kept)
+        };
+        let one = add(&first, 1, &[7, 8]).unwrap();
+        let other = add(&second, 2, &[8]).unwrap();
+        assert_eq!(other.vertex, one.vertex + 256);
+        assert_eq!(
+            [one.fragment, one.varyings],
+            [64, 192].map(|n| one.vertex + n)
+        );
+        // The pass had the code already, from where it asked for it.
+        assert_eq!(handles(&kept), [61]);
+
+        let mut kept = Vec::new();
+        assert_eq!(store.shaders(&device, &first, &mut kept), Some(one));
+        assert_eq!(store.shaders(&device, &second, &mut kept), Some(other));
+        assert_eq!(handles(&kept), [61, 60]);
+
+        // Somebody has thrown the code away.
+        lock(&store.sheets).code.remove(&7);
+        let third = Key::fixture(6);
+        let new = Descriptors::fixture(3);
+        let placed = store.add_shaders(&device, &third, &new, &[7], &mut kept);
+        assert_eq!(placed.unwrap().vertex, other.vertex + 256);
+        assert!(store.shaders(&device, &third, &mut kept).is_none());
+
+        let another = faults::fixture();
+        assert!(store.shaders(&another, &first, &mut Vec::new()).is_none());
+        assert!(lock(&store.sheets).code.is_empty());
     }
 
     #[test]

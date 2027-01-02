@@ -29,6 +29,7 @@ thread_local! {
 /// Where the memory of the first part is, unless it has to be somewhere.
 const FIRST_BLOCK: u64 = 0x6000_0000;
 const FIRST_PIECE: u64 = 0x4000_0000;
+const FIRST_SHADERS: u64 = 0x7000_0000;
 
 #[derive(Clone)]
 struct Part {
@@ -1117,6 +1118,8 @@ struct Host {
     blocks: Vec<Part>,
     pieces: Vec<(u64, usize)>,
     code: Vec<(u64, Part)>,
+    /// The descriptors of shaders.
+    shaders: Vec<Part>,
 }
 
 /// The same address for the context of the tiler lets it be compared.
@@ -1139,8 +1142,22 @@ impl Supply for Host {
         self.pieces.push((gpu, bytes));
         Ok(gpu)
     }
+    fn shaders(&mut self, _: &Key) -> Option<Placed> {
+        None
+    }
+    fn add_shaders(&mut self, _: &Key, new: &Descriptors, code: &[u64]) -> io::Result<Placed> {
+        let known = |id: &u64| self.code.iter().any(|(other, _)| other == id);
+        assert!(code.iter().all(known), "code that nobody has asked for");
+        let gpu = FIRST_SHADERS + (self.part << 24) + 0x1000 * self.shaders.len() as u64;
+        let mut bytes = vec![0xa5u8; new.bytes()];
+        let placed = new.write(&mut super::Memory::new(&mut bytes, gpu));
+        self.shaders.push(Part { gpu, bytes });
+        Ok(placed)
+    }
     fn code(&mut self, id: u64, code: &[u8]) -> io::Result<u64> {
-        assert!(self.code.iter().all(|known| known.0 != id), "asked before");
+        if let Some((_, known)) = self.code.iter().find(|known| known.0 == id) {
+            return Ok(known.gpu);
+        }
         let gpu = CODE + (self.part << 22) + 0x1_0000 * self.code.len() as u64;
         let mut bytes = code.to_vec();
         // The comparison looks at 64 bytes from any place in it.
@@ -1198,6 +1215,7 @@ fn end(
         .unwrap_or_else(|e| panic!("{label}: {e}"));
     let first = join(parts).first;
     let blocks = parts.iter().flat_map(|part| &part.supply.blocks);
+    let blocks = blocks.chain(parts.iter().flat_map(|part| &part.supply.shaders));
     let code = parts.iter().flat_map(|part| &part.supply.code);
     let all = blocks.chain(code.map(|(_, part)| part));
     (first, all.cloned().collect())
@@ -1283,7 +1301,9 @@ fn start<'a>(
 ) -> (Pass<'a>, (super::Memory<'a>, Host)) {
     let mut host = Host::default();
     let frame = Frame::new(device, targets).unwrap();
-    let (pass, memory) = Pass::new(device, frame, &[], &mut host).unwrap();
+    let mut memory = block(&mut host, encode::FIXED).unwrap();
+    let queries = crate::triangle::occlusion::Batch::of(device, &[]).unwrap();
+    let pass = Pass::new(device, frame, queries, &mut memory);
     (pass, (memory, host))
 }
 
@@ -1512,7 +1532,7 @@ fn compare_random_passes() {
         for part in &parts {
             pieces += part.supply.pieces.len();
             blocks += part.supply.blocks.len();
-            indexed += part.shaders.iter().filter(|(s, _)| s.indexed).count();
+            indexed += part.shaders.iter().filter(|s| s.shaders.indexed).count();
         }
         let addresses = Addresses {
             target: color_buffer.gpu_va(),
@@ -1577,7 +1597,8 @@ fn several_threads_write_the_same_pass_as_one() {
                 part: number.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 ..Host::default()
             };
-            let Tried::Done(written) = encode(&pass, first, more, &draws[..]).unwrap() else {
+            let written = encode(&pass, first, more, &draws[..], parts);
+            let Tried::Done(written) = written.unwrap() else {
                 panic!("the encoder does not want them");
             };
             written
@@ -1590,6 +1611,227 @@ fn several_threads_write_the_same_pass_as_one() {
         follow(&all, first, CONTEXT, &draws, 1).1
     };
     assert!(found(1) == found(3));
+}
+
+/// Shaders and a frame, with all that can decide on their descriptors.
+#[derive(Clone)]
+struct Case {
+    program: usize,
+    state: RasterState,
+    route: Option<([BlendMode; 8], [u8; 8])>,
+    numbers: [u32; 2],
+    indexed: bool,
+    forward_pixels: bool,
+    colors: Vec<Option<(crate::TargetFormat, bool)>>,
+    depth: Option<DepthFormat>,
+    samples: u32,
+}
+
+impl Case {
+    /// The ways to change a case.
+    const WAYS: usize = 24;
+
+    fn change(&mut self, way: usize, random: &mut Random) {
+        use crate::TargetFormat::{R8, Rg16Float, Rgb565, Rgba8, Srgb8Alpha8};
+        let replace = g31_bifrost::blend::Arithmetic::REPLACE;
+        let blends = [
+            BlendMode::Replace,
+            BlendMode::SrcAlpha,
+            BlendMode::Additive,
+            BlendMode::FixedConst(0x722, 0x122, 0x3fc0),
+            BlendMode::FixedConst(0x722, 0x122, 0x7f80),
+            BlendMode::Logic(LogicOp::Xor),
+            BlendMode::Arithmetic(replace),
+        ];
+        let s = &mut self.state;
+        let test = |random: &mut Random| StencilTest {
+            compare: random.pick(&[Compare::Always, Compare::Less]),
+            reference: random.next(3) as u8,
+            compare_mask: random.pick(&[255, 15]),
+            write_mask: random.pick(&[255, 15, 0]),
+            fail: random.pick(&[StencilOp::Keep, StencilOp::Invert]),
+            depth_fail: random.pick(&[StencilOp::Keep, StencilOp::IncrementClamp]),
+            pass: random.pick(&[StencilOp::Keep, StencilOp::Replace]),
+        };
+        match way {
+            0 => {
+                s.depth = (random.next(4) != 0).then(|| DepthTest {
+                    compare: random.pick(&[Compare::Less, Compare::Always, Compare::Equal]),
+                    write: random.next(2) == 0,
+                });
+            }
+            1 => s.stencil = (random.next(3) != 0).then(|| test(random)),
+            2 => s.stencil_back = (random.next(3) != 0).then(|| test(random)),
+            3 => {
+                s.depth_bias = (random.next(3) != 0).then(|| DepthBias {
+                    factor: random.next(3) as f32,
+                    units: random.next(3) as f32,
+                    clamp: random.next(3) as f32,
+                });
+            }
+            4 => s.sample_mask = random.pick(&[u16::MAX, 5, 0]),
+            5 => s.alpha_to_coverage ^= true,
+            6 => s.alpha_to_one ^= true,
+            7 => s.multisample ^= true,
+            8 => s.primitive = random.pick(&[Primitive::Points, Primitive::Lines, TRIANGLES]),
+            9 => s.flip_y ^= true,
+            10 => s.point_coord_lower_left ^= true,
+            11 => s.rectangular_lines ^= true,
+            12 => s.blend = random.pick(&blends),
+            13 => s.color_mask = random.pick(&[15, 7, 8, 0]),
+            14 => {
+                s.viewport = Some([random.next(9) as i32, 3, 40, 50]);
+                s.scissor = Some([random.next(9) as i32, 3, 40, 50]);
+                s.depth_range = [0.25, 0.5 + random.next(3) as f32 / 8.];
+            }
+            15 => s.cull_back ^= true,
+            16 => s.first_provoking ^= true,
+            17 => (s.front_ccw, s.counter) = (!s.front_ccw, s.counter + 64),
+            18 => {
+                let route = || {
+                    let blend = std::array::from_fn(|_| random.pick(&blends));
+                    (blend, std::array::from_fn(|_| random.pick(&[15, 7, 0])))
+                };
+                self.route = self.route.is_none().then(route);
+            }
+            19 => self.numbers = [1 + random.next(5) as u32, 0x1_0001 * random.next(3) as u32],
+            20 => self.indexed ^= true,
+            21 => self.forward_pixels ^= true,
+            22 => {
+                let image = |random: &mut Random| {
+                    let formats = [Rgba8, R8, Rg16Float, Rgb565, Srgb8Alpha8];
+                    (random.next(5) != 0).then(|| (random.pick(&formats), random.next(3) == 0))
+                };
+                self.colors = (0..random.next(4)).map(|_| image(random)).collect();
+            }
+            _ => {
+                let formats = [None, Some(DepthFormat::D24S8), Some(DepthFormat::D16)];
+                self.depth = random.pick(&formats);
+                self.samples = random.pick(&[0, 4]);
+            }
+        }
+    }
+}
+
+#[test]
+fn shaders_with_the_same_key_have_the_same_descriptors() {
+    as_released(compare_keys);
+}
+
+fn compare_keys() {
+    let device = faults::fixture_with(|info| info.tiler_features = FEATURES);
+    let mut programs = programs();
+    programs.extend(simple_programs());
+    programs.extend(programs_with_outputs());
+    let buffer = |number| {
+        // Four samples of eight bytes each.
+        Buffer::batch_fixture(&device, number, MemoryKind::Data, 32 * 256 * 128)
+    };
+    let images: Vec<Buffer> = (10..14).map(buffer).collect();
+    let mut host = Some(Host::default());
+    // None if no pass can have such shaders.
+    let mut describe = |case: &Case| -> Option<(Key, Placed, Vec<u8>)> {
+        let color = |(slot, color): (usize, &Option<(crate::TargetFormat, bool)>)| {
+            let (format, opaque) = (*color)?;
+            Some(MrtColor {
+                target: ColorAttachment {
+                    buffer: &images[slot],
+                    size: SIZE,
+                    stride: 256 * format.bytes_per_pixel(),
+                    bgra: false,
+                },
+                opaque,
+                format,
+                offset: 0,
+                load: crate::ColorLoad::Clear(Default::default()),
+            })
+        };
+        let colors: Vec<_> = case.colors.iter().enumerate().map(color).collect();
+        let targets = DrawTargets {
+            size: SIZE,
+            colors: &colors,
+            depth: case.depth.map(|format| DepthStencil {
+                format,
+                buffer: &images[3],
+                offset: 0,
+                stride: 256 * format.bytes(),
+                clear_depth: 1.,
+                clear_stencil: 0,
+            }),
+            samples: case.samples,
+            ..DrawTargets::default()
+        };
+        let (program, state) = (&programs[case.program], &case.state);
+        let frame = Frame::new(&device, &targets).unwrap();
+        frame.check(program, state).ok()?;
+        state.validate_raster(SIZE, case.depth.is_some()).ok()?;
+        let route = case.route.as_ref();
+        let shaders = Shaders {
+            program,
+            state,
+            route: route.map(|(blend, masks)| Route {
+                blend,
+                masks: *masks,
+            }),
+            indexed: case.indexed && program.idvs_entries().is_some(),
+            attributes: case.numbers[0] as u8,
+            textures: case.numbers[1],
+        };
+        let mut supply = host.take().unwrap();
+        let mut memory = block(&mut supply, encode::FIXED).unwrap();
+        let queries = crate::triangle::occlusion::Batch::of(&device, &[]).unwrap();
+        let mut pass = Pass::new(&device, frame, queries, &mut memory);
+        pass.forward_pixels = case.forward_pixels;
+        let key = shaders.key(&pass.frame, pass.forward_pixels);
+        let mut encoder = Encoder::new(&pass, memory, supply, 0);
+        let placed = encoder.describe(&shaders, &key);
+        let mut supply = encoder.supply;
+        supply.blocks.clear();
+        let written = supply.shaders.pop();
+        host = Some(supply);
+        Some((key, placed.ok()?, written?.bytes))
+    };
+
+    let (mut random, states) = (Random(17), states());
+    let (mut same, mut others, mut finer) = (0, 0, 0);
+    for round in 0..400 {
+        let mut case = Case {
+            program: round % programs.len(),
+            state: states[random.next(states.len())],
+            route: None,
+            numbers: [3, 0],
+            indexed: false,
+            forward_pixels: true,
+            colors: vec![Some((crate::TargetFormat::Rgba8, false))],
+            depth: Some(DepthFormat::D24S8),
+            samples: 0,
+        };
+        for _ in 0..random.next(5) {
+            case.change(random.next(Case::WAYS), &mut random);
+        }
+        let Some((key, placed, bytes)) = describe(&case) else {
+            continue;
+        };
+        for way in 0..Case::WAYS {
+            let mut other = case.clone();
+            other.change(way, &mut random);
+            let Some((other, at, written)) = describe(&other) else {
+                continue;
+            };
+            let alike = (at, &written) == (placed, &bytes);
+            assert!(alike || key != other, "round {round}, way {way}: {key:x?}");
+            match (key == other, alike) {
+                (true, _) => same += 1,
+                (false, false) => others += 1,
+                (false, true) => finer += 1,
+            }
+        }
+    }
+    // Most of what makes no difference is not in the key.
+    assert!(
+        same > 800 && others > 1500 && finer < same,
+        "{same} the same, {others} others, {finer} with the same descriptors"
+    );
 }
 
 #[test]

@@ -134,7 +134,8 @@ better:
   that the CPU does not cache. Nothing builds them somewhere else first, and no
   byte is written twice.
 - This memory is a [ring](../crates/linux/src/triangle/batch/store.rs) that all
-  passes of a context share. The code of the shaders is there once for all of them.
+  passes of a context share. The code of the shaders and their descriptors are there
+  once for all of them, and a pass only says where.
 - Vulkan programs often have another state or new uniforms for each draw. If a pass
   has hundreds of them, [two more threads](../crates/linux/src/crew.rs) take a part
   each.

@@ -247,6 +247,9 @@ impl<'a> Batch<'a> {
         }
         batch.distinct()
     }
+    pub fn is_empty(&self) -> bool {
+        self.reports.is_empty()
+    }
     fn distinct(mut self) -> io::Result<Self> {
         self.reports.sort_unstable_by_key(|r| r.counter.gpu());
         self.reports.dedup_by(|a, b| std::ptr::eq(*a, *b));
