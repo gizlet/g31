@@ -57,7 +57,7 @@ fn immutable_upload_reconstructs_every_level_and_zeroes_edge_padding() {
         let mut guarded = vec![0x55; n + 128];
         pack(
             size,
-            &input,
+            (&input, input.len()),
             Packing::RGBA8,
             &mut guarded[64..64 + n],
             &header,
@@ -120,7 +120,7 @@ fn immutable_upload_reconstructs_every_level_and_zeroes_edge_padding() {
         assert!(
             pack(
                 size,
-                &input,
+                (&input, input.len()),
                 Packing::RGBA8,
                 &mut guarded[64..64 + n - 1],
                 &header
@@ -131,7 +131,7 @@ fn immutable_upload_reconstructs_every_level_and_zeroes_edge_padding() {
         assert!(
             pack(
                 size,
-                &input,
+                (&input, input.len()),
                 Packing::RGBA8,
                 &mut guarded[64..64 + n],
                 &header
@@ -323,7 +323,14 @@ fn the_smallest_packing_keeps_every_color() {
             assert_eq!(Packing::smallest(&levels), packing);
             let bytes = utiled_texture_bytes(size, count, packing).unwrap();
             let mut stored = vec![0x55; bytes as usize];
-            pack(size, &levels, packing, &mut stored, &[0; TEXTURE_BYTES]).unwrap();
+            pack(
+                size,
+                (&levels, levels.len()),
+                packing,
+                &mut stored,
+                &[0; TEXTURE_BYTES],
+            )
+            .unwrap();
             let n = packing.format.block_bytes() as usize;
             let mut at = sampled::UTILED_PIXELS;
             for (i, src) in levels.iter().enumerate() {

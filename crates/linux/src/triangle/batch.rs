@@ -4,6 +4,7 @@
 pub(super) mod blends;
 mod checksums;
 mod direct;
+pub(super) use direct::levels;
 pub use direct::{
     Call, Calls, Captured, Dispatch, DrawTargets, PassClear, PassWaits, ReadBuffer, RoutedDraw,
 };

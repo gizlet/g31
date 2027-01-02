@@ -26,8 +26,8 @@ pub use compute::{COMPUTE_BYTES, Dispatch1D, encode_scalar_compute};
 pub use frame::{
     AfbcTiledLayout, ClearColor, ClearPass, Color, Crc, Depth, Layout, MAX_CLEAR_BYTES, MrtPass,
     PRE_FRAME_BYTES, PreFrameColorShader, Surface, Target, afbc_tiled_layout, apply_crc,
-    apply_pre_frame_color, crc_clear_color, crc_layout, encode_pre_frame_color, leave_out_colors,
-    leave_out_tiler, pre_frame_color_shader, set_fragment_tile_bounds,
+    apply_pre_frame_color, crc_clear_color, crc_layout, draw_by_frame, encode_pre_frame_color,
+    leave_out_colors, leave_out_tiler, pre_frame_color_shader, set_fragment_tile_bounds,
 };
 pub mod isa;
 pub mod mip;

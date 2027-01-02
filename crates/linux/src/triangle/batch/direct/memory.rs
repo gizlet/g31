@@ -182,10 +182,12 @@ pub(super) struct Shared<'d> {
 
 impl<'d> Shared<'d> {
     pub fn new(device: &'d Device) -> Self {
+        // The copies and textures of a program have no context whose memory they could take.
         let pool = device.1.pool.as_ref();
+        let pool = pool.unwrap_or_else(|| device.helper_pool());
         Self {
             device,
-            store: pool.map_or_else(Arc::default, |pool| pool.store().clone()),
+            store: pool.store().clone(),
             // To grow takes as long as all the rest.
             kept: Vec::with_capacity(8),
             pieces: Vec::new(),

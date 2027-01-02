@@ -30,6 +30,7 @@ mod capture;
 mod dispatch;
 mod encode;
 mod frame;
+pub(in crate::triangle) mod levels;
 mod memory;
 mod ops;
 mod shaders;

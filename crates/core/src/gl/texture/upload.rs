@@ -390,14 +390,14 @@ pub(super) unsafe extern "C" fn image(
                             return Err(INVALID_OPERATION);
                         }
                         Ok(tex.at(level as usize).is_some_and(|existing| {
-                        existing.size == size
-                            && existing.internal == internal
-                            && matches!(
-                                &existing.source,
-                                Source::Owned(old)
-                                    if old.written && old.bytes.as_slice() == &scratch[..pixel_len]
-                            )
-                    }))
+                            existing.size == size
+                                && existing.internal == internal
+                                && matches!(
+                                    &existing.source,
+                                    Source::Owned(old)
+                                        if old.written && old.bytes == scratch[..pixel_len]
+                                )
+                        }))
                     })?;
                 if same_existing {
                     return Ok(());
@@ -408,6 +408,7 @@ pub(super) unsafe extern "C" fn image(
                     SMALL_TEX_SCRATCH.with_borrow(|scratch| {
                         bytes.bytes.copy_from_slice(&scratch[..pixel_len]);
                     });
+                    bytes.bytes.came_as(rows.packed);
                 } else {
                     bytes.make_opaque(internal);
                     framebuffer::before_orphan(c, &slot_arc, Some(level))?;
@@ -477,6 +478,7 @@ pub(super) unsafe extern "C" fn image(
                             components(internal),
                         );
                     }
+                    bytes.bytes.came_as(rows.packed);
                 }
                 Ok(())
             })?;
@@ -1287,6 +1289,9 @@ fn patch_level(
         // SAFETY: the destination rectangle is inside the allocation and the source uses the checked unpack layout.
         unsafe {
             rows.copy(source, size, &mut store.bytes, at, full[0], channels);
+        }
+        if size == full {
+            store.bytes.came_as(rows.packed);
         }
         let mut gpu = lock(&unique.gpu);
         in_place = !whole && gpu.change(&store.bytes, at, size);

@@ -101,6 +101,20 @@ fn scissor_of(call: &Call<'_>) -> Option<[i32; 4]> {
     call.place.map_or(call.state.scissor, |place| place.scissor)
 }
 
+/// The number of the next shader among the code of programs. None of them has it.
+pub(super) const PICTURE: u64 = u64::MAX - 1;
+
+/// What the hardware can draw in front of a tile: a picture of an image that is as large as the
+/// target.
+pub(super) fn picture_shader() -> io::Result<&'static g31_bifrost::PreFrameColorShader> {
+    static SHADER: OnceLock<g31_bifrost::PreFrameColorShader> = OnceLock::new();
+    if let Some(shader) = SHADER.get() {
+        return Ok(shader);
+    }
+    let made = g31_bifrost::pre_frame_color_shader().map_err(io::Error::other)?;
+    Ok(SHADER.get_or_init(|| made))
+}
+
 /// Bytes that all vertices of a draw store: positions, varyings and sizes.
 fn outputs(shape: &Shape, strides: [u16; 3]) -> [usize; 3] {
     let vertices = shape.stored as usize;
@@ -237,16 +251,7 @@ impl<'a, S: Supply> Encoder<'_, 'a, S> {
         image: &'a SampledImage,
     ) -> io::Result<()> {
         use g31_bifrost::PRE_FRAME_BYTES;
-        /// No program has this number.
-        const CODE: u64 = u64::MAX - 1;
-        static SHADER: OnceLock<g31_bifrost::PreFrameColorShader> = OnceLock::new();
-        let shader = match SHADER.get() {
-            Some(shader) => shader,
-            None => {
-                let made = g31_bifrost::pre_frame_color_shader().map_err(io::Error::other)?;
-                SHADER.get_or_init(|| made)
-            }
-        };
+        let shader = picture_shader()?;
         let found = self.textures(program, Some(image))?;
         let Some(textures::Found {
             tables: [texture, sampler],
@@ -255,7 +260,7 @@ impl<'a, S: Supply> Encoder<'_, 'a, S> {
         else {
             return Err(invalid("a picture for another program"));
         };
-        let code = self.code(CODE, &shader.bytes)?;
+        let code = self.code(PICTURE, &shader.bytes)?;
         self.reserve(PRE_FRAME_BYTES + 64)?;
         let Frame { size, .. } = self.pass.frame;
         let format = self.pass.frame.format(0);

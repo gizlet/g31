@@ -49,7 +49,7 @@ fn texels(target: u32, level: usize) -> Vec<u8> {
     let (Source::Owned(p) | Source::Blocks(p)) = &image.source else {
         panic!("expected a host level");
     };
-    p.bytes.clone()
+    p.bytes.to_vec()
 }
 fn capture() -> Sample {
     current(|c| {

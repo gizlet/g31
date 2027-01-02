@@ -1678,15 +1678,26 @@ framebuffers and reject unsupported default framebuffer queries.
 
 ### Smaller levels
 
-`glGenerateMipmap` first submits the pass that draws to the texture, if there is
-one, because the level gets its image on the GPU only then. A texture whose first
-level was drawn has all levels in one buffer afterwards. A
-[compute shader](../crates/bifrost/src/mip.rs) averages four texels of one level
-for each of the next one, in one submission for all levels. It has no exact sRGB
-curve, but an area of a single color keeps it, so that the levels do not become
-brighter one after the other. Where a level is an odd number of texels wide or
-high, or has half floats, the CPU averages what each texel covers.
-The checks `drawnmipmap-*` of `glcheck` compare all levels in all formats.
+A texture that the program has loaded gets its levels when a draw needs it. The [GPU
+makes them](../crates/linux/src/triangle/batch/direct/levels.rs) if the sides are
+powers of two and there are at least 128 × 128 texels. Each level is a fragment job.
+Its tiles start with a picture of the level in front of it, half as large, with a
+linear filter that looks between four texels. This takes no vertices and no tiler,
+and all levels go to the kernel together. The texels in the memory of the program
+[come into being](../crates/core/src/gl/texture/stored.rs) only when somebody looks
+at them. Smaller textures, and those with other sides, get averages from the CPU.
+Textures whose texels have 16 bits keep that size on the GPU, if the program has
+loaded them as `GL_UNSIGNED_SHORT_5_6_5` or `GL_UNSIGNED_SHORT_5_5_5_1`. The checks
+`levels-*` of `glcheck` compare all levels with averages, for twelve formats.
+
+Where a pass has drawn the first level, `glGenerateMipmap` first submits that pass,
+because the level gets its image on the GPU only then. All levels are in one buffer
+afterwards. A [compute shader](../crates/bifrost/src/mip.rs) averages four texels of
+one level for each of the next one, in one submission for all levels. It has no
+exact sRGB curve, but an area of a single color keeps it, so that the levels do not
+become brighter one after the other. Where a level is an odd number of texels wide
+or high, or has half floats, the CPU averages what each texel covers. The checks
+`drawnmipmap-*` of `glcheck` compare all levels in all formats.
 
 ### Textures that stay the same
 

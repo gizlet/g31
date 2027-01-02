@@ -288,14 +288,16 @@ impl Device {
         view
     }
 
+    /// What jobs of the driver have in common that belong to no context.
+    fn helper_pool(&self) -> &BatchPool {
+        let pool = &self.0.linear_pool;
+        pool.get_or_init(|| BatchPool::new().with_fast_cache())
+    }
+
     /// Dedicated pooled view for internal helper passes (AFBC readback/upload)
     /// so they get 100% pool hits without evicting the application's BatchPool.
     pub(crate) fn linear_device(&self) -> Self {
-        let pool = self
-            .0
-            .linear_pool
-            .get_or_init(|| BatchPool::new().with_fast_cache());
-        self.with_batch_pool(pool)
+        self.with_batch_pool(self.helper_pool())
     }
 
     pub fn id(&self) -> u64 {

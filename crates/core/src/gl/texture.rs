@@ -28,6 +28,7 @@ pub(super) mod readback;
 mod sampler;
 mod srgb;
 mod stencil;
+mod stored;
 mod ten;
 pub(super) mod texels;
 use super::framebuffer::{Plane, synchronize};
@@ -37,7 +38,9 @@ use super::{
 };
 use crate::interop::{self, Image};
 use g31_linux::ClearColor;
-use g31_linux::{Border, Device, Filter, SampledImage, Sampler, SamplerParams, TexelClass, Wrap};
+use g31_linux::{
+    Border, Device, Filter, Packing, SampledImage, Sampler, SamplerParams, TexelClass, Wrap,
+};
 #[cfg(test)]
 use integers::RED_INTEGER;
 use parameter::Params;
@@ -51,6 +54,7 @@ use std::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
+use stored::Stored;
 
 const INVALID_ENUM: u32 = 0x500;
 const TARGET: u32 = 0x0de1;
@@ -199,7 +203,7 @@ const BASE_LEVEL: u32 = 0x813c;
 
 struct Pixels {
     budget: Arc<AtomicUsize>,
-    bytes: Vec<u8>,
+    bytes: Stored,
     /// False only for storage `blank` defined without contents (TexImage
     /// with a null pointer, TexStorage) that nothing has written since.
     /// Any other storage counts as application data, whatever its values.
@@ -218,7 +222,17 @@ impl Pixels {
             .ok_or(OUT_OF_MEMORY)?;
         Self::allocate(budget, len)
     }
-    fn allocate(budget: &Arc<AtomicUsize>, len: usize) -> Result<Self> {
+    /// The averages of a level above, which are RGBA8.
+    fn below(budget: &Arc<AtomicUsize>, size: [u32; 2], above: &Arc<Level>) -> Result<Self> {
+        let len = size[0] as usize * size[1] as usize * 4;
+        Self::reserve(budget, len)?;
+        Ok(Self {
+            budget: budget.clone(),
+            bytes: Stored::below(above, len),
+            written: true,
+        })
+    }
+    fn reserve(budget: &Arc<AtomicUsize>, len: usize) -> Result<()> {
         let reserve = || {
             budget.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 n.checked_add(len).filter(|n| *n <= MAX_STORAGE)
@@ -228,13 +242,17 @@ impl Pixels {
             drain_retired();
             reserve().map_err(|_| OUT_OF_MEMORY)?;
         }
+        Ok(())
+    }
+    fn allocate(budget: &Arc<AtomicUsize>, len: usize) -> Result<Self> {
+        Self::reserve(budget, len)?;
         let Some(bytes) = super::untouched(len) else {
             budget.fetch_sub(len, Ordering::AcqRel);
             return Err(OUT_OF_MEMORY);
         };
         Ok(Self {
             budget: budget.clone(),
-            bytes,
+            bytes: bytes.into(),
             written: true,
         })
     }
@@ -579,6 +597,33 @@ fn tileable(internal: u32) -> bool {
         )
 }
 
+/// The form in which the GPU gets a texture, for formats with one that is always right.
+fn known_packing(internal: u32) -> Option<Packing> {
+    match internal {
+        R8 => Some(Packing::RED),
+        RG8 => Some(Packing::RED_GREEN),
+        LUMINANCE => Some(Packing::GRAY),
+        ALPHA => Some(Packing::BLACK),
+        _ => None,
+    }
+}
+
+/// Whether all levels behind the first one are still to be made, and the GPU is better at that.
+fn lacks_levels(levels: &[Arc<Level>]) -> bool {
+    /// So many texels take the CPU about as long as the jobs for the GPU.
+    const FEW: u32 = 128 * 128;
+    let is_next = |pair: &[Arc<Level>]| match &pair[1].source {
+        Source::Owned(p) => p.bytes.above().is_some_and(|l| Arc::ptr_eq(&l, &pair[0])),
+        _ => false,
+    };
+    let [width, height] = levels[0].size;
+    levels.len() > 1
+        && width.is_power_of_two()
+        && height.is_power_of_two()
+        && width * height >= FEW
+        && levels.windows(2).all(is_next)
+}
+
 impl SampleInner {
     // A materialized external image can also look like an owned level.
     // Compare each Arc with the original texture while still holding its
@@ -685,7 +730,6 @@ impl Sample {
             return Err(invalid.into());
         };
         let srgb = self.level.srgb();
-        let mut sources = [&[][..]; 15];
         for (i, l) in levels.iter().enumerate() {
             let Source::Owned(p) = &l.source else {
                 return Err(invalid.into());
@@ -697,32 +741,24 @@ impl Sample {
             {
                 return Err(invalid.into());
             }
-            sources[i] = &p.bytes;
         }
-        let packing = if srgb {
-            g31_linux::Packing::RGBA8
-        } else {
-            g31_linux::Packing::smallest(&sources[..levels.len()])
-        };
-        let bytes = g31_linux::utiled_texture_bytes(self.level.size, levels.len(), packing)?;
-        let charge = match g31_linux::TextureCharge::reserve(
-            &base.budget,
-            MAX_STORAGE,
-            bytes,
-            device.info().page_size,
-        ) {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
-                drain_retired();
-                g31_linux::TextureCharge::reserve(
-                    &base.budget,
-                    MAX_STORAGE,
-                    bytes,
-                    device.info().page_size,
-                )?
+        if lacks_levels(levels)
+            && let Ok(made) = self.upload_base(device, base, levels.len())
+        {
+            return Ok(made);
+        }
+        let mut sources = [&[][..]; 15];
+        for (source, level) in sources.iter_mut().zip(levels) {
+            if let Source::Owned(p) = &level.source {
+                *source = &p.bytes;
             }
-            Err(e) => return Err(e),
+        }
+        let packing = match known_packing(self.level.internal) {
+            _ if srgb => Packing::RGBA8,
+            Some(known) => known,
+            None => Packing::smallest(&sources[..levels.len()]),
         };
+        let charge = self.charge(device, base, levels.len(), packing)?;
         let image = device.upload_utiled(
             self.level.size,
             &sources[..levels.len()],
@@ -736,6 +772,72 @@ impl Sample {
             image,
             charge: Some(charge),
         })
+    }
+
+    /// Upload the first one of so many levels, and have the GPU make the others.
+    fn upload_base(
+        &self,
+        device: &Device,
+        base: &Pixels,
+        levels: usize,
+    ) -> std::io::Result<blocks::gpu::View<SampledImage>> {
+        let srgb = self.level.srgb();
+        let packing = match known_packing(self.level.internal) {
+            _ if srgb => Packing::RGBA8,
+            Some(known) => known,
+            None => {
+                let few = match (self.level.internal, base.bytes.packed()) {
+                    (RGB | RGB565, Some(UNSIGNED_SHORT_5_6_5)) => Some(Packing::RGB565),
+                    (RGBA | RGB5_A1, Some(UNSIGNED_SHORT_5_5_5_1)) => Some(Packing::RGB5A1),
+                    (RGB565, _) => Some(Packing::RGB565).filter(|few| few.fits(&base.bytes)),
+                    (RGB5_A1, _) => Some(Packing::RGB5A1).filter(|few| few.fits(&base.bytes)),
+                    _ => None,
+                };
+                few.unwrap_or_else(|| Packing::smallest_with_levels(&base.bytes))
+            }
+        };
+        let charge = self.charge(device, base, levels, packing)?;
+        let image = device.upload_utiled_base(
+            self.level.size,
+            &base.bytes,
+            packing,
+            self.sampler,
+            self.params,
+            srgb,
+            &charge,
+        )?;
+        Ok(blocks::gpu::View {
+            image,
+            charge: Some(charge),
+        })
+    }
+
+    /// The share of the budget that a texture with so many levels takes in tiles.
+    fn charge(
+        &self,
+        device: &Device,
+        base: &Pixels,
+        levels: usize,
+        packing: Packing,
+    ) -> std::io::Result<Arc<g31_linux::TextureCharge>> {
+        let bytes = g31_linux::utiled_texture_bytes(self.level.size, levels, packing)?;
+        match g31_linux::TextureCharge::reserve(
+            &base.budget,
+            MAX_STORAGE,
+            bytes,
+            device.info().page_size,
+        ) {
+            Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                drain_retired();
+                g31_linux::TextureCharge::reserve(
+                    &base.budget,
+                    MAX_STORAGE,
+                    bytes,
+                    device.info().page_size,
+                )
+            }
+            result => result,
+        }
     }
     /// A host snapshot may have a private upload cache, but cannot read
     /// a previous pass's color or depth attachment through a GPU alias.
@@ -3987,9 +4089,9 @@ fn generate_mips_gpu(
     Ok((replaced_base, out_planes))
 }
 
-// Average in linear light. Fast 2x2 box-filter path for power-of-two downsamples
-// and native half-float support; exact rational-rectangle area average for NPOT.
-fn shrink(source: &Level) -> Result<Arc<Level>> {
+/// The next level, in linear light. Each of its texels is the average of the part of the picture
+/// that it covers.
+fn shrink(source: &Arc<Level>) -> Result<Arc<Level>> {
     let Source::Owned(pixels) = &source.source else {
         return Err(INVALID_OPERATION);
     };
@@ -4026,8 +4128,8 @@ fn shrink(source: &Level) -> Result<Arc<Level>> {
             Source::Owned(dst),
         )));
     }
-    let mut dst = Pixels::new(&pixels.budget, next)?;
     if source.internal == RGB10_A2 {
+        let mut dst = Pixels::new(&pixels.budget, next)?;
         let texels = pixels.bytes.as_chunks::<4>().0;
         for (at, texel) in dst.bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = (at % nw * w, at / nw * h);
@@ -4048,83 +4150,12 @@ fn shrink(source: &Level) -> Result<Arc<Level>> {
             Source::Owned(dst),
         )));
     }
-    let transfer = source.srgb().then(|| &*srgb::DECODE);
-    // Exact 2x2 fast path for power-of-two halving (avoids per-texel division).
-    if w == nw * 2 && h == nh * 2 {
-        let src = &pixels.bytes;
-        let out = &mut dst.bytes;
-        let row_stride = w * 4;
-        if let Some(lut) = transfer {
-            for y in 0..nh {
-                let r0 = y * 2 * row_stride;
-                let r1 = r0 + row_stride;
-                for x in 0..nw {
-                    let i00 = r0 + x * 8;
-                    let i01 = i00 + 4;
-                    let i10 = r1 + x * 8;
-                    let i11 = i10 + 4;
-                    let o = (y * nw + x) * 4;
-                    for c in 0..3 {
-                        let sum = u64::from(lut[src[i00 + c] as usize])
-                            + u64::from(lut[src[i01 + c] as usize])
-                            + u64::from(lut[src[i10 + c] as usize])
-                            + u64::from(lut[src[i11 + c] as usize]);
-                        out[o + c] = srgb::encode(sum, 4);
-                    }
-                    let a = u32::from(src[i00 + 3])
-                        + u32::from(src[i01 + 3])
-                        + u32::from(src[i10 + 3])
-                        + u32::from(src[i11 + 3]);
-                    out[o + 3] = ((a + 2) >> 2) as u8;
-                }
-            }
-        } else {
-            for (out, rows) in out.chunks_exact_mut(4 * nw).zip(src.chunks_exact(8 * w)) {
-                let (above, below) = rows.split_at(row_stride);
-                convert::halve(above, below, out);
-            }
-        }
-        return Ok(Arc::new(Level::new(
-            next,
-            source.internal,
-            Source::Owned(dst),
-        )));
-    }
-    let total = (w * h) as u64;
-    for y in 0..nh {
-        for x in 0..nw {
-            let (x0, y0) = (x * w, y * h);
-            let (x1, y1) = (x0 + w, y0 + h);
-            let mut sum = [0u64; 4];
-            for py in y0 / nh..y1.div_ceil(nh) {
-                let wy = y1.min((py + 1) * nh) - y0.max(py * nh);
-                for px in x0 / nw..x1.div_ceil(nw) {
-                    let wx = x1.min((px + 1) * nw) - x0.max(px * nw);
-                    let at = (py * w + px) * 4;
-                    for (channel, v) in sum.iter_mut().enumerate() {
-                        let value = pixels.bytes[at + channel];
-                        let linear = match transfer {
-                            Some(lut) if channel < 3 => lut[value as usize],
-                            _ => u32::from(value),
-                        };
-                        *v += u64::from(linear) * (wy * wx) as u64;
-                    }
-                }
-            }
-            let at = 4 * (y * nw + x);
-            for (channel, v) in sum.into_iter().enumerate() {
-                dst.bytes[at + channel] = if transfer.is_some() && channel < 3 {
-                    srgb::encode(v, total)
-                } else {
-                    ((v + total / 2) / total) as u8
-                };
-            }
-        }
-    }
+    // Its texels come once somebody asks for them.
+    let texels = Pixels::below(&pixels.budget, next, source)?;
     Ok(Arc::new(Level::new(
         next,
         source.internal,
-        Source::Owned(dst),
+        Source::Owned(texels),
     )))
 }
 extern "C" fn generate_mipmap(target: u32) {
@@ -5215,7 +5246,7 @@ mod tests {
             let Source::Owned(px) = &lvl.source else {
                 panic!("expected Owned mip1");
             };
-            Ok(px.bytes.clone())
+            Ok(px.bytes.to_vec())
         });
         assert_eq!(mip1, [50, 10, 20, 255, 228, 40, 50, 255]);
 

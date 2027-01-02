@@ -641,6 +641,11 @@ pub(super) fn target_fourcc(format: crate::TargetFormat, bgra: bool) -> [u8; 4] 
     }
 }
 
+/// The format of a texture that a target with this name can be, and whether its colors are sRGB.
+pub(super) fn known_format(name: [u8; 4]) -> io::Result<(Format, bool)> {
+    fourcc(u32::from_le_bytes(name))
+}
+
 fn fourcc(value: u32) -> io::Result<(Format, bool)> {
     if let Some(raw) = raw_of_fourcc(value) {
         return Ok((raw.texture(), false));
