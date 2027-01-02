@@ -349,7 +349,7 @@ impl Device {
         }
         let fence = self.submit_compute_batch_fast(
             job.gpu_va(),
-            (&[&job, &code], Vec::new()),
+            (&[], vec![job.clone(), code]),
             &writers,
             crate::submit::Readers {
                 images: &readers,
@@ -466,7 +466,12 @@ impl Device {
                 }
                 job.write(0, image.as_flattened())?;
             }
-            self.submit_transfer_fast(job.gpu_va(), &job, &code, dst, source, deps)?
+            let readers = crate::submit::Readers {
+                images: source.as_slice(),
+                beside_others: false,
+            };
+            let kept = (&[][..], vec![job.clone(), code.clone()]);
+            self.submit_compute_batch_fast(job.gpu_va(), kept, &[dst], readers, &[], deps)?
         } else {
             let mut image = Vec::new();
             image.try_reserve_exact(count).map_err(io::Error::other)?;

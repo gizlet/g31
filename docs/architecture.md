@@ -915,14 +915,14 @@ Neither API can say why a draw is missing. The driver therefore writes
 with `g31:` and names the reason, usually with its place in the source. Each
 text appears once, and one process writes at most 64 of them.
 
-Contexts that share an image do not wait for the GPU when one draws it and
-the other samples it, because the kernel runs jobs on one buffer in the order
-of their submission. A worker may still be preparing a pass, though. Such
+Contexts that share an image do not wait for the GPU when one draws it and the other
+samples it, because [jobs that use the same buffer](#the-order-of-jobs) run in the
+order of their submission. A worker may still be preparing a pass, though. Such
 passes are [listed](../crates/core/src/gl/vertex/handoff/others.rs) with their
-images as soon as their context shares objects, and a pass of another context
-that uses the same image waits until they have been submitted. A program that
-switches between two contexts on one thread relies on this order. Two contexts
-that draw the same image take turns.
+images as soon as their context shares objects, and a pass of another context that
+uses the same image waits until they have been submitted. A program that switches
+between two contexts on one thread relies on this order. Two contexts that draw the
+same image take turns.
 
 ### Coverage and texture reuse
 
@@ -3139,6 +3139,28 @@ The fences of OpenGL ES 3.0 are the
 [sync objects](../crates/egl/src/sync/objects.rs) of EGL. All work before
 `glFenceSync` goes to the kernel with the fence. `glWaitSync` makes later work
 of a context wait, not the CPU. GLX has no fences yet.
+
+## The order of jobs
+
+The GPU has one lane for vertex, tiler and compute jobs, and one for fragment jobs.
+Each of them runs the jobs of a render file in the order in which the kernel has got
+them. The fragment job of a pass also waits for its vertex job.
+
+The kernel can put more in order: jobs that name the same buffer run one after the
+other. But it does not know which of them only read, and every name takes the CPU
+some microseconds. So the driver only names buffers that other processes or drivers
+use as well, such as the images of windows. All other buffers [have a
+note](../crates/linux/src/submit/order.rs) of the last jobs that use them, and a
+submission looks at the notes of its buffers. Two cases are left that the lanes do
+not put in order, where the kernel gets a fence to wait for:
+
+- A vertex or compute job waits for the fragment jobs that write what it reads, or
+  that use what it writes.
+- A pass without vertices waits for the compute jobs that use its images.
+
+A job keeps its buffers until it has ended, whether the kernel knows them or not. If
+a submission fails, the driver waits until all others have ended, as the notes may
+name jobs that do not exist.
 
 ## Waiting for the GPU
 

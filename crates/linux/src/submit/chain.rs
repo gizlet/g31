@@ -62,12 +62,19 @@ pub(crate) struct Place<'a> {
 
 /// Jobs of one pass or of several.
 pub(crate) struct Jobs {
+    /// 0 if no pass has vertices.
     pub vertex: u64,
-    pub vertex_buffers: Vec<u32>,
     pub fragment: u64,
-    pub fragment_buffers: Vec<u32>,
-    pub buffers: Vec<Buffer>,
+    pub uses: Uses,
     pub(crate) samples: SampleReads,
+}
+
+/// What is there already of jobs that have waited for others.
+pub(super) struct Noted {
+    pub fence: Fence,
+    pub permit: Permit,
+    /// The jobs that they come behind, see `order`.
+    pub before: [Vec<Fence>; 2],
 }
 
 /// A heap for the tiler that several passes have parts of, also if they are in different chains.
@@ -137,6 +144,7 @@ struct Chain {
     written: Vec<u32>,
     vertex_waits: Vec<Fence>,
     fragment_waits: Vec<Fence>,
+    before: [Vec<Fence>; 2],
     /// The heap whose rest the next pass can have.
     heap: Option<Arc<SharedHeap>>,
     /// Those of the passes before.
@@ -183,7 +191,7 @@ impl Chains {
             return Ok(());
         }
         let mut chain = self.lock();
-        let uses = |chain: &Chain| chain.jobs.buffers.iter().any(|b| b.handle() == buffer);
+        let uses = |chain: &Chain| chain.jobs.uses.has(buffer);
         match chain.as_deref().is_some_and(uses) {
             true => self.submit_waiting(&mut chain),
             false => Ok(()),
@@ -198,23 +206,28 @@ impl Chains {
             device,
             fence,
             permit,
-            mut jobs,
+            jobs,
             vertex_waits,
             fragment_waits,
+            before,
             heap,
             full,
             last_fragment: (last, number),
             end,
             ..
         } = *all;
+        // Jobs that still wait in a row were there before. Who waits for them gets their error.
+        let _ = device.0.row.submit();
         // SAFETY: the buffers of the jobs keep the memory, and the GPU does not have them yet.
         let end = end.and_then(|end| unsafe { write_end(last, number, end) });
-        // Each of them gets locked, in the same order as everywhere else.
-        jobs.buffers.sort_unstable_by_key(Buffer::handle);
-        jobs.buffers.dedup_by_key(|buffer| buffer.handle());
         let vertex: Vec<&Fence> = vertex_waits.iter().collect();
         let fragment: Vec<&Fence> = fragment_waits.iter().collect();
-        let result = device.submit_jobs(jobs, &vertex, &fragment, Some((fence.clone(), permit)));
+        let noted = Noted {
+            fence: fence.clone(),
+            permit,
+            before,
+        };
+        let result = device.submit_pair(jobs, [&vertex, &fragment], Some(noted), false);
         self.waiting.store(0, Ordering::Release);
         match result {
             Ok(_) => {
@@ -299,19 +312,14 @@ impl Device {
         vertex_waits: &[&Fence],
         fragment_waits: &[&Fence],
     ) -> io::Result<Fence> {
-        // The kernel does not know of it yet.
-        let mark = |jobs: &Jobs, chain: &Fence| {
-            jobs.buffers.iter().for_each(|b| b.mark_submitted(chain));
-        };
         let chains = &self.0.chains;
         let mut guard = chains.lock();
         if let Some(chain) = &*guard {
             // Vertex shaders run before all fragment shaders of their chain.
             let own = |f: &&Fence| f.id() == chain.fence.id();
-            let drawn = |h: &u32| chain.written.contains(h);
             if chain.passes >= MOST
                 || vertex_waits.iter().any(own)
-                || jobs.vertex_buffers.iter().any(drawn)
+                || jobs.uses.any(Use::VERTEX_READ, &chain.written)
                 || chain.vertex_waits.len() + vertex_waits.len() > WAITS
                 || chain.fragment_waits.len() + fragment_waits.len() > WAITS
             {
@@ -319,7 +327,7 @@ impl Device {
             }
         }
         if let Some(chain) = &mut *guard {
-            mark(&jobs, &chain.fence);
+            jobs.uses.note(&chain.fence, &mut chain.before);
             chain.link(&place, &jobs);
             chain.add(place, jobs, [vertex_waits, fragment_waits]);
         } else {
@@ -327,9 +335,10 @@ impl Device {
             let cloned = |waits: &[&Fence]| waits.iter().map(|&f| f.clone()).collect();
             let number = place.first + 2;
             number_fragment(place.fragment, number, 0);
-            let fence = Fence::create(self, false)?;
+            let fence = Fence::create_in(self, Some(Lane::Fragment))?;
             let id = fence.id();
-            mark(&jobs, &fence);
+            let mut before = Default::default();
+            jobs.uses.note(&fence, &mut before);
             *guard = Some(Box::new(Chain {
                 device: self.clone(),
                 fence,
@@ -340,6 +349,7 @@ impl Device {
                 written: place.written.iter().map(|b| b.handle()).collect(),
                 vertex_waits: cloned(vertex_waits),
                 fragment_waits: cloned(fragment_waits),
+                before,
                 heap: place.heap,
                 full: Vec::new(),
                 jobs,
@@ -387,19 +397,13 @@ impl Chain {
     }
 
     fn add(&mut self, place: Place<'_>, jobs: Jobs, [vertex, fragment]: [&[&Fence]; 2]) {
-        fn join(list: &mut Vec<u32>, more: impl IntoIterator<Item = u32>) {
-            for handle in more {
-                if !list.contains(&handle) {
-                    list.push(handle);
-                }
+        for image in place.written {
+            if !self.written.contains(&image.handle()) {
+                self.written.push(image.handle());
             }
         }
-        let all = &mut self.jobs;
-        join(&mut all.vertex_buffers, jobs.vertex_buffers);
-        join(&mut all.fragment_buffers, jobs.fragment_buffers);
-        join(&mut self.written, place.written.iter().map(|b| b.handle()));
-        all.buffers.extend(jobs.buffers);
-        all.samples.0.extend(jobs.samples.0);
+        self.jobs.uses.append(jobs.uses);
+        self.jobs.samples.0.extend(jobs.samples.0);
         let own = self.fence.id();
         for (list, more) in [
             (&mut self.vertex_waits, vertex),

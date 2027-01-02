@@ -37,11 +37,10 @@ pub(super) struct Work {
     pub first: u64,
     pub fence: Fence,
     permit: Permit,
-    /// The kernel puts jobs that name the same buffer in order.
-    named: Vec<Buffer>,
-    handles: Vec<u32>,
-    kept: Vec<Buffer>,
+    uses: Uses,
     waits: Vec<Fence>,
+    /// Others that it comes behind, see `order`.
+    before: [Vec<Fence>; 2],
     leases: Leases,
 }
 
@@ -77,32 +76,20 @@ impl Work {
             first,
             fence,
             permit,
-            named: Vec::new(),
-            handles: Vec::new(),
-            kept: Vec::new(),
+            uses: Uses::default(),
             waits: Vec::new(),
+            before: Default::default(),
             leases: Leases::default(),
         }
     }
 
-    pub fn name<'a>(&mut self, buffers: impl IntoIterator<Item = &'a Buffer>) {
-        for buffer in buffers {
-            let handle = buffer.handle();
-            if !self.handles.contains(&handle) {
-                self.handles.push(handle);
-                self.named.push(buffer.clone());
-            }
-        }
+    /// The jobs do this with these buffers.
+    pub fn uses<'a>(&mut self, buffers: impl IntoIterator<Item = &'a Buffer>, what: Use) {
+        self.uses.join(buffers, what, &self.fence, &mut self.before);
     }
 
     pub fn keep(&mut self, buffers: Vec<Buffer>) {
-        for buffer in buffers {
-            // The last ones are nearly always the same.
-            let known = |b: &Buffer| b.handle() == buffer.handle();
-            if !self.kept.iter().rev().take(4).any(known) {
-                self.kept.push(buffer);
-            }
-        }
+        self.uses.keep(buffers);
     }
 
     /// Wait for these, as far as they have not ended yet.
@@ -172,9 +159,9 @@ impl Row {
     /// Whether these jobs can run beside those that are here.
     fn takes(&self, jobs: &Joining<'_>) -> bool {
         let writes = |buffer: &&Buffer| self.written.contains(&buffer.handle());
-        let uses = |buffer: &&Buffer| self.work.handles.contains(&buffer.handle());
+        let uses = |buffer: &&Buffer| self.work.uses.has(buffer.handle());
         self.callers < MOST
-            && self.work.named.len() < BUFFERS
+            && self.work.uses.len() < BUFFERS
             && self.work.waits.len() + jobs.waits.len() <= WAITS
             && !jobs.read.iter().any(writes)
             && !jobs.readers.images.iter().any(writes)
@@ -185,11 +172,9 @@ impl Row {
         let work = &mut self.work;
         work.wait_for(&self.device, jobs.waits)?;
         work.lease(jobs.written, jobs.readers, jobs.owned, jobs.waits)?;
-        let named = jobs.read.iter().chain(jobs.written);
-        let named = named.chain(jobs.readers.images).copied();
-        // The kernel does not know of the jobs yet.
-        named.clone().for_each(|b| b.mark_submitted(&work.fence));
-        work.name(named);
+        let read = jobs.read.iter().chain(jobs.readers.images).copied();
+        work.uses(read, Use::VERTEX_READ);
+        work.uses(jobs.written.iter().copied(), Use::VERTEX_WRITE);
         work.keep(jobs.kept);
         self.written.extend(jobs.written.iter().map(|b| b.handle()));
         match self.link.replace(jobs.link) {
@@ -226,7 +211,7 @@ impl Waiting {
             return Ok(());
         }
         let mut row = self.lock();
-        let uses = |row: &Row| row.work.handles.contains(&buffer);
+        let uses = |row: &Row| row.work.uses.has(buffer);
         match row.as_deref().is_some_and(uses) {
             true => self.submit_row(&mut row),
             false => Ok(()),
@@ -274,12 +259,8 @@ impl Waiting {
             return Ok(());
         };
         let Row { device, work, .. } = *all;
-        let fence = work.fence.clone();
         let result = device.submit_work(work, &gate);
         self.fence.store(0, Ordering::SeqCst);
-        if let Err(e) = &result {
-            fence.finish(Status::Failed(e.raw_os_error().unwrap_or(libc::EIO)));
-        }
         result
     }
 }
@@ -310,7 +291,7 @@ impl Device {
         let service = self.service()?;
         if guard.is_none() {
             let permit = service.take_waiting()?;
-            let fence = Fence::create(self, false)?;
+            let fence = Fence::create_in(self, Some(Lane::Vertex))?;
             *guard = Some(Box::new(Row {
                 device: self.clone(),
                 work: Work::new(jobs.first, fence, permit),
@@ -339,43 +320,52 @@ impl Device {
     }
 
     /// Give jobs without triangles to the kernel. Nobody closes the gate meanwhile.
-    pub(super) fn submit_work(
-        &self,
-        work: Work,
-        _gate: &RwLockReadGuard<'_, ()>,
-    ) -> io::Result<()> {
+    pub(super) fn submit_work(&self, work: Work, gate: &RwLockReadGuard<'_, ()>) -> io::Result<()> {
+        let fence = work.fence.clone();
+        let given = self.give_work(work, gate);
+        given.inspect_err(|e| self.refuse(&fence, e))
+    }
+
+    fn give_work(&self, work: Work, _gate: &RwLockReadGuard<'_, ()>) -> io::Result<()> {
         let Work {
             first,
             fence,
             permit,
-            mut named,
-            handles,
-            mut kept,
+            uses,
             waits,
+            before: [before, _],
             leases,
         } = work;
-        let mut syncs = Vec::with_capacity(waits.len());
+        let mut syncs = Vec::with_capacity(waits.len() + before.len());
         for wait in &waits {
             let status = wait.status();
             if status != Status::Active {
                 status.result()?;
-            } else {
+            } else if !wait.is_ahead_of(Lane::Vertex, false) {
                 syncs.push(wait.0.handle);
             }
         }
-        // Each of them gets locked once, in the same order as everywhere else.
-        named.append(&mut kept);
-        named.sort_unstable_by_key(Buffer::handle);
-        named.dedup_by_key(|buffer| buffer.handle());
-        let buffers = named;
-        let request = |list: &[u32]| list.as_ptr() as u64;
+        for job in before.iter().filter(|job| job.is_given()) {
+            if !job.is_ahead_of(Lane::Vertex, false) && !syncs.contains(&job.0.handle) {
+                syncs.push(job.0.handle);
+            }
+        }
+        let Named {
+            names: [names, _],
+            used,
+            kept,
+        } = uses.finish();
+        let request = |list: &[u32]| match list {
+            [] => 0,
+            some => some.as_ptr() as u64,
+        };
         let mut req = drm::Submit {
             jc: first,
-            in_syncs: if syncs.is_empty() { 0 } else { request(&syncs) },
+            in_syncs: request(&syncs),
             in_sync_count: syncs.len() as u32,
             out_sync: fence.0.handle,
-            bo_handles: request(&handles),
-            bo_handle_count: u32::try_from(handles.len()).map_err(io::Error::other)?,
+            bo_handles: request(&names),
+            bo_handle_count: u32::try_from(names.len()).map_err(io::Error::other)?,
             requirements: 0,
             ..Default::default()
         };
@@ -384,8 +374,10 @@ impl Device {
             fence,
             spare: None,
         };
-        let (mut pending, _) = reservation.pending(waits, buffers);
+        let (mut pending, _) = reservation.pending(waits, used);
+        pending.kept = kept;
         pending.leases = leases;
+        // The CPU looks at the users of a buffer under the same lock.
         let mut locks = Vec::new();
         for buffer in &pending.buffers {
             if !(buffer.is_heap() || buffer.is_sealed() || buffer.is_client_ordered()) {
@@ -395,16 +387,13 @@ impl Device {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
-        for buffer in &pending.buffers {
-            buffer.mark_submitted(&pending.fence);
-        }
         memory::memory_barrier();
         if let Err(error) = issue(&self.0, &mut req) {
             std::mem::take(&mut pending.leases).release(true);
             return Err(error);
         }
         pending.leases.accepted();
-        pending.fence.0.deferred.store(false, Ordering::Release);
+        pending.fence.give();
         drop(locks);
         pending.fast_retire = !cfg!(any(test, debug_assertions));
         self.service()?.enqueue_quiet(pending)
