@@ -5,7 +5,7 @@
 
 use super::Result;
 use g31_abi::{Api, Handle};
-use g31_execution::{Access, Error, Mode, Poll, Stage};
+use g31_execution::{Error, Poll};
 use std::{
     os::fd::{AsRawFd, BorrowedFd},
     sync::{Arc, Mutex},
@@ -62,7 +62,6 @@ pub struct Image {
     width: u32,
     height: u32,
     stride: u32,
-    bytes: u32,
 }
 
 // SAFETY: the core synchronizes CPU access and keeps its own references for
@@ -100,22 +99,7 @@ impl Image {
             width,
             height,
             stride,
-            bytes,
         }))
-    }
-
-    pub(super) fn access(&self) -> Access {
-        // SAFETY: the BO belongs to this render file and is live.
-        let id = unsafe { (self.render.api.handle)(self.bo) } as u64;
-        Access {
-            allocation: id,
-            reservation: id,
-            bytes: 0..self.bytes.into(),
-            image: None,
-            stage: Stage::Transfer,
-            mode: Mode::Write,
-            owner: Some(0),
-        }
     }
 
     /// Query the complete row including its padding after the submit ticket

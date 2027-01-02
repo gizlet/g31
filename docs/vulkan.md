@@ -158,16 +158,16 @@ passes that come out of it.
 
 ## Submissions in flight
 
-The [scheduler](../crates/execution/src/queue.rs) splits a submission into
-two parts. The first one encodes: it starts when the wait semaphores have
-their signals and every earlier submission has been encoded, and it ends when
-only the GPU is left to do something. The second one follows the GPU and then
-signals the semaphores and the fence, in the order of the queue. So the driver
-encodes the next frame while the GPU still draws the last. Two threads do
-this, `g31-encode` and `g31-progress`. A submission of up to 32 draws is
-encoded inside `vkQueueSubmit` if nothing is ahead of it, which saves waking a
-thread. A present belongs to the second part. It waits for the picture and
-does not hold back later submissions.
+The [scheduler](../crates/execution/src/queue.rs) splits a submission into two
+parts. The first one encodes: it starts when the wait semaphores have their signals
+and every earlier submission has been encoded, and it ends when only the GPU is left
+to do something. The second one follows the GPU and then signals the semaphores and
+the fence, in the order of the queue. So the driver encodes the next frame while the
+GPU still draws the last. Two threads do this, `g31-encode` and `g31-progress`. A
+submission of up to 32 draws is encoded inside `vkQueueSubmit` if nothing is ahead
+of it, which saves waking a thread. If a program always waits for its submissions at
+once, the same thread also follows the GPU. A present belongs to the second part. It
+waits for the picture and does not hold back later submissions.
 
 Only passes, blits, clears and image copies of the general graphics path,
 [transfers between buffers](#copies-updates-and-fills-of-buffers) and

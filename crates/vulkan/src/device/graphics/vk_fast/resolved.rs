@@ -126,6 +126,7 @@ impl RecordedPass {
         self.depth_clears.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn attachment_accesses(&self) -> Resolve<Vec<Access>> {
         let mut accesses =
             Vec::with_capacity(self.colors.len() + usize::from(self.depth.is_some()));

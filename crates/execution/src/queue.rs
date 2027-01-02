@@ -11,7 +11,7 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     sync::{
-        Arc, Mutex, OnceLock, Weak,
+        Arc, Mutex, MutexGuard, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -272,6 +272,11 @@ struct State {
 }
 
 impl State {
+    fn job(&mut self, ticket: &Ticket) -> Option<&mut Job> {
+        let mut jobs = self.jobs.iter_mut();
+        jobs.find(|job| job.ticket.id() == ticket.id())
+    }
+
     fn next(&self, max_active: usize, duty: Duty) -> Option<usize> {
         if self.stats.active >= max_active {
             return None;
@@ -727,6 +732,13 @@ impl Device {
     ) -> Result<Ticket, Error> {
         let mut state = self.shared.state.lock().unwrap();
         let (waits, after) = self.admit(&mut state, &mut submit)?;
+        let free = state.stats.active < self.shared.max_active;
+        // Others can have a semaphore again once the work that waits for it has been handed
+        // over. So that has a ticket of its own.
+        let whole = submit.binary_waits.is_empty() && submit.ready();
+        if inline && free && whole && state.jobs.is_empty() {
+            return Ok(self.run_alone(state, submit, encode, finish, wait));
+        }
         let (handed, ended) = (self.ticket(), self.ticket());
         // Whatever only keeps signals in order need not hold back the work.
         let mut end = Submit {
@@ -741,7 +753,7 @@ impl Device {
         submit.reserve_binary(&handed);
         end.reserve_binary(&ended);
         let inline = inline
-            && state.stats.active < self.shared.max_active
+            && free
             && submit.ready()
             && !state
                 .jobs
@@ -787,6 +799,61 @@ impl Device {
         Ok(ended)
     }
 
+    /// Do both parts of a submission here, which has nothing to wait for. Others that come
+    /// meanwhile find a single job in front of them, in the part that it has got to.
+    fn run_alone(
+        &self,
+        mut state: MutexGuard<'_, State>,
+        submit: Submit,
+        encode: impl FnOnce() -> Result<Poll, Error>,
+        finish: impl FnOnce() -> Result<Poll, Error>,
+        wait: Option<impl FnOnce()>,
+    ) -> Ticket {
+        let ticket = self.ticket();
+        submit.reserve_binary(&ticket);
+        state.jobs.push_back(Job {
+            submit,
+            stage: Stage::Encode,
+            ticket: ticket.clone(),
+            start: None,
+            asleep: false,
+            accepted: Instant::now(),
+        });
+        state.stats.active += 1;
+        state.stats.peak_active = state.stats.peak_active.max(state.stats.active);
+        drop(state);
+        if let Err(error) = self.follow(encode) {
+            self.shared.stop(error);
+            return ticket;
+        }
+        let mut state = self.shared.state.lock().unwrap();
+        let Some(job) = state.job(&ticket) else {
+            // The device is gone, and the job with it.
+            return ticket;
+        };
+        job.stage = Stage::Finish;
+        let wakes = state.wakes;
+        if state.jobs.len() > 1 {
+            self.shared.notify(&state);
+        }
+        drop(state);
+        self.finish_here(&ticket, finish, wakes, wait);
+        ticket
+    }
+
+    /// Run a part of a submission to its end.
+    fn follow(&self, start: impl FnOnce() -> Result<Poll, Error>) -> Result<(), Error> {
+        let mut guard = Guard(Some(&self.shared));
+        let result = start().and_then(|mut poll| {
+            while !poll()? {
+                thread::sleep(UNANNOUNCED);
+            }
+            Ok(())
+        });
+        guard.0 = None;
+        result
+    }
+
     /// Run a job that holds its place among the active ones. It drops what it
     /// owns before its ticket completes, and stops the device if it fails.
     /// Returns the work of `next` if this thread may go on with it.
@@ -796,15 +863,7 @@ impl Device {
         start: impl FnOnce() -> Result<Poll, Error>,
         next: &Ticket,
     ) -> Option<(Work, u64)> {
-        let mut guard = Guard(Some(&self.shared));
-        let result = start().and_then(|mut poll| {
-            while !poll()? {
-                thread::sleep(UNANNOUNCED);
-            }
-            Ok(())
-        });
-        guard.0 = None;
-        match result {
+        match self.follow(start) {
             Ok(()) => self.shared.complete_for(ticket, Some(next)),
             Err(error) => {
                 self.shared.stop(error);
@@ -815,7 +874,13 @@ impl Device {
 
     /// Follow work to its end, which may have come already. Otherwise the other thread goes
     /// on once the poll is woken.
-    fn finish_here(&self, ticket: &Ticket, start: Work, wakes: u64, wait: Option<impl FnOnce()>) {
+    fn finish_here(
+        &self,
+        ticket: &Ticket,
+        start: impl FnOnce() -> Result<Poll, Error>,
+        wakes: u64,
+        wait: Option<impl FnOnce()>,
+    ) {
         let mut guard = Guard(Some(&self.shared));
         let result = start().and_then(|mut poll| {
             // The poll would have somebody wake the other thread.
@@ -836,8 +901,7 @@ impl Device {
         }
         state.stats.active -= 1;
         let asleep = state.wakes == wakes;
-        let job = state.jobs.iter_mut().find(|j| j.ticket.id() == ticket.id());
-        let job = job.unwrap();
+        let job = state.job(ticket).unwrap();
         job.start = Some(Box::new(move || Ok(poll)));
         job.asleep = asleep;
         if !asleep || state.jobs.len() > 1 {

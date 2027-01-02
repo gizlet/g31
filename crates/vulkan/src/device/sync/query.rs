@@ -190,12 +190,10 @@ unsafe extern "system" fn reset(cmd: vk::CommandBuffer, h: vk::QueryPool, first:
                 return Ok(());
             }
             match pool.kind {
-                Kind::Timestamps { .. } => {
-                    stream.query(Recorded::new(pool, range, Action::Reset), &[])
-                }
+                Kind::Timestamps { .. } => stream.query(Recorded::new(pool, range, Action::Reset)),
                 Kind::Samples(_) => {
                     let command = samples::Command::Reset(Arc::downgrade(pool), range);
-                    stream.samples(command, &[])
+                    stream.samples(command)
                 }
             }
             .map_err(error)
@@ -237,7 +235,7 @@ unsafe fn record_timestamp(
                 None => {}
             }
             stream
-                .query(Recorded::new(pool, range, Action::Write), &[])
+                .query(Recorded::new(pool, range, Action::Write))
                 .map_err(error)
         });
     }
@@ -279,16 +277,6 @@ unsafe extern "system" fn copy(
             let layout = pool.layout(count, stride, flags)?;
             layout.check_copy(offset, buffer.size)?;
             let base = binding.offset.checked_add(offset).ok_or(INVALID)?;
-            let id = Arc::as_ptr(&binding.memory) as u64;
-            let access = |bytes| g31_execution::Access {
-                allocation: id,
-                reservation: id,
-                bytes,
-                image: None,
-                stage: g31_execution::Stage::Transfer,
-                mode: g31_execution::Mode::Write,
-                owner: Some(0),
-            };
             if matches!(pool.kind, Kind::Samples(_)) {
                 let end = base.checked_add(layout.bytes()).ok_or(INVALID)?;
                 if end > binding.memory.size {
@@ -303,7 +291,7 @@ unsafe extern "system" fn copy(
                     layout,
                 };
                 let command = samples::Command::Copy(Arc::downgrade(pool), range, to);
-                return stream.samples(command, &[access(base..end)]).map_err(error);
+                return stream.samples(command).map_err(error);
             }
             // Each row is an independent GPU update. Never mark padding as
             // written and never capture a timestamp value during recording.
@@ -322,7 +310,7 @@ unsafe extern "system" fn copy(
                     layout,
                     row,
                 });
-                stream.query(op, &[access(at..end)]).map_err(error)?;
+                stream.query(op).map_err(error)?;
             }
             Ok(())
         })

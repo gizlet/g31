@@ -63,9 +63,9 @@ pub(crate) fn observe(buffer: &Arc<Buffer>) {
 
 fn digest(buffer: &Buffer) -> Option<[u8; 32]> {
     let data = buffer.data.lock().unwrap();
-    let Recording::Sealed(stream) = &data.recording else {
+    if !matches!(data.recording, Recording::Sealed) {
         return None;
-    };
+    }
     if !data.simultaneous() || !data.generation.load(Ordering::Acquire) || buffer.primary() {
         return None;
     }
@@ -75,21 +75,9 @@ fn digest(buffer: &Buffer) -> Option<[u8; 32]> {
     hash.update(data.usage.as_raw().to_le_bytes());
     hash.update(data.budget.ops.to_le_bytes());
     hash.update(data.budget.inline.to_le_bytes());
-    hash.update(stream.iter().len().to_le_bytes());
+    hash.update(data.stream.len().to_le_bytes());
     let mut counts = [0; 3];
-    for (op, accesses) in stream.iter() {
-        hash.update(accesses.len().to_le_bytes());
-        for a in accesses {
-            if a.image.is_some() {
-                return None;
-            }
-            hash.update(a.allocation.to_le_bytes());
-            hash.update(a.reservation.to_le_bytes());
-            hash.update(a.bytes.start.to_le_bytes());
-            hash.update(a.bytes.end.to_le_bytes());
-            hash.update([a.stage as u8, a.mode as u8, u8::from(a.owner.is_some())]);
-            hash.update(a.owner.unwrap_or_default().to_le_bytes());
-        }
+    for op in &data.stream {
         match op {
             Op::Transfer(t) => {
                 hash.update([1]);
